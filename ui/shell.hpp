@@ -11,6 +11,8 @@
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
 enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER };
 
+struct LsOpts { bool longf = false, all = false, human = false; };
+
 struct ShellContext {
     const BootInfo* info = nullptr;
     OmniFS*         fs = nullptr;
@@ -108,11 +110,7 @@ public:
         if (is(c, "ajuda", "help")) cmd_help();
         else if (is(c, "limpar", "clear")) con_->clear();
         else if (is(c, "ls", "dir")) {
-            // Opcoes no estilo Unix (-l, -a, -la...) sao aceitas: a listagem ja
-            // mostra tipo e tamanho; o primeiro argumento que nao e opcao e o caminho.
-            const char* path = nullptr;
-            for (int i = 1; i < argc; ++i) if (argv[i][0] != '-' || argv[i][1] == '\0') { path = argv[i]; break; }
-            cmd_ls(path);
+            cmd_ls_args(argc, argv);
         }
         else if (is(c, "cd")) cmd_cd(argc > 1 ? argv[1] : "/usuarios/admin");
         else if (is(c, "pwd")) { char p[128]; ctx_.fs->build_path(cwd_, p, sizeof(p)); con_->line(p); }
@@ -355,23 +353,119 @@ private:
         con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+L limpa, Ctrl+C cancela, PgUp/PgDn rolam", Tone::DIM);
     }
 
-    void cmd_ls(const char* path) {
+    // ls [-l] [-a] [-h] [caminho...]
+    //   -l  formato longo: tipo/protecao, tamanho, hora da ultima alteracao, nome
+    //   -a  inclui "." e ".." e os nomes iniciados por ponto (ocultos por padrao)
+    //   -h  tamanhos em K/M/G (so com -l)
+    // Ate a v1.1 as opcoes eram aceitas mas ignoradas ("ls -la" == "ls"), e so o
+    // primeiro caminho era listado.
+
+    void cmd_ls_args(int argc, char** argv) {
+        LsOpts o;
+        int npaths = 0;
+        bool only_paths = false;
+        for (int i = 1; i < argc; ++i) {
+            const char* a = argv[i];
+            if (only_paths || a[0] != '-' || a[1] == '\0') { ++npaths; continue; }
+            if (a[1] == '-' && a[2] == '\0') { only_paths = true; continue; }
+            for (const char* p = a + 1; *p; ++p) {
+                if (*p == 'l') o.longf = true;
+                else if (*p == 'a') o.all = true;
+                else if (*p == 'h') o.human = true;
+                else {
+                    char m[64] = "ls: opcao invalida -- '";
+                    char c[2] = {*p, 0};
+                    kstd::strcat_safe(m, c, sizeof(m)); kstd::strcat_safe(m, "' (use -l, -a, -h)", sizeof(m));
+                    con_->line(m, Tone::ERR);
+                    return;
+                }
+            }
+        }
+        if (npaths == 0) { cmd_ls(nullptr, o); return; }
+        only_paths = false;
+        int shown = 0;
+        for (int i = 1; i < argc; ++i) {
+            const char* a = argv[i];
+            if (!only_paths && a[0] == '-' && a[1] != '\0') { if (a[1] == '-' && a[2] == '\0') only_paths = true; continue; }
+            if (npaths > 1) {
+                if (shown) con_->line("");
+                char h[140]; kstd::strcpy_safe(h, a, sizeof(h)); kstd::strcat_safe(h, ":", sizeof(h));
+                con_->line(h, Tone::DIM);
+            }
+            cmd_ls(a, o);
+            ++shown;
+        }
+    }
+
+    void cmd_ls(const char* path, const LsOpts& o = LsOpts{}) {
         int dir = path ? ctx_.fs->resolve(path, cwd_) : cwd_;
         if (dir < 0) { err(path, FsError::NOT_FOUND); return; }
         const OmniNode& d = ctx_.fs->node(dir);
-        if (!d.is_dir) { print_entry(dir); return; }
+        if (!d.is_dir) { print_entry(dir, o, nullptr); return; }
         kvec<int> kids;
         ctx_.fs->children_of(dir, kids);
-        if (kids.size == 0) con_->line("(vazio)", Tone::DIM);
-        for (size_t i = 0; i < kids.size; ++i) print_entry(kids[i]);
+        size_t visible = 0;
+        if (o.all) {
+            print_entry(dir, o, ".");
+            print_entry(d.parent_idx >= 0 ? d.parent_idx : dir, o, "..");
+        }
+        for (size_t i = 0; i < kids.size; ++i) {
+            if (!o.all && ctx_.fs->node(kids[i]).name[0] == '.') continue;
+            print_entry(kids[i], o, nullptr);
+            ++visible;
+        }
+        if (visible == 0 && !o.all) con_->line(kids.size ? "(somente itens ocultos; use ls -a)" : "(vazio)", Tone::DIM);
         kids.release();
     }
 
-    void print_entry(int idx) {
+    static void fmt_size(char* out, size_t cap, uint64_t bytes, bool human) {
+        out[0] = '\0';
+        if (!human || bytes < 1024) { kstd::cat_u64(out, bytes, cap); return; }
+        const char* unit = "KMGT";
+        int u = 0;
+        uint64_t whole = bytes;
+        uint64_t rem = 0;
+        while (whole >= 1024 * 1024 && u < 3) { whole >>= 10; ++u; }
+        rem = whole & 1023; whole >>= 10;
+        kstd::cat_u64(out, whole, cap);
+        if (whole < 10) { kstd::strcat_safe(out, ",", cap); kstd::cat_u64(out, (rem * 10) >> 10, cap); }
+        char s[2] = {unit[u], 0};
+        kstd::strcat_safe(out, s, cap);
+    }
+
+    void print_entry(int idx, const LsOpts& o = LsOpts{}, const char* alias = nullptr) {
         const OmniNode& n = ctx_.fs->node(idx);
-        char line[96];
+        char line[160];
+        if (o.longf) {
+            // tipo + protecao: d/- e rw/r- (itens de sistema sao somente leitura)
+            kstd::strcpy_safe(line, n.is_dir ? "d" : "-", sizeof(line));
+            kstd::strcat_safe(line, n.system_protected ? "r-  " : "rw  ", sizeof(line));
+            char sz[24];
+            if (n.is_dir) {
+                kvec<int> kids; ctx_.fs->children_of(idx, kids);
+                sz[0] = '\0'; kstd::cat_u64(sz, kids.size, sizeof(sz));
+                kids.release();
+            } else fmt_size(sz, sizeof(sz), n.size_bytes, o.human);
+            for (size_t w = kstd::strlen(sz); w < 10; ++w) kstd::strcat_safe(line, " ", sizeof(line));
+            kstd::strcat_safe(line, sz, sizeof(line));
+            // mtime e o tempo desde o boot em que o item foi alterado (sem RTC no VFS)
+            uint64_t t = n.mtime;
+            char tm[24] = "  +";
+            uint64_t parts[3] = {t / 3600, (t / 60) % 60, t % 60};
+            for (int k = 0; k < 3; ++k) {
+                if (k) kstd::strcat_safe(tm, ":", sizeof(tm));
+                if (parts[k] < 10) kstd::strcat_safe(tm, "0", sizeof(tm));
+                kstd::cat_u64(tm, parts[k], sizeof(tm));
+            }
+            kstd::strcat_safe(line, tm, sizeof(line));
+            kstd::strcat_safe(line, "  ", sizeof(line));
+            kstd::strcat_safe(line, alias ? alias : n.name, sizeof(line));
+            if (n.is_dir) kstd::strcat_safe(line, "/", sizeof(line));
+            con_->line(line, n.is_dir ? Tone::ACCENT : Tone::NORMAL);
+            return;
+        }
         kstd::strcpy_safe(line, n.is_dir ? "[DIR] " : "      ", sizeof(line));
-        kstd::strcat_safe(line, n.name, sizeof(line));
+        kstd::strcat_safe(line, alias ? alias : n.name, sizeof(line));
         if (n.is_dir) kstd::strcat_safe(line, "/", sizeof(line));
         size_t w = kstd::utf8_len(line);
         while (w++ < 34) kstd::strcat_safe(line, " ", sizeof(line));
@@ -553,7 +647,7 @@ private:
         mb(ctx_.info->usable_ram_bytes, " (EfiConventionalMemory)"); kv("RAM livre", v);
         mb(ctx_.info->reclaimable_bytes, " (BootServices, recuperavel)"); kv("Recuperavel", v);
         v[0] = '\0';
-        kstd::cat_u64(v, ctx_.mm->heap_used() >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB usados / ", sizeof(v));
+        kstd::cat_u64(v, ctx_.mm->in_use(kheap().capacity(), kheap().used()) >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB usados / ", sizeof(v));
         kstd::cat_u64(v, ctx_.mm->heap_cap() >> 20, sizeof(v)); kstd::strcat_safe(v, " MiB (pico ", sizeof(v));
         kstd::cat_u64(v, ctx_.mm->heap_peak() >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB)", sizeof(v));
         kv("Heap kernel", v);

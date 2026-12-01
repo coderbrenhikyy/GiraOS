@@ -329,6 +329,33 @@ void test_heap() {
 
 void test_fat() {
     kbuf img;
+    // v1.2: a imagem de cartao SD gerada por tools/make_sd_image.py (MBR + FAT32)
+    // e lida pelo driver FAT do proprio sistema, nao so pelo leitor do script.
+    if (host_read("sd/giraos-rpi.img", img)) {
+        BootInfo bi{};
+        static OmniFS sdfs;
+        sdfs.init(bi, "x", "y");
+        int dst = sdfs.create(OmniFS::ROOT, "sd", true);
+        fat::MountResult r = fat::mount_image(sdfs, reinterpret_cast<const uint8_t*>(img.data), img.size, dst);
+        CHECK(r.ok && r.fat_bits == 32u, "imagem de cartao SD: MBR + FAT32 montada pelo driver do sistema");
+        int efi = sdfs.resolve("/sd/EFI/BOOT/BOOTAA64.EFI", 0);
+        CHECK(efi > 0 && sdfs.node(efi).size_bytes == 40002 && sdfs.node(efi).content[0] == 'M' && static_cast<uint8_t>(sdfs.node(efi).content[40001]) == ((39999 * 13) & 255), "cartao SD: EFI/BOOT/BOOTAA64.EFI integro");
+        int cfg = sdfs.resolve("/sd/giraos.cfg", 0);
+        CHECK(cfg > 0 && __builtin_strstr(sdfs.node(cfg).content, "modo=firmware") != nullptr, "cartao SD: giraos.cfg (nome longo) com modo=firmware");
+        int fw = sdfs.resolve("/sd/RPI_EFI.fd", 0);
+        int ov = sdfs.resolve("/sd/overlays/miniuart-bt.dtbo", 0);
+        CHECK(fw > 0 && sdfs.node(fw).size_bytes == 70000 && ov > 0 && sdfs.node(ov).size_bytes == 1200, "cartao SD: firmware e subpasta com nome longo");
+        // tabela de particoes hostil: LBA/tamanho fora da imagem nao pode ler fora do buffer
+        const uint32_t bads[2] = {0xFFFFFFFFu, 0x00012000u};
+        for (uint32_t bad : bads) {
+            memcpy(img.data + 446 + 8, &bad, 4);
+            memcpy(img.data + 446 + 12, &bad, 4);
+            static OmniFS f2;
+            f2.init(bi, "x", "y");
+            fat::MountResult m = fat::mount_image(f2, reinterpret_cast<const uint8_t*>(img.data), img.size, f2.create(OmniFS::ROOT, "m", true));
+            CHECK(!m.ok, "MBR com particao fora dos limites e recusada (sem leitura fora do buffer)");
+        }
+    } else CHECK(false, "fixture da imagem de cartao SD");
     const char* lst_1[] = {"disk/imagens/volume_fat32.img", "disk/imagens/volume_fat16.img"};
     for (const char* name : lst_1) {
         if (!host_read(name, img)) { CHECK(false, "fixture FAT"); continue; }
@@ -654,6 +681,16 @@ void test_mm_exclusions() {
     void* p = mm.alloc(100, 3);
     CHECK(p && (reinterpret_cast<uint64_t>(p) & 63) == 0, "alinhamento invalido cai para 64");
     CHECK(mm.alloc(SZ * 2) == nullptr, "alocacao gigante falha sem overflow");
+    // Regressao v1.2: o indicador de RAM contava a arena inteira do KHeap como "em uso".
+    {
+        uint64_t before = mm.heap_used();
+        CHECK(mm.alloc(8 << 20, 64, false) != nullptr, "arena de 8 MiB reservada para o KHeap");
+        uint64_t reserved = mm.heap_used();
+        CHECK(reserved >= before + (8 << 20), "heap_used() conta a arena reservada");
+        CHECK(mm.in_use(8 << 20, 0) <= before + 64, "in_use(): arena vazia nao conta como memoria em uso");
+        CHECK(mm.in_use(8 << 20, 1 << 20) == reserved - (7 << 20), "in_use(): so o que o KHeap realmente alocou");
+        CHECK(mm.in_use(8 << 20, 9 << 20) == reserved && mm.in_use(~0ULL, 0) == 0, "in_use(): entradas incoerentes nao estouram");
+    }
     MemoryManager::StressResult r = mm.run_stress_test();
     CHECK(r.ok, "stress de memoria");
     free(bi);
@@ -1027,6 +1064,33 @@ void test_shell_apps() {
     sh.init(ctx, &con);
     auto run = [&](const char* c) { con.clear(); sh.execute(c); };
     auto said = [&](const char* needle) { for (int32_t i = 0; i < con.line_count(); ++i) { Tone tn; if (has_c(con.text_at(i, tn), needle)) return true; } return false; };
+    // Regressao v1.2: "ls -la" aceitava as opcoes mas as ignorava.
+    {
+        int t = fs.mkdirs(0, "/tmp/lsreg");
+        fs.create(t, "visivel.txt", false, "12345");
+        fs.create(t, ".oculto", false, "x");
+        fs.mkdirs(t, "sub");
+        auto count = [&]() { return con.line_count(); };
+        run("ls /tmp/lsreg");
+        CHECK(said("visivel.txt") && said("sub/") && !said(".oculto") && count() == 2, "ls: oculta nomes iniciados por ponto");
+        run("ls -a /tmp/lsreg");
+        CHECK(said(".oculto") && said("../") && count() == 5, "ls -a: mostra ocultos, . e ..");
+        run("ls -l /tmp/lsreg");
+        CHECK(said("-rw") && said("drw") && said("5  +") && !said(".oculto"), "ls -l: tipo, protecao, tamanho e hora");
+        run("ls -la /tmp/lsreg");
+        CHECK(said("-rw") && said(".oculto") && said("../") && count() == 5, "ls -la: opcoes combinadas");
+        run("ls -l -a /tmp/lsreg");
+        CHECK(said(".oculto") && said("drw"), "ls -l -a: opcoes separadas");
+        run("ls -lh /sistema");
+        CHECK(said("r-"), "ls -lh: itens de sistema aparecem como somente leitura");
+        run("ls -z /tmp/lsreg");
+        CHECK(said("opcao invalida") && !said("visivel.txt"), "ls: opcao desconhecida e recusada com erro claro");
+        run("ls /tmp/lsreg /tmp/lsreg/sub");
+        CHECK(said("/tmp/lsreg:") && said("/tmp/lsreg/sub:") && said("(vazio)"), "ls: varios caminhos");
+        run("ls -la /nao/existe");
+        CHECK(said("nao encontrado") || said("não encontrado"), "ls -la em caminho inexistente: erro, sem travar");
+        fs.remove_tree(t);
+    }
     run("tipo /disco/compactados/pacote.zip");
     CHECK(said("Arquivo ZIP"), "tipo: ZIP por bytes magicos");
     run("tipo /disco/musicas/flac_16_estereo.flac");
@@ -1286,6 +1350,13 @@ int scenario(Sim& s) {
     for (size_t i = 0; i < TaskScheduler::MAX_TASKS; ++i) if (t[i].kind == TaskKind::WORKER && t[i].cpu_pct_x10 > 0) worker_cpu = true;
     CHECK(worker_cpu, "workers consomem CPU real");
     CHECK(kernel_stats().fps > 0, "FPS medido");
+    // Regressao v1.2: com a area de trabalho parada o contador mostrava 0 FPS.
+    key(Key::F4);            // fecha o terminal: nada mais muda na tela
+    run_ms(2500);
+    CHECK(kernel_stats().fps >= 50 && kernel_stats().fps <= 61, "FPS efetivo ~60 com a tela parada (era 0)");
+    CHECK(kernel_stats().redraw_fps <= kernel_stats().fps, "redesenhos por segundo nunca passam da taxa efetiva");
+    key(Key::F4);
+    run_ms(50);
     shot(s, "05_terminal");
 
     // Monitor de tarefas

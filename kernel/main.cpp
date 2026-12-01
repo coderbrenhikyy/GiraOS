@@ -23,6 +23,7 @@ struct LoopState {
     uint64_t window_start = 0;
     uint64_t busy = 0;
     uint64_t frames = 0;
+    uint64_t slots = 0;       // oportunidades de quadro atendidas na janela
     uint64_t render_ticks = 0;
     uint64_t last_second = 0;
 };
@@ -111,6 +112,7 @@ void kernel_step() {
         uint64_t used = g_sched.run_workers(budget);
         L.busy += used;
 
+        ++L.slots;
         if (g_desktop.wants_frame()) {
             uint64_t r0 = hal::read_ticks();
             g_desktop.frame(g_gfx);
@@ -129,7 +131,9 @@ void kernel_step() {
     if (elapsed >= L.freq) {
         uint64_t busy = kstd::min_u64(L.busy, elapsed);
         g_stats.cpu_pct_x10 = static_cast<uint32_t>((busy * 1000) / elapsed);
-        g_stats.fps = static_cast<uint32_t>((L.frames * L.freq) / elapsed);
+        // arredonda ao mais proximo: 60 oportunidades em 1,004 s sao 60 FPS, nao 59
+        g_stats.fps = static_cast<uint32_t>((L.slots * L.freq + elapsed / 2) / elapsed);
+        g_stats.redraw_fps = static_cast<uint32_t>((L.frames * L.freq + elapsed / 2) / elapsed);
         g_stats.frame_us = L.frames ? static_cast<uint32_t>((L.render_ticks * 1000000ULL / L.freq) / L.frames) : 0;
         g_sched.account(TaskScheduler::SVC_IDLE, elapsed - busy);
         g_sched.roll_window(elapsed);
@@ -137,6 +141,7 @@ void kernel_step() {
         L.window_start = now;
         L.busy = 0;
         L.frames = 0;
+        L.slots = 0;
         L.render_ticks = 0;
     }
 

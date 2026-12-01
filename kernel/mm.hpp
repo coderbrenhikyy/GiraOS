@@ -149,7 +149,14 @@ public:
 
     uint64_t total_mb() const    { return total_bytes_ >> 20; }
     uint64_t usable_mb() const   { return usable_bytes_ >> 20; }
-    uint64_t heap_used() const   { return heap_offset_; }
+    uint64_t heap_used() const   { return heap_offset_; }   // bytes RESERVADOS (inclui a arena do KHeap)
+    // Bytes realmente em uso: o reservado menos o que o KHeap ainda tem livre
+    // dentro da arena dele. Era o bug do indicador de RAM da v1.1, que mostrava
+    // a arena inteira do KHeap como "em uso" logo apos o boot.
+    uint64_t in_use(uint64_t kheap_capacity, uint64_t kheap_used) const {
+        uint64_t idle = kheap_capacity > kheap_used ? kheap_capacity - kheap_used : 0;
+        return heap_offset_ > idle ? heap_offset_ - idle : 0;
+    }
     uint64_t heap_peak() const   { return peak_; }
     uint64_t heap_cap() const    { return heap_cap_; }
     uint64_t heap_base() const   { return reinterpret_cast<uint64_t>(heap_base_); }

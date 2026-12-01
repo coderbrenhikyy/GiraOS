@@ -491,4 +491,16 @@ with open(os.path.join(OUT, "disk.lst"), "w") as lst:
         for f in files:
             r = os.path.relpath(os.path.join(root, f), disk).replace(os.sep, "/")
             lst.write(r + "\n")
+# ------------------------------------------------------------------ imagem de cartao SD (tools/make_sd_image.py)
+# Carga com conteudo conhecido para o teste cruzado: a imagem gerada pelo script
+# precisa ser lida pelo driver FAT do proprio GiraOS (kernel/fat.hpp).
+sd = os.path.join(OUT, "sd")
+os.makedirs(os.path.join(sd, "fw", "overlays"), exist_ok=True)
+write(os.path.join(sd, "fw", "config.txt"), b"arm_64bit=1\nenable_uart=1\n")
+write(os.path.join(sd, "fw", "RPI_EFI.fd"), bytes((i * 7 + 3) & 255 for i in range(70000)))
+write(os.path.join(sd, "fw", "overlays", "miniuart-bt.dtbo"), b"DTBO" * 300)
+write(os.path.join(sd, "efi.bin"), b"MZ" + bytes((i * 13) & 255 for i in range(40000)))
+run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--firmware", os.path.join(sd, "fw"),
+     "--efi", os.path.join(sd, "efi.bin"), "--size-mb", "36", "--out", os.path.join(sd, "giraos-rpi.img")])
+run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--verify", os.path.join(sd, "giraos-rpi.img")])
 print("fixtures geradas em", OUT)

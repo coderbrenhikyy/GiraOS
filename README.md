@@ -1,0 +1,8 @@
+# GiraOS Elite
+
+Sistema operacional UEFI (x86_64 e ARM64) com desktop, apps e ferramentas de desenvolvimento próprios.
+
+- Compilar: `./build.sh` · Compilar e testar: `./build.sh test` (clang, lld, g++, ffmpeg, node, python3)
+- Fontes: `python3 tools/gen_fonts.py <pasta_woff2>` (fonttools + brotli)
+- Cartão SD para Raspberry Pi: [docs/raspberry-pi.md](docs/raspberry-pi.md)
+- Estado atual, o que funciona e o que falta: [docs/ESTADO-v1.2.md](docs/ESTADO-v1.2.md)

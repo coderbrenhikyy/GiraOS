@@ -68,7 +68,12 @@ struct Settings {
 // Telemetria medida (nada de numeros simulados como na v0.3).
 struct SystemStats {
     uint32_t cpu_pct_x10   = 0;   // tempo ocupado / tempo total da janela
-    uint32_t fps           = 0;   // quadros efetivamente renderizados por segundo
+    // Taxa de quadros efetiva: quantas vezes por segundo o laco de 60 Hz deixou a
+    // tela em dia (redesenhou ou confirmou que nada mudou). Ate a v1.1 este campo
+    // contava so os redesenhos; como a composicao e sob demanda, uma area de
+    // trabalho parada mostrava "0 FPS" mesmo com o sistema fluido.
+    uint32_t fps           = 0;
+    uint32_t redraw_fps    = 0;   // quadros realmente redesenhados por segundo
     uint32_t frame_us      = 0;   // custo medio de render+present
     uint32_t present_rows  = 0;   // linhas copiadas para a VRAM no ultimo quadro
     uint64_t frames_total  = 0;

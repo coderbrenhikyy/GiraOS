@@ -17,10 +17,28 @@ struct MountResult {
 
 class Volume {
 public:
-    bool open(const uint8_t* img, uint64_t size, const char*& err) {
+    bool open(const uint8_t* img, uint64_t size, const char*& err, bool nested = false) {
         img_ = img; size_ = size;
         if (size < 512) { err = "imagem menor que um setor"; return false; }
         if (img[510] != 0x55 || img[511] != 0xAA) { err = "assinatura 55AA ausente"; return false; }
+        // Disco particionado (MBR), como um cartao SD: o setor 0 e a tabela de
+        // particoes, nao um BPB. Entra na primeira particao FAT que couber na
+        // imagem (tipos 01/04/06/0B/0C/0E). Um nivel so: nada de recursao sem fim.
+        if (!nested) {
+            uint16_t b = static_cast<uint16_t>(img[11] | (img[12] << 8));
+            bool bpb = (b == 512 || b == 1024 || b == 2048 || b == 4096) && img[13] != 0 && img[16] != 0;
+            if (!bpb) {
+                for (int i = 0; i < 4; ++i) {
+                    const uint8_t* e = img + 446 + i * 16;
+                    uint8_t t = e[4];
+                    if (t != 0x01 && t != 0x04 && t != 0x06 && t != 0x0B && t != 0x0C && t != 0x0E) continue;
+                    uint64_t lba = static_cast<uint64_t>(e[8]) | (static_cast<uint64_t>(e[9]) << 8) | (static_cast<uint64_t>(e[10]) << 16) | (static_cast<uint64_t>(e[11]) << 24);
+                    uint64_t cnt = static_cast<uint64_t>(e[12]) | (static_cast<uint64_t>(e[13]) << 8) | (static_cast<uint64_t>(e[14]) << 16) | (static_cast<uint64_t>(e[15]) << 24);
+                    if (lba == 0 || cnt == 0 || lba * 512 >= size || cnt * 512 > size - lba * 512) continue;
+                    return open(img + lba * 512, cnt * 512, err, true);
+                }
+            }
+        }
         bps_ = rd16(11);
         spc_ = img[13];
         uint32_t reserved = rd16(14);
