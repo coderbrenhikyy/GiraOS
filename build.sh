@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# GiraOS Elite v0.4.1 — compilacao cruzada (-Werror) para x86_64 e ARM64 + simulador.
+#   ./build.sh          -> BOOTX64.EFI e BOOTAA64.EFI
+#   ./build.sh test     -> tambem compila e roda o simulador/testes no hospedeiro
+set -euo pipefail
+cd "$(dirname "$0")"
+
+CXX="${CXX:-clang++}"
+mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
+
+# v0.3 nao linkava: faltava -nostdlib (o lld-link procurava libcmt.lib).
+COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -fno-stack-protector -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
+SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
+
+echo "=== [1/2] GiraOS Elite v0.4.1 — x86_64 ==="
+$CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
+    $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp \
+    -o build/x86_64/EFI/BOOT/BOOTX64.EFI
+
+echo "=== [2/2] GiraOS Elite v0.4.1 — ARM64 (AArch64) ==="
+$CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
+    $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/audio_arm64.cpp \
+    -o build/arm64/EFI/BOOT/BOOTAA64.EFI
+
+ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
+echo "=== Compilacao concluida sem avisos (-Werror) ==="
+
+if [[ "${1:-}" == "test" ]]; then
+    echo "=== Fixtures reais (ffmpeg, clang/lld, python3, node, gcc) ==="
+    FIX=build/fixtures
+    if [[ ! -f $FIX/disk.lst || -n "$(find tests/make_fixtures.py tests/media_fixtures.py tests/repos tests/guests -newer $FIX/disk.lst -print -quit)" ]]; then
+        rm -rf $FIX
+        python3 tests/make_fixtures.py $FIX
+    fi
+    echo "=== Simulador hospedeiro + testes (ASan + UBSan) ==="
+    mkdir -p build/host build/screens build/forge
+    HOST_CXX="${HOST_CXX:-g++}"   # g++ traz o runtime do ASan/UBSan na maioria das distros
+    $HOST_CXX -std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra -Werror \
+        -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+        kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp -o build/host/giraos_sim
+    ./build/host/giraos_sim unit $FIX
+    echo "=== Execucao NATIVA dos ELF x86_64 gerados pelo GiraForge CC ==="
+    for app in c_app c_torture conta_cpp; do
+        set +e
+        ./build/forge/$app.x64.elf > build/forge/$app.native.out
+        rc=$?
+        set -e
+        if ! cmp -s build/forge/$app.native.out $FIX/ref/repo_$app.out || [[ "$rc" != "$(cat $FIX/ref/repo_$app.rc)" ]]; then
+            echo "  [FALHA] $app: saida nativa difere do gcc/g++"; exit 1
+        fi
+        echo "  [OK] $app: saida e codigo de saida ($rc) identicos ao gcc/g++"
+    done
+    ./build/host/giraos_sim scenario build/screens 640 480 640 1 $FIX
+    ./build/host/giraos_sim scenario build/screens 1366 768 1376 0 $FIX
+    ./build/host/giraos_sim scenario build/screens 1920 1080 1920 1 $FIX
+    ./build/host/giraos_sim scenario build/screens 3840 2160 3840 1 $FIX
+    echo "=== Todos os testes aprovados ==="
+fi

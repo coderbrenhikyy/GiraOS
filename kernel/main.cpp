@@ -1,0 +1,162 @@
+// GiraOS Elite 1.0 — ponto de entrada do kernel e laco principal.
+#include "kernel.hpp"
+#include "fat.hpp"
+
+namespace {
+constinit MemoryManager      g_mm{};
+constinit TaskScheduler      g_sched{};
+constinit OmniFS             g_fs{};
+constinit Compositor         g_gfx{};
+constinit Console            g_console{};
+constinit Settings           g_settings{};
+constinit SystemStats        g_stats{};
+constinit DesktopEnvironment g_desktop{};
+constinit DiskImportResult   g_disk{};
+constinit audio::Player      g_player{};
+
+struct LoopState {
+    BootInfo* info = nullptr;
+    uint64_t freq = 1;
+    uint64_t start = 0;
+    uint64_t frame_interval = 1;
+    uint64_t next_frame = 0;
+    uint64_t window_start = 0;
+    uint64_t busy = 0;
+    uint64_t frames = 0;
+    uint64_t render_ticks = 0;
+    uint64_t last_second = 0;
+};
+constinit LoopState g_loop{};
+
+void serial_banner(const BootInfo& bi) {
+    hal::serial_write("\n[GiraOS Elite 1.0] Arquitetura: ");
+    hal::serial_write(hal::arch_name());
+    hal::serial_write("\n[GiraOS Elite 1.0] CPU: ");
+    hal::serial_write(bi.cpu_vendor);
+    hal::serial_write("\n[GiraOS Elite 1.0] Contador: ");
+    hal::serial_write(hal::timer_source());
+    hal::serial_write("\n[GiraOS Elite 1.0] Entrada: ");
+    hal::serial_write(hal::hw_bus_info());
+    hal::serial_write("\n[GiraOS Elite 1.0] Terminal serial ativo: setas, F1-F4 e UTF-8 suportados.\n");
+}
+} // namespace
+
+void kernel_init(BootInfo* bi) {
+    hal::init(*bi);
+    serial_banner(*bi);
+
+    if (bi->settings_loaded) g_settings.load(bi->saved_settings);
+    hal::set_keyboard_layout(g_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
+
+    g_mm.init(*bi);
+    g_gfx.init(bi->fb, g_mm);
+    // KHeap recebe a arena restante (16 MiB ficam para rascunho dos testes de estresse).
+    {
+        uint64_t avail = g_mm.heap_cap() - g_mm.heap_used();
+        uint64_t give = avail > (48ULL << 20) ? avail - (16ULL << 20) : avail / 2;
+        void* arena = g_mm.alloc(give, 64, false);
+        if (arena) kheap().init(arena, give);
+    }
+    hal::audio_init(*bi);
+    hal::serial_write("[GiraOS Elite] Audio: ");
+    hal::serial_write(hal::audio_status());
+    hal::serial_write("\n");
+    g_sched.init();
+    g_fs.init(*bi, hal::arch_name(), hal::hw_bus_info());
+    g_player.init(&g_fs, hal::audio_sink());
+    g_disk = import_boot_disk(*bi, g_fs);
+    hal::serial_write("[GiraOS Elite] /disco: ");
+    char num[24];
+    kstd::u64_to_str(g_disk.files, num); hal::serial_write(num); hal::serial_write(" arquivos, ");
+    kstd::u64_to_str(g_disk.bytes >> 10, num); hal::serial_write(num); hal::serial_write(" KiB importados do volume de boot\n");
+    g_console.set_mirror_serial(true);
+    g_desktop.init(*bi, g_mm, g_sched, g_fs, g_settings, g_stats, g_console, g_gfx, &g_player);
+
+    g_loop.info = bi;
+    g_loop.freq = hal::ticks_per_second();
+    if (g_loop.freq == 0) g_loop.freq = 1;
+    g_loop.start = hal::read_ticks();
+    g_loop.frame_interval = g_loop.freq >= 60 ? g_loop.freq / 60 : 1;
+    g_loop.next_frame = g_loop.start;
+    g_loop.window_start = g_loop.start;
+}
+
+void kernel_step() {
+    LoopState& L = g_loop;
+
+    // 1. Entrada (custo contabilizado ao DriverEntrada somente quando ha eventos).
+    uint64_t t0 = hal::read_ticks();
+    int events = 0;
+    for (; events < 64; ++events) {
+        InputEvent ev = hal::poll_input();
+        if (ev.type == InputEvent::Type::NONE) break;
+        g_desktop.handle_input(ev);
+    }
+    uint64_t t1 = hal::read_ticks();
+    if (events) { L.busy += t1 - t0; g_sched.account(TaskScheduler::SVC_INPUT, t1 - t0); }
+
+    // 2. Quadro a 60 Hz: workers cooperativos + composicao sob demanda.
+    if (t1 >= L.next_frame) {
+        L.next_frame += L.frame_interval;
+        if (L.next_frame <= t1) L.next_frame = t1 + L.frame_interval; // sem rajadas apos atrasos
+
+        uint64_t uptime = (t1 - L.start) / L.freq;
+        g_stats.uptime_sec = uptime;
+        g_fs.set_time(uptime);
+        g_desktop.tick(((t1 - L.start) * 1000) / L.freq);
+
+        uint64_t a0 = hal::read_ticks();
+        if (g_player.pump()) { uint64_t a1 = hal::read_ticks(); L.busy += a1 - a0; }
+        uint64_t budget = L.freq / 500; // ate 2 ms por quadro para os workers
+        uint64_t used = g_sched.run_workers(budget);
+        L.busy += used;
+
+        if (g_desktop.wants_frame()) {
+            uint64_t r0 = hal::read_ticks();
+            g_desktop.frame(g_gfx);
+            uint64_t r1 = hal::read_ticks();
+            L.busy += r1 - r0;
+            L.render_ticks += r1 - r0;
+            g_sched.account(TaskScheduler::SVC_COMPOSITOR, r1 - r0);
+            ++L.frames;
+            ++g_stats.frames_total;
+        }
+    }
+
+    // 3. Janela de telemetria de 1 s.
+    uint64_t now = hal::read_ticks();
+    uint64_t elapsed = now - L.window_start;
+    if (elapsed >= L.freq) {
+        uint64_t busy = kstd::min_u64(L.busy, elapsed);
+        g_stats.cpu_pct_x10 = static_cast<uint32_t>((busy * 1000) / elapsed);
+        g_stats.fps = static_cast<uint32_t>((L.frames * L.freq) / elapsed);
+        g_stats.frame_us = L.frames ? static_cast<uint32_t>((L.render_ticks * 1000000ULL / L.freq) / L.frames) : 0;
+        g_sched.account(TaskScheduler::SVC_IDLE, elapsed - busy);
+        g_sched.roll_window(elapsed);
+        g_desktop.on_second();
+        L.window_start = now;
+        L.busy = 0;
+        L.frames = 0;
+        L.render_ticks = 0;
+    }
+
+    hal::cpu_relax();
+}
+
+Compositor&         kernel_compositor() { return g_gfx; }
+DesktopEnvironment& kernel_desktop()    { return g_desktop; }
+TaskScheduler&      kernel_scheduler()  { return g_sched; }
+OmniFS&             kernel_fs()         { return g_fs; }
+Console&            kernel_console()    { return g_console; }
+SystemStats&        kernel_stats()      { return g_stats; }
+const DiskImportResult& kernel_disk_import() { return g_disk; }
+MemoryManager&      kernel_mm()         { return g_mm; }
+audio::Player&      kernel_player()     { return g_player; }
+
+extern "C" void kernel_main(BootInfo* boot_info) {
+    if (!boot_info || boot_info->magic != 0x474952414F53454CULL) {
+        while (true) hal::cpu_relax();
+    }
+    kernel_init(boot_info);
+    while (true) kernel_step();
+}

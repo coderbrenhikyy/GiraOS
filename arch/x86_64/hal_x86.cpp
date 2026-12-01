@@ -1,0 +1,285 @@
+#if defined(__x86_64__)
+// GiraOS Elite v1.0 — HAL x86_64: TSC calibrado, PS/2 8042 (teclado+mouse),
+// virtio-input, UART COM1 com decodificador ANSI, ACPI MADT, reset via
+// UEFI/8042 e "modo firmware" (entrada USB pelos Boot Services).
+#include "../hal.hpp"
+#include "../acpi.hpp"
+#include "../cpu.hpp"
+#include "../soc.hpp"
+#include "../efi_runtime.hpp"
+#include "../efi_fw.hpp"
+#include "../ps2_keyboard.hpp"
+#include "../ps2_mouse.hpp"
+#include "../serial_decoder.hpp"
+#include "../virtio_input.hpp"
+
+namespace {
+constexpr uint16_t COM1 = 0x3F8;
+
+inline void outb(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
+inline void outw(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
+inline uint8_t inb(uint16_t port) {
+    uint8_t ret;
+    asm volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+inline uint64_t rdtsc_ordered() {
+    uint32_t lo, hi;
+    asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+constinit uint64_t           g_tsc_freq     = 2400000000ULL;
+constinit const char*        g_timer_src    = "padrao 2.4 GHz";
+constinit bool               g_has_i8042    = false;
+constinit bool               g_has_mouse    = false;
+constinit bool               g_has_serial   = false;
+constinit uint32_t           g_cpu_count    = 0;
+constinit EventQueue         g_events{};
+constinit Ps2KeyboardDecoder g_kbd{};
+constinit Ps2MouseDecoder    g_mouse{};
+constinit SerialDecoder      g_serial{};
+constinit char               g_bus_desc[96] = "";
+constinit bool               g_fw_mode      = false;
+constinit virtio_input::Driver g_vin{};
+
+bool wait_i8042_write() {
+    for (int i = 0; i < 100000; ++i) {
+        uint8_t st = inb(0x64);
+        if (st == 0xFF) return false;
+        if ((st & 0x02) == 0) return true;
+        asm volatile("pause");
+    }
+    return false;
+}
+
+bool wait_i8042_read() {
+    for (int i = 0; i < 100000; ++i) {
+        uint8_t st = inb(0x64);
+        if (st == 0xFF) return false;
+        if (st & 0x01) return true;
+        asm volatile("pause");
+    }
+    return false;
+}
+
+void i8042_cmd(uint8_t cmd) { if (wait_i8042_write()) outb(0x64, cmd); }
+void i8042_data(uint8_t d) { if (wait_i8042_write()) outb(0x60, d); }
+
+void i8042_flush() {
+    for (int i = 0; i < 64 && (inb(0x64) & 0x01); ++i) (void)inb(0x60);
+}
+
+// Envia byte ao mouse (porta auxiliar) e aguarda ACK 0xFA.
+bool mouse_send(uint8_t b) {
+    i8042_cmd(0xD4);
+    i8042_data(b);
+    for (int tries = 0; tries < 4; ++tries) {
+        if (!wait_i8042_read()) return false;
+        uint8_t r = inb(0x60);
+        if (r == 0xFA) return true;
+        if (r == 0xFE) return false;
+    }
+    return false;
+}
+
+void init_ps2_controller() {
+    if (inb(0x64) == 0xFF) { g_has_i8042 = false; return; } // barramento flutuante: sem 8042
+    g_has_i8042 = true;
+
+    i8042_cmd(0xAD); // desativa porta 1
+    i8042_cmd(0xA7); // desativa porta 2
+    i8042_flush();
+
+    i8042_cmd(0x20);
+    uint8_t cfg = wait_i8042_read() ? inb(0x60) : 0x45;
+    // CORRECAO v0.4: a v0.3 ATIVAVA as IRQs 1/12 sem IDT propria (risco de
+    // excecao no vetor do firmware). Aqui operamos em polling puro.
+    cfg &= static_cast<uint8_t>(~0x03);  // IRQ1/IRQ12 desligadas
+    cfg &= static_cast<uint8_t>(~0x30);  // clocks das duas portas ligados
+    cfg |= 0x40;                         // traducao para scancode set 1
+    i8042_cmd(0x60);
+    i8042_data(cfg);
+
+    i8042_cmd(0xAE); // ativa teclado
+    i8042_cmd(0xA8); // ativa porta auxiliar (mouse)
+    i8042_flush();
+
+    g_has_mouse = mouse_send(0xF6) && mouse_send(0xF4); // padroes + streaming
+    i8042_flush();
+    g_mouse.reset();
+}
+
+void init_serial() {
+    outb(COM1 + 7, 0x5A); // registrador de rascunho: detecta a UART
+    if (inb(COM1 + 7) != 0x5A) { g_has_serial = false; return; }
+    g_has_serial = true;
+    outb(COM1 + 1, 0x00); // sem interrupcoes
+    outb(COM1 + 3, 0x80); // DLAB
+    outb(COM1 + 0, 0x01); // divisor 1 = 115200 baud
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x03); // 8N1
+    outb(COM1 + 2, 0xC7); // FIFO 14 bytes
+    outb(COM1 + 4, 0x03); // DTR + RTS
+}
+
+uint64_t pit_calibrate() {
+    // PIT canal 2, modo 0, ~50 ms (59659 ticks a 1.193182 MHz).
+    constexpr uint16_t PIT_TICKS = 59659;
+    uint8_t gate = inb(0x61);
+    outb(0x61, static_cast<uint8_t>((gate & 0xFC) | 0x01)); // gate alto, alto-falante off
+    outb(0x43, 0xB0);
+    outb(0x42, static_cast<uint8_t>(PIT_TICKS & 0xFF));
+    outb(0x42, static_cast<uint8_t>(PIT_TICKS >> 8));
+
+    uint64_t t0 = rdtsc_ordered();
+    uint32_t guard = 0;
+    while ((inb(0x61) & 0x20) == 0 && ++guard < 20000000U) asm volatile("pause");
+    uint64_t t1 = rdtsc_ordered();
+    outb(0x61, gate);
+
+    if (guard >= 20000000U || t1 <= t0) return 0;
+    uint64_t hz = ((t1 - t0) * 1193182ULL) / PIT_TICKS;
+    return (hz >= 200000000ULL && hz <= 10000000000ULL) ? hz : 0;
+}
+
+void calibrate_tsc_frequency() {
+    uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+
+    // 1. CPUID 0x15 com cristal informado: valor exato.
+    if (max_leaf >= 0x15) {
+        uint32_t denom = 0, numer = 0, crystal_hz = 0;
+        asm volatile("cpuid" : "=a"(denom), "=b"(numer), "=c"(crystal_hz), "=d"(edx) : "a"(0x15), "c"(0));
+        if (denom != 0 && numer != 0 && crystal_hz != 0) {
+            uint64_t hz = (static_cast<uint64_t>(crystal_hz) * numer) / denom;
+            if (hz >= 200000000ULL && hz <= 10000000000ULL) { g_tsc_freq = hz; g_timer_src = "CPUID 0x15 (cristal)"; return; }
+        }
+    }
+    // 2. Medicao real contra o PIT (mais confiavel que a frequencia nominal).
+    if (uint64_t hz = pit_calibrate()) { g_tsc_freq = hz; g_timer_src = "PIT canal 2 (50 ms)"; return; }
+    // 3. CPUID 0x16: frequencia base nominal.
+    if (max_leaf >= 0x16) {
+        uint32_t base_mhz = 0, max_mhz = 0, bus_mhz = 0;
+        asm volatile("cpuid" : "=a"(base_mhz), "=b"(max_mhz), "=c"(bus_mhz), "=d"(edx) : "a"(0x16), "c"(0));
+        if (base_mhz >= 200 && base_mhz <= 10000) { g_tsc_freq = static_cast<uint64_t>(base_mhz) * 1000000ULL; g_timer_src = "CPUID 0x16 (nominal)"; return; }
+    }
+}
+
+void drain_hardware() {
+    uint64_t now = rdtsc_ordered();
+    if (g_fw_mode) {
+        fw::poll(g_events, g_kbd, now, g_tsc_freq);
+        return;
+    }
+    if (g_vin.count) g_vin.poll(g_kbd, g_events);
+    // UART COM1
+    if (g_has_serial) {
+        for (int i = 0; i < 32; ++i) {
+            uint8_t lsr = inb(COM1 + 5);
+            if (lsr == 0xFF || !(lsr & 0x01)) break;
+            g_serial.feed(inb(COM1), now, g_events);
+        }
+        g_serial.flush(now, g_tsc_freq, g_events);
+    }
+    // 8042: bit 5 do status separa bytes do mouse (porta auxiliar) e do teclado.
+    if (g_has_i8042) {
+        for (int i = 0; i < 64; ++i) {
+            uint8_t st = inb(0x64);
+            if (st == 0xFF || !(st & 0x01)) break;
+            uint8_t data = inb(0x60);
+            if (st & 0x20) g_mouse.feed(data, g_events);
+            else g_kbd.feed(data, g_events);
+        }
+    }
+}
+} // namespace
+
+namespace hal {
+void init(const BootInfo& info) {
+    g_fw_mode = info.boot_mode == BootMode::FIRMWARE && info.efi_system_table != 0;
+    // Modo nativo: sem IDT propria, interrupcoes desligadas e operacao por polling.
+    // Modo firmware: as interrupcoes do firmware (timer/USB) precisam continuar.
+    if (!g_fw_mode) asm volatile("cli");
+    init_serial();
+    calibrate_tsc_frequency();
+    cpu::detect(true);
+    soc::configure(soc::CoreClass::BIG, cpu::features().erms, cpu::features().fsrm, 0);
+    g_cpu_count = acpi::madt_cpu_count(info.acpi_rsdp);
+    if (info.settings_loaded) g_kbd.set_layout(info.saved_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
+
+    if (g_fw_mode) {
+        fw::init(info);
+        g_has_mouse = fw::has_pointer();
+        kstd::strcpy_safe(g_bus_desc, fw::describe(), sizeof(g_bus_desc));
+        return;
+    }
+    init_ps2_controller();
+    if (pci::ConfigAccess* pa = pci::system_access(info)) g_vin.init(*pa);
+    kstd::strcpy_safe(g_bus_desc, g_has_i8042 ? "PS/2 8042" : "Sem 8042", sizeof(g_bus_desc));
+    if (g_has_i8042) kstd::strcat_safe(g_bus_desc, g_has_mouse ? " (tecl.+mouse)" : " (teclado)", sizeof(g_bus_desc));
+    if (g_vin.count) {
+        char v[64];
+        g_vin.describe(v, sizeof(v));
+        kstd::strcat_safe(g_bus_desc, " + ", sizeof(g_bus_desc));
+        kstd::strcat_safe(g_bus_desc, v, sizeof(g_bus_desc));
+        g_has_mouse = true;
+    }
+    kstd::strcat_safe(g_bus_desc, g_has_serial ? " + COM1 115200" : " + sem UART", sizeof(g_bus_desc));
+}
+
+const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
+bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
+const char* cpu_features()    { return cpu::features().summary; }
+
+const char* arch_name()    { return "x86_64 (AMD64)"; }
+const char* hw_bus_info()  { return g_bus_desc; }
+const char* timer_source() { return g_timer_src; }
+uint64_t    read_ticks()   { return rdtsc_ordered(); }
+uint64_t    ticks_per_second() { return g_tsc_freq; }
+void        cpu_relax()    { asm volatile("pause"); }
+bool        has_mouse()    { return g_has_mouse; }
+bool        has_keyboard() { return g_fw_mode || g_has_i8042 || g_has_serial || g_vin.has_kbd || g_vin.count; }
+uint32_t    cpu_count()    { return g_cpu_count; }
+void        set_keyboard_layout(KbLayout l) { g_kbd.set_layout(l); }
+KbLayout    keyboard_layout() { return g_kbd.layout(); }
+
+void serial_write(const char* str) {
+    if (!g_has_serial) return;
+    while (str && *str) {
+        uint32_t timeout = 0;
+        while ((inb(COM1 + 5) & 0x20) == 0 && ++timeout < 100000U) asm volatile("pause");
+        if (*str == '\n') outb(COM1, '\r');
+        outb(COM1, static_cast<uint8_t>(*str++));
+    }
+}
+
+InputEvent poll_input() {
+    InputEvent e;
+    if (g_events.pop(e)) return e;
+    drain_hardware();
+    if (g_events.pop(e)) return e;
+    return {};
+}
+
+void reboot(const BootInfo& info) {
+    efi_rt::reset(info, EfiResetCold);
+    if (g_fw_mode) return;
+    if (g_has_i8042) { i8042_cmd(0xFE); }          // pulso de reset do 8042
+    outb(0xCF9, 0x06);                                 // reset PCI (chipset)
+    struct [[gnu::packed]] { uint16_t limit; uint64_t base; } null_idt{0, 0};
+    asm volatile("lidt %0\n\tint3" : : "m"(null_idt)); // triple fault (ultimo recurso)
+}
+
+void shutdown(const BootInfo& info) {
+    efi_rt::reset(info, EfiResetShutdown);
+    if (g_fw_mode) return;
+    outw(0x604, 0x2000);  // QEMU (PIIX4/ICH9 ACPI)
+    outw(0xB004, 0x2000); // Bochs/QEMU legado
+}
+
+bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+} // namespace hal
+#endif

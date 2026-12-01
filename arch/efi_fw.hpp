@@ -1,0 +1,481 @@
+#pragma once
+// GiraOS Elite v1.0 — "modo firmware": os Boot Services do UEFI continuam
+// ativos e o kernel usa os drivers do proprio firmware para teclado/mouse USB,
+// toque (Absolute Pointer) e gravacao no volume de boot. E o que torna o
+// sistema utilizavel em Raspberry Pi 4/5 (firmware UEFI da comunidade),
+// placas ARM com U-Boot/EFI e notebooks sem controlador PS/2.
+//
+// O teclado do firmware entrega caracteres ja traduzidos (layout US do EDK2).
+// Para manter ABNT2 e teclas mortas, cada caractere US e convertido de volta
+// na posicao fisica (scancode set 1) e passa pelo mesmo Ps2KeyboardDecoder
+// usado pelo driver PS/2 nativo.
+#include "hal.hpp"
+#include "ps2_keyboard.hpp"
+#include "../include/efi.hpp"
+#include "input_map.hpp"
+
+namespace fw {
+
+struct State {
+    EFI_SYSTEM_TABLE*                  st = nullptr;
+    EFI_BOOT_SERVICES*                 bs = nullptr;
+    EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL* kex = nullptr;
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL*    kin = nullptr;
+    static constexpr int MAXP = 6;
+    EFI_SIMPLE_POINTER_PROTOCOL*       ptr[MAXP] = {};
+    EFI_ABSOLUTE_POINTER_PROTOCOL*     abs[MAXP] = {};
+    int                                nptr = 0, nabs = 0, nhid = 0;
+    EFI_HANDLE                         boot_dev = nullptr;
+    uint8_t                            abs_buttons = 0;
+    uint64_t                           last_poll = 0;
+    char                               desc[112] = "";
+};
+
+// Relatorios de mouse HID (boot protocol) entregues pela transferencia de
+// interrupcao assincrona do firmware. O callback roda em TPL_CALLBACK (timer
+// do firmware) e so escreve no anel; o kernel consome em poll().
+struct HidRing {
+    static constexpr uint32_t CAP = 64;
+    struct Rep { int16_t dx, dy; int8_t wheel; uint8_t buttons; };
+    Rep r[CAP];
+    volatile uint32_t head = 0, tail = 0;
+};
+inline HidRing& hid_ring() {
+    static constinit HidRing h{};
+    return h;
+}
+inline EFI_STATUS hid_mouse_cb(void* data, uintptr_t len, void*, uint32_t status) {
+    if (status != 0 || !data || len < 3) return EFI_SUCCESS;
+    const auto* b = static_cast<const uint8_t*>(data);
+    HidRing& h = hid_ring();
+    uint32_t t = h.tail, n = (t + 1) % HidRing::CAP;
+    if (n == h.head) return EFI_SUCCESS; // cheio: descarta
+    h.r[t] = {static_cast<int8_t>(b[1]), static_cast<int8_t>(b[2]), len >= 4 ? static_cast<int8_t>(b[3]) : static_cast<int8_t>(0), static_cast<uint8_t>(b[0] & 7)};
+    h.tail = n;
+    return EFI_SUCCESS;
+}
+
+inline State& state() {
+    static constinit State s{};
+    return s;
+}
+
+// Dispositivos HID genericos (controles, telas de toque, tablets/mouses fora
+// do protocolo boot): descritor de relatorio interpretado por hid::parse.
+struct HidDev {
+    static constexpr int RN = 16, RL = 64;
+    EFI_USB_IO_PROTOCOL* io = nullptr;
+    hid::Device desc{};
+    uint8_t rep[RN][RL]{};
+    uint8_t rlen[RN]{};
+    volatile uint32_t head = 0, tail = 0;
+    hid::PadState pad{};
+    hid::TouchState touch{};
+    hid::PointerState ptr{};
+    inmap::PadMapper map{};
+    inmap::TouchGestures gest{};
+};
+struct HidDevs { static constexpr int MAX = 4; HidDev d[MAX]{}; int n = 0; };
+inline HidDevs& hid_devs() { static constinit HidDevs h{}; return h; }
+inline EFI_STATUS hid_generic_cb(void* data, uintptr_t len, void* ctx, uint32_t status) {
+    auto* dv = static_cast<HidDev*>(ctx);
+    if (status != 0 || !data || !len || !dv) return EFI_SUCCESS;
+    uint32_t t = dv->tail, n = (t + 1) % HidDev::RN;
+    if (n == dv->head) return EFI_SUCCESS;
+    uintptr_t l = len > static_cast<uintptr_t>(HidDev::RL) ? static_cast<uintptr_t>(HidDev::RL) : len;
+    const auto* b = static_cast<const uint8_t*>(data);
+    for (uintptr_t i = 0; i < l; ++i) dv->rep[t][i] = b[i];
+    dv->rlen[t] = static_cast<uint8_t>(l);
+    dv->tail = n;
+    return EFI_SUCCESS;
+}
+
+inline bool active() { return state().bs != nullptr; }
+
+inline void init(const BootInfo& info) {
+    State& s = state();
+    if (info.boot_mode != BootMode::FIRMWARE || !info.efi_system_table) return;
+    s.st = reinterpret_cast<EFI_SYSTEM_TABLE*>(static_cast<uintptr_t>(info.efi_system_table));
+    s.bs = s.st->BootServices;
+    s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_boot_device));
+    EFI_HANDLE in = s.st->ConsoleInHandle;
+    s.kin = s.st->ConIn;
+    if (in) s.bs->HandleProtocol(in, &EfiGuid::TEXT_INPUT_EX, reinterpret_cast<void**>(&s.kex));
+
+    // O ConSplitter do EDK2 so agrega mouses listados na variavel ConIn; um
+    // mouse USB comum fica de fora. Conecta os controladores (USB) e consulta
+    // TODOS os dispositivos apontadores diretamente.
+    uintptr_t n = 0;
+    EFI_HANDLE* hs = nullptr;
+    if (s.bs->ConnectController) {
+        if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::USB_IO, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+            for (uintptr_t i = 0; i < n; ++i) s.bs->ConnectController(hs[i], nullptr, nullptr, true);
+            s.bs->FreePool(hs);
+        }
+    }
+    n = 0; hs = nullptr;
+    if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::SIMPLE_POINTER, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+        for (uintptr_t i = 0; i < n && s.nptr < State::MAXP; ++i) {
+            EFI_SIMPLE_POINTER_PROTOCOL* p = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::SIMPLE_POINTER, reinterpret_cast<void**>(&p)) == EFI_SUCCESS && p) {
+                if (p->Reset) p->Reset(p, false);
+                s.ptr[s.nptr++] = p;
+            }
+        }
+        s.bs->FreePool(hs);
+    }
+    n = 0; hs = nullptr;
+    if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::ABS_POINTER, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+        for (uintptr_t i = 0; i < n && s.nabs < State::MAXP; ++i) {
+            EFI_ABSOLUTE_POINTER_PROTOCOL* p = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::ABS_POINTER, reinterpret_cast<void**>(&p)) == EFI_SUCCESS && p) {
+                if (p->Reset) p->Reset(p, false);
+                s.abs[s.nabs++] = p;
+            }
+        }
+        s.bs->FreePool(hs);
+    }
+    // Mouses USB HID sem driver do firmware: SET_PROTOCOL(boot) + interrupcao assincrona.
+    n = 0; hs = nullptr;
+    if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::USB_IO, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+        for (uintptr_t i = 0; i < n && s.nhid < 4; ++i) {
+            void* already = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::SIMPLE_POINTER, &already) == EFI_SUCCESS && already) continue; // firmware ja cuida
+            EFI_USB_IO_PROTOCOL* io = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io) continue;
+            EFI_USB_INTERFACE_DESCRIPTOR ifd{};
+            if (io->UsbGetInterfaceDescriptor(io, &ifd) != EFI_SUCCESS) continue;
+            if (ifd.InterfaceClass != 3 || ifd.InterfaceSubClass != 1 || ifd.InterfaceProtocol != 2) continue; // HID boot mouse
+            uint8_t ep = 0; uint8_t interval = 10; uint16_t mps = 8;
+            for (uint8_t e = 0; e < ifd.NumEndpoints; ++e) {
+                EFI_USB_ENDPOINT_DESCRIPTOR epd{};
+                if (io->UsbGetEndpointDescriptor(io, e, &epd) != EFI_SUCCESS) continue;
+                if ((epd.EndpointAddress & 0x80) && (epd.Attributes & 3) == 3) { ep = epd.EndpointAddress; interval = epd.Interval ? epd.Interval : 10; mps = epd.MaxPacketSize; break; }
+            }
+            if (!ep) continue;
+            uint32_t ust = 0;
+            EFI_USB_DEVICE_REQUEST rq{0x21, 0x0B, 0, ifd.InterfaceNumber, 0}; // SET_PROTOCOL boot
+            io->UsbControlTransfer(io, &rq, 2 /* sem dados */, 100, nullptr, 0, &ust);
+            EFI_USB_DEVICE_REQUEST idle{0x21, 0x0A, 0, ifd.InterfaceNumber, 0}; // SET_IDLE 0
+            io->UsbControlTransfer(io, &idle, 2, 100, nullptr, 0, &ust);
+            uintptr_t len = mps < 3 ? 3 : (mps > 8 ? 8 : mps);
+            if (io->UsbAsyncInterruptTransfer(io, ep, true, interval, len, hid_mouse_cb, nullptr) == EFI_SUCCESS) ++s.nhid;
+        }
+        s.bs->FreePool(hs);
+    }
+    // HID genericos: controles (com fio ou receptor sem fio), toque, tablets
+    n = 0; hs = nullptr;
+    HidDevs& hd = hid_devs();
+    int pads = 0, touches = 0;
+    if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::USB_IO, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+        for (uintptr_t i = 0; i < n && hd.n < HidDevs::MAX; ++i) {
+            void* already = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::SIMPLE_POINTER, &already) == EFI_SUCCESS && already) continue;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::ABS_POINTER, &already) == EFI_SUCCESS && already) continue;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::TEXT_INPUT_EX, &already) == EFI_SUCCESS && already) continue;
+            EFI_USB_IO_PROTOCOL* io = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io) continue;
+            EFI_USB_INTERFACE_DESCRIPTOR ifd{};
+            if (io->UsbGetInterfaceDescriptor(io, &ifd) != EFI_SUCCESS || ifd.InterfaceClass != 3) continue;
+            if (ifd.InterfaceSubClass == 1 && (ifd.InterfaceProtocol == 1 || ifd.InterfaceProtocol == 2)) continue;   // boot: ja tratados
+            static uint8_t rd[1024];
+            uint32_t ust = 0;
+            EFI_USB_DEVICE_REQUEST gd{0x81, 0x06, 0x2200, ifd.InterfaceNumber, sizeof(rd)};   // GET_DESCRIPTOR(Report)
+            if (io->UsbControlTransfer(io, &gd, 0 /* entrada */, 200, rd, sizeof(rd), &ust) != EFI_SUCCESS) continue;
+            size_t rl = sizeof(rd);
+            while (rl > 0 && rd[rl - 1] == 0) --rl;   // o firmware nao informa o tamanho lido
+            HidDev& dv = hd.d[hd.n];
+            if (!hid::parse(rd, rl, dv.desc) || dv.desc.kind == hid::Kind::KEYBOARD) continue;
+            uint8_t ep = 0, interval = 8; uint16_t mps = 8;
+            for (uint8_t e = 0; e < ifd.NumEndpoints; ++e) {
+                EFI_USB_ENDPOINT_DESCRIPTOR epd{};
+                if (io->UsbGetEndpointDescriptor(io, e, &epd) != EFI_SUCCESS) continue;
+                if ((epd.EndpointAddress & 0x80) && (epd.Attributes & 3) == 3) { ep = epd.EndpointAddress; interval = epd.Interval ? epd.Interval : 8; mps = epd.MaxPacketSize; break; }
+            }
+            if (!ep) continue;
+            EFI_USB_DEVICE_DESCRIPTOR dd{};
+            if (io->UsbGetDeviceDescriptor && io->UsbGetDeviceDescriptor(io, &dd) == EFI_SUCCESS && dd.IdVendor == 0x054C) dv.map.set_layout(inmap::PadMapper::SONY);
+            EFI_USB_DEVICE_REQUEST idle{0x21, 0x0A, 0, ifd.InterfaceNumber, 0};
+            io->UsbControlTransfer(io, &idle, 2, 100, nullptr, 0, &ust);
+            dv.io = io;
+            uintptr_t len = mps < 1 ? 8 : (mps > HidDev::RL ? HidDev::RL : mps);
+            if (io->UsbAsyncInterruptTransfer(io, ep, true, interval, len, hid_generic_cb, &dv) != EFI_SUCCESS) { dv = HidDev{}; continue; }
+            if (dv.desc.kind == hid::Kind::GAMEPAD) ++pads;
+            if (dv.desc.kind == hid::Kind::TOUCH) ++touches;
+            ++hd.n;
+        }
+        s.bs->FreePool(hs);
+    }
+    kstd::strcpy_safe(s.desc, "UEFI: teclado", sizeof(s.desc));
+    if (pads) kstd::strcat_safe(s.desc, " + controle", sizeof(s.desc));
+    if (touches) kstd::strcat_safe(s.desc, " + tela de toque", sizeof(s.desc));
+    // O ConSplitter sempre expoe 1 ponteiro virtual de cada tipo; so conta os reais.
+    if (s.nhid) kstd::strcat_safe(s.desc, " + mouse USB HID", sizeof(s.desc));
+    if (s.nptr > 1) kstd::strcat_safe(s.desc, " + mouse", sizeof(s.desc));
+    if (s.nabs > 1) kstd::strcat_safe(s.desc, " + toque/tablet", sizeof(s.desc));
+    kstd::strcat_safe(s.desc, " (USB do firmware)", sizeof(s.desc));
+}
+
+inline const char* describe() { return state().desc; }
+inline bool has_pointer() { return state().nptr > 0 || state().nabs > 0 || state().nhid > 0; }
+
+// Caractere ASCII do layout US -> (scancode set 1, exige Shift).
+inline bool us_to_scancode(uint32_t ch, uint8_t& code, bool& shift) {
+    static constexpr char ROW_Q[] = "qwertyuiop";
+    static constexpr char ROW_A[] = "asdfghjkl";
+    static constexpr char ROW_Z[] = "zxcvbnm";
+    shift = false;
+    if (ch >= 'A' && ch <= 'Z') { shift = true; ch += 32; }
+    for (int i = 0; ROW_Q[i]; ++i) if (static_cast<uint32_t>(ROW_Q[i]) == ch) { code = static_cast<uint8_t>(0x10 + i); return true; }
+    for (int i = 0; ROW_A[i]; ++i) if (static_cast<uint32_t>(ROW_A[i]) == ch) { code = static_cast<uint8_t>(0x1E + i); return true; }
+    for (int i = 0; ROW_Z[i]; ++i) if (static_cast<uint32_t>(ROW_Z[i]) == ch) { code = static_cast<uint8_t>(0x2C + i); return true; }
+    static constexpr char DIG[] = "1234567890";
+    static constexpr char SDIG[] = "!@#$%^&*()";
+    for (int i = 0; i < 10; ++i) {
+        if (static_cast<uint32_t>(DIG[i]) == ch) { code = static_cast<uint8_t>(0x02 + i); return true; }
+        if (static_cast<uint32_t>(SDIG[i]) == ch) { code = static_cast<uint8_t>(0x02 + i); shift = true; return true; }
+    }
+    struct P { char n, s; uint8_t c; };
+    static constexpr P PUNCT[] = {
+        {'-', '_', 0x0C}, {'=', '+', 0x0D}, {'[', '{', 0x1A}, {']', '}', 0x1B}, {';', ':', 0x27},
+        {'\'', '"', 0x28}, {'`', '~', 0x29}, {'\\', '|', 0x2B}, {',', '<', 0x33}, {'.', '>', 0x34}, {'/', '?', 0x35},
+    };
+    for (const P& p : PUNCT) {
+        if (static_cast<uint32_t>(p.n) == ch) { code = p.c; return true; }
+        if (static_cast<uint32_t>(p.s) == ch) { code = p.c; shift = true; return true; }
+    }
+    if (ch == ' ') { code = 0x39; return true; }
+    return false;
+}
+
+inline void tap(Ps2KeyboardDecoder& kbd, EventQueue& q, uint8_t code, bool ext, bool shift, bool ctrl, bool alt) {
+    if (ctrl) kbd.feed(0x1D, q);
+    if (alt) kbd.feed(0x38, q);
+    if (shift) kbd.feed(0x2A, q);
+    if (ext) kbd.feed(0xE0, q);
+    kbd.feed(code, q);
+    if (ext) kbd.feed(0xE0, q);
+    kbd.feed(static_cast<uint8_t>(code | 0x80), q);
+    if (shift) kbd.feed(0xAA, q);
+    if (alt) kbd.feed(0xB8, q);
+    if (ctrl) kbd.feed(0x9D, q);
+}
+
+inline void key_to_events(const EFI_KEY_DATA& k, Ps2KeyboardDecoder& kbd, EventQueue& q) {
+    uint32_t ss = k.KeyState.KeyShiftState;
+    bool valid = (ss & EfiShift::VALID) != 0;
+    bool ctrl = valid && (ss & (EfiShift::L_CTRL | EfiShift::R_CTRL));
+    bool alt  = valid && (ss & (EfiShift::L_ALT | EfiShift::R_ALT));
+    bool sup  = valid && (ss & (EfiShift::L_LOGO | EfiShift::R_LOGO));
+    bool vshift = valid && (ss & (EfiShift::L_SHIFT | EfiShift::R_SHIFT));
+    uint32_t ch = k.Key.UnicodeChar;
+    uint16_t sc = k.Key.ScanCode;
+
+    if (sc != 0) {
+        struct M { uint16_t efi; uint8_t code; bool ext; };
+        static constexpr M MAP[] = {
+            {0x01, 0x48, true}, {0x02, 0x50, true}, {0x03, 0x4D, true}, {0x04, 0x4B, true},
+            {0x05, 0x47, true}, {0x06, 0x4F, true}, {0x08, 0x53, true}, {0x09, 0x49, true}, {0x0A, 0x51, true},
+            {0x0B, 0x3B, false}, {0x0C, 0x3C, false}, {0x0D, 0x3D, false}, {0x0E, 0x3E, false},
+            {0x0F, 0x3F, false}, {0x10, 0x40, false}, {0x11, 0x41, false}, {0x12, 0x42, false},
+            {0x13, 0x43, false}, {0x14, 0x44, false}, {0x15, 0x57, false}, {0x16, 0x58, false}, {0x17, 0x01, false},
+        };
+        for (const M& m : MAP) {
+            if (m.efi == sc) {
+                tap(kbd, q, m.code, m.ext, vshift, ctrl, alt);
+                return;
+            }
+        }
+        return;
+    }
+    if (ch == 0) return;
+    if (ch == 13 || ch == 10) { tap(kbd, q, 0x1C, false, vshift, ctrl, alt); return; }
+    if (ch == 8)  { tap(kbd, q, 0x0E, false, vshift, ctrl, alt); return; }
+    if (ch == 9)  { tap(kbd, q, 0x0F, false, vshift, ctrl, alt); return; }
+    if (ch == 27) { tap(kbd, q, 0x01, false, false, false, false); return; }
+    if (ch < 32) {
+        // Ctrl+letra entregue como caractere de controle (ReadKeyStroke classico).
+        ch = ch + 0x60;
+        ctrl = true;
+    }
+    if (sup && ch == ' ') { // Win/Command + Espaco: busca universal
+        InputEvent e = make_key(Key::CHAR, Mod::SUPER, ' ');
+        q.push(e);
+        return;
+    }
+    uint8_t code = 0;
+    bool shift = false;
+    if (ch < 0x80 && us_to_scancode(ch, code, shift)) {
+        tap(kbd, q, code, false, shift || (ctrl && vshift), ctrl, alt);
+        return;
+    }
+    // Caractere ja composto pelo firmware (layout nao-US): entrega direto.
+    uint8_t mods = static_cast<uint8_t>((ctrl ? Mod::CTRL : 0) | (alt ? Mod::ALT : 0));
+    q.push(make_key(Key::CHAR, mods, ch));
+}
+
+// Coleta entrada do firmware (limitado a ~500 Hz para nao monopolizar a CPU).
+inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t freq) {
+    State& s = state();
+    if (!s.bs) return;
+    if (now - s.last_poll < freq / 500) return;
+    s.last_poll = now;
+
+    for (int i = 0; i < 16; ++i) {
+        EFI_KEY_DATA kd{};
+        EFI_STATUS st;
+        if (s.kex) st = s.kex->ReadKeyStrokeEx(s.kex, &kd);
+        else if (s.kin) st = s.kin->ReadKeyStroke(s.kin, &kd.Key);
+        else break;
+        if (st != EFI_SUCCESS) break;
+        key_to_events(kd, kbd, q);
+    }
+    {
+        HidRing& h = hid_ring();
+        int32_t dx = 0, dy = 0, wh = 0;
+        int got = 0;
+        uint8_t btn = 0;
+        while (h.head != h.tail) {
+            const HidRing::Rep& r = h.r[h.head];
+            if (got && r.buttons != btn) break; // mudanca de botao vira evento proprio
+            dx += r.dx; dy += r.dy; wh += r.wheel; btn = r.buttons;
+            h.head = (h.head + 1) % HidRing::CAP;
+            ++got;
+        }
+        if (got) {
+            InputEvent e;
+            e.type = InputEvent::Type::MOUSE;
+            e.dx = dx; e.dy = dy; e.buttons = btn;
+            e.wheel = static_cast<int8_t>(wh > 0 ? 1 : (wh < 0 ? -1 : 0));
+            q.push(e);
+        }
+    }
+    // HID genericos
+    {
+        HidDevs& hd = hid_devs();
+        uint64_t now_ms = freq ? now / (freq / 1000 ? freq / 1000 : 1) : 0;
+        for (int di = 0; di < hd.n; ++di) {
+            HidDev& dv = hd.d[di];
+            bool got = false;
+            while (dv.head != dv.tail) {
+                const uint8_t* r = dv.rep[dv.head];
+                size_t rl = dv.rlen[dv.head];
+                switch (dv.desc.kind) {
+                    case hid::Kind::GAMEPAD: if (hid::decode_pad(dv.desc, r, rl, dv.pad)) { dv.map.update(dv.pad, now_ms, q); got = true; } break;
+                    case hid::Kind::TOUCH: if (hid::decode_touch(dv.desc, r, rl, dv.touch)) { dv.gest.update(dv.touch, now_ms, q); got = true; } break;
+                    default:
+                        if (hid::decode_pointer(dv.desc, r, rl, dv.ptr)) {
+                            InputEvent e; e.type = InputEvent::Type::MOUSE; e.buttons = dv.ptr.buttons;
+                            e.wheel = static_cast<int8_t>(dv.ptr.wheel > 0 ? 1 : (dv.ptr.wheel < 0 ? -1 : 0));
+                            if (dv.ptr.absolute) { e.absolute = 1; e.dx = dv.ptr.x; e.dy = dv.ptr.y; } else { e.dx = dv.ptr.dx; e.dy = dv.ptr.dy; }
+                            q.push(e);
+                        }
+                        break;
+                }
+                dv.head = (dv.head + 1) % HidDev::RN;
+            }
+            if (!got) {
+                if (dv.desc.kind == hid::Kind::GAMEPAD) dv.map.idle(dv.pad, now_ms, q);
+                else if (dv.desc.kind == hid::Kind::TOUCH) dv.gest.idle(now_ms, q);
+            }
+        }
+    }
+    for (int pi = 0; pi < s.nabs; ++pi) {
+        EFI_ABSOLUTE_POINTER_PROTOCOL* ap = s.abs[pi];
+        EFI_ABSOLUTE_POINTER_STATE as{};
+        if (ap->GetState(ap, &as) == EFI_SUCCESS && ap->Mode) {
+            const EFI_ABSOLUTE_POINTER_MODE* m = ap->Mode;
+            uint64_t rx = m->AbsoluteMaxX > m->AbsoluteMinX ? m->AbsoluteMaxX - m->AbsoluteMinX : 1;
+            uint64_t ry = m->AbsoluteMaxY > m->AbsoluteMinY ? m->AbsoluteMaxY - m->AbsoluteMinY : 1;
+            uint64_t cx = as.CurrentX > m->AbsoluteMinX ? as.CurrentX - m->AbsoluteMinX : 0;
+            uint64_t cy = as.CurrentY > m->AbsoluteMinY ? as.CurrentY - m->AbsoluteMinY : 0;
+            InputEvent e;
+            e.type = InputEvent::Type::MOUSE;
+            e.absolute = 1;
+            e.dx = static_cast<int32_t>(kstd::min_u64(65535, cx * 65535 / rx));
+            e.dy = static_cast<int32_t>(kstd::min_u64(65535, cy * 65535 / ry));
+            e.buttons = static_cast<uint8_t>(as.ActiveButtons & 3);
+            q.push(e);
+        }
+    }
+    for (int pi = 0; pi < s.nptr; ++pi) {
+        EFI_SIMPLE_POINTER_PROTOCOL* sp = s.ptr[pi];
+        EFI_SIMPLE_POINTER_STATE ps{};
+        if (sp->GetState(sp, &ps) == EFI_SUCCESS) {
+            InputEvent e;
+            e.type = InputEvent::Type::MOUSE;
+            int64_t res = (sp->Mode && sp->Mode->ResolutionX) ? static_cast<int64_t>(sp->Mode->ResolutionX) : 1;
+            // Resolucoes altas (contagens/mm) sao reduzidas a ~1 contagem por pixel.
+            int64_t div = res > 16 ? res / 8 : 1;
+            e.dx = static_cast<int32_t>(ps.RelativeMovementX / div);
+            e.dy = static_cast<int32_t>(ps.RelativeMovementY / div);
+            if (ps.RelativeMovementZ > 0) e.wheel = -1; else if (ps.RelativeMovementZ < 0) e.wheel = 1;
+            e.buttons = static_cast<uint8_t>((ps.LeftButton ? 1 : 0) | (ps.RightButton ? 2 : 0));
+            q.push(e);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- gravacao
+inline bool utf8_to_utf16_path(const char* in, uint16_t* out, size_t cap) {
+    size_t o = 0;
+    const char* p = in;
+    while (*p == '/') ++p;
+    while (*p) {
+        if (o + 2 >= cap) return false;
+        uint32_t cp = kstd::utf8_next(p);
+        if (cp == '/') cp = '\\';
+        if (cp >= 0x10000) cp = '?';
+        out[o++] = static_cast<uint16_t>(cp);
+    }
+    out[o] = 0;
+    return o > 0;
+}
+
+inline EFI_FILE_PROTOCOL* open_root() {
+    State& s = state();
+    if (!s.bs || !s.boot_dev) return nullptr;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
+    if (s.bs->HandleProtocol(s.boot_dev, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) return nullptr;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS) return nullptr;
+    return root;
+}
+
+inline bool can_write() { return active() && state().boot_dev != nullptr; }
+
+// Grava (substitui) um arquivo no volume de boot, criando as pastas do caminho.
+inline bool write_file(const char* path, const void* data, size_t size) {
+    EFI_FILE_PROTOCOL* root = open_root();
+    if (!root) return false;
+    uint16_t p16[260];
+    if (!utf8_to_utf16_path(path, p16, 260)) { root->Close(root); return false; }
+    // Cria as pastas intermediarias.
+    for (size_t i = 0; p16[i]; ++i) {
+        if (p16[i] != '\\') continue;
+        p16[i] = 0;
+        EFI_FILE_PROTOCOL* d = nullptr;
+        if (root->Open(root, &d, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY) == EFI_SUCCESS && d) d->Close(d);
+        p16[i] = '\\';
+    }
+    // Remove a versao antiga (UEFI nao tem truncamento simples) e recria.
+    EFI_FILE_PROTOCOL* f = nullptr;
+    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && f) f->Delete(f);
+    f = nullptr;
+    bool ok = false;
+    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0) == EFI_SUCCESS && f) {
+        const auto* b = static_cast<const uint8_t*>(data);
+        size_t done = 0;
+        ok = true;
+        while (done < size) {
+            uintptr_t chunk = static_cast<uintptr_t>(kstd::min_u64(size - done, 1u << 20));
+            if (f->Write(f, &chunk, b + done) != EFI_SUCCESS || chunk == 0) { ok = false; break; }
+            done += chunk;
+        }
+        if (f->Flush) f->Flush(f);
+        f->Close(f);
+    }
+    root->Close(root);
+    return ok;
+}
+} // namespace fw

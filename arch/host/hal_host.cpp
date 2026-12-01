@@ -1,0 +1,86 @@
+// GiraOS Elite v1.0 — HAL do simulador hospedeiro (Linux), apenas para testes.
+// Relogio virtual deterministico e entrada roteirizada.
+#include "../hal.hpp"
+#include "../cpu.hpp"
+#include "hal_host.hpp"
+
+namespace {
+uint64_t   g_now = 0;
+EventQueue g_q{};
+KbLayout   g_layout = KbLayout::ABNT2;
+uint64_t   g_serial_bytes = 0;
+uint32_t   g_reboots = 0;
+uint64_t   g_boot_writes = 0;
+}
+uint64_t host_boot_writes() { return g_boot_writes; }
+
+void host_push(const InputEvent& e) { while (!g_q.push(e)) {} }
+void host_advance_us(uint64_t us) { g_now += us * 1000; }
+uint64_t host_now_us() { return g_now / 1000; }
+uint64_t host_serial_bytes() { return g_serial_bytes; }
+uint32_t host_reboot_requests() { return g_reboots; }
+
+namespace hal {
+void        init(const BootInfo&) { cpu::detect(false); }
+const char* boot_mode_name() { return "simulado"; }
+bool        can_write_boot_volume() { return true; }
+bool        write_boot_file(const char*, const void*, size_t size) { g_boot_writes += size; return true; }
+const char* cpu_features() { return cpu::features().summary; }
+const char* arch_name()    { return "Simulador (host)"; }
+const char* hw_bus_info()  { return "Entrada roteirizada"; }
+const char* timer_source() { return "relogio virtual 1 GHz"; }
+uint64_t    read_ticks()   { g_now += 1500; return g_now; } // cada leitura avanca 1,5 us
+uint64_t    ticks_per_second() { return 1000000000ULL; }
+void        cpu_relax()    { g_now += 500; }
+void        serial_write(const char* s) { while (s && *s++) ++g_serial_bytes; }
+InputEvent  poll_input()   { InputEvent e; if (g_q.pop(e)) return e; return {}; }
+bool        has_mouse()    { return true; }
+bool        has_keyboard() { return true; }
+void        set_keyboard_layout(KbLayout l) { g_layout = l; }
+KbLayout    keyboard_layout() { return g_layout; }
+uint32_t    cpu_count()    { return 4; }
+void        reboot(const BootInfo&)   { ++g_reboots; }
+void        shutdown(const BootInfo&) { ++g_reboots; }
+bool        save_settings(const BootInfo&, const PersistedSettings&) { return true; }
+} // namespace hal
+
+// ---------------------------------------------------------------- audio do simulador
+// Mixer PCM virtual: consome quadros no ritmo do relogio virtual (48 kHz) e
+// guarda estatisticas/assinatura para verificacao nos testes.
+#include "../../kernel/audio/sink.hpp"
+namespace {
+class HostMixer : public audio::Sink {
+public:
+    const char* name() const override { return "Mixer PCM do simulador (48 kHz)"; }
+    bool running() const override { return true; }
+    uint64_t frames_played() const override { return consumed(); }
+    uint32_t writable() override {
+        uint64_t played = consumed();
+        uint64_t fill = written_ > played ? written_ - played : 0;
+        return fill >= 4800 ? 0 : static_cast<uint32_t>(4800 - fill);
+    }
+    void write(const int16_t* p, uint32_t frames) override {
+        for (uint32_t i = 0; i < frames * 2; ++i) {
+            int32_t v = p[i];
+            uint32_t a = static_cast<uint32_t>(v < 0 ? -v : v);
+            if (a > peak_) peak_ = a;
+            sum_sq_ += static_cast<uint64_t>(static_cast<int64_t>(v) * v);
+        }
+        if (written_ < consumed()) written_ = consumed();
+        written_ += frames;
+        total_written_ += frames;
+    }
+    uint64_t consumed() const { return (g_now - start_) * 48 / 1000000; }
+    uint64_t total_written_ = 0, sum_sq_ = 0;
+    uint32_t peak_ = 0;
+    uint64_t written_ = 0, start_ = 0;
+};
+HostMixer g_mixer;
+}
+namespace hal {
+void audio_init(const BootInfo&) { g_mixer.start_ = g_now; }
+audio::Sink* audio_sink() { return &g_mixer; }
+const char* audio_status() { return g_mixer.name(); }
+}
+uint64_t host_audio_frames() { return g_mixer.total_written_; }
+uint32_t host_audio_peak() { return g_mixer.peak_; }

@@ -1,0 +1,638 @@
+#pragma once
+#include "vfs.hpp"
+
+// GiraOS Elite 1.0 — reconhecimento universal de arquivos e descompactadores
+// nativos: DEFLATE (RFC 1951), ZIP (diretorio central), GZIP (RFC 1952),
+// TAR (USTAR/GNU/PAX), RAR4/RAR5 (cabecalhos + blocos armazenados com CRC).
+namespace archive {
+
+// ------------------------------------------------------------------ CRC32 / Adler32
+inline uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        ready = true;
+    }
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+inline uint32_t crc32(const void* p, size_t n) { return crc32_update(0, static_cast<const uint8_t*>(p), n); }
+
+inline uint32_t adler32(const uint8_t* p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) { a = (a + p[i]) % 65521; b = (b + a) % 65521; }
+    return (b << 16) | a;
+}
+
+inline uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+inline uint32_t le32(const uint8_t* p) { return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16)) | (static_cast<uint32_t>(p[3]) << 24); }
+inline uint64_t le64(const uint8_t* p) { return le32(p) | (static_cast<uint64_t>(le32(p + 4)) << 32); }
+
+// ------------------------------------------------------------------ INFLATE
+class Inflater {
+public:
+    // Descomprime um fluxo DEFLATE bruto. `limit` protege contra bombas de compressao.
+    bool run(const uint8_t* in, size_t len, kbuf& out, size_t limit, size_t* consumed = nullptr) {
+        in_ = in; len_ = len; pos_ = 0; bit_ = 0; bits_ = 0; out_ = &out; limit_ = limit; err_ = nullptr;
+        int final_block;
+        do {
+            final_block = static_cast<int>(getbits(1));
+            uint32_t type = getbits(2);
+            if (err_) return false;
+            bool ok = (type == 0) ? stored() : (type == 1) ? fixed() : (type == 2) ? dynamic() : fail("tipo de bloco invalido");
+            if (!ok) return false;
+        } while (!final_block);
+        if (consumed) *consumed = pos_;
+        return true;
+    }
+    const char* error() const { return err_ ? err_ : "ok"; }
+
+private:
+    struct Huff { uint16_t count[16]; uint16_t symbol[320]; };
+
+    bool fail(const char* e) { if (!err_) err_ = e; return false; }
+
+    uint32_t getbits(int need) {
+        uint32_t val = bit_;
+        while (bits_ < need) {
+            if (pos_ >= len_) { fail("fluxo DEFLATE truncado"); return 0; }
+            val |= static_cast<uint32_t>(in_[pos_++]) << bits_;
+            bits_ += 8;
+        }
+        bit_ = val >> need;
+        bits_ -= need;
+        return val & ((1u << need) - 1);
+    }
+
+    bool emit(uint8_t b) {
+        if (out_->size >= limit_) return fail("limite de saida excedido");
+        if (out_->size + 1 >= out_->cap && !out_->reserve(out_->size + 1 + (out_->size >> 1) + 4096)) return fail("sem memoria");
+        out_->data[out_->size++] = static_cast<char>(b);
+        return true;
+    }
+
+    bool stored() {
+        bit_ = 0; bits_ = 0;
+        if (pos_ + 4 > len_) return fail("bloco stored truncado");
+        uint32_t n = le16(in_ + pos_), nn = le16(in_ + pos_ + 2);
+        pos_ += 4;
+        if ((n ^ 0xFFFF) != nn) return fail("LEN/NLEN inconsistentes");
+        if (pos_ + n > len_) return fail("bloco stored truncado");
+        if (out_->size + n > limit_) return fail("limite de saida excedido");
+        if (!out_->append(in_ + pos_, n)) return fail("sem memoria");
+        pos_ += n;
+        return true;
+    }
+
+    static bool construct(Huff& h, const uint8_t* lengths, int n) {
+        for (int i = 0; i < 16; ++i) h.count[i] = 0;
+        for (int s = 0; s < n; ++s) h.count[lengths[s]]++;
+        if (h.count[0] == n) return true; // codigo vazio
+        int left = 1;
+        for (int len = 1; len < 16; ++len) { left <<= 1; left -= h.count[len]; if (left < 0) return false; }
+        uint16_t offs[16];
+        offs[1] = 0;
+        for (int len = 1; len < 15; ++len) offs[len + 1] = static_cast<uint16_t>(offs[len] + h.count[len]);
+        for (int s = 0; s < n; ++s) if (lengths[s]) h.symbol[offs[lengths[s]]++] = static_cast<uint16_t>(s);
+        return true;
+    }
+
+    int decode(const Huff& h) {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; ++len) {
+            code |= static_cast<int>(getbits(1));
+            if (err_) return -1;
+            int count = h.count[len];
+            if (code - count < first) return h.symbol[index + (code - first)];
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        fail("codigo Huffman invalido");
+        return -1;
+    }
+
+    bool codes(const Huff& lencode, const Huff& distcode) {
+        static constexpr uint16_t LBASE[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+        static constexpr uint16_t LEXT[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+        static constexpr uint16_t DBASE[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+        static constexpr uint16_t DEXT[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+        for (;;) {
+            int sym = decode(lencode);
+            if (sym < 0) return false;
+            if (sym < 256) { if (!emit(static_cast<uint8_t>(sym))) return false; continue; }
+            if (sym == 256) return true;
+            sym -= 257;
+            if (sym >= 29) return fail("comprimento invalido");
+            uint32_t length = LBASE[sym] + getbits(LEXT[sym]);
+            int ds = decode(distcode);
+            if (ds < 0 || ds >= 30) return fail("distancia invalida");
+            uint32_t dist = DBASE[ds] + getbits(DEXT[ds]);
+            if (err_) return false;
+            if (dist > out_->size) return fail("distancia antes do inicio");
+            if (out_->size + length > limit_) return fail("limite de saida excedido");
+            if (!out_->reserve(out_->size + length + 1)) return fail("sem memoria");
+            size_t from = out_->size - dist;
+            for (uint32_t i = 0; i < length; ++i) out_->data[out_->size++] = out_->data[from + i];
+        }
+    }
+
+    bool fixed() {
+        static Huff lc, dc;
+        static bool built = false;
+        if (!built) {
+            uint8_t l[320];
+            int s = 0;
+            for (; s < 144; ++s) l[s] = 8;
+            for (; s < 256; ++s) l[s] = 9;
+            for (; s < 280; ++s) l[s] = 7;
+            for (; s < 288; ++s) l[s] = 8;
+            construct(lc, l, 288);
+            for (s = 0; s < 30; ++s) l[s] = 5;
+            construct(dc, l, 30);
+            built = true;
+        }
+        return codes(lc, dc);
+    }
+
+    bool dynamic() {
+        static constexpr uint8_t ORDER[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+        uint32_t nlen = getbits(5) + 257, ndist = getbits(5) + 1, ncode = getbits(4) + 4;
+        if (err_) return false;
+        if (nlen > 286 || ndist > 30) return fail("contagens invalidas");
+        uint8_t lengths[320] = {0};
+        for (uint32_t i = 0; i < ncode; ++i) lengths[ORDER[i]] = static_cast<uint8_t>(getbits(3));
+        Huff lencode, distcode;
+        if (!construct(lencode, lengths, 19)) return fail("codigo de comprimentos invalido");
+        uint32_t index = 0;
+        while (index < nlen + ndist) {
+            int sym = decode(lencode);
+            if (sym < 0) return false;
+            if (sym < 16) { lengths[index++] = static_cast<uint8_t>(sym); continue; }
+            uint8_t len = 0;
+            uint32_t rep;
+            if (sym == 16) { if (index == 0) return fail("repeticao sem anterior"); len = lengths[index - 1]; rep = 3 + getbits(2); }
+            else if (sym == 17) rep = 3 + getbits(3);
+            else rep = 11 + getbits(7);
+            if (index + rep > nlen + ndist) return fail("repeticao excede");
+            while (rep--) lengths[index++] = len;
+        }
+        if (lengths[256] == 0) return fail("sem simbolo de fim");
+        if (!construct(lencode, lengths, static_cast<int>(nlen))) return fail("codigo literal invalido");
+        if (!construct(distcode, lengths + nlen, static_cast<int>(ndist))) return fail("codigo de distancia invalido");
+        return codes(lencode, distcode);
+    }
+
+    const uint8_t* in_ = nullptr;
+    size_t len_ = 0, pos_ = 0;
+    uint32_t bit_ = 0;
+    int bits_ = 0;
+    kbuf* out_ = nullptr;
+    size_t limit_ = 0;
+    const char* err_ = nullptr;
+};
+
+constexpr size_t MAX_OUTPUT = 512ULL << 20;
+
+inline bool inflate(const uint8_t* in, size_t len, kbuf& out, const char** err = nullptr, size_t limit = MAX_OUTPUT) {
+    Inflater f;
+    bool ok = f.run(in, len, out, limit);
+    if (err) *err = f.error();
+    return ok;
+}
+
+inline bool zlib_decompress(const uint8_t* in, size_t len, kbuf& out, const char** err = nullptr) {
+    if (len < 6 || (in[0] & 0x0F) != 8 || ((in[0] << 8) | in[1]) % 31 != 0) { if (err) *err = "cabecalho zlib invalido"; return false; }
+    if (!inflate(in + 2, len - 6, out, err)) return false;
+    uint32_t want = (static_cast<uint32_t>(in[len - 4]) << 24) | (in[len - 3] << 16) | (in[len - 2] << 8) | in[len - 1];
+    if (adler32(reinterpret_cast<const uint8_t*>(out.data), out.size) != want) { if (err) *err = "Adler-32 invalido"; return false; }
+    return true;
+}
+
+// GZIP (RFC 1952) com verificacao de CRC32 e ISIZE.
+inline bool gunzip(const uint8_t* in, size_t len, kbuf& out, const char** err = nullptr, char* orig_name = nullptr, size_t name_cap = 0) {
+    auto e = [&](const char* m) { if (err) *err = m; return false; };
+    if (len < 18 || in[0] != 0x1F || in[1] != 0x8B || in[2] != 8) return e("cabecalho gzip invalido");
+    uint8_t flg = in[3];
+    size_t p = 10;
+    if (flg & 4) { if (p + 2 > len) return e("FEXTRA truncado"); p += 2 + le16(in + p); }
+    if (flg & 8) {
+        size_t s = p;
+        while (p < len && in[p]) ++p;
+        if (orig_name && name_cap) { size_t n = kstd::min_u64(p - s, name_cap - 1); memcpy(orig_name, in + s, n); orig_name[n] = 0; }
+        ++p;
+    }
+    if (flg & 16) { while (p < len && in[p]) ++p; ++p; }
+    if (flg & 2) p += 2;
+    if (p + 8 > len) return e("gzip truncado");
+    Inflater f;
+    size_t used = 0;
+    if (!f.run(in + p, len - p - 8, out, MAX_OUTPUT, &used)) { if (err) *err = f.error(); return false; }
+    uint32_t crc = le32(in + len - 8), isize = le32(in + len - 4);
+    if (crc32(out.data, out.size) != crc) return e("CRC32 do gzip invalido");
+    if (static_cast<uint32_t>(out.size) != isize) return e("ISIZE do gzip invalido");
+    return true;
+}
+
+// ------------------------------------------------------------------ deteccao de tipo
+enum class Kind : uint8_t {
+    UNKNOWN, TEXT, MARKDOWN, JSON, CSV, WAV, MP3, FLAC, OGG, ZIP, TAR, GZIP, TARGZ, RAR, PE, ELF, MACHO, APK, DEX,
+    DISK_IMAGE, GAPP, SRC_PY, SRC_JS, SRC_C, SRC_CPP, SRC_H, SRC_JAVA, SRC_KOTLIN, SRC_SWIFT, SRC_SHELL, MANIFEST, BINARY
+};
+
+struct TypeInfo { Kind kind; const char* label; const char* category; };
+
+inline bool ends_with_ci(const char* s, const char* suf) {
+    size_t a = kstd::strlen(s), b = kstd::strlen(suf);
+    if (b > a) return false;
+    for (size_t i = 0; i < b; ++i) if (kstd::to_lower(s[a - b + i]) != kstd::to_lower(suf[i])) return false;
+    return true;
+}
+
+inline bool looks_text(const uint8_t* d, size_t n) {
+    size_t check = kstd::min_u64(n, 4096), bad = 0;
+    for (size_t i = 0; i < check; ++i) {
+        uint8_t c = d[i];
+        if (c == 0) return false;
+        if (c < 0x09 || (c > 0x0D && c < 0x20)) ++bad;
+    }
+    return bad * 50 <= check;
+}
+
+inline TypeInfo detect(const char* name, const uint8_t* d, size_t n) {
+    auto magic = [&](size_t off, const char* m, size_t len) { return n >= off + len && memcmp(d + off, m, len) == 0; };
+    // 1) Assinaturas (magic bytes) tem prioridade sobre a extensao.
+    if (magic(0, "PK\x03\x04", 4) || magic(0, "PK\x05\x06", 4)) {
+        if (ends_with_ci(name, ".apk")) return {Kind::APK, "Pacote Android (APK)", "aplicativo"};
+        if (ends_with_ci(name, ".gapp")) return {Kind::GAPP, "Aplicativo GiraOS (.gapp)", "aplicativo"};
+        return {Kind::ZIP, "Arquivo ZIP", "compactado"};
+    }
+    if (magic(0, "GAPP", 4)) return {Kind::GAPP, "Aplicativo GiraOS (.gapp)", "aplicativo"};
+    if (magic(0, "RIFF", 4) && magic(8, "WAVE", 4)) return {Kind::WAV, "Áudio WAV/PCM", "audio"};
+    if (magic(0, "fLaC", 4)) return {Kind::FLAC, "Áudio FLAC", "audio"};
+    if (magic(0, "OggS", 4)) return {Kind::OGG, "Áudio Ogg Vorbis", "audio"};
+    if (magic(0, "ID3", 3) || (n >= 2 && d[0] == 0xFF && (d[1] & 0xE0) == 0xE0 && ends_with_ci(name, ".mp3"))) return {Kind::MP3, "Áudio MP3", "audio"};
+    if (magic(0, "Rar!\x1a\x07", 6)) return {Kind::RAR, "Arquivo RAR", "compactado"};
+    if (n >= 2 && d[0] == 0x1F && d[1] == 0x8B) {
+        if (ends_with_ci(name, ".tar.gz") || ends_with_ci(name, ".tgz")) return {Kind::TARGZ, "TAR compactado (tar.gz)", "compactado"};
+        return {Kind::GZIP, "Arquivo GZIP", "compactado"};
+    }
+    if (magic(0, "\x7f" "ELF", 4)) return {Kind::ELF, "Executável Linux (ELF)", "executavel"};
+    if (magic(0, "MZ", 2) && n >= 0x40) {
+        uint32_t pe = le32(d + 0x3C);
+        if (pe + 4 <= n && memcmp(d + pe, "PE\0\0", 4) == 0) return {Kind::PE, "Executável Windows (PE)", "executavel"};
+    }
+    if (n >= 4 && (le32(d) == 0xFEEDFACF || le32(d) == 0xFEEDFACE || le32(d) == 0xBEBAFECA)) return {Kind::MACHO, "Executável macOS (Mach-O)", "executavel"};
+    if (magic(0, "dex\n", 4)) return {Kind::DEX, "Bytecode Android (DEX)", "aplicativo"};
+    if (magic(257, "ustar", 5)) return {Kind::TAR, "Arquivo TAR", "compactado"};
+    if (n >= 512 && d[510] == 0x55 && d[511] == 0xAA && (magic(54, "FAT", 3) || magic(82, "FAT32", 5))) return {Kind::DISK_IMAGE, "Imagem de disco FAT", "disco"};
+    // 2) Extensao.
+    struct Ext { const char* ext; Kind k; const char* label; const char* cat; };
+    static constexpr Ext EXTS[] = {
+        {".md", Kind::MARKDOWN, "Documento Markdown", "documento"}, {".json", Kind::JSON, "Dados JSON", "documento"},
+        {".txt", Kind::TEXT, "Texto simples", "documento"}, {".csv", Kind::CSV, "Planilha CSV", "documento"},
+        {".py", Kind::SRC_PY, "Código Python", "codigo"}, {".js", Kind::SRC_JS, "Código JavaScript", "codigo"},
+        {".c", Kind::SRC_C, "Código C", "codigo"}, {".cpp", Kind::SRC_CPP, "Código C++", "codigo"},
+        {".cc", Kind::SRC_CPP, "Código C++", "codigo"}, {".h", Kind::SRC_H, "Cabeçalho C/C++", "codigo"},
+        {".hpp", Kind::SRC_H, "Cabeçalho C++", "codigo"}, {".java", Kind::SRC_JAVA, "Código Java", "codigo"},
+        {".kt", Kind::SRC_KOTLIN, "Código Kotlin", "codigo"}, {".swift", Kind::SRC_SWIFT, "Código Swift", "codigo"},
+        {".sh", Kind::SRC_SHELL, "Script shell", "codigo"}, {".tar", Kind::TAR, "Arquivo TAR", "compactado"},
+        {".img", Kind::DISK_IMAGE, "Imagem de disco", "disco"}, {".wav", Kind::WAV, "Áudio WAV", "audio"},
+        {".mp3", Kind::MP3, "Áudio MP3", "audio"}, {".flac", Kind::FLAC, "Áudio FLAC", "audio"}, {".ogg", Kind::OGG, "Áudio Ogg", "audio"},
+    };
+    for (const auto& e : EXTS) if (ends_with_ci(name, e.ext)) return {e.k, e.label, e.cat};
+    if (kstd::streq(name, "Makefile") || kstd::streq(name, "CMakeLists.txt") || kstd::streq(name, "package.json") ||
+        kstd::streq(name, "requirements.txt")) return {Kind::MANIFEST, "Manifesto de build", "codigo"};
+    if (n == 0 || looks_text(d, n)) return {Kind::TEXT, "Texto", "documento"};
+    return {Kind::BINARY, "Binário", "binario"};
+}
+
+// ------------------------------------------------------------------ catalogo de entradas
+struct Entry {
+    char     name[256];
+    uint64_t size;        // tamanho descompactado
+    uint64_t packed;
+    uint64_t data_off;    // inicio dos dados no arquivo
+    uint32_t crc;
+    uint16_t method;      // ZIP: 0/8; RAR: 0 = armazenado; TAR: 0
+    bool     is_dir;
+    bool     supported;   // false: metodo nao suportado (ex.: RAR comprimido)
+};
+
+struct Listing {
+    kvec<Entry> entries;
+    Kind        kind = Kind::UNKNOWN;
+    const char* error = nullptr;
+    void release() { entries.release(); }
+};
+
+inline void normalize_name(char* s) {
+    for (char* p = s; *p; ++p) if (*p == '\\') *p = '/';
+}
+
+// ZIP: le o diretorio central (EOCD encontrado do fim para o inicio).
+inline bool list_zip(const uint8_t* d, size_t n, Listing& L) {
+    L.kind = Kind::ZIP;
+    if (n < 22) { L.error = "ZIP pequeno demais"; return false; }
+    size_t eocd = n;
+    size_t stop = n > 22 + 65535 ? n - 22 - 65535 : 0;
+    for (size_t i = n - 22 + 1; i-- > stop;) if (le32(d + i) == 0x06054b50) { eocd = i; break; }
+    if (eocd == n) { L.error = "fim do diretorio central nao encontrado"; return false; }
+    uint32_t count = le16(d + eocd + 10);
+    uint32_t cd_off = le32(d + eocd + 16);
+    size_t p = cd_off;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (p + 46 > n || le32(d + p) != 0x02014b50) { L.error = "diretorio central corrompido"; return false; }
+        Entry e{};
+        uint16_t flags = le16(d + p + 8);
+        e.method = le16(d + p + 10);
+        e.crc = le32(d + p + 16);
+        e.packed = le32(d + p + 20);
+        e.size = le32(d + p + 24);
+        uint16_t nlen = le16(d + p + 28), xlen = le16(d + p + 30), clen = le16(d + p + 32);
+        uint32_t local = le32(d + p + 42);
+        if (p + 46 + nlen > n) { L.error = "nome truncado"; return false; }
+        size_t take = kstd::min_u64(nlen, sizeof(e.name) - 1);
+        memcpy(e.name, d + p + 46, take);
+        e.name[take] = 0;
+        normalize_name(e.name);
+        size_t nl = kstd::strlen(e.name);
+        e.is_dir = nl > 0 && e.name[nl - 1] == '/';
+        if (e.is_dir) e.name[nl - 1] = 0;
+        if (local + 30 <= n && le32(d + local) == 0x04034b50) e.data_off = local + 30 + le16(d + local + 26) + le16(d + local + 28);
+        e.supported = !(flags & 1) && (e.method == 0 || e.method == 8) && e.data_off + e.packed <= n;
+        L.entries.push(e);
+        p += 46 + nlen + xlen + clen;
+    }
+    return true;
+}
+
+inline uint64_t tar_octal(const uint8_t* p, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n && p[i]; ++i) {
+        if (p[i] == ' ') continue;
+        if (p[i] < '0' || p[i] > '7') break;
+        v = v * 8 + (p[i] - '0');
+    }
+    return v;
+}
+
+inline bool list_tar(const uint8_t* d, size_t n, Listing& L) {
+    L.kind = Kind::TAR;
+    char longname[256] = {0};
+    for (size_t p = 0; p + 512 <= n;) {
+        const uint8_t* h = d + p;
+        bool zero = true;
+        for (int i = 0; i < 512 && zero; ++i) if (h[i]) zero = false;
+        if (zero) break;
+        uint64_t chk = tar_octal(h + 148, 8), sum = 0;
+        for (int i = 0; i < 512; ++i) sum += (i >= 148 && i < 156) ? 32 : h[i];
+        if (chk != sum) { L.error = "checksum TAR invalido"; return false; }
+        uint64_t size = tar_octal(h + 124, 12);
+        char type = static_cast<char>(h[156]);
+        size_t data = p + 512;
+        size_t next = data + ((size + 511) & ~511ULL);
+        if (type == 'L') { // GNU nome longo
+            size_t k = kstd::min_u64(size, sizeof(longname) - 1);
+            if (data + k <= n) { memcpy(longname, d + data, k); longname[k] = 0; }
+            p = next;
+            continue;
+        }
+        if (type == 'x' || type == 'g') { // PAX: procura "path="
+            for (size_t i = data; i + 5 < data + size && i + 5 < n; ++i) {
+                if (memcmp(d + i, "path=", 5) == 0) {
+                    size_t k = 0;
+                    while (i + 5 + k < n && d[i + 5 + k] != '\n' && k < sizeof(longname) - 1) { longname[k] = static_cast<char>(d[i + 5 + k]); ++k; }
+                    longname[k] = 0;
+                    break;
+                }
+            }
+            p = next;
+            continue;
+        }
+        Entry e{};
+        if (longname[0]) { kstd::strcpy_safe(e.name, longname, sizeof(e.name)); longname[0] = 0; }
+        else {
+            char nm[101], prefix[156];
+            memcpy(nm, h, 100); nm[100] = 0;
+            memcpy(prefix, h + 345, 155); prefix[155] = 0;
+            if (memcmp(h + 257, "ustar", 5) == 0 && prefix[0]) { kstd::strcpy_safe(e.name, prefix, sizeof(e.name)); kstd::strcat_safe(e.name, "/", sizeof(e.name)); }
+            kstd::strcat_safe(e.name, nm, sizeof(e.name));
+        }
+        size_t nl = kstd::strlen(e.name);
+        while (nl && e.name[nl - 1] == '/') e.name[--nl] = 0;
+        e.is_dir = (type == '5');
+        e.size = e.packed = e.is_dir ? 0 : size;
+        e.data_off = data;
+        e.supported = (type == '0' || type == '\0' || type == '5' || type == '7') && data + e.size <= n;
+        if (type == '0' || type == '\0' || type == '5' || type == '7') L.entries.push(e);
+        p = next;
+    }
+    return true;
+}
+
+// RAR5: inteiros de tamanho variavel (vint).
+inline bool rar_vint(const uint8_t* d, size_t n, size_t& p, uint64_t& v) {
+    v = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+        if (p >= n) return false;
+        uint8_t b = d[p++];
+        v |= static_cast<uint64_t>(b & 0x7F) << shift;
+        if (!(b & 0x80)) return true;
+    }
+    return false;
+}
+
+inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
+    size_t p = 8;
+    while (p + 7 <= n) {
+        uint32_t crc = le32(d + p);
+        size_t hs = p + 4;
+        uint64_t hsize;
+        if (!rar_vint(d, n, hs, hsize) || hs + hsize > n) { L.error = "cabecalho RAR5 truncado"; return false; }
+        if (crc32(d + p + 4, (hs - (p + 4)) + hsize) != crc) { L.error = "CRC de cabecalho RAR5 invalido"; return false; }
+        size_t q = hs, hend = hs + hsize;
+        uint64_t type, hflags, extra = 0, dsize = 0;
+        rar_vint(d, hend, q, type);
+        rar_vint(d, hend, q, hflags);
+        if (hflags & 1) rar_vint(d, hend, q, extra);
+        if (hflags & 2) rar_vint(d, hend, q, dsize);
+        if (type == 2) {
+            uint64_t fflags, usize, attr, comp, host, nlen;
+            rar_vint(d, hend, q, fflags); rar_vint(d, hend, q, usize); rar_vint(d, hend, q, attr);
+            if (fflags & 2) q += 4;
+            uint32_t fcrc = 0;
+            if (fflags & 4) { fcrc = le32(d + q); q += 4; }
+            rar_vint(d, hend, q, comp); rar_vint(d, hend, q, host); rar_vint(d, hend, q, nlen);
+            Entry e{};
+            size_t take = kstd::min_u64(nlen, sizeof(e.name) - 1);
+            if (q + take <= hend) memcpy(e.name, d + q, take);
+            e.name[take] = 0;
+            normalize_name(e.name);
+            e.is_dir = fflags & 1;
+            e.size = e.is_dir ? 0 : usize;
+            e.packed = dsize;
+            e.crc = fcrc;
+            e.method = static_cast<uint16_t>((comp >> 7) & 7);
+            e.data_off = hend;
+            e.supported = e.is_dir || (e.method == 0 && !(comp & 0x40) && hend + dsize <= n);
+            L.entries.push(e);
+        } else if (type == 5) {
+            return true;
+        } else if (type == 4) {
+            L.error = "RAR5 criptografado (nao suportado)";
+            return false;
+        }
+        p = hend + dsize;
+    }
+    return true;
+}
+
+inline bool list_rar4(const uint8_t* d, size_t n, Listing& L) {
+    size_t p = 7;
+    while (p + 7 <= n) {
+        uint16_t crc = le16(d + p);
+        uint8_t type = d[p + 2];
+        uint16_t flags = le16(d + p + 3), hsize = le16(d + p + 5);
+        if (hsize < 7 || p + hsize > n) { L.error = "cabecalho RAR4 truncado"; return false; }
+        if ((crc32(d + p + 2, hsize - 2) & 0xFFFF) != crc) { L.error = "CRC de cabecalho RAR4 invalido"; return false; }
+        uint64_t add = 0;
+        if ((flags & 0x8000) && hsize >= 11) add = le32(d + p + 7);
+        if (type == 0x74 && hsize >= 32) {
+            const uint8_t* h = d + p;
+            Entry e{};
+            e.packed = le32(h + 7);
+            e.size = le32(h + 11);
+            e.crc = le32(h + 16);
+            uint8_t method = h[25];
+            uint16_t nsize = le16(h + 26);
+            size_t take = kstd::min_u64(nsize, sizeof(e.name) - 1);
+            if (32 + take <= hsize) memcpy(e.name, h + 32, take);
+            e.name[take] = 0;
+            normalize_name(e.name);
+            e.is_dir = (flags & 0xE0) == 0xE0;
+            e.method = method == 0x30 ? 0 : method;
+            e.data_off = p + hsize;
+            e.supported = e.is_dir || (method == 0x30 && !(flags & 0x04) && e.data_off + e.packed <= n);
+            if (e.is_dir) e.size = 0;
+            L.entries.push(e);
+        } else if (type == 0x7B) {
+            return true;
+        }
+        p += hsize + add;
+    }
+    return true;
+}
+
+inline bool list_rar(const uint8_t* d, size_t n, Listing& L) {
+    L.kind = Kind::RAR;
+    if (n >= 8 && memcmp(d, "Rar!\x1a\x07\x01\x00", 8) == 0) return list_rar5(d, n, L);
+    if (n >= 7 && memcmp(d, "Rar!\x1a\x07\x00", 7) == 0) return list_rar4(d, n, L);
+    L.error = "assinatura RAR desconhecida";
+    return false;
+}
+
+// Extrai uma entrada para um buffer (com verificacao de CRC quando disponivel).
+inline bool extract_entry(const uint8_t* d, size_t n, Kind kind, const Entry& e, kbuf& out, const char** err) {
+    auto fail = [&](const char* m) { if (err) *err = m; return false; };
+    if (e.is_dir) return true;
+    if (!e.supported) return fail(kind == Kind::RAR ? "metodo RAR comprimido nao suportado (somente blocos armazenados)" : "metodo nao suportado");
+    if (e.data_off + e.packed > n) return fail("dados truncados");
+    if (kind == Kind::ZIP || kind == Kind::APK || kind == Kind::GAPP) {
+        if (e.method == 0) { if (!out.append(d + e.data_off, e.packed)) return fail("sem memoria"); }
+        else {
+            const char* ie = nullptr;
+            if (!inflate(d + e.data_off, e.packed, out, &ie, kstd::min_u64(MAX_OUTPUT, e.size + 1))) return fail(ie);
+        }
+        if (out.size != e.size) return fail("tamanho descompactado divergente");
+        if (crc32(out.data, out.size) != e.crc) return fail("CRC32 invalido");
+        return true;
+    }
+    if (!out.append(d + e.data_off, e.size)) return fail("sem memoria");
+    if (kind == Kind::RAR && crc32(out.data, out.size) != e.crc) return fail("CRC32 invalido");
+    return true;
+}
+
+// Lista qualquer formato suportado (tar.gz e descompactado em `scratch`).
+inline bool list_any(const char* name, const uint8_t* d, size_t n, Listing& L, kbuf& scratch, const uint8_t*& base, size_t& base_len) {
+    base = d; base_len = n;
+    TypeInfo t = detect(name, d, n);
+    switch (t.kind) {
+        case Kind::ZIP: case Kind::APK: case Kind::GAPP: { bool ok = list_zip(d, n, L); L.kind = t.kind; return ok; }
+        case Kind::TAR: return list_tar(d, n, L);
+        case Kind::RAR: return list_rar(d, n, L);
+        case Kind::TARGZ: case Kind::GZIP: {
+            const char* err = nullptr;
+            char orig[128] = {0};
+            if (!gunzip(d, n, scratch, &err, orig, sizeof(orig))) { L.error = err; return false; }
+            base = reinterpret_cast<const uint8_t*>(scratch.data);
+            base_len = scratch.size;
+            if (base_len >= 262 && memcmp(base + 257, "ustar", 5) == 0) return list_tar(base, base_len, L);
+            L.kind = Kind::GZIP;
+            Entry e{};
+            if (orig[0]) kstd::strcpy_safe(e.name, orig, sizeof(e.name));
+            else {
+                kstd::strcpy_safe(e.name, name, sizeof(e.name));
+                size_t l = kstd::strlen(e.name);
+                if (l > 3 && ends_with_ci(e.name, ".gz")) e.name[l - 3] = 0;
+            }
+            e.size = e.packed = base_len;
+            e.supported = true;
+            L.entries.push(e);
+            return true;
+        }
+        default: L.error = "formato nao e um arquivo compactado"; return false;
+    }
+}
+
+struct ExtractResult { uint32_t files = 0, dirs = 0, failed = 0; uint64_t bytes = 0; const char* last_error = nullptr; };
+
+// Extrai tudo para `dest` no OmniFS, recriando a hierarquia.
+inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const uint8_t* d, size_t n) {
+    ExtractResult r;
+    Listing L;
+    kbuf scratch;
+    const uint8_t* base;
+    size_t blen;
+    if (!list_any(name, d, n, L, scratch, base, blen)) { r.last_error = L.error; ++r.failed; L.release(); scratch.release(); return r; }
+    kbuf out;
+    for (size_t i = 0; i < L.entries.size; ++i) {
+        const Entry& e = L.entries[i];
+        char dir[256], leaf[64];
+        kstd::strcpy_safe(dir, e.name, sizeof(dir));
+        // impede escapes com "..": componentes sao validados por mkdirs/valid_name
+        char* slash = nullptr;
+        for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
+        int parent = dest;
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs(dest, dir); }
+        else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
+        if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.failed; continue; }
+        if (e.is_dir) {
+            if (fs.find_child(parent, leaf) < 0) fs.create(parent, leaf, true);
+            ++r.dirs;
+            continue;
+        }
+        out.clear();
+        const char* err = nullptr;
+        if (L.kind == Kind::GZIP) out.append(base, blen);
+        else if (!extract_entry(base, blen, L.kind, e, out, &err)) { ++r.failed; r.last_error = err; continue; }
+        int f = fs.find_child(parent, leaf);
+        if (f < 0) f = fs.create_bin(parent, leaf, false, out.data ? out.data : "", out.size);
+        else fs.write_bin(f, out.data ? out.data : "", out.size, false);
+        if (f < 0) { ++r.failed; r.last_error = "falha ao gravar no OmniFS"; continue; }
+        ++r.files;
+        r.bytes += out.size;
+    }
+    out.release();
+    L.release();
+    scratch.release();
+    return r;
+}
+} // namespace archive

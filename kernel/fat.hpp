@@ -1,0 +1,234 @@
+#pragma once
+#include "vfs.hpp"
+
+// Leitor FAT12/16/32 nativo (somente leitura) com nomes longos (LFN).
+// Monta imagens de disco (.img) dentro do OmniFS. Toda leitura e validada
+// contra o tamanho da imagem (entrada nao confiavel).
+namespace fat {
+
+struct MountResult {
+    bool     ok = false;
+    uint32_t fat_bits = 0;
+    uint32_t files = 0, dirs = 0;
+    uint64_t bytes = 0;
+    char     label[12] = {0};
+    const char* error = nullptr;
+};
+
+class Volume {
+public:
+    bool open(const uint8_t* img, uint64_t size, const char*& err) {
+        img_ = img; size_ = size;
+        if (size < 512) { err = "imagem menor que um setor"; return false; }
+        if (img[510] != 0x55 || img[511] != 0xAA) { err = "assinatura 55AA ausente"; return false; }
+        bps_ = rd16(11);
+        spc_ = img[13];
+        uint32_t reserved = rd16(14);
+        uint32_t nfats = img[16];
+        uint32_t root_ents = rd16(17);
+        uint32_t total = rd16(19) ? rd16(19) : rd32(32);
+        uint32_t fatsz = rd16(22) ? rd16(22) : rd32(36);
+        if ((bps_ != 512 && bps_ != 1024 && bps_ != 2048 && bps_ != 4096) || spc_ == 0 || (spc_ & (spc_ - 1)) ||
+            nfats == 0 || fatsz == 0 || reserved == 0) { err = "BPB invalido"; return false; }
+        root_dir_sectors_ = (root_ents * 32 + bps_ - 1) / bps_;
+        fat_start_ = reserved;
+        fat_size_ = fatsz;
+        data_start_ = reserved + nfats * fatsz + root_dir_sectors_;
+        root_start_ = reserved + nfats * fatsz;
+        root_entries_ = root_ents;
+        if (total <= data_start_) { err = "geometria invalida"; return false; }
+        clusters_ = (total - data_start_) / spc_;
+        bits_ = clusters_ < 4085 ? 12 : (clusters_ < 65525 ? 16 : 32);
+        root_cluster_ = bits_ == 32 ? rd32(44) : 0;
+        const uint8_t* lab = img + (bits_ == 32 ? 71 : 43);
+        if (static_cast<uint64_t>(lab - img) + 11 <= size) { memcpy(label_, lab, 11); label_[11] = 0; }
+        trim(label_);
+        return true;
+    }
+
+    uint32_t bits() const { return bits_; }
+    const char* label() const { return label_; }
+
+    // Copia toda a arvore para `dest` no OmniFS.
+    void import_into(OmniFS& fs, int dest, MountResult& r) {
+        r.fat_bits = bits_;
+        walk(fs, dest, bits_ == 32 ? root_cluster_ : 0, 0, r);
+    }
+
+private:
+    uint16_t rd16(uint64_t o) const { return o + 2 <= size_ ? static_cast<uint16_t>(img_[o] | (img_[o + 1] << 8)) : 0; }
+    uint32_t rd32(uint64_t o) const {
+        return o + 4 <= size_ ? static_cast<uint32_t>(img_[o] | (img_[o + 1] << 8) | (img_[o + 2] << 16) | (static_cast<uint32_t>(img_[o + 3]) << 24)) : 0;
+    }
+    static void trim(char* s) { size_t n = kstd::strlen(s); while (n && s[n - 1] == ' ') s[--n] = 0; }
+
+    uint32_t next_cluster(uint32_t c) const {
+        uint64_t fat = static_cast<uint64_t>(fat_start_) * bps_;
+        if (bits_ == 12) {
+            uint64_t o = fat + c + c / 2;
+            uint16_t v = rd16(o);
+            v = (c & 1) ? static_cast<uint16_t>(v >> 4) : static_cast<uint16_t>(v & 0xFFF);
+            return v >= 0xFF8 ? 0xFFFFFFFF : v;
+        }
+        if (bits_ == 16) { uint16_t v = rd16(fat + c * 2ULL); return v >= 0xFFF8 ? 0xFFFFFFFF : v; }
+        uint32_t v = rd32(fat + c * 4ULL) & 0x0FFFFFFF;
+        return v >= 0x0FFFFFF8 ? 0xFFFFFFFF : v;
+    }
+
+    uint64_t cluster_offset(uint32_t c) const {
+        return (static_cast<uint64_t>(data_start_) + static_cast<uint64_t>(c - 2) * spc_) * bps_;
+    }
+
+    bool valid_cluster(uint32_t c) const { return c >= 2 && c < clusters_ + 2; }
+
+    // Le uma cadeia de clusters (ate max_bytes) para um buffer do KHeap.
+    uint8_t* read_chain(uint32_t first, uint64_t max_bytes, uint64_t& got) const {
+        got = 0;
+        uint64_t csize = static_cast<uint64_t>(spc_) * bps_;
+        uint64_t cap = max_bytes ? max_bytes : csize * 4;
+        uint8_t* buf = static_cast<uint8_t*>(kmalloc(cap + 1));
+        if (!buf) return nullptr;
+        uint32_t c = first;
+        uint32_t guard = 0;
+        while (valid_cluster(c) && guard++ < clusters_) {
+            uint64_t off = cluster_offset(c);
+            if (off + csize > size_) break;
+            uint64_t take = csize;
+            if (max_bytes && got + take > max_bytes) take = max_bytes - got;
+            if (!max_bytes && got + take > cap) {
+                cap *= 2;
+                uint8_t* nb = static_cast<uint8_t*>(g_kheap.realloc(buf, cap + 1));
+                if (!nb) break;
+                buf = nb;
+            }
+            memcpy(buf + got, img_ + off, take);
+            got += take;
+            if (max_bytes && got >= max_bytes) break;
+            c = next_cluster(c);
+        }
+        return buf;
+    }
+
+    void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, MountResult& r) {
+        if (depth > 32) return;
+        uint8_t* dir = nullptr;
+        uint64_t len = 0;
+        if (cluster == 0) { // raiz fixa FAT12/16
+            uint64_t off = static_cast<uint64_t>(root_start_) * bps_;
+            len = static_cast<uint64_t>(root_entries_) * 32;
+            if (off + len > size_) return;
+            dir = static_cast<uint8_t*>(kmalloc(len + 1));
+            if (!dir) return;
+            memcpy(dir, img_ + off, len);
+        } else {
+            dir = read_chain(cluster, 0, len);
+            if (!dir) return;
+        }
+        uint16_t lfn[260];
+        int lfn_len = 0;
+        bool lfn_valid = false;
+        for (uint64_t o = 0; o + 32 <= len; o += 32) {
+            const uint8_t* e = dir + o;
+            if (e[0] == 0x00) break;
+            if (e[0] == 0xE5) { lfn_valid = false; continue; }
+            uint8_t attr = e[11];
+            if (attr == 0x0F) { // entrada de nome longo
+                int seq = e[0] & 0x1F;
+                if (e[0] & 0x40) { lfn_len = seq * 13; if (lfn_len > 255) lfn_len = 255; memset(lfn, 0, sizeof(lfn)); lfn_valid = true; }
+                static constexpr int POS[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+                for (int k = 0; k < 13; ++k) {
+                    int idx = (seq - 1) * 13 + k;
+                    if (idx < 255) lfn[idx] = static_cast<uint16_t>(e[POS[k]] | (e[POS[k] + 1] << 8));
+                }
+                continue;
+            }
+            if (attr & 0x08) { lfn_valid = false; continue; } // rotulo de volume
+            char name[256];
+            if (lfn_valid) {
+                int n = 0;
+                for (int k = 0; k < lfn_len && lfn[k] && lfn[k] != 0xFFFF && n < 250; ++k)
+                    n += kstd::utf8_encode(lfn[k], name + n);
+                name[n] = 0;
+            } else {
+                char base[9], ext[4];
+                memcpy(base, e, 8); base[8] = 0; trim(base);
+                memcpy(ext, e + 8, 3); ext[3] = 0; trim(ext);
+                if (base[0] == 0x05) base[0] = static_cast<char>(0xE5);
+                bool lower_base = e[12] & 0x08, lower_ext = e[12] & 0x10;
+                for (char* p = base; *p; ++p) if (lower_base) *p = kstd::to_lower(*p);
+                for (char* p = ext; *p; ++p) if (lower_ext) *p = kstd::to_lower(*p);
+                kstd::strcpy_safe(name, base, sizeof(name));
+                if (ext[0]) { kstd::strcat_safe(name, ".", sizeof(name)); kstd::strcat_safe(name, ext, sizeof(name)); }
+            }
+            lfn_valid = false;
+            if (kstd::streq(name, ".") || kstd::streq(name, "..") || !name[0]) continue;
+            uint32_t first = static_cast<uint32_t>(e[26] | (e[27] << 8)) | (static_cast<uint32_t>(e[20] | (e[21] << 8)) << 16);
+            uint32_t fsize = static_cast<uint32_t>(e[28] | (e[29] << 8) | (e[30] << 16)) | (static_cast<uint32_t>(e[31]) << 24);
+            if (attr & 0x10) {
+                int d = fs.find_child(dest, name);
+                if (d < 0) d = fs.create(dest, name, true);
+                if (d < 0) continue;
+                ++r.dirs;
+                if (valid_cluster(first)) walk(fs, d, first, depth + 1, r);
+            } else {
+                uint64_t got = 0;
+                uint8_t* data = nullptr;
+                if (fsize && valid_cluster(first)) data = read_chain(first, fsize, got);
+                int f = fs.find_child(dest, name);
+                if (f < 0) f = fs.create_bin(dest, name, false, data ? data : reinterpret_cast<const uint8_t*>(""), got);
+                else fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false);
+                kfree(data);
+                if (f >= 0) { ++r.files; r.bytes += got; }
+            }
+        }
+        kfree(dir);
+    }
+
+    const uint8_t* img_ = nullptr;
+    uint64_t size_ = 0;
+    uint32_t bps_ = 512, spc_ = 1, fat_start_ = 0, fat_size_ = 0, data_start_ = 0, root_start_ = 0;
+    uint32_t root_entries_ = 0, root_dir_sectors_ = 0, clusters_ = 0, bits_ = 0, root_cluster_ = 0;
+    char label_[12] = {0};
+};
+
+inline MountResult mount_image(OmniFS& fs, const uint8_t* img, uint64_t size, int dest) {
+    MountResult r;
+    Volume v;
+    if (!v.open(img, size, r.error)) return r;
+    kstd::strcpy_safe(r.label, v.label(), sizeof(r.label));
+    v.import_into(fs, dest, r);
+    r.ok = true;
+    return r;
+}
+} // namespace fat
+
+// Copia a tabela DiskEntry entregue pelo bootloader para /disco.
+struct DiskImportResult { uint32_t files = 0, dirs = 0, skipped = 0; uint64_t bytes = 0; };
+
+inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
+    DiskImportResult r;
+    int disco = fs.resolve("/disco", OmniFS::ROOT);
+    if (disco < 0 || !bi.disk_entries) return r;
+    const auto* e = reinterpret_cast<const DiskEntry*>(bi.disk_entries);
+    for (uint32_t i = 0; i < bi.disk_entry_count; ++i) {
+        char dir[240], leaf[64];
+        kstd::strcpy_safe(dir, e[i].path, sizeof(dir));
+        char* slash = nullptr;
+        for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
+        int parent = disco;
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs(disco, dir); }
+        else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
+        if (parent < 0 || !leaf[0]) { ++r.skipped; continue; }
+        if (e[i].is_dir) {
+            if (fs.find_child(parent, leaf) < 0 && fs.add_node(parent, leaf, true, false, "") >= 0) ++r.dirs;
+            continue;
+        }
+        if (e[i].truncated) { ++r.skipped; continue; }
+        int f = fs.add_node_bin(parent, leaf, false, false, reinterpret_cast<const void*>(e[i].data), e[i].size);
+        if (f < 0) { ++r.skipped; continue; }
+        ++r.files;
+        r.bytes += e[i].size;
+    }
+    r.skipped += bi.disk_skipped;
+    return r;
+}

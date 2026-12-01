@@ -1,0 +1,97 @@
+#pragma once
+#include "../include/boot_info.hpp"
+
+// Interface unificada de abstracao de hardware (HAL) — v0.4.
+
+enum class Key : uint8_t {
+    NONE = 0, CHAR, ENTER, TAB, ESC, BACKSPACE, DEL,
+    UP, DOWN, LEFT, RIGHT, HOME, END, PGUP, PGDN,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    SUPER,   // tecla Windows/Command pressionada e solta sozinha (abre o Iniciar)
+    INSERT
+};
+
+namespace Mod {
+constexpr uint8_t SHIFT = 1;
+constexpr uint8_t CTRL  = 2;
+constexpr uint8_t ALT   = 4;
+constexpr uint8_t SUPER = 8;   // tecla Windows/Command
+}
+
+struct InputEvent {
+    enum class Type : uint8_t { NONE, KEY, MOUSE };
+    Type     type    = Type::NONE;
+    Key      key     = Key::NONE;
+    uint8_t  mods    = 0;
+    uint8_t  buttons = 0;   // MOUSE: bit0 esquerdo, bit1 direito, bit2 meio
+    uint8_t  absolute = 0;  // MOUSE: 1 = dx/dy sao posicao absoluta 0..65535 (tablet/touch)
+    uint8_t  source  = 0;   // 0 teclado/mouse, 1 tela de toque, 2 controle (gamepad)
+    int8_t   wheel   = 0;   // MOUSE: roda (+ para cima)
+    uint32_t cp      = 0;   // KEY/CHAR: ponto de codigo Unicode
+    int32_t  dx      = 0;
+    int32_t  dy      = 0;
+};
+
+enum class KbLayout : uint8_t { ABNT2 = 0, US = 1 };
+
+namespace hal {
+void        init(const BootInfo& info);
+const char* arch_name();
+const char* hw_bus_info();
+const char* timer_source();   // origem da calibracao do contador
+uint64_t    read_ticks();
+uint64_t    ticks_per_second();
+void        cpu_relax();
+void        serial_write(const char* str);
+InputEvent  poll_input();
+bool        has_mouse();
+bool        has_keyboard();
+void        set_keyboard_layout(KbLayout layout);
+KbLayout    keyboard_layout();
+uint32_t    cpu_count();        // via ACPI MADT (0 = desconhecido)
+void        reboot(const BootInfo& info);
+void        shutdown(const BootInfo& info);
+bool        save_settings(const BootInfo& info, const PersistedSettings& s);
+// v1.0
+const char* boot_mode_name();                    // "nativo" / "firmware UEFI"
+bool        can_write_boot_volume();             // gravacao persistente disponivel?
+bool        write_boot_file(const char* path, const void* data, size_t size); // caminho relativo a raiz do volume
+const char* cpu_features();                      // extensoes detectadas (SSE4.2/AVX2/NEON/SVE2/...)
+} // namespace hal
+
+namespace audio { class Sink; }
+namespace hal {
+void         audio_init(const BootInfo& info);  // chamado apos o KHeap (precisa de memoria DMA)
+audio::Sink* audio_sink();                       // nullptr se nao ha hardware de audio
+const char*  audio_status();
+} // namespace hal
+
+// Fila circular pequena de eventos usada pelos decodificadores de entrada.
+struct EventQueue {
+    static constexpr uint32_t CAP = 128;
+    InputEvent q[CAP]{};
+    uint32_t head = 0, tail = 0;
+    bool push(const InputEvent& e) {
+        uint32_t n = (tail + 1) % CAP;
+        if (n == head) return false;
+        q[tail] = e;
+        tail = n;
+        return true;
+    }
+    bool pop(InputEvent& e) {
+        if (head == tail) return false;
+        e = q[head];
+        head = (head + 1) % CAP;
+        return true;
+    }
+    bool empty() const { return head == tail; }
+};
+
+inline InputEvent make_key(Key k, uint8_t mods = 0, uint32_t cp = 0) {
+    InputEvent e;
+    e.type = InputEvent::Type::KEY;
+    e.key = k;
+    e.mods = mods;
+    e.cp = cp;
+    return e;
+}

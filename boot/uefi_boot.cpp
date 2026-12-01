@@ -1,0 +1,647 @@
+// GiraOS Elite v1.0 — Bootloader UEFI 2.10 puro (x86_64, ARM64 e ARMv7).
+#include "../include/boot_info.hpp"
+#include "../include/efi.hpp"
+
+namespace {
+constinit BootInfo g_boot_info{};
+alignas(16) uint8_t g_mmap_static[64 * 1024];
+
+// Limite de resolucao escolhida automaticamente (giraos.cfg pode subir).
+constinit uint32_t g_max_w = 1920;
+constinit uint32_t g_max_h = 1080;
+
+void con_print(EFI_SYSTEM_TABLE* st, const char16_t* msg) {
+    if (st->ConOut) st->ConOut->OutputString(st->ConOut, reinterpret_cast<const uint16_t*>(msg));
+}
+
+uint64_t current_stack_pointer() {
+    uintptr_t sp = 0;
+#if defined(__x86_64__)
+    asm volatile("mov %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("mov %0, sp" : "=r"(sp));
+#endif
+    return sp;
+}
+
+#if defined(__x86_64__)
+inline uint8_t port_inb(uint16_t port) {
+    uint8_t ret;
+    asm volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+#endif
+
+// Le strings da tabela SMBIOS (tipos 1 e 4): identifica SoC/sistema
+// (Snapdragon, Dimensity, Exynos, Tensor, Raspberry Pi...).
+void read_smbios(const uint8_t* table, size_t len, size_t count, BootInfo& info) {
+    if (!table || !len) return;
+    auto str = [](const uint8_t* s, const uint8_t* end, uint8_t idx, char* out, size_t n) {
+        out[0] = 0;
+        if (!idx) return;
+        for (uint8_t k = 1; s < end && *s; ++k) {
+            const uint8_t* e = s;
+            while (e < end && *e) ++e;
+            if (k == idx) {
+                size_t m = 0;
+                while (s < e && m + 1 < n) { uint8_t c = *s++; out[m++] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?'; }
+                out[m] = 0;
+                while (m && out[m - 1] == ' ') out[--m] = 0;
+                return;
+            }
+            s = e + 1;
+        }
+    };
+    const uint8_t* p = table;
+    const uint8_t* end = table + len;
+    for (size_t n = 0; p + 4 <= end && (count == 0 || n < count); ++n) {
+        uint8_t type = p[0], hl = p[1];
+        if (hl < 4 || p + hl > end) break;
+        const uint8_t* strings = p + hl;
+        const uint8_t* q = strings;
+        while (q + 1 < end && (q[0] || q[1])) ++q;   // fim: dois NUL
+        if (type == 1 && hl >= 6) { str(strings, q, p[4], info.smbios_maker, sizeof(info.smbios_maker)); str(strings, q, p[5], info.smbios_product, sizeof(info.smbios_product)); }
+        if (type == 4 && hl > 0x10 && !info.smbios_cpu[0]) str(strings, q, p[0x10], info.smbios_cpu, sizeof(info.smbios_cpu));
+        if (type == 127) break;
+        p = q + 2;
+    }
+}
+
+[[maybe_unused]] const char* arm_part_name(uint32_t implementer, uint32_t part) {
+    if (implementer == 0x41) {
+        switch (part) {
+            case 0xC07: return "ARM Cortex-A7";
+            case 0xC09: return "ARM Cortex-A9";
+            case 0xC0F: return "ARM Cortex-A15";
+            case 0xD03: return "ARM Cortex-A53";
+            case 0xD04: return "ARM Cortex-A35";
+            case 0xD05: return "ARM Cortex-A55";
+            case 0xD07: return "ARM Cortex-A57";
+            case 0xD08: return "ARM Cortex-A72";
+            case 0xD09: return "ARM Cortex-A73";
+            case 0xD0A: return "ARM Cortex-A75";
+            case 0xD0B: return "ARM Cortex-A76";
+            case 0xD0C: return "ARM Neoverse-N1";
+            case 0xD0D: return "ARM Cortex-A77";
+            case 0xD40: return "ARM Neoverse-V1";
+            case 0xD41: return "ARM Cortex-A78";
+            case 0xD44: return "ARM Cortex-X1";
+            case 0xD46: return "ARM Cortex-A510 (ARMv9)";
+            case 0xD47: return "ARM Cortex-A710 (ARMv9)";
+            case 0xD48: return "ARM Cortex-X2 (ARMv9)";
+            case 0xD49: return "ARM Neoverse-N2 (ARMv9)";
+            case 0xD4D: return "ARM Cortex-A715 (ARMv9)";
+            case 0xD4E: return "ARM Cortex-X3 (ARMv9)";
+            case 0xD4F: return "ARM Neoverse-V2 (ARMv9)";
+            case 0xD80: return "ARM Cortex-A520 (ARMv9.2)";
+            case 0xD81: return "ARM Cortex-A720 (ARMv9.2)";
+            case 0xD82: return "ARM Cortex-X4 (ARMv9.2)";
+            case 0xD87: return "ARM Cortex-A725 (ARMv9.2)";
+            case 0xD85: return "ARM Cortex-X925 (ARMv9.2)";
+            default:    return "ARM Cortex";
+        }
+    }
+    switch (implementer) {
+        case 0x51: return part == 0x001 ? "Qualcomm Oryon" : (part == 0x804 ? "Qualcomm Kryo 4xx Gold" : (part == 0x805 ? "Qualcomm Kryo 4xx Silver" : "Qualcomm Kryo"));
+        case 0x53: return "Samsung Exynos (Mongoose)";
+        case 0x61: return "Apple Silicon";
+        case 0x46: return "Fujitsu A64FX";
+        case 0xC0: return "Ampere";
+        case 0x48: return "HiSilicon";
+        case 0x4E: return "NVIDIA";
+        case 0x6D: return "Microsoft";
+        default:   return nullptr;
+    }
+}
+
+void detect_cpu_identity(BootInfo& info) {
+#if defined(__x86_64__)
+    info.arch = CpuArch::X86_64;
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    memcpy(&info.cpu_vendor[0], &ebx, 4);
+    memcpy(&info.cpu_vendor[4], &edx, 4);
+    memcpy(&info.cpu_vendor[8], &ecx, 4);
+    info.cpu_vendor[12] = '\0';
+
+    // Brand string (0x80000002..4) quando disponivel: "AMD Ryzen 7 ..." etc.
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u), "c"(0));
+    if (eax >= 0x80000004u) {
+        char brand[49];
+        for (uint32_t leaf = 0; leaf < 3; ++leaf) {
+            uint32_t r[4];
+            asm volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000002u + leaf), "c"(0));
+            memcpy(brand + leaf * 16, r, 16);
+        }
+        brand[48] = '\0';
+        const char* b = brand;
+        while (*b == ' ') ++b;
+        if (*b) kstd::strcpy_safe(info.cpu_vendor, b, sizeof(info.cpu_vendor));
+    }
+#elif defined(__aarch64__)
+    info.arch = CpuArch::ARM64;
+    uint64_t cur_el = 0;
+    asm volatile("mrs %0, CurrentEL" : "=r"(cur_el));
+    info.arm_exception_level = static_cast<uint32_t>((cur_el >> 2) & 0x3);
+    uint64_t midr = 0, dczid = 0;
+    asm volatile("mrs %0, midr_el1" : "=r"(midr));
+    asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
+    info.midr = static_cast<uint32_t>(midr);
+    info.dczid = static_cast<uint32_t>(dczid);
+    const char* name = arm_part_name((midr >> 24) & 0xFF, (midr >> 4) & 0xFFF);
+    kstd::strcpy_safe(info.cpu_vendor, name ? name : "AArch64", sizeof(info.cpu_vendor));
+    kstd::strcat_safe(info.cpu_vendor, info.arm_exception_level == 2 ? " [EL2]" : " [EL1]", sizeof(info.cpu_vendor));
+#elif defined(__arm__)
+    info.arch = CpuArch::ARM32;
+    uint32_t midr = 0;
+    asm volatile("mrc p15, 0, %0, c0, c0, 0" : "=r"(midr));
+    const char* name = arm_part_name((midr >> 24) & 0xFF, (midr >> 4) & 0xFFF);
+    kstd::strcpy_safe(info.cpu_vendor, name ? name : "ARMv7-A", sizeof(info.cpu_vendor));
+    kstd::strcat_safe(info.cpu_vendor, " [AArch32]", sizeof(info.cpu_vendor));
+#else
+    info.arch = CpuArch::UNKNOWN;
+    kstd::strcpy_safe(info.cpu_vendor, "ISA desconhecida", sizeof(info.cpu_vendor));
+#endif
+}
+
+void setup_graphics(EFI_BOOT_SERVICES* bs, BootInfo& info) {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
+    if (bs->LocateProtocol(&EfiGuid::GOP, nullptr, reinterpret_cast<void**>(&gop)) != EFI_SUCCESS || !gop || !gop->Mode) {
+        return;
+    }
+    info.gop_mode_count = gop->Mode->MaxMode;
+
+    // Escolhe o maior modo linear (RGBX/BGRX) dentro do limite (1920x1080 ou giraos.cfg).
+    uint32_t best_mode = gop->Mode->Mode;
+    uint64_t best_area = 0;
+    for (uint32_t m = 0; m < gop->Mode->MaxMode; ++m) {
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mi = nullptr;
+        uintptr_t sz = 0;
+        if (gop->QueryMode(gop, m, &sz, &mi) != EFI_SUCCESS || !mi) continue;
+        if (mi->PixelFormat > 1) continue;
+        if (mi->HorizontalResolution > g_max_w || mi->VerticalResolution > g_max_h) continue;
+        if (mi->HorizontalResolution < 640 || mi->VerticalResolution < 480) continue;
+        uint64_t area = static_cast<uint64_t>(mi->HorizontalResolution) * mi->VerticalResolution;
+        if (area > best_area) { best_area = area; best_mode = m; }
+    }
+    if (best_area != 0 && best_mode != gop->Mode->Mode) {
+        (void)gop->SetMode(gop, best_mode); // mantem o modo atual se o firmware recusar
+    }
+
+    auto* mi = gop->Mode->Info;
+    if (mi && gop->Mode->FrameBufferBase != 0 && mi->PixelFormat <= 1) {
+        info.fb.base_addr           = gop->Mode->FrameBufferBase;
+        info.fb.size_bytes          = gop->Mode->FrameBufferSize;
+        info.fb.width               = mi->HorizontalResolution;
+        info.fb.height              = mi->VerticalResolution;
+        info.fb.pixels_per_scanline = mi->PixelsPerScanLine;
+        info.fb.pixel_order         = (mi->PixelFormat == 0) ? PixelOrder::RGBX : PixelOrder::BGRX;
+    }
+}
+
+void read_firmware_clock(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
+    if (!rt || !rt->GetTime) return;
+    EFI_TIME t{};
+    if (rt->GetTime(&t, nullptr) != EFI_SUCCESS) return;
+    if (t.Year < 2000 || t.Year > 2200 || t.Month < 1 || t.Month > 12 || t.Day < 1 || t.Day > 31) return;
+    info.boot_time = {t.Year, t.Month, t.Day, t.Hour, t.Minute, t.Second, 1, t.TimeZone};
+}
+
+void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
+    if (!rt || !rt->GetVariable) return;
+    PersistedSettings s{};
+    uintptr_t size = sizeof(s);
+    uint32_t attrs = 0;
+    if (rt->GetVariable(giraos_settings_var_name(), &GIRAOS_VENDOR_GUID, &attrs, &size, &s) != EFI_SUCCESS) return;
+    // v1 (16 bytes) e v2 (32 bytes): os campos comuns tem o mesmo leiaute.
+    if ((size == 16 || size == sizeof(s)) && s.magic == SETTINGS_MAGIC) {
+        if (size == 16) s.version = 1;
+        info.saved_settings  = s;
+        info.settings_loaded = 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// giraos.cfg (raiz do volume de boot), texto "chave=valor":
+//   modo=auto|nativo|firmware   resolucao=2560x1440   escala=100|125|150|200
+enum class CfgMode { AUTO, NATIVE, FIRMWARE };
+struct BootCfg { CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0; };
+
+uint32_t parse_u32(const char*& p) {
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + static_cast<uint32_t>(*p - '0'); ++p; }
+    return v;
+}
+
+void parse_cfg(const char* txt, BootCfg& c) {
+    const char* p = txt;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == '#') { while (*p && *p != '\n') ++p; continue; }
+        char key[24]; size_t k = 0;
+        while (*p && *p != '=' && *p != '\n' && k + 1 < sizeof(key)) key[k++] = *p++;
+        key[k] = 0;
+        while (k > 0 && (key[k - 1] == ' ')) key[--k] = 0;
+        if (*p != '=') { while (*p && *p != '\n') ++p; continue; }
+        ++p;
+        while (*p == ' ') ++p;
+        if (kstd::streq(key, "modo")) {
+            if (memcmp(p, "nativo", 6) == 0) c.mode = CfgMode::NATIVE;
+            else if (memcmp(p, "firmware", 8) == 0) c.mode = CfgMode::FIRMWARE;
+        } else if (kstd::streq(key, "resolucao")) {
+            c.w = parse_u32(p);
+            if (*p == 'x' || *p == 'X') { ++p; c.h = parse_u32(p); }
+        } else if (kstd::streq(key, "escala")) {
+            c.scale = parse_u32(p);
+        }
+        while (*p && *p != '\n') ++p;
+    }
+}
+
+void read_cfg(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootCfg& cfg) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
+    if (!device || bs->HandleProtocol(device, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) return;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) return;
+    EFI_FILE_PROTOCOL* f = nullptr;
+    if (root->Open(root, &f, reinterpret_cast<const uint16_t*>(u"giraos.cfg"), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) {
+        char buf[1024];
+        uintptr_t n = sizeof(buf) - 1;
+        if (f->Read(f, &n, buf) == EFI_SUCCESS) { buf[n] = 0; parse_cfg(buf, cfg); }
+        f->Close(f);
+    }
+    root->Close(root);
+}
+
+// Ha algum virtio-input (1AF4:1052) no barramento PCI? (EFI_PCI_IO_PROTOCOL)
+[[maybe_unused]] bool has_virtio_input(EFI_BOOT_SERVICES* bs) {
+    uintptr_t n = 0;
+    EFI_HANDLE* handles = nullptr;
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::PCI_IO, nullptr, &n, &handles) != EFI_SUCCESS || !handles) return false;
+    bool found = false;
+    for (uintptr_t i = 0; i < n && !found; ++i) {
+        EFI_PCI_IO_PROTOCOL* io = nullptr;
+        if (bs->HandleProtocol(handles[i], &EfiGuid::PCI_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io) continue;
+        uint32_t id = 0xFFFFFFFFu;
+        if (io->Pci.Read(io, 2 /* Uint32 */, 0, 1, &id) == EFI_SUCCESS && id == 0x10521AF4u) found = true;
+    }
+    bs->FreePool(handles);
+    return found;
+}
+
+// Modo de operacao: nativo (ExitBootServices) ou firmware (Boot Services ativos).
+BootMode choose_mode(EFI_BOOT_SERVICES* bs, const BootCfg& cfg, uint32_t& reason) {
+    if (cfg.mode == CfgMode::NATIVE)   { reason = 1; return BootMode::NATIVE; }
+    if (cfg.mode == CfgMode::FIRMWARE) { reason = 2; return BootMode::FIRMWARE; }
+#if defined(__x86_64__)
+    (void)bs;
+    // Barramento flutuante (0xFF) = sem controlador 8042: notebook/desktop so-USB.
+    if (port_inb(0x64) != 0xFF) { reason = 3; return BootMode::NATIVE; }
+    reason = 4;
+    return BootMode::FIRMWARE;
+#else
+    if (has_virtio_input(bs)) { reason = 5; return BootMode::NATIVE; }
+    reason = 6;
+    return BootMode::FIRMWARE;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Importacao do volume FAT de boot (pasta \\giraos_disk ou raiz) para DiskEntry[].
+constexpr uint32_t DISK_MAX_ENTRIES = 8192;
+constexpr uint64_t DISK_MAX_FILE    = 64ULL << 20;
+constexpr uint64_t DISK_MAX_TOTAL   = 384ULL << 20;
+alignas(8) uint8_t g_dirinfo[4096];
+
+struct DiskWalker {
+    EFI_BOOT_SERVICES* bs;
+    BootInfo*          info;
+    DiskEntry*         entries;
+
+    DiskEntry* add(const char* path, bool dir) {
+        if (info->disk_entry_count >= DISK_MAX_ENTRIES) { ++info->disk_skipped; return nullptr; }
+        DiskEntry* e = &entries[info->disk_entry_count++];
+        memset(e, 0, sizeof(*e));
+        kstd::strcpy_safe(e->path, path, sizeof(e->path));
+        e->is_dir = dir ? 1 : 0;
+        return e;
+    }
+
+    static void name_to_utf8(const uint16_t* n, char* out, size_t cap) {
+        size_t o = 0;
+        for (size_t i = 0; n[i] && o + 4 < cap; ++i) {
+            uint32_t cp = n[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && n[i + 1] >= 0xDC00 && n[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (n[i + 1] - 0xDC00);
+                ++i;
+                if (cp >= 0x10000) { out[o++] = '?'; continue; }
+            }
+            o += static_cast<size_t>(kstd::utf8_encode(cp, out + o));
+        }
+        out[o] = '\0';
+    }
+
+    void read_file(EFI_FILE_PROTOCOL* dir, const uint16_t* name16, const char* path, uint64_t size) {
+        DiskEntry* e = add(path, false);
+        if (!e) return;
+        e->size = size;
+        if (size > DISK_MAX_FILE || info->disk_total_bytes + size > DISK_MAX_TOTAL) { e->truncated = 1; ++info->disk_skipped; return; }
+        EFI_FILE_PROTOCOL* f = nullptr;
+        if (dir->Open(dir, &f, name16, EFI_FILE_MODE_READ, 0) != EFI_SUCCESS || !f) { e->truncated = 1; return; }
+        void* buf = nullptr;
+        if (size && bs->AllocatePool(EfiMem::LOADER_DATA, static_cast<uintptr_t>(size), &buf) != EFI_SUCCESS) { f->Close(f); e->truncated = 1; return; }
+        uint64_t got = 0;
+        while (got < size) {
+            uintptr_t chunk = static_cast<uintptr_t>(size - got);
+            if (f->Read(f, &chunk, static_cast<uint8_t*>(buf) + got) != EFI_SUCCESS || chunk == 0) break;
+            got += chunk;
+        }
+        f->Close(f);
+        e->data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+        e->size = got;
+        info->disk_total_bytes += got;
+    }
+
+    // Sem /giraos_disk a raiz do volume e importada, mas sem o que e do
+    // firmware/boot (v0.4.1 copiava EFI/BOOT/*.EFI e, no Raspberry Pi,
+    // start4.elf, fixup4.dat, overlays/ etc. para a RAM).
+    static bool skip_at_root(const char* name, bool dir) {
+        static constexpr const char* DIRS[] = {"EFI", "efi", "System Volume Information", "giraos_disk", "overlays", "firmware", "boot"};
+        for (const char* d : DIRS) if (dir && kstd::streq(name, d)) return true;
+        if (dir) return false;
+        static constexpr const char* EXT[] = {".elf", ".dat", ".fd", ".bin", ".dtb", ".efi", ".EFI", ".img", ".sys", ".cfg", ".txt.bak"};
+        size_t n = kstd::strlen(name);
+        for (const char* e : EXT) {
+            size_t k = kstd::strlen(e);
+            if (n >= k && kstd::streq(name + n - k, e)) return true;
+        }
+        return kstd::streq(name, "config.txt") || kstd::streq(name, "cmdline.txt") || kstd::streq(name, "giraos.cfg");
+    }
+
+    void walk(EFI_FILE_PROTOCOL* dir, const char* prefix, int depth, bool top_root) {
+        if (depth > 16) return;
+        for (;;) {
+            uintptr_t sz = sizeof(g_dirinfo);
+            if (dir->Read(dir, &sz, g_dirinfo) != EFI_SUCCESS || sz == 0) break;
+            if (sz < 82) continue; // EFI_FILE_INFO truncado (v0.4.1 lia lixo aqui)
+            // EFI_FILE_INFO: Size(0) FileSize(8) PhysicalSize(16) 3x EFI_TIME(24..71) Attribute(72) FileName(80)
+            uint64_t file_size, attr;
+            memcpy(&file_size, g_dirinfo + 8, 8);
+            memcpy(&attr, g_dirinfo + 72, 8);
+            uint16_t name16[256];
+            memcpy(name16, g_dirinfo + 80, kstd::min_u64(sz - 80, sizeof(name16) - 2));
+            name16[255] = 0;
+            char name[256];
+            name_to_utf8(name16, name, sizeof(name));
+            if (kstd::streq(name, ".") || kstd::streq(name, "..") || !name[0]) continue;
+            if (top_root && skip_at_root(name, (attr & EFI_FILE_DIRECTORY) != 0)) continue;
+            char path[240];
+            kstd::strcpy_safe(path, prefix, sizeof(path));
+            if (prefix[0]) kstd::strcat_safe(path, "/", sizeof(path));
+            kstd::strcat_safe(path, name, sizeof(path));
+            if (attr & EFI_FILE_DIRECTORY) {
+                if (!add(path, true)) continue;
+                EFI_FILE_PROTOCOL* sub = nullptr;
+                if (dir->Open(dir, &sub, name16, EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && sub) {
+                    walk(sub, path, depth + 1, false);
+                    sub->Close(sub);
+                }
+            } else {
+                read_file(dir, name16, path, file_size);
+            }
+        }
+    }
+};
+
+void ingest_boot_volume(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootInfo& info) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
+    if (!device || bs->HandleProtocol(device, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) {
+        info.disk_status = 1;
+        return;
+    }
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) { info.disk_status = 2; return; }
+    void* table = nullptr;
+    if (bs->AllocatePool(EfiMem::LOADER_DATA, sizeof(DiskEntry) * DISK_MAX_ENTRIES, &table) != EFI_SUCCESS) {
+        root->Close(root);
+        info.disk_status = 2;
+        return;
+    }
+    info.disk_entries = reinterpret_cast<uintptr_t>(table);
+    DiskWalker w{bs, &info, static_cast<DiskEntry*>(table)};
+    EFI_FILE_PROTOCOL* sub = nullptr;
+    if (root->Open(root, &sub, reinterpret_cast<const uint16_t*>(u"giraos_disk"), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && sub) {
+        info.disk_from_subdir = 1;
+        w.walk(sub, "", 0, false);
+        sub->Close(sub);
+    } else {
+        w.walk(root, "", 0, true);
+    }
+    root->Close(root);
+}
+
+// Analisa o mapa de memoria para BootInfo (nao aloca nada: seguro entre GetMemoryMap e EBS).
+void parse_memory_map(const uint8_t* map, uintptr_t map_size, uintptr_t desc_size, BootInfo& info) {
+    info.region_count      = 0;
+    info.regions_truncated = 0;
+    info.total_ram_bytes   = 0;
+    info.usable_ram_bytes  = 0;
+    info.reclaimable_bytes = 0;
+    for (uintptr_t off = 0; off + desc_size <= map_size; off += desc_size) {
+        EFI_MEMORY_DESCRIPTOR d;
+        memcpy(&d, map + off, sizeof(d)); // descritores podem nao estar alinhados a 8 (ARMv7)
+        uint64_t bytes = d.NumberOfPages * 4096ULL;
+        if (EfiMem::is_ram(d.Type)) info.total_ram_bytes += bytes;
+        bool usable = (d.Type == EfiMem::CONVENTIONAL);
+        if (usable) info.usable_ram_bytes += bytes;
+        if (d.Type == EfiMem::BS_CODE || d.Type == EfiMem::BS_DATA) info.reclaimable_bytes += bytes;
+
+        // Funde regioes adjacentes do mesmo tipo para economizar entradas.
+        if (info.region_count > 0) {
+            MemoryRegion& last = info.regions[info.region_count - 1];
+            if (last.efi_type == d.Type && last.base + last.pages * 4096ULL == d.PhysicalStart) {
+                last.pages += d.NumberOfPages;
+                continue;
+            }
+        }
+        if (info.region_count < MAX_MEM_REGIONS) {
+            info.regions[info.region_count++] = {d.PhysicalStart, d.NumberOfPages, d.Type, usable ? 1u : 0u};
+        } else {
+            info.regions_truncated = 1;
+        }
+    }
+}
+
+bool get_map(EFI_BOOT_SERVICES* bs, uint8_t*& map_buf, uintptr_t& map_cap, bool& pool_ok,
+             uintptr_t& map_size, uintptr_t& map_key, uintptr_t& desc_size) {
+    uint32_t desc_ver = 0;
+    map_size = map_cap;
+    EFI_STATUS st = bs->GetMemoryMap(&map_size, reinterpret_cast<EFI_MEMORY_DESCRIPTOR*>(map_buf), &map_key, &desc_size, &desc_ver);
+    if (st == EFI_BUFFER_TOO_SMALL && !pool_ok) {
+        // O mapa nao cabe em 64 KiB: aloca do pool com folga (a alocacao muda o mapa).
+        void* p = nullptr;
+        uintptr_t want = map_size + 16 * (desc_size ? desc_size : 64);
+        if (bs->AllocatePool(EfiMem::LOADER_DATA, want, &p) == EFI_SUCCESS && p) {
+            map_buf = static_cast<uint8_t*>(p);
+            map_cap = want;
+            pool_ok = true;
+        }
+        return false;
+    }
+    return st == EFI_SUCCESS && desc_size >= sizeof(EFI_MEMORY_DESCRIPTOR);
+}
+
+// Modo firmware: o kernel nao pode tocar em EfiConventionalMemory (o firmware
+// continua alocando). Reserva um bloco grande como EfiLoaderData e o publica
+// como a unica regiao utilizavel.
+bool reserve_firmware_heap(EFI_BOOT_SERVICES* bs, BootInfo& info) {
+    uint64_t want = info.usable_ram_bytes > (160ULL << 20) ? info.usable_ram_bytes - (96ULL << 20) : info.usable_ram_bytes / 2;
+    uint64_t cap = (sizeof(uintptr_t) == 4) ? (512ULL << 20) : (1024ULL << 20);
+    if (want > cap) want = cap;
+    for (; want >= (32ULL << 20); want = want * 3 / 4) {
+        uint64_t addr = 0;
+        uintptr_t pages = static_cast<uintptr_t>(want >> 12);
+        if (bs->AllocatePages(EFI_ALLOCATE_ANY_PAGES, EfiMem::LOADER_DATA, pages, &addr) == EFI_SUCCESS && addr) {
+            for (uint32_t i = 0; i < info.region_count; ++i) info.regions[i].usable = 0;
+            uint32_t slot = info.region_count < MAX_MEM_REGIONS ? info.region_count++ : MAX_MEM_REGIONS - 1;
+            info.regions[slot] = {addr, pages, EfiMem::LOADER_DATA, 1u};
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
+    if (!SystemTable || !SystemTable->BootServices) return EFI_INVALID_PARAMETER;
+    EFI_BOOT_SERVICES* bs = SystemTable->BootServices;
+
+    bs->SetWatchdogTimer(0, 0, 0, nullptr);
+
+    if (SystemTable->ConOut) SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
+    con_print(SystemTable, u"[GiraOS Elite 1.0] Sondagem de hardware...\r\n");
+
+    memset(&g_boot_info, 0, sizeof(BootInfo));
+    g_boot_info.magic          = 0x474952414F53454CULL;
+    g_boot_info.boot_stack_ptr = current_stack_pointer();
+    g_boot_info.efi_system_table = reinterpret_cast<uintptr_t>(SystemTable);
+    g_boot_info.efi_image_handle = reinterpret_cast<uintptr_t>(ImageHandle);
+
+    // 1. Faixa exata da imagem carregada (excluida do heap).
+    EFI_LOADED_IMAGE_PROTOCOL* loaded_img = nullptr;
+    if (bs->HandleProtocol(ImageHandle, &EfiGuid::LOADED_IMAGE, reinterpret_cast<void**>(&loaded_img)) == EFI_SUCCESS && loaded_img) {
+        g_boot_info.kernel_image_base = reinterpret_cast<uintptr_t>(loaded_img->ImageBase);
+        g_boot_info.kernel_image_size = loaded_img->ImageSize;
+        g_boot_info.efi_boot_device   = reinterpret_cast<uintptr_t>(loaded_img->DeviceHandle);
+    }
+    EFI_HANDLE boot_dev = loaded_img ? loaded_img->DeviceHandle : nullptr;
+
+    // 2. giraos.cfg (opcional) e CPU/firmware.
+    BootCfg cfg;
+    read_cfg(bs, boot_dev, cfg);
+    if (cfg.w >= 640 && cfg.h >= 480) { g_max_w = cfg.w; g_max_h = cfg.h; }
+    g_boot_info.cfg_ui_scale = cfg.scale;
+    detect_cpu_identity(g_boot_info);
+    g_boot_info.firmware_revision = SystemTable->FirmwareRevision;
+    if (SystemTable->FirmwareVendor) {
+        size_t i = 0;
+        while (i + 1 < sizeof(g_boot_info.firmware_vendor) && SystemTable->FirmwareVendor[i]) {
+            uint16_t c = SystemTable->FirmwareVendor[i];
+            g_boot_info.firmware_vendor[i] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
+            ++i;
+        }
+        g_boot_info.firmware_vendor[i] = '\0';
+    }
+
+    // 3. ACPI 2.0 (preferido), ACPI 1.0 (fallback) e Device Tree.
+    uint64_t acpi1 = 0;
+    for (uintptr_t i = 0; i < SystemTable->NumberOfTableEntries; ++i) {
+        const auto& entry = SystemTable->ConfigurationTable[i];
+        uint64_t addr = reinterpret_cast<uintptr_t>(entry.VendorTable);
+        if (efi_guid_eq(entry.VendorGuid, EfiGuid::ACPI2))      g_boot_info.acpi_rsdp = addr;
+        else if (efi_guid_eq(entry.VendorGuid, EfiGuid::ACPI1)) acpi1 = addr;
+        else if (efi_guid_eq(entry.VendorGuid, EfiGuid::DTB))   g_boot_info.dtb_addr = addr;
+        else if (efi_guid_eq(entry.VendorGuid, EfiGuid::SMBIOS3) && addr) {
+            const auto* ep = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+            if (!memcmp(ep, "_SM3_", 5)) {
+                uint32_t mx; uint64_t ta;
+                memcpy(&mx, ep + 0x0C, 4); memcpy(&ta, ep + 0x10, 8);
+                read_smbios(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ta)), mx, 0, g_boot_info);
+            }
+        } else if (efi_guid_eq(entry.VendorGuid, EfiGuid::SMBIOS) && addr && !g_boot_info.smbios_cpu[0]) {
+            const auto* ep = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+            if (!memcmp(ep, "_SM_", 4)) {
+                uint16_t tl, cnt; uint32_t ta;
+                memcpy(&tl, ep + 0x16, 2); memcpy(&ta, ep + 0x18, 4); memcpy(&cnt, ep + 0x1C, 2);
+                read_smbios(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ta)), tl, cnt, g_boot_info);
+            }
+        }
+    }
+    if (!g_boot_info.acpi_rsdp) g_boot_info.acpi_rsdp = acpi1;
+
+    // 4. Relogio de hardware e configuracoes persistidas (servicos de runtime).
+    g_boot_info.runtime_services = reinterpret_cast<uintptr_t>(SystemTable->RuntimeServices);
+    read_firmware_clock(SystemTable->RuntimeServices, g_boot_info);
+    load_settings(SystemTable->RuntimeServices, g_boot_info);
+
+    // 5. Video GOP.
+    setup_graphics(bs, g_boot_info);
+    if (g_boot_info.fb.base_addr == 0) {
+        con_print(SystemTable, u"[GiraOS Elite] AVISO: GOP linear indisponivel; somente serial.\r\n");
+    }
+
+    // 6. Volume de boot -> DiskEntry[] (copiado para /disco pelo kernel).
+    con_print(SystemTable, u"[GiraOS Elite] Importando arquivos do volume de boot...\r\n");
+    ingest_boot_volume(bs, boot_dev, g_boot_info);
+
+    // 7. Modo de operacao.
+    uint32_t reason = 0;
+    BootMode mode = choose_mode(bs, cfg, reason);
+    g_boot_info.boot_mode = mode;
+    g_boot_info.boot_mode_reason = reason;
+
+    uint8_t*  map_buf = g_mmap_static;
+    uintptr_t map_cap = sizeof(g_mmap_static);
+    bool      pool_ok = false;
+
+    if (mode == BootMode::FIRMWARE) {
+        for (uint32_t attempt = 1; attempt <= 4; ++attempt) {
+            uintptr_t map_size = 0, map_key = 0, desc_size = 0;
+            if (!get_map(bs, map_buf, map_cap, pool_ok, map_size, map_key, desc_size)) continue;
+            parse_memory_map(map_buf, map_size, desc_size, g_boot_info);
+            break;
+        }
+        if (reserve_firmware_heap(bs, g_boot_info)) {
+            if (SystemTable->ConOut && SystemTable->ConOut->EnableCursor) SystemTable->ConOut->EnableCursor(SystemTable->ConOut, false);
+            kernel_main(&g_boot_info); // nao retorna
+        }
+        con_print(SystemTable, u"[GiraOS Elite] Modo firmware sem memoria; tentando modo nativo.\r\n");
+        g_boot_info.boot_mode = BootMode::NATIVE;
+    }
+
+    // 8. Modo nativo: mapa de memoria + ExitBootServices. Nenhuma alocacao/impressao
+    //    entre o GetMemoryMap final e o ExitBootServices (exigencia da especificacao).
+    for (uint32_t attempt = 1; attempt <= 16; ++attempt) {
+        g_boot_info.ebs_attempts = attempt;
+        uintptr_t map_size = 0, map_key = 0, desc_size = 0;
+        if (!get_map(bs, map_buf, map_cap, pool_ok, map_size, map_key, desc_size)) continue;
+        parse_memory_map(map_buf, map_size, desc_size, g_boot_info);
+        if (bs->ExitBootServices(ImageHandle, map_key) == EFI_SUCCESS) {
+            g_boot_info.efi_system_table = 0; // Boot Services nao existem mais
+            kernel_main(&g_boot_info); // nao retorna
+            break;
+        }
+        // Falhou: o mapa mudou. A especificacao permite apenas GetMemoryMap e nova tentativa.
+    }
+
+    // ExitBootServices recusado 16 vezes: segue em modo firmware (Boot Services ativos).
+    if (reserve_firmware_heap(bs, g_boot_info)) {
+        g_boot_info.boot_mode = BootMode::FIRMWARE;
+        g_boot_info.boot_mode_reason = 7;
+        g_boot_info.efi_system_table = reinterpret_cast<uintptr_t>(SystemTable);
+        kernel_main(&g_boot_info);
+    }
+    con_print(SystemTable, u"[GiraOS Elite] ERRO: ExitBootServices falhou apos 16 tentativas.\r\n");
+    if (pool_ok) bs->FreePool(map_buf);
+    return EFI_LOAD_ERROR;
+}

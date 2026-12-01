@@ -1,0 +1,93 @@
+#pragma once
+#include "../include/types.hpp"
+
+// Leitor ACPI minimo e defensivo (somente leitura, identidade fisica).
+// Usado para: SPCR (UART do console no ARM64/SBSA) e MADT (contagem de CPUs).
+namespace acpi {
+
+inline uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+inline uint64_t rd64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+inline bool checksum_ok(const uint8_t* p, uint32_t len) {
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < len; ++i) sum = static_cast<uint8_t>(sum + p[i]);
+    return sum == 0;
+}
+
+// Retorna o cabecalho da tabela com a assinatura pedida (ou nullptr).
+inline const uint8_t* find_table(uint64_t rsdp_addr, const char sig[4]) {
+    if (rsdp_addr == 0) return nullptr;
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(rsdp_addr);
+    if (memcmp(rsdp, "RSD PTR ", 8) != 0) return nullptr;
+    if (!checksum_ok(rsdp, 20)) return nullptr;
+
+    uint8_t revision = rsdp[15];
+    uint64_t sdt = 0;
+    uint32_t entry_size = 4;
+    if (revision >= 2 && rd64(rsdp + 24) != 0) {
+        sdt = rd64(rsdp + 24);   // XSDT
+        entry_size = 8;
+    } else {
+        sdt = rd32(rsdp + 16);   // RSDT
+    }
+    if (sdt == 0) return nullptr;
+    const auto* hdr = reinterpret_cast<const uint8_t*>(sdt);
+    uint32_t len = rd32(hdr + 4);
+    if (len < 36 || len > (1u << 20)) return nullptr;
+
+    for (uint32_t off = 36; off + entry_size <= len; off += entry_size) {
+        uint64_t addr = (entry_size == 8) ? rd64(hdr + off) : rd32(hdr + off);
+        if (addr == 0) continue;
+        const auto* t = reinterpret_cast<const uint8_t*>(addr);
+        if (memcmp(t, sig, 4) == 0) {
+            uint32_t tlen = rd32(t + 4);
+            if (tlen >= 36 && tlen <= (1u << 20)) return t;
+        }
+    }
+    return nullptr;
+}
+
+// MADT: conta processadores habilitados (LAPIC/x2APIC no x86, GICC no ARM).
+inline uint32_t madt_cpu_count(uint64_t rsdp_addr) {
+    const uint8_t* madt = find_table(rsdp_addr, "APIC");
+    if (!madt) return 0;
+    uint32_t len = rd32(madt + 4);
+    uint32_t count = 0;
+    for (uint32_t off = 44; off + 2 <= len;) {
+        uint8_t type = madt[off];
+        uint8_t elen = madt[off + 1];
+        if (elen < 2 || off + elen > len) break;
+        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x3)) ++count;        // Local APIC
+        else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x3)) ++count;  // x2APIC
+        else if (type == 0x0B && elen >= 16 && (rd32(madt + off + 12) & 0x1)) ++count; // GICC
+        off += elen;
+    }
+    return count;
+}
+
+struct SpcrInfo {
+    uint64_t base = 0;
+    uint8_t  interface_type = 0xFF; // 0x03 = PL011, 0x0D/0x0E = SBSA
+    uint8_t  address_space = 0;     // 0 = MMIO, 1 = I/O
+};
+
+inline SpcrInfo spcr(uint64_t rsdp_addr) {
+    SpcrInfo r;
+    const uint8_t* t = find_table(rsdp_addr, "SPCR");
+    if (!t || rd32(t + 4) < 52) return r;
+    r.interface_type = t[36];
+    r.address_space  = t[40];
+    r.base           = rd64(t + 44);
+    return r;
+}
+// MCFG: base ECAM do segmento 0 (espaco de configuracao PCIe mapeado em memoria).
+struct McfgInfo { uint64_t base = 0; uint8_t bus_start = 0, bus_end = 0; };
+inline McfgInfo mcfg(uint64_t rsdp_addr) {
+    McfgInfo r;
+    const uint8_t* t = find_table(rsdp_addr, "MCFG");
+    if (!t) return r;
+    uint32_t len = rd32(t + 4);
+    if (len >= 44 + 16) { r.base = rd64(t + 44); r.bus_start = t[54]; r.bus_end = t[55]; }
+    return r;
+}
+} // namespace acpi

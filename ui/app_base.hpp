@@ -1,0 +1,113 @@
+#pragma once
+// Aplicativos do GiraOS Elite 1.0: identificadores, metadados (icone, cores,
+// tamanho padrao) e a interface comum dos apps nativos.
+#include "widgets.hpp"
+#include "../kernel/vfs.hpp"
+#include "../kernel/system.hpp"
+#include "../kernel/console.hpp"
+#include "../kernel/kmath.hpp"
+#include "../kernel/heap.hpp"
+
+// Area de transferencia compartilhada entre os apps (texto UTF-8).
+inline kbuf& clipboard() {
+    static kbuf c{};
+    return c;
+}
+
+// Persistencia: arquivos sob /disco podem ser gravados de volta no volume de
+// boot quando o firmware permite (modo firmware UEFI). Retorna true se gravou.
+inline bool persist_to_boot_volume(OmniFS& fs, const BootInfo* info, int node) {
+    if (!info || !hal::can_write_boot_volume() || !fs.is_valid(node)) return false;
+    char path[256];
+    fs.build_path(node, path, sizeof(path));
+    if (!kstd::starts_with(path, "/disco/")) return false;
+    char rel[300];
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
+    kstd::strcat_safe(rel, path + 7, sizeof(rel));
+    const OmniNode& n = fs.node(node);
+    return hal::write_boot_file(rel, n.content, static_cast<size_t>(n.size_bytes));
+}
+
+enum WinId : uint8_t {
+    WIN_EXPLORER = 0, WIN_TASKS = 1, WIN_TERMINAL = 2, WIN_IDE = 3, WIN_PLAYER = 4,
+    WIN_SETTINGS = 5, WIN_CALC = 6, WIN_NOTES = 7, WIN_CALENDAR = 8, WIN_PAINT = 9,
+    WIN_IMAGES = 10, WIN_BROWSER = 11, WIN_GAME = 12, WIN_ABOUT = 13,
+    WIN_FORMA = 14, WIN_REVELA = 15,
+    WIN_COUNT = 16
+};
+
+struct AppInfo {
+    const char* name;        // nome curto (dock, Iniciar)
+    const char* title;       // titulo da janela
+    const char* keywords;    // busca universal
+    uint16_t    icon;
+    Color       top, bottom; // degrade do icone
+    int16_t     w, h;        // tamanho padrao a 100%
+};
+
+inline const AppInfo& app_info(int id) {
+    static constexpr AppInfo APPS[WIN_COUNT] = {
+        {"Arquivos", "Arquivos", "explorador pastas finder files arquivos disco", gfont::ICON_FOLDER, {96, 176, 255, 255}, {22, 104, 232, 255}, 900, 560},
+        {"Monitor", "Monitor do Sistema", "tarefas processos cpu memoria desempenho task manager", gfont::ICON_CHIP, {96, 224, 150, 255}, {22, 150, 92, 255}, 760, 520},
+        {"Terminal", "Terminal — GiraShell", "shell console comandos bash prompt", gfont::ICON_TERMINAL, {84, 84, 96, 255}, {24, 24, 30, 255}, 760, 460},
+        {"GiraStudio", "GiraStudio — IDE", "ide codigo programar compilar editor c python javascript", gfont::ICON_CODE, {126, 116, 255, 255}, {64, 56, 214, 255}, 1180, 720},
+        {"Música", "Música", "musica player audio mp3 flac ogg tocar som equalizador", gfont::ICON_MUSIC, {255, 112, 150, 255}, {228, 40, 92, 255}, 1020, 660},
+        {"Ajustes", "Configurações", "configuracoes ajustes preferencias tema papel parede rede som teclado", gfont::ICON_SETTINGS, {176, 176, 186, 255}, {98, 98, 112, 255}, 880, 600},
+        {"Calculadora", "Calculadora", "calculadora conta matematica calc", gfont::ICON_CALCULATOR, {255, 184, 64, 255}, {240, 118, 20, 255}, 340, 520},
+        {"Notas", "Notas", "notas texto editor bloco anotacoes", gfont::ICON_NOTE, {255, 222, 96, 255}, {244, 168, 28, 255}, 760, 520},
+        {"Calendário", "Calendário", "calendario data agenda relogio dia mes", gfont::ICON_CALENDAR, {255, 106, 96, 255}, {222, 48, 52, 255}, 760, 560},
+        {"Desenho", "Desenho", "desenho pintura paint pincel arte", gfont::ICON_PALETTE, {204, 124, 255, 255}, {132, 60, 232, 255}, 900, 620},
+        {"Imagens", "Imagens", "imagens fotos visualizador bmp ppm png galeria", gfont::ICON_IMAGE, {96, 214, 232, 255}, {22, 140, 192, 255}, 820, 580},
+        {"Navegador", "Navegador Gira", "navegador web internet html browser site", gfont::ICON_GLOBE, {104, 204, 255, 255}, {40, 110, 240, 255}, 1060, 680},
+        {"Jogos", "Jogos — Serpente", "jogo jogos serpente cobra arcade diversao", gfont::ICON_GAME, {156, 224, 84, 255}, {60, 160, 44, 255}, 620, 560},
+        {"Sobre", "Sobre o GiraOS", "sobre sistema versao hardware informacoes", gfont::ICON_INFO, {124, 134, 156, 255}, {62, 66, 84, 255}, 560, 520},
+        {"Forma 3D", "Forma 3D — Modelagem", "3d modelagem modelo render blender malha cubo esfera obj", gfont::ICON_CUBE, {255, 170, 90, 255}, {232, 92, 36, 255}, 1240, 760},
+        {"Revela", "Revela — Vídeo e Cor", "video edicao cor color grading pelicula filme kodak resolve dehancer lut", gfont::ICON_FILM, {90, 90, 110, 255}, {20, 20, 28, 255}, 1280, 780},
+    };
+    return APPS[(id >= 0 && id < WIN_COUNT) ? id : 0];
+}
+
+// Servicos do desktop que os apps podem pedir.
+class DeskServices {
+public:
+    virtual void notify(const char* title, const char* msg, Tone tone = Tone::NORMAL) = 0;
+    virtual void open_app(int id) = 0;
+    virtual void open_file(int node) = 0;
+    virtual void apply_appearance() = 0;     // tema/destaque/papel de parede mudaram
+    virtual void request_redraw() = 0;
+protected:
+    ~DeskServices() = default;
+};
+
+struct AppEnv {
+    OmniFS*         fs = nullptr;
+    Settings*       settings = nullptr;
+    SystemStats*    stats = nullptr;
+    const BootInfo* info = nullptr;
+    DeskServices*   desk = nullptr;
+};
+
+inline int32_t app_ctrl(int app, int32_t ctrl) { return (app << 16) | (ctrl & 0xFFFF); }
+
+// Interface dos apps nativos.
+class App {
+public:
+    virtual void attach(const AppEnv& env) { env_ = env; }
+    virtual void render(Ui& ui, Rect body, bool focused) = 0;
+    virtual bool key(const InputEvent&) { return false; }
+    virtual void click(int32_t ctrl, int32_t mx, int32_t my) { (void)ctrl; (void)mx; (void)my; }
+    // Arrasto/movimento dentro do corpo da janela (pintura, sliders).
+    virtual void pointer(int32_t mx, int32_t my, uint8_t buttons, bool down, bool up) { (void)mx; (void)my; (void)buttons; (void)down; (void)up; }
+    virtual void wheel(int32_t delta) { (void)delta; }
+    // true = o app recebe tambem o arrasto com o botao direito (pointer com buttons & 2).
+    virtual bool wants_right() const { return false; }
+    virtual bool animating() const { return false; }
+    virtual void tick(uint64_t now_ms) { (void)now_ms; }
+    virtual void on_open() {}
+    // Abre um arquivo (Imagens, Notas...). false = tipo nao suportado.
+    virtual bool open_node(int node) { (void)node; return false; }
+protected:
+    ~App() = default;
+    void redraw() const { if (env_.desk) env_.desk->request_redraw(); }
+    AppEnv env_{};
+};
