@@ -273,7 +273,7 @@ private:
         v[0] = 0; kstd::cat_u64(v, n.stats().rx_frames, sizeof(v)); kstd::strcat_safe(v, " recebidos · ", sizeof(v)); kstd::cat_u64(v, n.stats().tx_frames, sizeof(v)); kstd::strcat_safe(v, " enviados", sizeof(v));
         kv(ui, "Quadros", v);
         cy_ += ui.px(10);
-        ui.g->text_wrapped({cx_, cy_, cw_, ui.px(60)}, "A pilha TCP/IP do GiraOS (ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) usa virtio-net no modo nativo ou a placa de rede do firmware (SNP) no modo firmware.", ui.t->text3, ui.font(Type::caption));
+        ui.g->text_wrapped({cx_, cy_, cw_, ui.px(60)}, "A pilha de rede do GiraOS (ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS e HTTP) usa a placa virtio-net no modo nativo. No modo firmware a rede ainda não está disponível, e HTTPS (TLS) ainda não é suportado.", ui.t->text3, ui.font(Type::caption));
         cy_ += ui.px(60);
     }
 

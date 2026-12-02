@@ -528,10 +528,174 @@ void test_net_shell() {
     CHECK(said("uso: ping"), "ping sem destino: uso");
 }
 
+void test_net_url() {
+    using namespace net::http;
+    Url u;
+    CHECK(parse_url("http://Servidor.GiraOS.test:8080/a/b?x=1#frag", u) && !u.https && kstd::streq(u.host, "servidor.giraos.test") &&
+          u.port == 8080 && kstd::streq(u.path, "/a/b?x=1"), "URL: host em minusculas, porta, consulta e fragmento removido");
+    CHECK(parse_url("https://exemplo.test", u) && u.https && u.port == 443 && kstd::streq(u.path, "/"), "URL: https sem caminho");
+    CHECK(parse_url("http://10.0.2.2/um caminho", u) && kstd::streq(u.path, "/um%20caminho"), "URL: espaco codificado como %20");
+    const char* bad[] = {"ftp://x.test/", "http://", "http://user@x.test/", "http://x.test:0/", "http://x.test:65536/", "http://x..test/", "http://[::1]/", "http://x.test:12ab/"};
+    bool rej = true;
+    for (const char* b : bad) if (parse_url(b, u)) { rej = false; printf("  aceitou %s\n", b); }
+    CHECK(rej, "URL: 8 formas invalidas recusadas (usuario@, porta, IPv6, esquema)");
+    char o[600];
+    struct C { const char* ref; const char* want; };
+    const C cases[] = {
+        {"/sobre", "http://h.test/sobre"}, {"pagina2.html", "http://h.test/dir/pagina2.html"}, {"../z", "http://h.test/z"},
+        {"./", "http://h.test/dir/"}, {"?q=1", "http://h.test/dir/doc.html?q=1"}, {"//outro.test/p", "http://outro.test/p"},
+        {"https://seguro.test/", "https://seguro.test/"}, {"a/../../../b", "http://h.test/b"}, {"#topo", "http://h.test/dir/doc.html?v=2"},
+    };
+    bool all = true;
+    for (const C& c : cases) {
+        if (!resolve("http://h.test/dir/doc.html?v=2", c.ref, o, sizeof(o)) || !kstd::streq(o, c.want)) { all = false; printf("  %s -> %s (esperado %s)\n", c.ref, o, c.want); }
+    }
+    CHECK(all, "URL: 9 referencias relativas resolvidas como na RFC 3986");
+}
+
+void test_net_tcp_http() {
+    static vnet::Bench B;
+    static net::Stack S;
+    static net::http::Client C;
+    const uint8_t mac[6] = {0x52, 0x54, 0x00, 0xaa, 0xbb, 0x03};
+    vnet::Router& R = B.dev.router;
+    using vnet::Router;
+    B.init(&net_clock, mac);
+    S.attach(&B.nic);
+    net_until(S, [&] { return S.up(); }, 200000);
+
+    // ------------------------------------------------ TCP direto
+    int id = S.tcp_connect(Router::REMOTE, 80);
+    CHECK(id >= 0 && S.tcp_state(id) == net::TcpState::SYN_SENT, "TCP: SYN enviado");
+    CHECK(net_until(S, [&] { return S.tcp_state(id) != net::TcpState::SYN_SENT; }, 200000) && S.tcp_state(id) == net::TcpState::ESTABLISHED && R.c.tcp_syn == 1,
+          "TCP: aperto de mao em tres vias");
+    CHECK(S.tcp_rto_us(id) == net::Stack::TCP_RTO_MIN, "TCP: RTO calculado pela RFC 6298 a partir do RTT do SYN (piso de 200 ms)");
+    const char* req = "GET / HTTP/1.1\r\nHost: servidor.giraos.test\r\nConnection: close\r\n\r\n";
+    CHECK(S.tcp_write(id, req, kstd::strlen(req)) == kstd::strlen(req), "TCP: requisicao aceita no buffer de envio");
+    static char resp[8192];
+    size_t got = 0;
+    net_until(S, [&] { got += S.tcp_read(id, resp + got, sizeof(resp) - 1 - got); return S.tcp_eof(id); }, 500000);
+    resp[got] = 0;
+    CHECK(kstd::starts_with(resp, "HTTP/1.1 200 OK") && has_c(resp, "Servidor de teste do GiraOS") && S.tcp_state(id) == net::TcpState::CLOSE_WAIT,
+          "TCP: resposta completa recebida e FIN do servidor (CLOSE_WAIT)");
+    S.tcp_close(id);
+    net_run(S, 100000);
+    CHECK(S.tcp_state(id) == net::TcpState::CLOSED && R.c.tcp_closed_clean == 1 && R.open_tcp() == 0, "TCP: fechamento limpo nos dois lados (FIN/ACK)");
+    CHECK(R.c.bad_tcp_sum == 0 && R.c.bad_ip_sum == 0, "TCP: servidor independente nao achou soma errada");
+
+    id = S.tcp_connect(Router::REMOTE, 81);
+    net_until(S, [&] { return S.tcp_state(id) != net::TcpState::SYN_SENT; }, 200000);
+    CHECK(S.tcp_state(id) == net::TcpState::CLOSED && has_c(S.tcp_error(id), "recusada"), "TCP: porta fechada -> conexao recusada (RST)");
+    S.tcp_close(id);
+    uint64_t rtx0 = S.tcp_stats().retransmits;
+    id = S.tcp_connect(Router::REMOTE_MUTE, 80);
+    uint64_t t0 = host_now_us();
+    net_until(S, [&] { return S.tcp_state(id) != net::TcpState::SYN_SENT; }, 40000000, 5000);
+    CHECK(S.tcp_state(id) == net::TcpState::CLOSED && has_c(S.tcp_error(id), "tempo esgotado ao conectar") && S.tcp_stats().retransmits == rtx0 + 5 &&
+          host_now_us() - t0 >= 30000000, "TCP: SYN sem resposta reenviado 4 vezes (1+2+4+8+16 s) e desiste");
+    S.tcp_close(id);
+
+    // controle de fluxo: leitor lento esvazia 4 KiB a cada 10 ms
+    id = S.tcp_connect(Router::REMOTE, 80);
+    net_until(S, [&] { return S.tcp_state(id) == net::TcpState::ESTABLISHED; }, 200000);
+    const char* rq = "GET /grande HTTP/1.1\r\nHost: servidor.giraos.test\r\n\r\n";
+    S.tcp_write(id, rq, kstd::strlen(rq));
+    static kbuf all;
+    all.clear();
+    uint8_t chunk[4096];
+    net_until(S, [&] {
+        static uint64_t last = 0;
+        if (host_now_us() - last >= 10000) { last = host_now_us(); size_t n = S.tcp_read(id, chunk, sizeof(chunk)); all.append(chunk, n); }
+        return S.tcp_eof(id);
+    }, 5000000, 500);
+    const char* body = nullptr;
+    for (size_t i = 0; i + 3 < all.size; ++i) if (!memcmp(all.data + i, "\r\n\r\n", 4)) { body = all.data + i + 4; break; }
+    bool exact = body && all.size - static_cast<size_t>(body - all.data) == Router::BIG_LEN;
+    for (size_t i = 0; exact && i < Router::BIG_LEN; ++i) exact = static_cast<uint8_t>(body[i]) == Router::big_byte(i);
+    CHECK(exact, "TCP: 200 000 bytes recebidos em ordem e identicos ao gerador do servidor");
+    CHECK(R.c.zero_window_seen >= 1, "TCP: janela zero anunciada quando o leitor atrasa e reaberta depois (controle de fluxo)");
+    S.tcp_close(id);
+    net_run(S, 100000);
+
+    // segmento fora de conexao -> RST do cliente
+    uint64_t rst0 = R.c.tcp_rst_from_client;
+    R.tcp_stray_to_client(50000, host_now_us());
+    net_run(S, 30000);
+    CHECK(R.c.tcp_rst_from_client == rst0 + 1, "TCP: segmento para conexao inexistente recebe RST");
+
+    // ------------------------------------------------ HTTP
+    auto fetch = [&](const char* url, uint64_t max_us = 3000000) {
+        C.start(S, url);
+        net_until(S, [&] { C.poll(S); return !C.busy(); }, max_us, 500);
+        return C.state() == net::http::Client::State::DONE;
+    };
+    auto body_has = [&](const char* n) { kbuf& b = const_cast<kbuf&>(C.body()); b.push(0); b.size--; return has_c(b.data, n); };
+    CHECK(fetch("http://servidor.giraos.test/") && C.status() == 200 && net::http::starts_ci(C.content_type(), "text/html") &&
+          body_has("Ol\xc3\xa1 pela rede!") && C.content_length() == static_cast<int64_t>(C.body().size), "HTTP: GET com Content-Length");
+    CHECK(fetch("http://servidor.giraos.test/grande") && C.body().size == Router::BIG_LEN && Router::big_byte(123457) == static_cast<uint8_t>(C.body().data[123457]),
+          "HTTP: corpo de 200 000 bytes");
+    CHECK(fetch("http://servidor.giraos.test/chunked") && C.was_chunked() && body_has("Corpo enviado em tr\xc3\xaas blocos.") && body_has("</html>") &&
+          !body_has("X-Fim"), "HTTP: chunked (com extensao e trailer) decodificado");
+    CHECK(fetch("http://servidor.giraos.test/redir") && C.redirects() == 1 && kstd::streq(C.url(), "http://servidor.giraos.test/sobre") && body_has("Sobre"),
+          "HTTP: redirecionamento 302 seguido");
+    CHECK(!fetch("http://servidor.giraos.test/laco") && has_c(C.error(), "redirecionamentos demais"), "HTTP: laco de redirecionamento interrompido em 5");
+    CHECK(!fetch("http://servidor.giraos.test/seguro") && has_c(C.error(), "HTTPS"), "HTTP: redirecionamento para https informado (sem TLS)");
+    CHECK(!fetch("https://servidor.giraos.test/") && has_c(C.error(), "HTTPS"), "HTTP: https:// recusado com mensagem clara");
+    CHECK(fetch("http://servidor.giraos.test/fecha") && C.content_length() == -1 && body_has("corpo ate o fechamento"), "HTTP: corpo delimitado pelo fechamento");
+    CHECK(!fetch("http://servidor.giraos.test/curto") && has_c(C.error(), "antes do fim"), "HTTP: Content-Length maior que o enviado = erro");
+    CHECK(!fetch("http://servidor.giraos.test/reset") && has_c(C.error(), "reiniciada"), "HTTP: RST no meio da resposta = erro");
+    CHECK(fetch("http://servidor.giraos.test/naoexiste") && C.status() == 404 && body_has("404"), "HTTP: 404 com corpo");
+    CHECK(fetch("http://servidor.giraos.test/imagem.png") && kstd::streq(C.content_type(), "image/png"), "HTTP: tipo de conteudo informado");
+    CHECK(!fetch("http://naoexiste.giraos.test/") && has_c(C.error(), "encontrar o servidor"), "HTTP: dominio inexistente");
+    CHECK(!fetch("http://servidor.giraos.test:81/") && has_c(C.error(), "recusada"), "HTTP: porta fechada");
+    CHECK(!fetch("http://servidor.giraos.test/cl-duplicado") && has_c(C.error(), "malformada"), "HTTP: Content-Length duplicado e divergente recusado");
+    CHECK(!fetch("http://servidor.giraos.test/chunk-ruim") && has_c(C.error(), "chunked malformada"), "HTTP: tamanho de bloco invalido recusado");
+    CHECK(!fetch("http://servidor.giraos.test/chunk-enorme") && has_c(C.error(), "grande demais"), "HTTP: bloco chunked gigante recusado");
+    CHECK(!fetch("http://exa mple.test/") && has_c(C.error(), "invalido"), "HTTP: endereco invalido");
+    uint64_t r0 = S.tcp_stats().retransmits;
+    R.drop_client_tcp_data = 1;
+    CHECK(fetch("http://servidor.giraos.test/", 5000000) && R.c.dropped_client_data == 1 && S.tcp_stats().retransmits > r0, "TCP: requisicao perdida e retransmitida pelo cliente");
+    uint64_t ooo = S.tcp_stats().out_of_order;
+    R.skip_server_segment = 3;
+    CHECK(fetch("http://servidor.giraos.test/grande", 5000000) && C.body().size == Router::BIG_LEN && S.tcp_stats().out_of_order > ooo && R.c.server_retransmits >= 1,
+          "TCP: segmento do servidor perdido -> fora de ordem descartado, ACK duplicado e recuperacao");
+    bool same = C.body().size == Router::BIG_LEN;
+    for (size_t i = 0; same && i < Router::BIG_LEN; ++i) same = static_cast<uint8_t>(C.body().data[i]) == Router::big_byte(i);
+    CHECK(same, "TCP: conteudo identico mesmo com perda");
+    C.release();
+
+    // fuzzing: segmentos TCP mutados para a porta 80 do cliente
+    uint8_t f[200];
+    uint8_t seg[40] = {};
+    net::wr16(seg, 80); net::wr16(seg + 2, 49999); net::wr32(seg + 4, 1); net::wr32(seg + 8, 2); seg[12] = 5 << 4; seg[13] = 0x18; net::wr16(seg + 14, 1000);
+    memcpy(seg + 20, "dados de fuzz", 13);
+    for (int it = 0; it < 20000; ++it) {
+        uint8_t m[40];
+        memcpy(m, seg, 33);
+        int flips = 1 + static_cast<int>(fuzz_next() % 6);
+        for (int k = 0; k < flips; ++k) m[fuzz_next() % 33] = static_cast<uint8_t>(fuzz_next());
+        size_t n = 33;
+        memcpy(f, mac, 6); memcpy(f + 6, Router::MAC, 6); net::wr16(f + 12, net::ETH_IPV4);
+        uint8_t* ip = f + 14;
+        memset(ip, 0, 20); ip[0] = 0x45; net::wr16(ip + 2, static_cast<uint16_t>(20 + n)); ip[8] = 64; ip[9] = net::PROTO_TCP;
+        net::wr32(ip + 12, Router::REMOTE); net::wr32(ip + 16, Router::CLIENT); net::wr16(ip + 10, net::checksum(ip, 20));
+        net::wr16(m + 16, 0);
+        net::wr16(m + 16, net::csum_fold(net::csum_partial(m, n, net::pseudo_sum(Router::REMOTE, Router::CLIENT, net::PROTO_TCP, n))));
+        memcpy(ip + 20, m, n);
+        S.input(f, 14 + 20 + n);
+    }
+    net_run(S, 50000);
+    CHECK(fetch("http://servidor.giraos.test/sobre") && body_has("Sobre o servidor"), "TCP: 20 000 segmentos mutados sem falha; HTTP segue funcionando");
+    C.release();
+    CHECK(kheap().check(), "heap integro apos TCP/HTTP");
+}
+
 void test_net() {
     test_net_primitives();
     test_net_dns_parser();
     test_net_dhcp_parser();
     test_net_driver_and_stack();
     test_net_shell();
+    test_net_url();
+    test_net_tcp_http();
 }

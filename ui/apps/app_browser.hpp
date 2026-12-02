@@ -4,10 +4,12 @@
 // ul/ol/li, blockquote, img (PNG/BMP/PPM/QOI locais), table/tr/td/th, div,
 // span, title; entidades nomeadas comuns e numericas; UTF-8.
 // Paginas: gira://inicio (embutida), arquivos .html do OmniFS (caminhos
-// absolutos e relativos). http:// exige a pilha de rede (ainda nao concluida).
+// absolutos e relativos) e sites http:// pela pilha de rede (net/http.hpp),
+// carregados sem travar a interface. https:// ainda nao (falta TLS).
 #include "../app_base.hpp"
 #include "../../kernel/image.hpp"
 #include "../../net/net.hpp"
+#include "../../net/http.hpp"
 
 class BrowserApp final : public App {
 public:
@@ -23,6 +25,25 @@ public:
     }
     void on_open() override { if (!url_[0]) navigate("gira://inicio", true); }
     const char* url() const { return url_; }
+    bool loading() const { return fetching_; }
+    // Equivale a digitar na barra de enderecos e apertar Enter.
+    void type_address(const char* a) { kstd::strcpy_safe(addr_, a, sizeof(addr_)); addr_focus_ = false; submit_address(); }
+    int  http_status() const { return last_status_; }
+    bool animating() const override { return fetching_; }
+
+    // Carregamento de paginas http:// em andamento (chamado a cada quadro).
+    void tick(uint64_t) override {
+        if (!fetching_) return;
+        net::Stack& s = net::stack();
+        fetch_.poll(s);
+        if (fetch_.busy()) {
+            if (fetch_.received() / 4096 != shown_rx_ / 4096) { shown_rx_ = fetch_.received(); loading_page(); redraw(); }
+            return;
+        }
+        fetching_ = false;
+        finish_fetch();
+        redraw();
+    }
     const char* title() const { return title_; }
     int32_t link_count() const { return nlinks_; }
     const char* link(int32_t i) const { return (i >= 0 && i < nlinks_) ? links_[i] : ""; }
@@ -45,7 +66,7 @@ public:
         bool ctrl = (ev.mods & Mod::CTRL) != 0;
         if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'l') { addr_focus_ = true; return true; }
         if (addr_focus_) {
-            if (ev.key == Key::ENTER) { addr_focus_ = false; navigate(addr_, true); return true; }
+            if (ev.key == Key::ENTER) { addr_focus_ = false; submit_address(); return true; }
             if (ev.key == Key::ESC) { addr_focus_ = false; kstd::strcpy_safe(addr_, url_, sizeof(addr_)); return true; }
             if (ev.key == Key::BACKSPACE) { size_t n = kstd::strlen(addr_); while (n > 0) { --n; bool cont = (static_cast<uint8_t>(addr_[n]) & 0xC0) == 0x80; addr_[n] = 0; if (!cont) break; } return true; }
             if (ev.key == Key::CHAR && !ctrl) { char e[5]; int n = kstd::utf8_encode(ev.cp, e); e[n] = 0; kstd::strcat_safe(addr_, e, sizeof(addr_)); return true; }
@@ -132,13 +153,39 @@ private:
         navigate(u, false);
     }
 
+    static bool is_web(const char* u) { return net::http::starts_ci(u, "http://") || net::http::starts_ci(u, "https://"); }
+
+    // Endereco digitado: sem esquema e com cara de dominio vira http://.
+    void submit_address() {
+        char a[256];
+        const char* p = addr_;
+        while (*p == ' ') ++p;
+        kstd::strcpy_safe(a, p, sizeof(a));
+        size_t n = kstd::strlen(a);
+        while (n && a[n - 1] == ' ') a[--n] = 0;
+        bool scheme = false, space = false, dot = false;
+        for (size_t i = 0; i < n; ++i) { if (a[i] == ':' && a[i + 1] == '/' && a[i + 2] == '/') scheme = true; if (a[i] == ' ') space = true; if (a[i] == '.') dot = true; }
+        if (!scheme && a[0] != '/' && !kstd::starts_with(a, "gira:") && !space && (dot || kstd::starts_with(a, "localhost"))) {
+            char w[256] = "http://";
+            kstd::strcat_safe(w, a, sizeof(w));
+            navigate(w, true);
+            return;
+        }
+        navigate(a, true);
+    }
+
     // Resolve um alvo relativo ao documento atual.
     void resolve(const char* target, char* out, size_t n) const {
-        if (kstd::starts_with(target, "gira://") || kstd::starts_with(target, "http://") || kstd::starts_with(target, "https://") || target[0] == '/') {
+        if (kstd::starts_with(target, "gira://") || is_web(target)) {
             kstd::strcpy_safe(out, target, n);
             return;
         }
         if (kstd::starts_with(target, "file://")) { kstd::strcpy_safe(out, target + 7, n); return; }
+        if (is_web(url_)) {                                          // links de uma pagina da web
+            if (!net::http::resolve(url_, target, out, n)) kstd::strcpy_safe(out, target, n);
+            return;
+        }
+        if (target[0] == '/') { kstd::strcpy_safe(out, target, n); return; }
         if (url_[0] == '/') {
             kstd::strcpy_safe(out, url_, n);
             char* slash = nullptr;
@@ -157,15 +204,23 @@ private:
         kstd::strcpy_safe(out, target, n);
     }
 
-    void load() {
+    void clear_page() {
         nlinks_ = 0; ntok_ = 0; pool_.clear(); title_[0] = 0; content_h_ = 1 << 28;
         for (auto& im : imgs_) im.release();
         nimg_ = 0;
+    }
+
+    void load() {
+        if (fetching_) { fetch_.cancel(net::stack()); fetching_ = false; }
+        last_status_ = 0;
+        clear_page();
         if (kstd::starts_with(url_, "gira://inicio") || kstd::streq(url_, "gira://")) { start_page(); return; }
-        if (kstd::starts_with(url_, "http://") || kstd::starts_with(url_, "https://")) {
-            error_page("Sem conexão com a internet",
-                       "<p>A pilha TCP/IP do GiraOS (drivers virtio-net/SNP, DHCP, DNS, TCP e HTTP) <b>ainda não foi concluída</b> nesta versão.</p>"
-                       "<p>O navegador já abre páginas <b>HTML locais</b>: use o app Arquivos ou digite um caminho como <code>/disco/site/index.html</code>.</p>");
+        if (is_web(url_)) {
+            shown_rx_ = 0;
+            fetch_.start(net::stack(), url_);
+            if (!fetch_.busy()) { finish_fetch(); return; }          // falhou na hora (https, sem rede...)
+            fetching_ = true;
+            loading_page();
             return;
         }
         if (kstd::starts_with(url_, "gira://")) { error_page("Página interna desconhecida", "<p>Tente <a href=\"gira://inicio\">gira://inicio</a>.</p>"); return; }
@@ -184,6 +239,84 @@ private:
             return;
         }
         parse(nd.content, static_cast<size_t>(nd.size_bytes));
+    }
+
+    static void esc(kbuf& h, const char* s) {
+        for (; *s; ++s) { if (*s == '<') h.append("&lt;"); else if (*s == '&') h.append("&amp;"); else if (*s == '"') h.append("&quot;"); else h.push(*s); }
+    }
+
+    void loading_page() {
+        clear_page();
+        kbuf h;
+        h.append("<title>Carregando…</title><h1>Carregando…</h1><p><code>"); esc(h, url_); h.append("</code></p><p>");
+        if (fetch_.received()) { h.append_u64(fetch_.received() >> 10); h.append(" KiB recebidos</p>"); }
+        else h.append("Conectando ao servidor…</p>");
+        parse(h.data, h.size);
+        h.release();
+    }
+
+    void show_text(const char* name, const char* data, size_t n) {
+        kbuf h;
+        h.append("<title>"); esc(h, name); h.append("</title><pre>");
+        for (size_t i = 0; i < n && i < 2000000; ++i) { char c = data[i]; if (c == '<') h.append("&lt;"); else if (c == '&') h.append("&amp;"); else h.push(c); }
+        h.append("</pre>");
+        parse(h.data, h.size);
+        h.release();
+    }
+
+    void finish_fetch() {
+        clear_page();
+        if (fetch_.state() != net::http::Client::State::DONE) {
+            const char* e = fetch_.error();
+            kbuf b;
+            const char* title = "Não foi possível abrir a página";
+            if (has_sub(e, "HTTPS")) {
+                title = "HTTPS ainda não é suportado";
+                b.append("<p>O GiraOS ainda não tem TLS, então não consegue abrir endereços <code>https://</code> com segurança. "
+                         "Isso será implementado numa próxima versão; nada aqui finge uma conexão segura.</p>");
+                if (kstd::starts_with(url_, "https://")) { b.append("<p>Se o site também funcionar sem criptografia, tente <a href=\"http://"); esc(b, url_ + 8); b.append("\">a versão http://</a>.</p>"); }
+            } else if (has_sub(e, "sem conexao") || has_sub(e, "placa")) {
+                title = "Sem conexão com a internet";
+                b.append("<p>"); esc(b, e); b.append(".</p><p>Veja o estado em <b>Ajustes → Rede</b> ou com o comando <code>rede</code> no terminal.</p>");
+            } else {
+                if (has_sub(e, "encontrar o servidor")) title = "Servidor não encontrado";
+                b.append("<p>"); esc(b, e); b.append(".</p><p><code>"); esc(b, url_); b.append("</code></p>");
+            }
+            error_page(title, b.data ? b.data : "");
+            b.release();
+            fetch_.release();
+            return;
+        }
+        last_status_ = fetch_.status();
+        kstd::strcpy_safe(url_, fetch_.url(), sizeof(url_));        // URL final, depois de redirecionamentos
+        if (!addr_focus_) kstd::strcpy_safe(addr_, url_, sizeof(addr_));
+        const char* ct = fetch_.content_type();
+        const kbuf& body = fetch_.body();
+        bool html = ct[0] ? (net::http::starts_ci(ct, "text/html") || net::http::starts_ci(ct, "application/xhtml")) : true;
+        if (last_status_ >= 400 && body.size == 0) {
+            char t[48] = "Erro HTTP ";
+            kstd::cat_u64(t, static_cast<uint64_t>(last_status_), sizeof(t));
+            error_page(t, "<p>O servidor respondeu com erro e sem conteúdo.</p>");
+        } else if (html) parse(body.data ? body.data : "", body.size);
+        else if (net::http::starts_ci(ct, "text/")) show_text(url_, body.data ? body.data : "", body.size);
+        else {
+            kbuf b;
+            b.append("<p>O servidor enviou <code>"); esc(b, ct); b.append("</code>, que o navegador ainda não exibe.</p>");
+            error_page("Tipo de conteúdo não suportado", b.data);
+            b.release();
+        }
+        if (!title_[0]) { net::http::Url u; if (net::http::parse_url(url_, u)) kstd::strcpy_safe(title_, u.host, sizeof(title_)); }
+        fetch_.release();
+    }
+
+    static bool has_sub(const char* h, const char* n) {
+        if (!h) return false;
+        for (; *h; ++h) {
+            size_t i = 0;
+            while (n[i] && h[i] == n[i]) ++i;                    // para no NUL de qualquer um dos dois
+            if (!n[i]) return true;
+        }
+        return false;
     }
 
     void error_page(const char* title, const char* body) {
@@ -215,7 +348,8 @@ private:
         h.append("</ul><h2>Atalhos</h2><table><tr><th>Tecla</th><th>Ação</th></tr>"
                  "<tr><td>Ctrl+L</td><td>barra de endereços</td></tr><tr><td>Backspace</td><td>voltar</td></tr>"
                  "<tr><td>F5</td><td>recarregar</td></tr><tr><td>Espaço / PgDn</td><td>rolar a página</td></tr></table>"
-                 "<blockquote>A navegação em sites http:// depende da pilha de rede, que ainda está em desenvolvimento.</blockquote>"
+                 "<blockquote>Sites <code>http://</code> abrem pela rede (digite o endereço com Ctrl+L). "
+                 "Endereços <code>https://</code> ainda não: o TLS está em desenvolvimento.</blockquote>"
                  "<hr><p><small>GiraOS Elite 1.0 · Navegador Gira</small></p>");
         parse(h.data, h.size);
         h.release();
@@ -504,4 +638,8 @@ private:
     uint8_t heading_ = 0;
     int     indent_ = 0, list_depth_ = 0;
     int16_t cur_link_ = -1;
+    net::http::Client fetch_{};
+    bool     fetching_ = false;
+    uint64_t shown_rx_ = 0;
+    int      last_status_ = 0;
 };

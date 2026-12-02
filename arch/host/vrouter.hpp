@@ -5,7 +5,8 @@
 //   10.0.2.2   gateway: ARP, eco ICMP, servidor DHCP (porta 67), eco UDP (porta 7)
 //   10.0.2.3   servidor DNS (porta 53), zona fixa abaixo
 //   10.0.2.15  endereco concedido ao GiraOS por DHCP
-//   198.51.100.10   "host remoto" atras do gateway (responde ping, ~12 ms)
+//   198.51.100.10   "host remoto" atras do gateway (responde ping, ~12 ms;
+//                   servidor HTTP na porta 80, porta 81 fechada)
 //   198.51.100.99   remoto mudo (ping sem resposta)
 //   203.0.113.0/24  o gateway responde "destino inalcancavel"
 //
@@ -40,7 +41,8 @@ class Router {
 public:
     static constexpr uint32_t GW = A(10, 0, 2, 2), DNS = A(10, 0, 2, 3), CLIENT = A(10, 0, 2, 15), MASK = 0xFFFFFF00u;
     static constexpr uint32_t REMOTE = A(198, 51, 100, 10), REMOTE_MUTE = A(198, 51, 100, 99);
-    static constexpr int QCAP = 48;
+    static constexpr int QCAP = 96;
+    static constexpr size_t BIG_LEN = 200000;    // corpo de /grande
 
     // ---- parametros de teste
     uint32_t lease_s = 86400;
@@ -50,12 +52,16 @@ public:
     uint64_t remote_latency_us = 12000;
     bool     corrupt_next_echo = false;   // estraga a soma do proximo eco de resposta
     bool     link = true;
+    int      drop_client_tcp_data = 0;   // descarta os proximos N segmentos com dados do cliente
+    int      skip_server_segment = 0;    // "perde" o N-esimo segmento de dados enviado pelo servidor
 
     // ---- contadores observados
     struct Counters {
         uint64_t frames_in = 0, arp_requests = 0, dhcp_discover = 0, dhcp_request = 0, dhcp_renew_unicast = 0,
                  dns_queries = 0, echo_requests = 0, echo_replies_from_client = 0, udp_echo = 0, gratuitous_arp = 0,
-                 bad_ip_sum = 0, bad_icmp_sum = 0, bad_udp_sum = 0, short_frames = 0, port_unreach_from_client = 0;
+                 bad_ip_sum = 0, bad_icmp_sum = 0, bad_udp_sum = 0, short_frames = 0, port_unreach_from_client = 0,
+                 bad_tcp_sum = 0, tcp_syn = 0, tcp_rst_sent = 0, tcp_rst_from_client = 0, http_requests = 0,
+                 zero_window_seen = 0, server_retransmits = 0, dropped_client_data = 0, tcp_closed_clean = 0;
     } c;
     uint8_t  client_mac[6] = {};
     bool     client_known = false;
@@ -83,13 +89,30 @@ public:
     bool pop(uint64_t now, uint8_t* out, size_t& n) {
         int best = -1;
         for (int i = 0; i < QCAP; ++i) if (q_[i].len && q_[i].at <= now && (best < 0 || q_[i].seq < q_[best].seq)) best = i;
-        if (best < 0) return false;
+        if (best < 0) { tcp_timers(now); return false; }
         n = q_[best].len;
         memcpy(out, q_[best].data, n);
         q_[best].len = 0;
         return true;
     }
     int queued() const { int k = 0; for (const auto& e : q_) k += e.len ? 1 : 0; return k; }
+
+    // Corpo procedural de /grande (o teste regenera e compara byte a byte).
+    static uint8_t big_byte(size_t i) {
+        if (i % 64 == 63) return '\n';
+        static constexpr char A[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        return static_cast<uint8_t>(A[(i * 7 + i / 64) % 62]);
+    }
+    int open_tcp() const { int k = 0; for (const auto& t : tcp_) k += t.used ? 1 : 0; return k; }
+    // Servidor envia um segmento fora de qualquer conexao (teste de RST do cliente).
+    void tcp_stray_to_client(uint16_t dport, uint64_t now) {
+        uint8_t seg[20] = {};
+        put16(seg, 80); put16(seg + 2, dport); put32(seg + 4, 12345); put32(seg + 8, 777);
+        seg[12] = 5 << 4; seg[13] = 0x10; put16(seg + 14, 1000);
+        put16(seg + 16, inet_sum(seg, 20, pseudo(REMOTE, CLIENT, 6, 20)));
+        send_ip(REMOTE, CLIENT, 6, seg, 20, now + latency_us);
+    }
+    uint64_t last_rst_to_server = 0;
 
     // Acoes iniciadas pelo roteador (para testar o lado servidor da pilha).
     void ping_client(uint16_t seq, uint64_t now, size_t payload = 32) {
@@ -121,6 +144,23 @@ public:
 
 private:
     struct Q { size_t len = 0; uint64_t at = 0, seq = 0; uint8_t data[1514] = {}; };
+    struct Tcp {
+        bool     used = false, responding = false, fin_sent = false, fin_acked = false, client_fin = false;
+        uint16_t cport = 0, cmss = 536;
+        uint32_t iss = 0, snd_una = 0, snd_nxt = 0, rcv_nxt = 0, cwnd = 0;
+        uint32_t dup = 0, segs_sent = 0;
+        uint64_t last_tx = 0;
+        char     req[1024] = {};
+        size_t   req_len = 0;
+        uint8_t  head[512] = {};
+        size_t   head_len = 0;
+        uint8_t  small[2048] = {};
+        size_t   small_len = 0;
+        bool     big = false;
+        size_t   resp_len = 0;            // total que o servidor vai mandar
+        size_t   reset_at = 0;            // >0: manda RST ao atingir este deslocamento
+    };
+    Tcp tcp_[4];
     Q q_[QCAP];
     uint64_t seq_ = 0;
     uint16_t ip_id_ = 0x100;
@@ -182,6 +222,7 @@ private:
         const uint8_t* l4 = p + ihl;
         size_t len = tot - ihl;
         if (p[9] == 1) icmp(src, dst, l4, len, now);
+        else if (p[9] == 6) tcp(src, dst, l4, len, now);
         else if (p[9] == 17) udp(src, dst, l4, len, now);
     }
 
@@ -272,6 +313,234 @@ private:
         r[i++] = 255;
         bool unicast = ciaddr != 0 && dst == GW && reply == 5;
         send_udp(GW, unicast ? CLIENT : 0xFFFFFFFFu, 67, 68, r, sizeof(r), now + latency_us);
+    }
+
+    // ---------------------------------------------------------------- TCP/HTTP (servidor)
+    static bool lt(uint32_t a, uint32_t b) { return int32_t(a - b) < 0; }
+
+    void tcp_send(uint32_t dst_ip, uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, uint16_t wnd,
+                  const uint8_t* d, size_t n, uint64_t at, bool mss = false) {
+        uint8_t seg[1500];
+        size_t hl = mss ? 24 : 20;
+        memset(seg, 0, hl);
+        put16(seg, sport); put16(seg + 2, dport); put32(seg + 4, seq); put32(seg + 8, ack);
+        seg[12] = uint8_t((hl / 4) << 4); seg[13] = flags; put16(seg + 14, wnd);
+        if (mss) { seg[20] = 2; seg[21] = 4; put16(seg + 22, 1460); }
+        if (n) memcpy(seg + hl, d, n);
+        put16(seg + 16, inet_sum(seg, hl + n, pseudo(REMOTE, dst_ip, 6, hl + n)));
+        send_ip(REMOTE, dst_ip, 6, seg, hl + n, at);
+    }
+
+    uint8_t resp_byte(const Tcp& t, size_t o) const {
+        if (o < t.head_len) return t.head[o];
+        o -= t.head_len;
+        return t.big ? big_byte(o) : t.small[o];
+    }
+
+    void respond(Tcp& t) {
+        ++c.http_requests;
+        char path[256] = "";
+        bool get = !memcmp(t.req, "GET ", 4);
+        size_t i = 4, k = 0;
+        while (get && i < t.req_len && t.req[i] != ' ' && k + 1 < sizeof(path)) path[k++] = t.req[i++];
+        path[k] = 0;
+        bool host_ok = false;
+        for (size_t j = 0; j + 6 < t.req_len; ++j) if (!memcmp(t.req + j, "\r\nHost:", 7)) host_ok = true;
+        const char* status = "200 OK";
+        const char* ctype = "text/html; charset=utf-8";
+        const char* body = nullptr;
+        const char* extra = "";
+        bool chunked = false, no_length = false;
+        size_t declared = 0;
+        t.big = false;
+        if (!get || !host_ok) { status = "400 Bad Request"; body = "<html><title>400</title><h1>Requisicao invalida</h1></html>"; }
+        else if (kstd::streq(path, "/")) body = "<html><head><title>Servidor de teste do GiraOS</title></head><body>"
+                 "<h1>Ol\xc3\xa1 pela rede!</h1><p>Esta p\xc3\xa1gina veio por TCP e HTTP do roteador virtual.</p>"
+                 "<ul><li><a href=\"/sobre\">Sobre</a></li><li><a href=\"pagina2.html\">P\xc3\xa1gina 2</a></li></ul></body></html>";
+        else if (kstd::streq(path, "/sobre")) body = "<html><title>Sobre o servidor</title><h1>Sobre</h1><p>Servidor HTTP do simulador.</p><a href=\"./\">In\xc3\xad" "cio</a></html>";
+        else if (kstd::streq(path, "/pagina2.html")) body = "<html><title>P\xc3\xa1gina 2</title><p>Segunda p\xc3\xa1gina.</p></html>";
+        else if (kstd::streq(path, "/grande")) { ctype = "text/plain"; t.big = true; declared = BIG_LEN; }
+        else if (kstd::streq(path, "/chunked")) { chunked = true; body = "<html><title>Em blocos</title><p>Corpo enviado em tr\xc3\xaas blocos.</p></html>"; }
+        else if (kstd::streq(path, "/redir")) { status = "302 Found"; extra = "Location: /sobre\r\n"; body = "movido"; }
+        else if (kstd::streq(path, "/laco")) { status = "302 Found"; extra = "Location: /laco\r\n"; body = "laco"; }
+        else if (kstd::streq(path, "/seguro")) { status = "301 Moved Permanently"; extra = "Location: https://servidor.giraos.test/\r\n"; body = "use https"; }
+        else if (kstd::streq(path, "/fecha")) { ctype = "text/plain"; no_length = true; body = "corpo ate o fechamento da conexao\n"; }
+        else if (kstd::streq(path, "/curto")) { ctype = "text/plain"; body = "so vinte bytes aqui."; declared = 100; }
+        else if (kstd::streq(path, "/reset")) { ctype = "text/plain"; t.big = true; declared = 10000; t.reset_at = 0; }
+        else if (kstd::streq(path, "/imagem.png")) { ctype = "image/png"; body = "\x89PNG\r\n\x1a\n"; }
+        else if (kstd::streq(path, "/cl-duplicado") || kstd::streq(path, "/chunk-ruim") || kstd::streq(path, "/chunk-enorme")) {
+            // respostas hostis, montadas byte a byte
+            const char* raw = kstd::streq(path, "/cl-duplicado") ? "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\nabcdefg"
+                            : kstd::streq(path, "/chunk-ruim") ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n"
+                            : "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFF\r\nabc";
+            t.head_len = kstd::strlen(raw);
+            memcpy(t.head, raw, t.head_len);
+            t.small_len = 0;
+            t.resp_len = t.head_len;
+            t.responding = true;
+            return;
+        }
+        else { status = "404 Not Found"; body = "<html><title>404</title><h1>P\xc3\xa1gina n\xc3\xa3o encontrada</h1></html>"; }
+        size_t blen = body ? kstd::strlen(body) : 0;
+        // corpo pequeno (ou em blocos) materializado
+        t.small_len = 0;
+        if (chunked) {
+            size_t parts[3] = {blen / 3, blen / 3, blen - 2 * (blen / 3)};
+            size_t off = 0;
+            for (int pi = 0; pi < 3; ++pi) {
+                char hx[16]; int hn = 0; size_t v = parts[pi];
+                char tmp[16]; int tn = 0;
+                do { tmp[tn++] = "0123456789abcdef"[v % 16]; v /= 16; } while (v);
+                while (tn) hx[hn++] = tmp[--tn];
+                memcpy(t.small + t.small_len, hx, size_t(hn)); t.small_len += size_t(hn);
+                if (pi == 1) { memcpy(t.small + t.small_len, ";ext=1", 6); t.small_len += 6; }
+                memcpy(t.small + t.small_len, "\r\n", 2); t.small_len += 2;
+                memcpy(t.small + t.small_len, body + off, parts[pi]); t.small_len += parts[pi]; off += parts[pi];
+                memcpy(t.small + t.small_len, "\r\n", 2); t.small_len += 2;
+            }
+            const char* end = "0\r\nX-Fim: sim\r\n\r\n";
+            memcpy(t.small + t.small_len, end, kstd::strlen(end)); t.small_len += kstd::strlen(end);
+        } else if (body) { memcpy(t.small, body, blen); t.small_len = blen; }
+        // cabecalho
+        char h[512];
+        kstd::strcpy_safe(h, "HTTP/1.1 ", sizeof(h)); kstd::strcat_safe(h, status, sizeof(h));
+        kstd::strcat_safe(h, "\r\nServer: RoteadorVirtual\r\nContent-Type: ", sizeof(h)); kstd::strcat_safe(h, ctype, sizeof(h));
+        kstd::strcat_safe(h, "\r\n", sizeof(h)); kstd::strcat_safe(h, extra, sizeof(h));
+        if (chunked) kstd::strcat_safe(h, "Transfer-Encoding: chunked\r\n", sizeof(h));
+        else if (!no_length) { kstd::strcat_safe(h, "Content-Length: ", sizeof(h)); kstd::cat_u64(h, declared ? declared : blen, sizeof(h)); kstd::strcat_safe(h, "\r\n", sizeof(h)); }
+        kstd::strcat_safe(h, "Connection: close\r\n\r\n", sizeof(h));
+        t.head_len = kstd::strlen(h);
+        memcpy(t.head, h, t.head_len);
+        size_t real_body = t.big ? declared : t.small_len;
+        t.resp_len = t.head_len + real_body;
+        if (kstd::streq(path, "/reset")) t.reset_at = t.head_len + 2000;
+        t.responding = true;
+    }
+
+    void tcp_push(Tcp& t, uint64_t now) {
+        if (!t.responding) return;
+        for (;;) {
+            size_t off = t.snd_nxt - t.iss - 1;
+            if (off >= t.resp_len) break;
+            uint32_t inflight = t.snd_nxt - t.snd_una;
+            if (inflight >= t.cwnd) break;
+            if (t.reset_at && off >= t.reset_at) {             // /reset: aborta no meio
+                tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x04 | 0x10, 0, nullptr, 0, now + remote_latency_us);
+                ++c.tcp_rst_sent;
+                t = Tcp{};
+                return;
+            }
+            size_t n = t.resp_len - off;
+            if (n > t.cmss) n = t.cmss;
+            if (n > 1460) n = 1460;
+            if (n > t.cwnd - inflight) n = t.cwnd - inflight;
+            if (t.reset_at && off + n > t.reset_at) n = t.reset_at - off;
+            uint8_t d[1460];
+            for (size_t k = 0; k < n; ++k) d[k] = resp_byte(t, off + k);
+            ++t.segs_sent;
+            bool lose = skip_server_segment && int(t.segs_sent) == skip_server_segment;
+            if (lose) skip_server_segment = 0;
+            else tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x18, 8192, d, n, now + remote_latency_us);
+            t.snd_nxt += uint32_t(n);
+        }
+        if (t.snd_nxt - t.iss - 1 >= t.resp_len && !t.fin_sent) {
+            tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x11, 8192, nullptr, 0, now + remote_latency_us);
+            t.snd_nxt += 1;
+            t.fin_sent = true;
+        }
+        t.last_tx = now;
+    }
+
+    void tcp_timers(uint64_t now) {                            // retransmissao go-back-N apos 200 ms sem progresso
+        for (auto& t : tcp_) {
+            if (!t.used || !t.responding || t.snd_nxt == t.snd_una || now - t.last_tx < 200000) continue;
+            ++c.server_retransmits;
+            t.snd_nxt = t.snd_una;
+            t.fin_sent = false;
+            tcp_push(t, now);
+        }
+    }
+
+    void tcp(uint32_t src, uint32_t dst, const uint8_t* p, size_t n, uint64_t now) {
+        if (n < 20) return;
+        size_t hl = size_t(p[12] >> 4) * 4;
+        if (hl < 20 || hl > n) return;
+        if (inet_sum(p, n, pseudo(src, dst, 6, n)) != 0) { ++c.bad_tcp_sum; return; }
+        uint16_t sp = be16(p), dp = be16(p + 2);
+        uint32_t seq = be32(p + 4), ack = be32(p + 8);
+        uint8_t fl = p[13];
+        uint16_t wnd = be16(p + 14);
+        size_t dlen = n - hl;
+        if (dst == REMOTE_MUTE) return;
+        if (dst != REMOTE || dp != 80) {                       // porta fechada: RST
+            if (fl & 0x04) return;
+            uint32_t a = seq + uint32_t(dlen) + ((fl & 0x02) ? 1 : 0) + ((fl & 0x01) ? 1 : 0);
+            tcp_send(src, dp, sp, (fl & 0x10) ? ack : 0, a, 0x14, 0, nullptr, 0, now + remote_latency_us);
+            ++c.tcp_rst_sent;
+            return;
+        }
+        Tcp* t = nullptr;
+        for (auto& x : tcp_) if (x.used && x.cport == sp) t = &x;
+        if (fl & 0x04) { ++c.tcp_rst_from_client; last_rst_to_server = now; if (t) *t = Tcp{}; return; }
+        if ((fl & 0x02) && !(fl & 0x10)) {                      // SYN novo
+            if (!t) { for (auto& x : tcp_) if (!x.used) { t = &x; break; } }
+            if (!t) return;
+            *t = Tcp{};
+            ++c.tcp_syn;
+            t->used = true; t->cport = sp;
+            t->iss = 0x10000000u + uint32_t(sp) * 977u;
+            t->snd_una = t->iss; t->snd_nxt = t->iss + 1; t->rcv_nxt = seq + 1; t->cwnd = wnd;
+            for (size_t i = 20; i + 3 < hl;) {                  // opcao MSS
+                if (p[i] == 0) break;
+                if (p[i] == 1) { ++i; continue; }
+                if (p[i] == 2 && p[i + 1] == 4) t->cmss = be16(p + i + 2);
+                if (p[i + 1] < 2) break;
+                i += p[i + 1];
+            }
+            tcp_send(src, 80, sp, t->iss, t->rcv_nxt, 0x12, 8192, nullptr, 0, now + remote_latency_us, true);
+            return;
+        }
+        if (!t) {                                              // segmento de conexao desconhecida
+            tcp_send(src, 80, sp, (fl & 0x10) ? ack : 0, seq + uint32_t(dlen), 0x14, 0, nullptr, 0, now + remote_latency_us);
+            ++c.tcp_rst_sent;
+            return;
+        }
+        if (fl & 0x10) {
+            if (lt(t->snd_una, ack) && !lt(t->snd_nxt, ack)) {
+                t->snd_una = ack;
+                t->dup = 0;
+                if (t->fin_sent && ack == t->snd_nxt) t->fin_acked = true;
+            } else if (ack == t->snd_una && t->snd_nxt != t->snd_una && dlen == 0 && !(fl & 0x01) && wnd == t->cwnd) {
+                if (++t->dup >= 2) {                            // ACKs duplicados: reenvia a partir do buraco
+                    ++c.server_retransmits;
+                    t->dup = 0;
+                    t->snd_nxt = t->snd_una;
+                    t->fin_sent = false;
+                }
+            }
+            if (wnd == 0 && t->cwnd != 0) ++c.zero_window_seen;
+            t->cwnd = wnd;
+        }
+        if (dlen) {
+            if (drop_client_tcp_data > 0) { --drop_client_tcp_data; ++c.dropped_client_data; return; }
+            if (seq == t->rcv_nxt) {
+                size_t room = sizeof(t->req) - t->req_len;
+                size_t take = dlen < room ? dlen : room;
+                memcpy(t->req + t->req_len, p + hl, take);
+                t->req_len += take;
+                t->rcv_nxt += uint32_t(dlen);
+                bool complete = false;
+                for (size_t j = 0; j + 3 < t->req_len; ++j) if (!memcmp(t->req + j, "\r\n\r\n", 4)) complete = true;
+                if (complete && !t->responding) respond(*t);
+            }
+            tcp_send(src, 80, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
+        }
+        if ((fl & 0x01) && seq + uint32_t(dlen) == t->rcv_nxt - (t->client_fin ? 1u : 0u)) {
+            if (!t->client_fin) { t->client_fin = true; t->rcv_nxt += 1; }
+            tcp_send(src, 80, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
+        }
+        if (t->fin_acked && t->client_fin) { ++c.tcp_closed_clean; *t = Tcp{}; return; }
+        tcp_push(*t, now);
     }
 
     // ---------------------------------------------------------------- DNS

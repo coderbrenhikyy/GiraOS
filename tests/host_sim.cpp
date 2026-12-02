@@ -1689,6 +1689,31 @@ int showcase(Sim& s) {
     settle();
     CHECK(kstd::streq(d.browser().title(), "Site de exemplo do GiraOS"), "Backspace volta no historico");
     d.browser().navigate("gira://inicio", true);
+    // v1.2: paginas http:// pela pilha de rede do kernel (roteador virtual do simulador)
+    d.browser().navigate("http://servidor.giraos.test/", true);
+    for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(!d.browser().loading() && kstd::streq(d.browser().title(), "Servidor de teste do GiraOS") && d.browser().http_status() == 200,
+          "Navegador abre pagina http:// (DNS + TCP + HTTP pelo kernel)");
+    run_ms(60);
+    shot(s, "v18b_navegador_http");
+    int lsobre = -1, lp2 = -1;
+    for (int i = 0; i < d.browser().link_count(); ++i) { if (kstd::streq(d.browser().link(i), "/sobre")) lsobre = i; if (kstd::streq(d.browser().link(i), "pagina2.html")) lp2 = i; }
+    CHECK(lsobre >= 0 && lp2 >= 0, "links da pagina http:// extraidos");
+    d.browser().click(1000 + lp2, 0, 0);
+    for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/pagina2.html") && has_c(d.browser().title(), "gina 2"), "link relativo em pagina http:// resolvido no mesmo servidor");
+    d.browser().navigate("http://servidor.giraos.test/redir", true);
+    for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre") && kstd::streq(d.browser().title(), "Sobre o servidor"), "redirecionamento atualiza a barra de enderecos");
+    d.browser().navigate("https://servidor.giraos.test/", true);
+    CHECK(!d.browser().loading() && has_c(d.browser().title(), "HTTPS"), "https:// mostra aviso honesto (sem TLS)");
+    d.browser().navigate("http://naoexiste.giraos.test/", true);
+    for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(has_c(d.browser().title(), "Servidor n"), "dominio inexistente: pagina de erro");
+    d.browser().type_address("servidor.giraos.test/sobre");
+    for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre"), "endereco digitado sem http:// recebe o esquema");
+    d.browser().navigate("gira://inicio", true);
     settle();
     shot(s, "v18_navegador_inicio");
     close_all();

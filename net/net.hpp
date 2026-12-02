@@ -1,6 +1,6 @@
 #pragma once
-// Pilha de rede do GiraOS (v1.2): Ethernet II, ARP, IPv4, ICMP, UDP, cliente
-// DHCP e resolvedor DNS. Sem TCP ainda (proximo passo: TCP + HTTP).
+// Pilha de rede do GiraOS (v1.2): Ethernet II, ARP, IPv4, ICMP, UDP, TCP
+// (lado cliente), cliente DHCP e resolvedor DNS. HTTP fica em net/http.hpp.
 //
 // Modelo de execucao: tudo por polling a partir do laco principal do kernel
 // (Stack::poll). Nao ha interrupcoes nem threads; nenhuma funcao bloqueia.
@@ -61,6 +61,28 @@ inline const char* send_status_str(SendStatus s) {
 }
 
 enum class Resolve : uint8_t { DONE, PENDING, FAILED };
+
+enum class TcpState : uint8_t { CLOSED, SYN_SENT, ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT };
+
+inline const char* tcp_state_str(TcpState s) {
+    switch (s) {
+        case TcpState::CLOSED:      return "fechada";
+        case TcpState::SYN_SENT:    return "conectando";
+        case TcpState::ESTABLISHED: return "estabelecida";
+        case TcpState::FIN_WAIT_1:  return "fechando (FIN enviado)";
+        case TcpState::FIN_WAIT_2:  return "fechando (aguardando servidor)";
+        case TcpState::CLOSE_WAIT:  return "servidor fechou";
+        case TcpState::CLOSING:     return "fechando (simultaneo)";
+        case TcpState::LAST_ACK:    return "fechando (ultimo ACK)";
+        case TcpState::TIME_WAIT:   return "TIME_WAIT";
+    }
+    return "?";
+}
+
+struct TcpStats {
+    uint64_t segs_in = 0, segs_out = 0, retransmits = 0, rst_sent = 0, rst_in = 0;
+    uint64_t bad_checksum = 0, out_of_order = 0, zero_window = 0, connects = 0;
+};
 enum class PingState : uint8_t { NONE, WAITING, REPLIED, UNREACHABLE, CORRUPT };
 
 // Recebe datagramas de uma porta UDP ligada com udp_bind.
@@ -126,6 +148,7 @@ public:
         arp_tick();
         dhcp_tick();
         dns_tick();
+        tcp_tick();
         return n;
     }
 
@@ -206,7 +229,7 @@ public:
         for (int guard = 0; guard < 16384; ++guard) {
             uint16_t p = next_port_;
             next_port_ = static_cast<uint16_t>(p >= 65535 ? 49152 : p + 1);
-            if (!udp_bound(p)) return p;
+            if (!udp_bound(p) && !tcp_port_used(p)) return p;
         }
         return 0;
     }
@@ -218,6 +241,108 @@ public:
         if (len) memmove(seg_ + UDP_HDR, data, len);
         wr16(seg_ + 6, udp_checksum(ip_, dst, seg_, total));
         return ip_send(dst, PROTO_UDP, seg_, total);
+    }
+
+    // ------------------------------------------------------------ TCP (RFC 9293, lado cliente)
+    // Recebimento so em ordem (fora de ordem: descarta e reconhece rcv_nxt);
+    // retransmissao go-back-N com RTO da RFC 6298 e regra de Karn; janela
+    // anunciada = espaco livre no buffer de recepcao (sem escala de janela).
+    static constexpr int TCP_N = 4;
+    static constexpr size_t TCP_RX = 32768, TCP_TX = 4096;
+    static constexpr int TCP_SYN_RETRIES = 4, TCP_RETRIES = 7;
+    static constexpr uint64_t TCP_RTO_MIN = 200000, TCP_RTO_MAX = 16 * SEC, TCP_TIME_WAIT = 2 * SEC;
+
+    // Abre uma conexao. Retorna o identificador (>= 0) ou -1 sem rede / -2 sem soquete livre.
+    int tcp_connect(uint32_t ip, uint16_t port) {
+        if (!up() || !port) return -1;
+        int id = -1;
+        for (int i = 0; i < TCP_N; ++i) if (!tcb_[i].owned) { id = i; break; }
+        if (id < 0) return -2;
+        uint16_t lp = ephemeral_port();
+        if (!lp) return -2;
+        Tcb& t = tcb_[id];
+        tcb_reset(t);
+        t.owned = true;
+        t.rip = ip; t.rport = port; t.lport = lp;
+        t.iss = static_cast<uint32_t>(rand());
+        t.snd_una = t.iss; t.snd_nxt = t.iss + 1;
+        t.state = TcpState::SYN_SENT;
+        t.rto_us = SEC;
+        t.rtx_at = now_us_ + t.rto_us;
+        t.rtt_on = true; t.rtt_seq = t.iss; t.rtt_t0 = now_us_;
+        ++tcp_stats_.connects;
+        tcp_send_seg(t, TCP_SYN, t.iss, nullptr, 0);
+        return id;
+    }
+    TcpState tcp_state(int id) const { return valid_tcb(id) ? tcb_[id].state : TcpState::CLOSED; }
+    const char* tcp_error(int id) const { return valid_tcb(id) ? tcb_[id].error : "soquete invalido"; }
+    size_t tcp_available(int id) const { return valid_tcb(id) ? tcb_[id].rx_len : 0; }
+    bool tcp_eof(int id) const { return !valid_tcb(id) || (tcb_[id].peer_fin && tcb_[id].rx_len == 0); }
+    uint16_t tcp_window(int id) const { return valid_tcb(id) ? tcp_rwnd(tcb_[id]) : 0; }
+    uint32_t tcp_rto_us(int id) const { return valid_tcb(id) ? static_cast<uint32_t>(tcb_[id].rto_us) : 0; }
+    const TcpStats& tcp_stats() const { return tcp_stats_; }
+
+    // Enfileira dados para envio; retorna quantos bytes couberam no buffer.
+    size_t tcp_write(int id, const void* data, size_t n) {
+        if (!valid_tcb(id)) return 0;
+        Tcb& t = tcb_[id];
+        if ((t.state != TcpState::ESTABLISHED && t.state != TcpState::CLOSE_WAIT) || t.fin_queued) return 0;
+        size_t room = TCP_TX - t.tx_len;
+        if (n > room) n = room;
+        memcpy(t.tx + t.tx_len, data, n);
+        t.tx_len += static_cast<uint32_t>(n);
+        tcp_output(t);
+        return n;
+    }
+
+    // Retira dados recebidos; reabre a janela anunciada quando libera espaco.
+    size_t tcp_read(int id, void* out, size_t n) {
+        if (!valid_tcb(id)) return 0;
+        Tcb& t = tcb_[id];
+        uint16_t before = tcp_rwnd(t);
+        size_t got = 0;
+        uint8_t* o = static_cast<uint8_t*>(out);
+        while (got < n && t.rx_len) {
+            size_t chunk = TCP_RX - t.rx_head;
+            if (chunk > t.rx_len) chunk = t.rx_len;
+            if (chunk > n - got) chunk = n - got;
+            memcpy(o + got, t.rx + t.rx_head, chunk);
+            got += chunk;
+            t.rx_head = static_cast<uint32_t>((t.rx_head + chunk) % TCP_RX);
+            t.rx_len -= static_cast<uint32_t>(chunk);
+        }
+        uint16_t after = tcp_rwnd(t);
+        bool open = t.state == TcpState::ESTABLISHED || t.state == TcpState::FIN_WAIT_1 || t.state == TcpState::FIN_WAIT_2;
+        if (open && got && (before == 0 || (before < TCP_RX / 2 && after >= TCP_RX / 2)))
+            tcp_send_seg(t, TCP_ACK, t.snd_nxt, nullptr, 0);         // atualizacao de janela
+        return got;
+    }
+
+    // Fechamento normal (FIN depois dos dados pendentes). O soquete e
+    // liberado sozinho quando a conexao termina.
+    void tcp_close(int id) {
+        if (!valid_tcb(id)) return;
+        Tcb& t = tcb_[id];
+        t.app_closed = true;
+        switch (t.state) {
+            case TcpState::CLOSED:
+            case TcpState::SYN_SENT:
+            case TcpState::TIME_WAIT:
+                t.state = TcpState::CLOSED; t.owned = false; break;
+            case TcpState::ESTABLISHED:
+            case TcpState::CLOSE_WAIT:
+                t.fin_queued = true; tcp_output(t); break;
+            default: break;                                   // ja fechando
+        }
+    }
+    // Encerra na hora (RST) e libera o soquete.
+    void tcp_abort(int id) {
+        if (!valid_tcb(id)) return;
+        Tcb& t = tcb_[id];
+        if (t.state != TcpState::CLOSED && t.state != TcpState::SYN_SENT && t.state != TcpState::TIME_WAIT)
+            tcp_send_rst(t.rip, t.lport, t.rport, t.snd_nxt, 0, false);
+        t.state = TcpState::CLOSED;
+        t.owned = false;
     }
 
     // ------------------------------------------------------------ ICMP eco
@@ -327,6 +452,8 @@ private:
         for (auto& p : ping_) p = PingSlot{};
         for (auto& c : dcache_) c.used = 0;
         for (auto& q : dq_) q.state = DQ_FREE;
+        for (auto& t : tcb_) { tcb_reset(t); t.owned = false; }
+        tcp_stats_ = TcpStats{};
         dns_sent_ = dns_hits_ = 0;
         dhcp_state_ = DhcpState::OFF;
         dhcp_xid_ = dhcp_offer_ = dhcp_server_ = 0;
@@ -482,6 +609,7 @@ private:
         size_t plen = tot - ihl;
         if (proto == PROTO_ICMP) icmp_input(src, dst, pl, plen, ttl, unicast);
         else if (proto == PROTO_UDP) udp_input(src, dst, pl, plen, unicast, p, tot);
+        else if (proto == PROTO_TCP) { if (unicast) tcp_input(src, dst, pl, plen); else ++stats_.rx_dropped; }
         else {
             ++stats_.rx_dropped;
             if (unicast) icmp_error(src, ICMP_UNREACH, 2, p, tot);                   // protocolo inalcancavel (TCP ainda nao)
@@ -684,6 +812,270 @@ private:
         apply_config(r.yiaddr, mask, gw, dns_ip);
     }
 
+    // ------------------------------------------------------------ TCP: implementacao
+    static constexpr uint8_t TCP_FIN = 0x01, TCP_SYN = 0x02, TCP_RST = 0x04, TCP_PSH = 0x08, TCP_ACK = 0x10;
+
+    struct Tcb {
+        TcpState state = TcpState::CLOSED;
+        bool     owned = false, app_closed = false;
+        bool     fin_queued = false, fin_sent = false, peer_fin = false, rtt_on = false, zero_wnd = false;
+        uint8_t  retries = 0;
+        uint16_t lport = 0, rport = 0, mss = 536;
+        uint32_t rip = 0;
+        uint32_t iss = 0, snd_una = 0, snd_nxt = 0, snd_wnd = 0, rcv_nxt = 0;
+        uint32_t tx_len = 0;                  // bytes em tx[] a partir de snd_una
+        uint32_t rx_head = 0, rx_len = 0;     // anel de recepcao
+        uint32_t srtt_us = 0, rttvar_us = 0, rtt_seq = 0;
+        uint64_t rto_us = 0, rtx_at = 0, tw_until = 0, rtt_t0 = 0;
+        const char* error = nullptr;
+        uint8_t  tx[TCP_TX]{};
+        uint8_t  rx[TCP_RX]{};
+    };
+
+    static bool seq_lt(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
+    bool valid_tcb(int id) const { return id >= 0 && id < TCP_N && tcb_[id].owned; }
+    bool tcp_port_used(uint16_t p) const { for (const auto& t : tcb_) if (t.owned && t.lport == p) return true; return false; }
+    static uint16_t tcp_rwnd(const Tcb& t) { size_t f = TCP_RX - t.rx_len; return static_cast<uint16_t>(f > 65535 ? 65535 : f); }
+
+    // Zera o estado sem tocar nos buffers (36 KiB nao vao para a pilha).
+    static void tcb_reset(Tcb& t) {
+        t.state = TcpState::CLOSED;
+        t.app_closed = t.fin_queued = t.fin_sent = t.peer_fin = t.rtt_on = t.zero_wnd = false;
+        t.retries = 0; t.lport = t.rport = 0; t.mss = 536; t.rip = 0;
+        t.iss = t.snd_una = t.snd_nxt = t.snd_wnd = t.rcv_nxt = 0;
+        t.tx_len = t.rx_head = t.rx_len = 0;
+        t.srtt_us = t.rttvar_us = t.rtt_seq = 0;
+        t.rto_us = t.rtx_at = t.tw_until = t.rtt_t0 = 0;
+        t.error = nullptr;
+    }
+
+    void tcp_closed(Tcb& t, const char* err) {
+        t.state = TcpState::CLOSED;
+        t.rtx_at = 0;
+        if (err) t.error = err;
+        if (t.app_closed) t.owned = false;
+    }
+
+    size_t tcp_build(uint8_t* s, uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, uint16_t wnd,
+                     bool mss_opt, const uint8_t* data, size_t len, uint32_t dst) {
+        size_t hl = mss_opt ? 24 : 20;
+        wr16(s, sport); wr16(s + 2, dport); wr32(s + 4, seq); wr32(s + 8, ack);
+        s[12] = static_cast<uint8_t>((hl / 4) << 4); s[13] = flags;
+        wr16(s + 14, wnd); wr16(s + 16, 0); wr16(s + 18, 0);
+        if (mss_opt) { s[20] = 2; s[21] = 4; wr16(s + 22, static_cast<uint16_t>(ETH_MTU - IP_HDR - 20)); }
+        if (len) memcpy(s + hl, data, len);
+        wr16(s + 16, csum_fold(csum_partial(s, hl + len, pseudo_sum(ip_, dst, PROTO_TCP, hl + len))));
+        return hl + len;
+    }
+
+    void tcp_send_seg(Tcb& t, uint8_t flags, uint32_t seq, const uint8_t* data, size_t len) {
+        size_t n = tcp_build(seg_, t.lport, t.rport, seq, (flags & TCP_ACK) ? t.rcv_nxt : 0, flags, tcp_rwnd(t),
+                             (flags & TCP_SYN) != 0, data, len, t.rip);
+        ++tcp_stats_.segs_out;
+        ip_send(t.rip, PROTO_TCP, seg_, n);
+    }
+
+    void tcp_send_rst(uint32_t dst, uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, bool with_ack) {
+        size_t n = tcp_build(seg_, sport, dport, seq, ack, static_cast<uint8_t>(TCP_RST | (with_ack ? TCP_ACK : 0)), 0, false, nullptr, 0, dst);
+        ++tcp_stats_.rst_sent;
+        ip_send(dst, PROTO_TCP, seg_, n);
+    }
+
+    void tcp_rtt_sample(Tcb& t, uint64_t r64) {                // RFC 6298
+        uint32_t r = static_cast<uint32_t>(r64 > TCP_RTO_MAX ? TCP_RTO_MAX : r64);
+        if (!t.srtt_us) { t.srtt_us = r ? r : 1; t.rttvar_us = r / 2; }
+        else {
+            uint32_t d = t.srtt_us > r ? t.srtt_us - r : r - t.srtt_us;
+            t.rttvar_us = (3 * t.rttvar_us + d) / 4;
+            t.srtt_us = (7 * t.srtt_us + r) / 8;
+        }
+        uint64_t rto = static_cast<uint64_t>(t.srtt_us) + 4ULL * t.rttvar_us;
+        t.rto_us = rto < TCP_RTO_MIN ? TCP_RTO_MIN : (rto > TCP_RTO_MAX ? TCP_RTO_MAX : rto);
+    }
+
+    void tcp_output(Tcb& t) {
+        if (t.state != TcpState::ESTABLISHED && t.state != TcpState::CLOSE_WAIT && t.state != TcpState::FIN_WAIT_1 &&
+            t.state != TcpState::CLOSING && t.state != TcpState::LAST_ACK) return;
+        for (;;) {
+            uint32_t inflight = t.snd_nxt - t.snd_una;
+            uint32_t sent = t.fin_sent ? inflight - 1 : inflight;
+            if (sent >= t.tx_len || inflight >= t.snd_wnd) break;
+            uint32_t n = t.tx_len - sent;
+            if (n > t.snd_wnd - inflight) n = t.snd_wnd - inflight;
+            if (n > t.mss) n = t.mss;
+            tcp_send_seg(t, TCP_ACK | TCP_PSH, t.snd_nxt, t.tx + sent, n);
+            if (!t.rtt_on) { t.rtt_on = true; t.rtt_seq = t.snd_nxt; t.rtt_t0 = now_us_; }
+            t.snd_nxt += n;
+        }
+        if (t.fin_queued && !t.fin_sent && t.snd_nxt - t.snd_una == t.tx_len) {
+            tcp_send_seg(t, TCP_FIN | TCP_ACK, t.snd_nxt, nullptr, 0);
+            t.snd_nxt += 1;
+            t.fin_sent = true;
+            if (t.state == TcpState::ESTABLISHED) t.state = TcpState::FIN_WAIT_1;
+            else if (t.state == TcpState::CLOSE_WAIT) t.state = TcpState::LAST_ACK;
+        }
+        bool pending = t.snd_nxt != t.snd_una || (t.tx_len && t.snd_wnd == 0);
+        if (!pending) t.rtx_at = 0;
+        else if (!t.rtx_at) t.rtx_at = now_us_ + t.rto_us;
+    }
+
+    void tcp_tick() {
+        for (auto& t : tcb_) {
+            if (!t.owned && t.state == TcpState::CLOSED) continue;
+            if (t.state == TcpState::TIME_WAIT) { if (now_us_ >= t.tw_until) tcp_closed(t, nullptr); continue; }
+            if (!t.rtx_at || now_us_ < t.rtx_at) continue;
+            ++tcp_stats_.retransmits;
+            t.rtt_on = false;                                    // Karn: nao mede o que foi reenviado
+            t.rto_us = t.rto_us * 2 > TCP_RTO_MAX ? TCP_RTO_MAX : t.rto_us * 2;
+            if (t.state == TcpState::SYN_SENT) {
+                if (++t.retries > TCP_SYN_RETRIES) { tcp_closed(t, "tempo esgotado ao conectar (servidor nao respondeu)"); continue; }
+                t.rtx_at = now_us_ + t.rto_us;
+                tcp_send_seg(t, TCP_SYN, t.iss, nullptr, 0);
+                continue;
+            }
+            if (++t.retries > TCP_RETRIES) {
+                tcp_send_rst(t.rip, t.lport, t.rport, t.snd_nxt, 0, false);
+                tcp_closed(t, "tempo esgotado (o servidor parou de responder)");
+                continue;
+            }
+            if (t.snd_nxt == t.snd_una && t.tx_len && t.snd_wnd == 0) {   // sonda de janela zero (1 byte)
+                tcp_send_seg(t, TCP_ACK, t.snd_una, t.tx, 1);
+                t.snd_nxt = t.snd_una + 1;
+                t.rtx_at = now_us_ + t.rto_us;
+                continue;
+            }
+            t.snd_nxt = t.snd_una;                               // go-back-N
+            t.fin_sent = false;
+            t.rtx_at = 0;
+            tcp_output(t);
+            if (!t.rtx_at && t.snd_nxt != t.snd_una) t.rtx_at = now_us_ + t.rto_us;
+        }
+    }
+
+    static uint16_t tcp_mss_option(const uint8_t* p, size_t hl) {
+        for (size_t i = 20; i < hl;) {
+            uint8_t k = p[i];
+            if (k == 0) break;
+            if (k == 1) { ++i; continue; }
+            if (i + 1 >= hl) break;
+            uint8_t l = p[i + 1];
+            if (l < 2 || i + l > hl) break;
+            if (k == 2 && l == 4) {
+                uint16_t m = rd16(p + i + 2);
+                return m < 64 ? 64 : (m > ETH_MTU - IP_HDR - 20 ? static_cast<uint16_t>(ETH_MTU - IP_HDR - 20) : m);
+            }
+            i += l;
+        }
+        return 536;                                              // padrao da RFC 9293
+    }
+
+    void tcp_input(uint32_t src, uint32_t dst, const uint8_t* p, size_t n) {
+        if (n < 20) { ++stats_.rx_dropped; return; }
+        size_t hl = static_cast<size_t>(p[12] >> 4) * 4;
+        if (hl < 20 || hl > n) { ++stats_.rx_dropped; return; }
+        if (csum_fold(csum_partial(p, n, pseudo_sum(src, dst, PROTO_TCP, n))) != 0) {
+            ++stats_.rx_bad_checksum; ++tcp_stats_.bad_checksum; return;
+        }
+        ++tcp_stats_.segs_in;
+        uint16_t sport = rd16(p), dport = rd16(p + 2);
+        uint32_t seq = rd32(p + 4), ack = rd32(p + 8);
+        uint8_t fl = p[13];
+        uint16_t wnd = rd16(p + 14);
+        const uint8_t* data = p + hl;
+        size_t dlen = n - hl;
+        Tcb* t = nullptr;
+        for (auto& c : tcb_)
+            if (c.owned && c.state != TcpState::CLOSED && c.rip == src && c.rport == sport && c.lport == dport) { t = &c; break; }
+        if (!t) {                                                // ninguem nessa porta: RST (nunca em resposta a RST)
+            if (fl & TCP_RST) return;
+            if (fl & TCP_ACK) tcp_send_rst(src, dport, sport, ack, 0, false);
+            else tcp_send_rst(src, dport, sport, 0, seq + static_cast<uint32_t>(dlen) + ((fl & TCP_SYN) ? 1u : 0u) + ((fl & TCP_FIN) ? 1u : 0u), true);
+            return;
+        }
+        if (t->state == TcpState::SYN_SENT) {
+            bool ack_ok = (fl & TCP_ACK) && ack == t->iss + 1;
+            if ((fl & TCP_ACK) && !ack_ok) { if (!(fl & TCP_RST)) tcp_send_rst(src, dport, sport, ack, 0, false); return; }
+            if (fl & TCP_RST) { if (ack_ok) { ++tcp_stats_.rst_in; tcp_closed(*t, "conexao recusada pelo servidor"); } return; }
+            if (!(fl & TCP_SYN) || !ack_ok) return;              // abertura simultanea: nao suportada
+            t->rcv_nxt = seq + 1;
+            t->snd_una = t->snd_nxt = ack;
+            t->snd_wnd = wnd;
+            t->mss = tcp_mss_option(p, hl);
+            if (t->rtt_on && t->retries == 0) tcp_rtt_sample(*t, now_us_ - t->rtt_t0);
+            t->rtt_on = false;
+            t->retries = 0;
+            t->rtx_at = 0;
+            t->state = TcpState::ESTABLISHED;
+            tcp_send_seg(*t, TCP_ACK, t->snd_nxt, nullptr, 0);
+            tcp_output(*t);
+            return;
+        }
+        uint32_t rwnd = tcp_rwnd(*t);
+        if (fl & TCP_RST) {                                      // RFC 5961: so aceita RST exato
+            if (seq == t->rcv_nxt) { ++tcp_stats_.rst_in; tcp_closed(*t, "conexao reiniciada pelo servidor"); }
+            else if (!seq_lt(seq, t->rcv_nxt) && seq_lt(seq, t->rcv_nxt + (rwnd ? rwnd : 1))) tcp_send_seg(*t, TCP_ACK, t->snd_nxt, nullptr, 0);
+            return;
+        }
+        if (fl & TCP_SYN) { tcp_send_seg(*t, TCP_ACK, t->snd_nxt, nullptr, 0); return; }   // ACK de desafio
+        if (!(fl & TCP_ACK)) return;
+        if (seq_lt(t->snd_nxt, ack)) { tcp_send_seg(*t, TCP_ACK, t->snd_nxt, nullptr, 0); return; }  // reconhece o que nunca enviamos
+        if (seq_lt(t->snd_una, ack)) {
+            uint32_t acked = ack - t->snd_una;
+            bool fin_acked = t->fin_sent && ack == t->snd_nxt;
+            uint32_t data_acked = acked - (fin_acked ? 1u : 0u);
+            if (data_acked > t->tx_len) data_acked = t->tx_len;
+            memmove(t->tx, t->tx + data_acked, t->tx_len - data_acked);
+            t->tx_len -= data_acked;
+            t->snd_una = ack;
+            if (t->rtt_on && seq_lt(t->rtt_seq, ack)) { tcp_rtt_sample(*t, now_us_ - t->rtt_t0); t->rtt_on = false; }
+            t->retries = 0;
+            t->rtx_at = t->snd_nxt != t->snd_una ? now_us_ + t->rto_us : 0;
+            if (fin_acked) {
+                if (t->state == TcpState::FIN_WAIT_1) t->state = TcpState::FIN_WAIT_2;
+                else if (t->state == TcpState::CLOSING) { t->state = TcpState::TIME_WAIT; t->tw_until = now_us_ + TCP_TIME_WAIT; }
+                else if (t->state == TcpState::LAST_ACK) { tcp_closed(*t, nullptr); return; }
+            }
+        } else if (t->snd_wnd == 0) t->retries = 0;              // resposta a sonda: o servidor esta vivo
+        t->snd_wnd = wnd;
+        if (wnd == 0 && !t->zero_wnd) ++tcp_stats_.zero_window;
+        t->zero_wnd = wnd == 0;
+
+        bool need_ack = false;
+        bool fin = (fl & TCP_FIN) != 0;
+        if (dlen || fin) {
+            need_ack = true;
+            bool can_rx = t->state == TcpState::ESTABLISHED || t->state == TcpState::FIN_WAIT_1 || t->state == TcpState::FIN_WAIT_2;
+            uint32_t s = seq;
+            const uint8_t* d = data;
+            size_t l = dlen;
+            if (seq_lt(s, t->rcv_nxt)) {                         // reenvio com parte ja recebida
+                uint32_t skip = t->rcv_nxt - s;
+                if (skip >= l + (fin ? 1u : 0u)) { l = 0; fin = false; s = t->rcv_nxt; }
+                else { d += skip; l -= skip; s = t->rcv_nxt; }
+            }
+            if (s != t->rcv_nxt) ++tcp_stats_.out_of_order;     // buraco: descarta e pede de novo
+            else if (can_rx) {
+                size_t room = TCP_RX - t->rx_len;
+                size_t take = l < room ? l : room;
+                size_t at = (t->rx_head + t->rx_len) % TCP_RX;
+                size_t first = take < TCP_RX - at ? take : TCP_RX - at;
+                memcpy(t->rx + at, d, first);
+                memcpy(t->rx, d + first, take - first);
+                t->rx_len += static_cast<uint32_t>(take);
+                t->rcv_nxt += static_cast<uint32_t>(take);
+                if (fin && take == l) {
+                    t->rcv_nxt += 1;
+                    t->peer_fin = true;
+                    if (t->state == TcpState::ESTABLISHED) t->state = TcpState::CLOSE_WAIT;
+                    else if (t->state == TcpState::FIN_WAIT_1) t->state = TcpState::CLOSING;
+                    else if (t->state == TcpState::FIN_WAIT_2) { t->state = TcpState::TIME_WAIT; t->tw_until = now_us_ + TCP_TIME_WAIT; }
+                }
+            }
+        }
+        if (need_ack) tcp_send_seg(*t, TCP_ACK, t->snd_nxt, nullptr, 0);
+        tcp_output(*t);
+    }
+
     // ------------------------------------------------------------ DNS (RFC 1035)
     Resolve resolve_impl(const char* name, uint32_t& ip, const char*& err) {
         if (parse_ipv4(name, ip)) return Resolve::DONE;
@@ -806,6 +1198,8 @@ private:
     DnsCache  dcache_[DNS_CACHE_N]{};
     DnsQuery  dq_[DNS_Q_N]{};
     uint32_t  dns_sent_ = 0, dns_hits_ = 0;
+    Tcb       tcb_[TCP_N]{};
+    TcpStats  tcp_stats_{};
 
     DhcpState dhcp_state_ = DhcpState::OFF;
     uint32_t  dhcp_xid_ = 0, dhcp_offer_ = 0, dhcp_server_ = 0;

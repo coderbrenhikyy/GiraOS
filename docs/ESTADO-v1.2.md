@@ -11,10 +11,10 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 405 aprovados, 0 falhas (eram 271 na v1.1; 114 novos de rede) |
+| Testes unitários (ASan + UBSan) | 445 aprovados, 0 falhas (eram 271 na v1.1; 154 novos de rede) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 50 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 | 45 aprovadas, 59 capturas (14 em `docs/capturas/`) |
+| Vitrine 1280×720 | 52 aprovadas, 60 capturas (15 em `docs/capturas/`) |
 | Boot em QEMU / hardware físico | **não executado** |
 
 Reproduzir: `./build.sh test`.
@@ -85,19 +85,37 @@ e o botão "Renovar DHCP" agora renova de verdade.
 **Para testar no QEMU (não executado aqui):** `-netdev user,id=n0 -device virtio-net-pci,netdev=n0`.
 O ping para fora da rede "user" do QEMU depende de permissão de ICMP no hospedeiro.
 
-**Pendências da rede:** TCP, HTTP, TLS (o Navegador continua só com páginas locais); IPv6; Wi-Fi e
-outras placas Ethernet (e1000, RTL8139, USB); SNP do firmware no modo firmware; remontagem de
-fragmentos IPv4. O texto fixo no rodapé de *Ajustes → Rede* ainda cita TCP e SNP, que não existem:
-precisa ser corrigido quando a tela for revisada.
+### 2.6 TCP, HTTP e o Navegador na web
+
+| Peça | Arquivo | O que faz |
+|---|---|---|
+| TCP (cliente) | `net/net.hpp` | aperto de mão com MSS; recepção em ordem num anel de 32 KiB com janela real; retransmissão go-back-N com RTO da RFC 6298 e regra de Karn; sonda de janela zero; FIN/TIME_WAIT; RST exato e ACK de desafio (RFC 5961); RST para conexões desconhecidas; 4 conexões simultâneas |
+| HTTP/1.1 | `net/http.hpp` | URL (porta, consulta, %XX, recusa usuário@ e IPv6), resolução de links da RFC 3986, corpo por Content-Length, chunked e fechamento, até 5 redirecionamentos, limites de 32 KiB de cabeçalho e 8 MiB de corpo, Content-Length duplicado recusado |
+| Navegador | `ui/apps/app_browser.hpp` | carrega `http://` sem travar (página "Carregando…" com KiB recebidos), links relativos e absolutos no mesmo servidor, endereço digitado sem esquema vira `http://`, barra de endereços atualizada após redirecionamento, páginas de erro específicas (servidor não encontrado, sem rede, recusado, tempo esgotado) |
+| HTTPS | — | **não implementado**. `https://` mostra uma página dizendo isso e oferece a versão `http://`; nada simula conexão segura |
+
+O rodapé de *Ajustes → Rede* foi corrigido (citava SNP, que não existe).
+
+**Validação (simulação):** o roteador virtual ganhou um servidor TCP/HTTP próprio em 198.51.100.10:80
+com páginas normais, grandes (200 000 bytes), chunked, redirecionamentos, laço de redirecionamento,
+corpo curto, RST no meio e respostas hostis. Testes: aperto de mão, RTO, fechamento limpo nos dois
+lados, porta recusada, SYN sem resposta (desiste após 31 s), controle de fluxo com leitor lento
+(janela zero e reabertura), perda de segmento nos dois sentidos com recuperação e conteúdo idêntico,
+RST para segmento perdido, 20 000 segmentos TCP mutados, 9 casos de resolução de URL e o Navegador
+abrindo página http, seguindo link relativo e redirecionamento. Captura: `docs/capturas/v18b_navegador_http.png`.
+
+**Pendências da rede:** TLS/HTTPS (e por isso a busca pelo Google, que exige HTTPS); imagens de páginas
+da web (só imagens locais aparecem); IPv6; Wi-Fi e outras placas Ethernet (e1000, RTL8139, USB); rede no
+modo firmware (SNP); remontagem de fragmentos IPv4; recepção TCP fora de ordem (hoje descarta e pede de novo).
 
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
 a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:**
 
-- **Rede:** a base está pronta (seção 2.5). Faltam TCP, HTTP e TLS, então o Navegador ainda só abre
-  páginas locais. Também faltam Wi-Fi, IPv6 e outras placas.
-- **Navegador:** sem favoritos, histórico persistente, abas novas ou motor de busca configurável.
+- **Rede:** base, TCP e HTTP prontos (seções 2.5 e 2.6). Falta TLS, então `https://` não abre.
+  Também faltam Wi-Fi, IPv6 e outras placas.
+- **Navegador:** sem favoritos, histórico persistente, abas ou motor de busca (o Google exige HTTPS).
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI, NVMe e TCP não integrados.
 - **IDE e Música:** não foram redesenhadas.
@@ -109,6 +127,6 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas, por dependência: (1) TCP + HTTP sobre a pilha base,
-testável no mesmo roteador virtual; (2) TLS; (3) favoritos/busca no Navegador; (4) redesenho da IDE e da Música;
+Ordem sugerida para as próximas rodadas, por dependência: (1) TLS 1.3 (SHA-256, HKDF, X25519,
+ChaCha20-Poly1305/AES-GCM, X.509 e raízes) para abrir `https://` e a busca; (2) (3) favoritos/busca no Navegador; (4) redesenho da IDE e da Música;
 (5) apps novos, um por rodada.
