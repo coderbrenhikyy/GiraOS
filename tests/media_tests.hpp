@@ -1,5 +1,5 @@
 // Testes de midia: decodificador H.264 (bit a bit contra a decodificacao do ffmpeg),
-// leitor MP4 (video e audio MP3/FLAC/PCM, AAC recusado), codificador H.264 e FLAC
+// leitor MP4 (video e audio MP3/FLAC/PCM/AAC-LC), codificador H.264 e FLAC
 // (ida e volta), fontes do Revela com cache de quadros, e arquivos corrompidos sob ASan.
 
 namespace media_t {
@@ -120,17 +120,22 @@ void test_media() {
         bool aac = false;
         if (host_read("h264/com_aac.mp4", f)) {
             mp4::Demuxer m;
-            aac = m.open(reinterpret_cast<const uint8_t*>(f.data), f.size) && m.audio() >= 0 && m.tracks[m.audio()].codec == mp4::Codec::AAC && !m.tracks[m.audio()].supported() &&
-                  kstd::contains(m.tracks[m.audio()].note, "AAC") && m.video() >= 0;
+            aac = m.open(reinterpret_cast<const uint8_t*>(f.data), f.size) && m.audio() >= 0 && m.tracks[m.audio()].codec == mp4::Codec::AAC && m.tracks[m.audio()].supported() &&
+                  m.tracks[m.audio()].media_start == 1024 && m.tracks[m.audio()].edit_dur > 0 && m.video() >= 0;
+            // perfis que o decodificador nao cobre continuam recusados com motivo
+            const uint8_t main_asc[2] = {0x0A, 0x10}, he_asc[5] = {0x2B, 0x92, 0x08, 0x00, 0x00}, lc960[2] = {0x12, 0x14};
+            audio::aacd::Asc a1 = audio::aacd::parse_asc(main_asc, 2), a2 = audio::aacd::parse_asc(he_asc, 5), a3 = audio::aacd::parse_asc(lc960, 2);
+            aac = aac && a1.err && kstd::contains(a1.err, "Main") && !a2.err && a2.sbr && a2.aot == 2 && a3.err && kstd::contains(a3.err, "960");
             m.release();
         }
-        CHECK(aac, "mp4: audio AAC identificado e recusado com aviso (o video continua abrindo)");
+        CHECK(aac, "mp4: faixa AAC-LC aceita (esds, atraso de 1024 da lista de edicao); AAC Main e quadros de 960 recusados; HE-AAC le a camada base");
         f.release();
     }
     {   // FLAC e PCM dentro do contêiner, decodificados, contra o PCM do ffmpeg
         OmniFS& fs = ufs();
         struct S { const char* host; const char* name; const char* ref; double min_snr; };
-        const S cases[] = {{"h264/com_flac.mp4", "com_flac.mp4", "h264/com_flac.mp4.s16", 90}, {"h264/com_pcm.mov", "com_pcm.mov", "h264/com_pcm.mov.s16", 90}, {"h264/com_mp3.mp4", "com_mp3.mp4", "h264/com_mp3.mp4.s16", 25}};
+        const S cases[] = {{"h264/com_flac.mp4", "com_flac.mp4", "h264/com_flac.mp4.s16", 90}, {"h264/com_pcm.mov", "com_pcm.mov", "h264/com_pcm.mov.s16", 90},
+                           {"h264/com_mp3.mp4", "com_mp3.mp4", "h264/com_mp3.mp4.s16", 25}, {"h264/com_aac.mp4", "com_aac.mp4", "h264/com_aac.mp4.s16", 80}};
         int good = 0;
         int dir = fs.mkdirs(OmniFS::ROOT, "/teste_midia");
         for (const S& c : cases) {
@@ -155,7 +160,7 @@ void test_media() {
             good += ok;
             src.release(); f.release(); ref.release();
         }
-        CHECK(good == 3, "fontes: audio FLAC e PCM do contêiner iguais ao ffmpeg (>= 90 dB); MP3 do MP4 coerente apos reamostrar para 48 kHz");
+        CHECK(good == 4, "fontes: audio FLAC e PCM do contêiner iguais ao ffmpeg (>= 90 dB), AAC-LC >= 80 dB apos reamostrar; MP3 do MP4 coerente");
     }
     // ---------------------------------------------------------------- 3) codificador H.264 (ida e volta)
     {

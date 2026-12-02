@@ -15,6 +15,8 @@
 #include "../kernel/archive.hpp"
 #include "../kernel/fat.hpp"
 #include "../kernel/audio/player.hpp"
+#include "../kernel/audio/aac.hpp"
+#include "../kernel/audio/m4a.hpp"
 #include "../kernel/compat/compat.hpp"
 
 extern "C" {
@@ -449,7 +451,8 @@ void test_archive() {
                     {"disk/binarios/linux_x86_64.elf", Kind::ELF}, {"disk/binarios/windows_x64.exe", Kind::PE},
                     {"disk/binarios/macos_arm64.macho", Kind::MACHO}, {"disk/apps/demo.apk", Kind::APK},
                     {"disk/apps/classes.dex", Kind::DEX}, {"disk/compactados/armazenado4.rar", Kind::RAR},
-                    {"disk/compactados/fonte.tar", Kind::TAR}, {"disk/imagens/volume_fat32.img", Kind::DISK_IMAGE}};
+                    {"disk/compactados/fonte.tar", Kind::TAR}, {"disk/imagens/volume_fat32.img", Kind::DISK_IMAGE},
+                    {"disk/musicas/aac_lc_estereo.aac", Kind::AAC}, {"disk/musicas/aac_lc_mono.aac", Kind::AAC}, {"disk/musicas/m4a_aac_estereo.m4a", Kind::M4A}};
     int good = 0;
     for (const auto& c : cases) {
         if (!host_read(c.file, f)) continue;
@@ -457,7 +460,7 @@ void test_archive() {
         if (detect(base, reinterpret_cast<const uint8_t*>(f.data), f.size).kind == c.k) ++good;
         else printf("  deteccao falhou: %s\n", c.file);
     }
-    CHECK(good == 12, "magic bytes: 12 formatos reconhecidos");
+    CHECK(good == 15, "magic bytes: 15 formatos reconhecidos (inclusive AAC em ADTS com etiqueta ID3 e M4A)");
     CHECK(detect("x.md", reinterpret_cast<const uint8_t*>("# t"), 3).kind == Kind::MARKDOWN && detect("a.json", reinterpret_cast<const uint8_t*>("{}"), 2).kind == Kind::JSON, "extensao .md/.json");
     f.release(); out.release();
 }
@@ -479,6 +482,87 @@ static double snr_db(const int16_t* a, size_t na, const int16_t* b, size_t nb, i
     }
     if (lag_out) *lag_out = best_lag;
     return best;
+}
+
+// AAC-LC: vetores por ferramenta contra o PCM do ffmpeg + contadores provando a cobertura.
+static void test_aac_vectors() {
+    struct V { const char* name; uint32_t rate, ch; };
+    const V vs[] = {{"transientes48.aac", 48000, 2}, {"transientes11.aac", 11025, 2}, {"ruido32.aac", 32000, 2}, {"tom96.aac", 96000, 2},
+                    {"tom8_mono.aac", 8000, 1}, {"tom16_tns.aac", 16000, 2}, {"intensidade44.aac", 44100, 2}, {"canais51.aac", 48000, 2}, {"pulsos.aac", 44100, 1}};
+    audio::AacDecoder::Stats tot{};
+    int good = 0;
+    double worst = 999;
+    for (const V& v : vs) {
+        char path[96] = "aac/", ref[96] = "aac/";
+        kstd::strcat_safe(path, v.name, sizeof(path));
+        kstd::strcat_safe(ref, v.name, sizeof(ref));
+        kstd::strcat_safe(ref, ".s16", sizeof(ref));
+        kbuf f, r;
+        if (!host_read(path, f) || !host_read(ref, r)) { printf("  [aac] sem %s\n", v.name); continue; }
+        audio::AacDecoder* d = new (kmalloc(sizeof(audio::AacDecoder))) audio::AacDecoder();
+        kvec<int16_t> out;
+        bool ok = d->open(reinterpret_cast<const uint8_t*>(f.data), f.size);
+        if (!ok) printf("  [aac] %s: %s\n", v.name, d->error());
+        int16_t buf[4096];
+        int n;
+        while (ok && (n = d->decode(buf, 2048)) > 0) for (int i = 0; i < n * static_cast<int>(d->channels()); ++i) out.push(buf[i]);
+        int lag = 99;
+        double s = ok ? snr_db(out.data, out.size, reinterpret_cast<const int16_t*>(r.data), r.size / 2, static_cast<int>(v.ch), &lag) : 0;
+        ok = ok && s >= 90 && lag == 0 && out.size == r.size / 2 && d->rate() == v.rate && d->channels() == v.ch && d->bad_frames() == 0;
+        if (!ok) printf("  [aac] %s: snr %.1f atraso %d tamanho %zu/%zu\n", v.name, s, lag, out.size, r.size / 2);
+        if (s < worst) worst = s;
+        good += ok;
+        const audio::AacDecoder::Stats& st = d->stats;
+        tot.short_win += st.short_win; tot.tns += st.tns; tot.pns_bands += st.pns_bands; tot.is_bands += st.is_bands;
+        tot.ms_bands += st.ms_bands; tot.pulses += st.pulses; tot.kbd += st.kbd; tot.blocks += st.blocks;
+        d->release(); kfree(d);
+        out.release(); f.release(); r.release();
+    }
+    char msg[200] = "AAC-LC: 9 vetores (8 a 96 kHz, 5.1 com downmix, pulsos montados bit a bit) iguais ao ffmpeg, pior SNR ";
+    kstd::cat_u64(msg, static_cast<uint64_t>(worst > 0 ? worst : 0), sizeof(msg));
+    kstd::strcat_safe(msg, " dB, mesma duracao", sizeof(msg));
+    CHECK(good == 9 && worst >= 90, msg);
+    printf("  aac: %u blocos; curtas %u, TNS %u, PNS %u bandas, intensidade %u, M/S %u, pulsos %u, KBD %u\n", tot.blocks, tot.short_win, tot.tns, tot.pns_bands,
+           tot.is_bands, tot.ms_bands, tot.pulses, tot.kbd);
+    CHECK(tot.short_win && tot.tns && tot.pns_bands && tot.is_bands && tot.ms_bands && tot.pulses && tot.kbd,
+          "AAC-LC: janelas curtas, TNS, PNS, estereo de intensidade, M/S, pulsos e janela KBD exercitados pelos vetores");
+}
+
+// M4A (AAC-LC em MP4): lista de edicao (sem o atraso de 1024 nem o enchimento final),
+// metadados iTunes, busca, e o player tocando o arquivo da pasta de musicas.
+static void test_m4a() {
+    kbuf f, r;
+    if (!host_read("disk/musicas/m4a_aac_estereo.m4a", f) || !host_read("ref/m4a_aac_estereo.m4a.s16", r)) { CHECK(false, "m4a: fixture"); return; }
+    audio::M4aDecoder* d = new (kmalloc(sizeof(audio::M4aDecoder))) audio::M4aDecoder();
+    bool ok = d->open(reinterpret_cast<const uint8_t*>(f.data), f.size);
+    if (!ok) printf("  [m4a] %s\n", d->error());
+    kvec<int16_t> out;
+    int16_t buf[4096];
+    int n;
+    while (ok && (n = d->decode(buf, 2048)) > 0) for (int i = 0; i < n * 2; ++i) out.push(buf[i]);
+    const int16_t* rd = reinterpret_cast<const int16_t*>(r.data);
+    size_t frames = out.size / 2, rframes = r.size / 4;
+    int lag = 99;
+    double s = ok ? snr_db(out.data, out.size, rd, r.size / 2, 2, &lag) : 0;
+    // o ffmpeg 6.1 nao corta o enchimento do ultimo quadro; o GiraOS entrega a duracao exata da edicao
+    bool dur_ok = frames == d->total_frames() && frames + 1024 > rframes && frames <= rframes && frames >= 119900 && frames <= 120100;
+    bool meta_ok = kstd::streq(d->meta().title, "Tom de Teste") && kstd::streq(d->meta().artist, "GiraAudio");
+    char msg[200] = "m4a: AAC-LC em MP4 igual ao ffmpeg (SNR ";
+    kstd::cat_u64(msg, static_cast<uint64_t>(s > 0 ? s : 0), sizeof(msg));
+    kstd::strcat_safe(msg, " dB, atraso 0), duracao exata da lista de edicao, titulo/artista iTunes", sizeof(msg));
+    CHECK(ok && s >= 90 && lag == 0 && dur_ok && meta_ok && d->rate() == 48000 && d->channels() == 2, msg);
+    bool seek_ok = false;
+    if (ok) {
+        d->seek(48000);
+        int got = d->decode(buf, 16);
+        seek_ok = got == 16 && kmath::fabs(static_cast<double>(buf[0]) - rd[48000 * 2]) <= 2 && kmath::fabs(static_cast<double>(buf[31]) - rd[48000 * 2 + 31]) <= 2;
+        d->seek(24000);                                    // para tras tambem e direto
+        got = d->decode(buf, 4);
+        seek_ok = seek_ok && got == 4 && kmath::fabs(static_cast<double>(buf[0]) - rd[24000 * 2]) <= 2;
+    }
+    CHECK(seek_ok, "m4a: busca para frente e para tras cai na amostra exata");
+    d->release(); kfree(d);
+    out.release(); f.release(); r.release();
 }
 
 template <typename D>
@@ -539,6 +623,10 @@ void test_audio() {
     check_decoder<audio::Mp3Decoder>("mp3_128k_estereo.mp3", 90, 44100, 2, "Tom de Teste");
     check_decoder<audio::Mp3Decoder>("mp3_vbr_mono.mp3", 90, 44100, 1);
     check_decoder<audio::VorbisDecoder>("ogg_vorbis_estereo.ogg", 90, 44100, 2, "Tom de Teste");
+    check_decoder<audio::AacDecoder>("aac_lc_estereo.aac", 90, 44100, 2, "Tom de Teste");
+    check_decoder<audio::AacDecoder>("aac_lc_mono.aac", 90, 22050, 1);
+    test_aac_vectors();
+    test_m4a();
 
     // Motor do player: fila de uma pasta, reamostragem 44.1k -> 48k no mixer do simulador.
     BootInfo bi{};

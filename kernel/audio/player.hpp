@@ -2,6 +2,8 @@
 #include "decoder.hpp"
 #include "mp3.hpp"
 #include "vorbis.hpp"
+#include "aac.hpp"
+#include "m4a.hpp"
 #include "sink.hpp"
 #include "../vfs.hpp"
 #include "../archive.hpp"
@@ -23,7 +25,8 @@ public:
         const OmniNode& n = fs.node(idx);
         if (n.is_dir) return false;
         archive::Kind k = archive::detect(n.name, reinterpret_cast<const uint8_t*>(n.content), n.size_bytes).kind;
-        return k == archive::Kind::WAV || k == archive::Kind::MP3 || k == archive::Kind::FLAC || k == archive::Kind::OGG;
+        return k == archive::Kind::WAV || k == archive::Kind::MP3 || k == archive::Kind::FLAC || k == archive::Kind::OGG || k == archive::Kind::AAC ||
+               k == archive::Kind::M4A;
     }
 
     // Adiciona um arquivo (ou todos os audios de uma pasta) a fila.
@@ -55,6 +58,8 @@ public:
             case archive::Kind::FLAC: dec_ = make<FlacDecoder>(); break;
             case archive::Kind::MP3:  dec_ = make<Mp3Decoder>(); break;
             case archive::Kind::OGG:  dec_ = make<VorbisDecoder>(); break;
+            case archive::Kind::AAC:  dec_ = make<AacDecoder>(); break;
+            case archive::Kind::M4A:  dec_ = make<M4aDecoder>(); break;
             default: dec_ = nullptr; break;
         }
         if (!dec_) { last_error_ = "formato de audio nao reconhecido"; return false; }

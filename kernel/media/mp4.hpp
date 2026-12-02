@@ -3,13 +3,14 @@
 //
 // Leitor: caixas ftyp/moov/trak/mdia/minf/stbl, tabelas de amostras (stts, ctts,
 // stss, stsc, stsz/stz2, stco/co64) achatadas em vetores, lista de edicao (elst),
-// descricoes avc1/avc3 (avcC), mp4a (esds: MP3 ou AAC), fLaC (dfLa) e PCM
+// descricoes avc1/avc3 (avcC), mp4a (esds: MP3 ou AAC-LC), fLaC (dfLa) e PCM
 // (sowt, twos, lpcm, in24, in32, fl32, raw). Cada faixa diz qual codec tem e, se nao
 // for suportado, por que (nota honesta). MP4 fragmentado (moof) e recusado.
 // Gravador: ftyp + moov + mdat ("faststart": o indice vem antes dos dados, o arquivo
 // toca enquanto baixa), faixa de video avc1 e faixa de audio fLaC.
 // Seguranca: todo tamanho e deslocamento e validado contra o arquivo antes do uso.
 #include "../heap.hpp"
+#include "../audio/aac.hpp"
 
 namespace mp4 {
 
@@ -47,6 +48,7 @@ struct Track {
     uint64_t  pcm_frames = 0;           // PCM: total de quadros de audio
     int64_t   media_start = 0;          // elst: primeira amostra apresentada (timescale da faixa)
     int64_t   delay = 0;                // elst: edicao vazia inicial (timescale da faixa)
+    int64_t   edit_dur = 0;             // elst: duracao apresentada (timescale da faixa; 0 = toda a midia)
 
     bool is_video() const { return handler == fcc("vide"); }
     bool is_audio() const { return handler == fcc("soun"); }
@@ -208,6 +210,9 @@ private:
                 int64_t mt = v1 ? static_cast<int64_t>(be64(d_ + q + 8)) : static_cast<int32_t>(be32(d_ + q + 4));
                 if (mt == -1) { tr.delay += static_cast<int64_t>(dur * tr.timescale / movie_timescale); continue; }
                 tr.media_start = mt;
+                // duracao do trecho, convertida sem estourar 64 bits
+                uint64_t ed = dur / movie_timescale * tr.timescale + (dur % movie_timescale) * tr.timescale / movie_timescale;
+                tr.edit_dur = ed > (1ull << 62) ? 0 : static_cast<int64_t>(ed);
                 break;
             }
         }
@@ -264,7 +269,12 @@ private:
         if (fmt == fcc("mp4a")) {
             if (find(kids, end, fcc("esds"), cs, ce) || (find(kids, end, fcc("wave"), cs, ce) && find(cs, ce, fcc("esds"), cs, ce))) esds(tr, cs, ce);
             if (tr.oti == 0x6B || tr.oti == 0x69) tr.codec = Codec::MP3;
-            else if (tr.oti == 0x40 || tr.oti == 0x66 || tr.oti == 0x67 || tr.oti == 0x68) { tr.codec = Codec::AAC; tr.note = "audio AAC ainda nao suportado (o video abre sem som)"; }
+            else if (tr.oti == 0x40 || tr.oti == 0x67) {            // AAC MPEG-4 / AAC-LC MPEG-2
+                tr.codec = Codec::AAC;
+                if (tr.cfg && tr.cfg_len >= 2) { audio::aacd::Asc a = audio::aacd::parse_asc(tr.cfg, tr.cfg_len); if (a.err) tr.note = a.err; }
+                else if (tr.oti == 0x40) tr.note = "AAC sem configuracao (esds)";
+            }
+            else if (tr.oti == 0x66 || tr.oti == 0x68) { tr.codec = Codec::AAC; tr.note = tr.oti == 0x66 ? "AAC Main (MPEG-2) nao suportado" : "AAC SSR (MPEG-2) nao suportado"; }
             else { tr.codec = Codec::OTHER; tr.note = "audio MPEG-4 desconhecido"; }
         } else if (fmt == fcc(".mp3")) {
             tr.codec = Codec::MP3;

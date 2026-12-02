@@ -82,9 +82,10 @@ public:
     const Meta& meta() const { return meta_; }
     const char* error() const { return err_ ? err_ : "ok"; }
 
-    // Busca generica: volta ao inicio e descarta quadros (preciso para todos os codecs).
+    // Busca: posicionamento direto quando o codec sabe (rewind_fast); senao, para tras volta
+    // ao inicio e para frente continua de onde esta, descartando quadros ate o alvo (preciso).
     bool seek(uint64_t frame) {
-        if (frame < decoded_frames_ || !rewind_fast(frame)) {
+        if (!rewind_fast(frame) && frame < decoded_frames_) {
             if (!rewind()) return false;
             reset_pending();
         }
@@ -152,6 +153,45 @@ inline void copy_tag(char* dst, size_t cap, const uint8_t* src, size_t n) {
         dst[k++] = static_cast<char>(c);
     }
     dst[k] = 0;
+}
+
+// Quadros de texto ID3v2 (TIT2/TPE1/TALB) — MP3 e AAC (ADTS) com etiqueta.
+inline void id3_text(char* dst, size_t cap, const uint8_t* s, size_t n) {
+    if (n < 1 || cap < 5) return;
+    uint8_t enc = s[0];
+    size_t k = 0;
+    if (enc == 0 || enc == 3) { // ISO-8859-1 (convertido) / UTF-8
+        for (size_t i = 1; i < n && s[i] && k + 4 < cap; ++i) {
+            if (enc == 0 && s[i] >= 0x80) k += static_cast<size_t>(kstd::utf8_encode(s[i], dst + k));
+            else dst[k++] = static_cast<char>(s[i]);
+        }
+    } else { // UTF-16 com/sem BOM
+        size_t i = 1;
+        bool be = enc == 2;
+        if (i + 2 <= n && s[i] == 0xFE && s[i + 1] == 0xFF) { be = true; i += 2; }
+        else if (i + 2 <= n && s[i] == 0xFF && s[i + 1] == 0xFE) { be = false; i += 2; }
+        for (; i + 1 < n && k + 4 < cap; i += 2) {
+            uint32_t cp = be ? (s[i] << 8) | s[i + 1] : s[i] | (s[i + 1] << 8);
+            if (!cp) break;
+            k += static_cast<size_t>(kstd::utf8_encode(cp, dst + k));
+        }
+    }
+    dst[k] = 0;
+}
+inline void id3v2_parse(Meta& m, const uint8_t* d, size_t n, uint8_t ver) {
+    for (size_t p = 10; p + 10 <= n;) {
+        const uint8_t* fr = d + p;
+        if (fr[0] == 0) break;
+        uint32_t sz = ver >= 4 ? (static_cast<uint32_t>(fr[4] & 0x7F) << 21) | ((fr[5] & 0x7F) << 14) | ((fr[6] & 0x7F) << 7) | (fr[7] & 0x7F)
+                               : (static_cast<uint32_t>(fr[4]) << 24) | (static_cast<uint32_t>(fr[5]) << 16) | (static_cast<uint32_t>(fr[6]) << 8) | fr[7];
+        if (sz == 0 || sz > n - p - 10) break;
+        char* dst = nullptr;
+        if (!memcmp(fr, "TIT2", 4)) dst = m.title;
+        else if (!memcmp(fr, "TPE1", 4)) dst = m.artist;
+        else if (!memcmp(fr, "TALB", 4)) dst = m.album;
+        if (dst) id3_text(dst, 96, fr + 10, sz);
+        p += 10 + sz;
+    }
 }
 
 // "TITLE=..." de comentarios Vorbis (FLAC e Ogg Vorbis).

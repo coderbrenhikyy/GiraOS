@@ -1523,16 +1523,16 @@ private:
         archive::TypeInfo t = apps::type_of(*fs_, exp_sel_);
         if (images_app_.can_open(*fs_, exp_sel_)) { images_app_.open_node(exp_sel_); focus_window(WIN_IMAGES); return; }
         if (BrowserApp::is_html(fs_->node(exp_sel_).name)) { browser_app_.open_node(exp_sel_); focus_window(WIN_BROWSER); return; }
-        {   // videos (MP4/MOV/M4V/GVQ) e projetos do Revela
+        {   // videos (MP4/MOV/M4V/GVQ) e projetos do Revela (o M4A, MP4 so de audio, vai para o player)
             const OmniNode& vn = fs_->node(exp_sel_);
-            if (media::sniff_video(reinterpret_cast<const uint8_t*>(vn.content), static_cast<size_t>(vn.size_bytes)) || archive::ends_with_ci(vn.name, ".revela")) {
+            if ((t.kind != K::M4A && media::sniff_video(reinterpret_cast<const uint8_t*>(vn.content), static_cast<size_t>(vn.size_bytes))) || archive::ends_with_ci(vn.name, ".revela")) {
                 focus_window(WIN_REVELA);
                 if (revela_app_.open_node(exp_sel_)) toast("Aberto no Revela", Tone::OK);
                 return;
             }
         }
         switch (t.kind) {
-            case K::WAV: case K::MP3: case K::FLAC: case K::OGG:
+            case K::WAV: case K::MP3: case K::FLAC: case K::OGG: case K::AAC: case K::M4A:
                 if (player_) {
                     size_t before = player_->queue().size;
                     if (player_->enqueue(exp_sel_) > 0 && player_->play_index(static_cast<int>(before))) { focus_window(WIN_PLAYER); toast("Tocando no GiraAudio", Tone::OK); }

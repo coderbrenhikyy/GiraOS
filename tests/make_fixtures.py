@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GiraOS Elite v0.4.1 — gera os arquivos de teste REAIS usados pelo simulador.
 
-Audio: codificado pelo ffmpeg (libmp3lame, flac, libvorbis) + PCM de referencia
+Audio: codificado pelo ffmpeg (libmp3lame, flac, libvorbis, aac) + PCM de referencia
 decodificado pelo proprio ffmpeg. Compactados: zipfile/tarfile/gzip da stdlib.
 RAR4/RAR5 (armazenados), imagens FAT16/FAT32 e DEX/APK sao montados aqui byte a
 byte. Binarios ELF/PE/Mach-O sao compilados pelo clang/lld do sistema.
@@ -49,6 +49,9 @@ audio_cases = [
     ("mp3_128k_estereo.mp3", ["-c:a", "libmp3lame", "-b:a", "128k"] + meta, 2, 44100),
     ("mp3_vbr_mono.mp3", ["-ac", "1", "-c:a", "libmp3lame", "-q:a", "4"], 1, 44100),
     ("ogg_vorbis_estereo.ogg", ["-c:a", "libvorbis", "-q:a", "4"] + meta, 2, 44100),
+    ("aac_lc_estereo.aac", ["-c:a", "aac", "-b:a", "128k", "-write_id3v2", "1"] + meta, 2, 44100),
+    ("aac_lc_mono.aac", ["-ac", "1", "-ar", "22050", "-c:a", "aac", "-b:a", "48k"], 1, 22050),
+    ("m4a_aac_estereo.m4a", ["-ar", "48000", "-c:a", "aac", "-b:a", "160k"] + meta, 2, 48000),
 ]
 refdir = os.path.join(OUT, "ref")
 os.makedirs(refdir, exist_ok=True)
@@ -56,6 +59,92 @@ for name, args, ch, rate in audio_cases:
     p = os.path.join(aud, name)
     ff(args, p)
     ref(p, os.path.join(refdir, name + ".s16"), ch, rate)
+
+# ------------------------------------------------------------------ AAC: vetores por ferramenta
+# Cada arquivo exercita algo diferente do decodificador AAC-LC (janelas curtas, TNS, PNS,
+# intensidade, M/S, taxas de 8 a 96 kHz, 5.1) e tem o PCM de referencia do ffmpeg.
+aacdir = os.path.join(OUT, "aac")
+os.makedirs(aacdir, exist_ok=True)
+TONE = "0.45*sin(2*PI*440*t)+0.2*sin(2*PI*1250*t)|0.45*sin(2*PI*660*t)+0.15*sin(2*PI*(200+900*t)*t)"
+CLK = ("if(lt(mod(t\\,0.3)\\,0.004)\\,0.9*sin(2*PI*2500*t)\\,0.05*sin(2*PI*300*t))|"
+       "if(lt(mod(t+0.1\\,0.3)\\,0.004)\\,0.9*sin(2*PI*1800*t)\\,0.05*sin(2*PI*500*t))")
+def ffa(src, args, out):
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", src] + args + [os.path.join(aacdir, out)])
+aac_vectors = [
+    ("transientes48.aac", "aevalsrc=%s:s=48000:d=2" % CLK, ["-c:a", "aac", "-b:a", "160k"], 2),
+    ("transientes11.aac", "aevalsrc=%s:s=11025:d=2" % CLK, ["-c:a", "aac", "-b:a", "32k"], 2),
+    ("ruido32.aac", "anoisesrc=d=2:c=pink:r=32000:a=0.3", ["-ac", "2", "-c:a", "aac", "-b:a", "48k"], 2),
+    ("tom96.aac", "aevalsrc=%s:s=96000:d=1.5" % TONE, ["-c:a", "aac", "-b:a", "256k"], 2),
+    ("tom8_mono.aac", "aevalsrc=%s:s=8000:d=2" % TONE, ["-ac", "1", "-c:a", "aac", "-b:a", "24k"], 1),
+    ("tom16_tns.aac", "aevalsrc=%s:s=16000:d=2" % TONE, ["-c:a", "aac", "-b:a", "40k"], 2),
+    ("intensidade44.aac", "anoisesrc=d=2:c=white:r=44100:a=0.2,aformat=channel_layouts=stereo", ["-c:a", "aac", "-b:a", "32k"], 2),
+]
+for name, src, args, ch in aac_vectors:
+    ffa(src, args, name)
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.join(aacdir, name), "-f", "s16le", os.path.join(aacdir, name + ".s16")])
+# 5.1: a referencia e o downmix do proprio ffmpeg (filtro pan) com os pesos do GiraOS
+ffa("aevalsrc=0.3*sin(2*PI*220*t)|0.3*sin(2*PI*330*t)|0.3*sin(2*PI*440*t)|0.1*sin(2*PI*55*t)|0.2*sin(2*PI*550*t)|0.2*sin(2*PI*660*t):s=48000:d=2:c=5.1",
+    ["-c:a", "aac", "-b:a", "320k"], "canais51.aac")
+run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.join(aacdir, "canais51.aac"), "-af",
+     "pan=stereo|c0=0.41421356*FL+0.29289322*FC+0.29289322*BL|c1=0.41421356*FR+0.29289322*FC+0.29289322*BR", "-f", "s16le", os.path.join(aacdir, "canais51.aac.s16")])
+
+def aac_synthetic(path):
+    """ADTS montado bit a bit: pulsos (inclusive dois no mesmo coeficiente), escapes de 0 a 8
+    prefixos (ate 8191), livros 3, 5 e 11, deltas de fator de escala e janela seno/KBD alternada.
+    O codificador do ffmpeg nunca emite pulsos; este vetor cobre esse caminho."""
+    import re
+    src = open(os.path.join(HERE, "..", "kernel", "audio", "aac_tables.hpp")).read()
+    def tab(name):
+        m = re.search(r"%s\[\d+\] = \{([^}]*)\}" % name, src)
+        return [int(x, 0) for x in m.group(1).replace("\n", " ").split(",") if x.strip()]
+    B11, C11, B5, C5, B3, C3, SFB, SFC = (tab(n) for n in ("BITS11", "CODES11", "BITS5", "CODES5", "BITS3", "CODES3", "SF_BITS", "SF_CODES"))
+    class BW:
+        def __init__(s): s.b = []
+        def put(s, v, n): s.b.extend((v >> (n - 1 - i)) & 1 for i in range(n))
+        def data(s):
+            b = s.b + [0] * (-len(s.b) % 8)
+            return bytes(int("".join(map(str, b[i:i + 8])), 2) for i in range(0, len(b), 8))
+    def esc(w, v):
+        n = v.bit_length() - 5
+        w.put((1 << (n + 1)) - 2, n + 1)
+        w.put(v - (1 << (n + 4)), n + 4)
+    def pair11(w, y, z):
+        ay, az = min(abs(y), 16), min(abs(z), 16)
+        w.put(C11[ay * 17 + az], B11[ay * 17 + az])
+        if y: w.put(1 if y < 0 else 0, 1)
+        if z: w.put(1 if z < 0 else 0, 1)
+        if ay == 16: esc(w, abs(y))
+        if az == 16: esc(w, abs(z))
+    def frame(k):
+        w = BW()
+        w.put(0, 3); w.put(0, 4); w.put(140, 8)
+        w.put(0, 1); w.put(0, 2); w.put(k & 1, 1); w.put(8, 6); w.put(0, 1)
+        for cb, ln in ((11, 4), (5, 2), (3, 2)):
+            w.put(cb, 4); w.put(ln, 5)
+        for d in (0, 2, -3, 1, 0, -1, 4, 0):
+            w.put(SFC[60 + d], SFB[60 + d])
+        w.put(1, 1); w.put(3, 2); w.put(1, 6)
+        for off, amp in ((1, 5), (2, 15), (0, 3), (9, 7)):
+            w.put(off, 5); w.put(amp, 4)
+        w.put(0, 1); w.put(0, 1)
+        for y, z in ((20, -3), (0, 0), (1, 0), (0, -2), (7, 7), (16, 0), (300, -1), (0, 8191 if k % 3 == 0 else 33)):
+            pair11(w, y, z)
+        for y, z in ((4, -4), (0, 1), (-2, 3), (1, 1)):
+            i = (y + 4) * 9 + (z + 4); w.put(C5[i], B5[i])
+        for v in ((2, 0, -1, 1), (0, 0, 0, 0)):
+            i = abs(v[0]) * 27 + abs(v[1]) * 9 + abs(v[2]) * 3 + abs(v[3]); w.put(C3[i], B3[i])
+            for x in v:
+                if x: w.put(1 if x < 0 else 0, 1)
+        w.put(7, 3)
+        return w.data()
+    out = bytearray()
+    for k in range(43):
+        raw = frame(k)
+        fl = len(raw) + 7
+        out += bytes([0xFF, 0xF1, 0x50, 0x40 | (fl >> 11), (fl >> 3) & 0xFF, ((fl & 7) << 5) | 0x1F, 0xFC]) + raw
+    write(path, bytes(out))
+aac_synthetic(os.path.join(aacdir, "pulsos.aac"))
+run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.join(aacdir, "pulsos.aac"), "-f", "s16le", os.path.join(aacdir, "pulsos.aac.s16")])
 
 # ------------------------------------------------------------------ compactados
 arq = os.path.join(disk, "compactados")

@@ -355,14 +355,14 @@ def make_h264_vectors(base, disk):
         ff(["-i", mp4, "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, name + ".yuv")])
     # o mesmo fluxo em Annex B (codigos de inicio), sem contêiner
     ff(["-i", os.path.join(out, "basico.mp4"), "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", os.path.join(out, "basico.264")])
-    # audio dentro do MP4: MP3, FLAC e PCM (suportados) e AAC (recusado com mensagem clara)
+    # audio dentro do MP4: MP3, FLAC, PCM e AAC-LC
     tone = "aevalsrc=0.4*sin(2*PI*440*t)|0.3*sin(2*PI*660*t):s=44100:d=1.5"
     small = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24", "-f", "lavfi", "-i", tone, "-t", "1.5"] + x264 + ["-crf", "28"]
     ff(small + ["-c:a", "libmp3lame", "-b:a", "128k", os.path.join(out, "com_mp3.mp4")])
     ff(small + ["-c:a", "flac", "-strict", "-2", os.path.join(out, "com_flac.mp4")])
     ff(small + ["-c:a", "pcm_s16le", os.path.join(out, "com_pcm.mov")])
     ff(small + ["-c:a", "aac", "-b:a", "96k", os.path.join(out, "com_aac.mp4")])
-    for name in ("com_mp3.mp4", "com_flac.mp4", "com_pcm.mov"):
+    for name in ("com_mp3.mp4", "com_flac.mp4", "com_pcm.mov", "com_aac.mp4"):
         ff(["-i", os.path.join(out, name), "-map", "0:a", "-f", "s16le", "-ac", "2", "-ar", "44100", os.path.join(out, name + ".s16")])
     ff(["-i", os.path.join(out, "com_mp3.mp4"), "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, "com_mp3.yuv")])
     # perfil High (CABAC, quadros B): o leitor precisa recusar com mensagem clara

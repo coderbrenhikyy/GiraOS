@@ -117,7 +117,8 @@ void test_fuzz() {
         struct A { const char* fn; int kind; };
         const A S[] = {{"disk/musicas/wav_s16_estereo.wav", 0}, {"disk/musicas/wav_u8_mono.wav", 0}, {"disk/musicas/wav_f32_estereo.wav", 0},
                        {"disk/musicas/flac_16_estereo.flac", 1}, {"disk/musicas/flac_24_mono.flac", 1}, {"disk/musicas/mp3_128k_estereo.mp3", 2},
-                       {"disk/musicas/mp3_vbr_mono.mp3", 2}, {"disk/musicas/ogg_vorbis_estereo.ogg", 3}};
+                       {"disk/musicas/mp3_vbr_mono.mp3", 2}, {"disk/musicas/ogg_vorbis_estereo.ogg", 3}, {"disk/musicas/aac_lc_estereo.aac", 4},
+                       {"aac/canais51.aac", 4}, {"aac/pulsos.aac", 4}, {"disk/musicas/m4a_aac_estereo.m4a", 5}};
         int iters = 0, opened = 0;
         for (const A& a : S) {
             kbuf f;
@@ -127,15 +128,16 @@ void test_fuzz() {
                 g.append(f.data, f.size);
                 fuzz::mutate(g, r, it % 2 ? 1024 : 0);
                 int n = a.kind == 0 ? fuzz::run_audio<audio::WavDecoder>(g, 60000) : a.kind == 1 ? fuzz::run_audio<audio::FlacDecoder>(g, 60000)
-                      : a.kind == 2 ? fuzz::run_audio<audio::Mp3Decoder>(g, 60000) : fuzz::run_audio<audio::VorbisDecoder>(g, 60000);
+                      : a.kind == 2 ? fuzz::run_audio<audio::Mp3Decoder>(g, 60000) : a.kind == 3 ? fuzz::run_audio<audio::VorbisDecoder>(g, 60000)
+                      : a.kind == 4 ? fuzz::run_audio<audio::AacDecoder>(g, 60000) : fuzz::run_audio<audio::M4aDecoder>(g, 60000);
                 opened += n >= 0;
                 g.release();
                 ++iters;
             }
             f.release();
         }
-        printf("  audio: %d arquivos mutados (WAV 8/16/float, FLAC 16/24, MP3 CBR/VBR, Ogg Vorbis), %d ainda abriram\n", iters, opened);
-        CHECK(iters == 8 * 40 * M, "fuzz: 320 audios corrompidos decodificados (e com busca) sem falha de memoria");
+        printf("  audio: %d arquivos mutados (WAV 8/16/float, FLAC 16/24, MP3 CBR/VBR, Ogg Vorbis, AAC estereo/5.1/pulsos, M4A), %d ainda abriram\n", iters, opened);
+        CHECK(iters == 12 * 40 * M, "fuzz: 480 audios corrompidos decodificados (e com busca) sem falha de memoria");
     }
     // ---------------------------------------------------------------- compactados
     {

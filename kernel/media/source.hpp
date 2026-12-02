@@ -18,6 +18,8 @@
 #include "../audio/decoder.hpp"
 #include "../audio/mp3.hpp"
 #include "../audio/vorbis.hpp"
+#include "../audio/aac.hpp"
+#include "../audio/m4a.hpp"
 #include "h264.hpp"
 #include "mp4.hpp"
 
@@ -32,7 +34,9 @@ enum class Kind : uint8_t { NONE, GVQ, MP4, IMAGE, AUDIO };
 
 inline bool ends_ci(const char* s, const char* suf) { return archive::ends_with_ci(s, suf); }
 inline bool is_video_name(const char* n) { return ends_ci(n, ".mp4") || ends_ci(n, ".mov") || ends_ci(n, ".m4v") || ends_ci(n, ".gvq"); }
-inline bool is_audio_name(const char* n) { return ends_ci(n, ".wav") || ends_ci(n, ".mp3") || ends_ci(n, ".flac") || ends_ci(n, ".ogg"); }
+inline bool is_audio_name(const char* n) {
+    return ends_ci(n, ".wav") || ends_ci(n, ".mp3") || ends_ci(n, ".flac") || ends_ci(n, ".ogg") || ends_ci(n, ".aac") || ends_ci(n, ".m4a") || ends_ci(n, ".m4b");
+}
 inline bool sniff_video(const uint8_t* d, size_t n) {
     if (n >= 12 && memcmp(d, "GVQ1", 4) == 0) return true;
     return mp4::Demuxer::sniff(d, n) && n >= 8 && (memcmp(d + 4, "ftyp", 4) == 0 || memcmp(d + 4, "moov", 4) == 0 || memcmp(d + 4, "wide", 4) == 0 || memcmp(d + 4, "mdat", 4) == 0);
@@ -240,7 +244,7 @@ public:
         if (sniff_video(data_, size_)) return open_mp4();
         if (img::sniff(data_, size_)) return open_image();
         archive::Kind k = archive::detect(name, data_, size_).kind;
-        if (k == archive::Kind::WAV || k == archive::Kind::MP3 || k == archive::Kind::FLAC || k == archive::Kind::OGG) {
+        if (k == archive::Kind::WAV || k == archive::Kind::MP3 || k == archive::Kind::FLAC || k == archive::Kind::OGG || k == archive::Kind::AAC) {
             kind = Kind::AUDIO; has_audio = true;
             if (!load_audio()) { kind = Kind::NONE; return false; }
             duration = static_cast<double>(pcm.frames) / RATE;
@@ -442,6 +446,7 @@ private:
             case archive::Kind::FLAC: if (make(sizeof(audio::FlacDecoder))) dec = new (mem) audio::FlacDecoder(); break;
             case archive::Kind::MP3: if (make(sizeof(audio::Mp3Decoder))) dec = new (mem) audio::Mp3Decoder(); break;
             case archive::Kind::OGG: if (make(sizeof(audio::VorbisDecoder))) dec = new (mem) audio::VorbisDecoder(); break;
+            case archive::Kind::AAC: if (make(sizeof(audio::AacDecoder))) dec = new (mem) audio::AacDecoder(); break;
             default: break;
         }
         if (!dec) return fail("formato de audio nao suportado");
@@ -450,7 +455,7 @@ private:
         kfree(mem);
         return ok;
     }
-    bool run_decoder(audio::Decoder& dec, const uint8_t* d, size_t n, uint64_t skip_frames) {
+    bool run_decoder(audio::Decoder& dec, const uint8_t* d, size_t n, uint64_t skip_frames, uint64_t max_frames = 0) {
         if (!dec.open(d, n)) return fail(dec.error());
         double secs = dec.total_frames() && dec.rate() ? static_cast<double>(dec.total_frames()) / dec.rate() : 60.0;
         PcmBuilder b;
@@ -462,7 +467,9 @@ private:
         while ((got = dec.decode(buf, 2048)) > 0) {
             int off = 0;
             if (skip_frames) { uint64_t s = skip_frames < static_cast<uint64_t>(got) ? skip_frames : static_cast<uint64_t>(got); off = static_cast<int>(s); skip_frames -= s; }
+            if (max_frames && got - off > 0 && static_cast<uint64_t>(got - off) > max_frames) got = off + static_cast<int>(max_frames);
             if (got > off) b.push(buf + static_cast<size_t>(off) * ch, got - off, ch);
+            if (max_frames) { max_frames -= static_cast<uint64_t>(got - off); if (!max_frames) break; }
             if (b.overflow) { note = "audio longo demais: cortado em 8 minutos"; break; }
         }
         b.finish();
@@ -513,21 +520,16 @@ private:
             has_audio = pcm.frames > 0;
             return true;
         }
-        if (t.codec == mp4::Codec::FLAC) {
-            es.append("fLaC", 4);
-            es.append(t.cfg, t.cfg_len);
-        }
-        for (uint32_t i = 0; i < t.n; ++i) {
-            uint32_t len;
-            const uint8_t* s = mp4_.sample(t, i, len);
-            if (s && !es.append(s, len)) { es.release(); return fail("memoria insuficiente"); }
-        }
+        if (const char* e = audio::mp4_audio_es(mp4_, t, es)) { es.release(); return fail(e); }
+        // duracao apresentada (lista de edicao): corta o enchimento do ultimo quadro AAC/MP3
+        uint64_t limit = t.edit_dur > 0 && t.timescale ? static_cast<uint64_t>(t.edit_dur) * t.rate / t.timescale : 0;
         void* mem = nullptr;
         audio::Decoder* dec = nullptr;
         if (t.codec == mp4::Codec::MP3) { mem = kmalloc(sizeof(audio::Mp3Decoder)); if (mem) dec = new (mem) audio::Mp3Decoder(); }
         else if (t.codec == mp4::Codec::FLAC) { mem = kmalloc(sizeof(audio::FlacDecoder)); if (mem) dec = new (mem) audio::FlacDecoder(); }
+        else if (t.codec == mp4::Codec::AAC) { mem = kmalloc(sizeof(audio::AacDecoder)); if (mem) dec = new (mem) audio::AacDecoder(); }
         if (dec) {
-            ok = run_decoder(*dec, reinterpret_cast<const uint8_t*>(es.data), es.size, skip);
+            ok = run_decoder(*dec, reinterpret_cast<const uint8_t*>(es.data), es.size, skip, limit);
             dec->release();
             kfree(mem);
         }
