@@ -1249,6 +1249,7 @@ private:
             case ShellAction::OPEN_IDE: ide_.open_workspace(shell_.action_node()); focus_window(WIN_IDE); break;
             case ShellAction::OPEN_PLAYER: focus_window(WIN_PLAYER); break;
             case ShellAction::OPEN_VIEWER: viewer_node_ = shell_.action_node(); viewer_scroll_ = 0; viewer_md_ = true; overlay_ = Overlay::VIEWER; break;
+            case ShellAction::OPEN_URL: focus_window(WIN_BROWSER); browser_app_.navigate(shell_.action_url(), true); break;
             default: return;
         }
         scene_dirty_ = true;

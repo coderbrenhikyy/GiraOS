@@ -8,9 +8,10 @@
 #include "compositor.hpp"
 #include "apps.hpp"
 #include "../net/net.hpp"
+#include "../net/http.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
-enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER };
+enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL };
 
 struct LsOpts { bool longf = false, all = false, human = false; };
 
@@ -53,6 +54,7 @@ public:
 
     ShellAction take_action() { ShellAction a = action_; action_ = ShellAction::NONE; return a; }
     int action_node() const { return action_node_; }
+    const char* action_url() const { return action_url_; }
     Console* console() const { return con_; }
 
     void prompt(char* out, size_t n) const {
@@ -164,6 +166,11 @@ public:
         else if (is(c, "rede", "net")) cmd_net(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "ping")) cmd_ping(argc, argv);
         else if (is(c, "dns", "nslookup")) { if (need(argc, 2, "dns <nome>")) start_job(NetJob::DNS, argv[1], 0); }
+        else if (is(c, "web", "curl")) { if (need(argc, 2, "web <http://...|https://...>")) start_job(NetJob::WEB, argv[1], 0); }
+        else if (is(c, "navegador", "browser")) {                    // abre o Navegador (no endereco dado)
+            kstd::strcpy_safe(action_url_, argc > 1 ? argv[1] : "gira://inicio", sizeof(action_url_));
+            action_ = ShellAction::OPEN_URL;
+        }
         else if (apps_command(argc, argv)) {}
         else {
             char msg[96];
@@ -368,7 +375,7 @@ private:
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
-        con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>", Tone::NORMAL);
+        con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>  web <url>  navegador [url]", Tone::NORMAL);
         con_->line("Musica   : tocar <arq|pasta> (sem arg alterna) parar proxima anterior volume <0-100> buscar <seg> fila player", Tone::NORMAL);
         con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+L limpa, Ctrl+C cancela, PgUp/PgDn rolam", Tone::DIM);
     }
@@ -845,11 +852,11 @@ private:
 
     // ---------- rede ----------
     struct NetJob {
-        enum Kind : uint8_t { NONE, PING, DNS };
+        enum Kind : uint8_t { NONE, PING, DNS, WEB };
         static constexpr int MAX = 20;
         Kind     kind = NONE;
         bool     resolved = false;
-        char     host[96] = "";
+        char     host[320] = "";              // nome, IP ou URL (web)
         uint32_t ip = 0;
         int      count = 0, sent = 0, received = 0, lost = 0, unreachable = 0, corrupt = 0, errors = 0;
         uint16_t base_seq = 0;
@@ -967,7 +974,80 @@ private:
         job_step();
     }
 
+    // web <url>: baixa por HTTP/HTTPS e mostra estado, TLS e o comeco do corpo.
+    net::http::Client web_{};
+    void web_step(net::Stack& s) {
+        if (!job_.resolved) {                                          // primeira chamada: inicia
+            job_.resolved = true;
+            web_.start(s, job_.host);
+        }
+        web_.poll(s);
+        if (web_.busy()) {
+            if (s.now_us() - job_.start_us > 90 * net::Stack::SEC) { web_.cancel(s); con_->line("web: tempo esgotado", Tone::ERR); job_.kind = NetJob::NONE; }
+            return;
+        }
+        char l[220];
+        if (web_.state() != net::http::Client::State::DONE) {
+            kstd::strcpy_safe(l, "web: ", sizeof(l)); kstd::strcat_safe(l, web_.error(), sizeof(l));
+            con_->line(l, Tone::ERR);
+        } else {
+            kstd::strcpy_safe(l, "HTTP ", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(web_.status()), sizeof(l));
+            kstd::strcat_safe(l, " · ", sizeof(l)); kstd::strcat_safe(l, web_.content_type()[0] ? web_.content_type() : "sem tipo", sizeof(l));
+            kstd::strcat_safe(l, " · ", sizeof(l)); kstd::cat_u64(l, web_.body().size, sizeof(l)); kstd::strcat_safe(l, " bytes", sizeof(l));
+            con_->line(l, web_.status() < 400 ? Tone::OK : Tone::WARN);
+            if (web_.redirects()) { kstd::strcpy_safe(l, "redirecionado para ", sizeof(l)); kstd::strcat_safe(l, web_.url(), sizeof(l)); con_->line(l, Tone::DIM); }
+            if (web_.secure()) {
+                kstd::strcpy_safe(l, "TLS 1.3 · ", sizeof(l)); kstd::strcat_safe(l, web_.tls_suite(), sizeof(l));
+                kstd::strcat_safe(l, " · ", sizeof(l)); kstd::strcat_safe(l, web_.tls_signature(), sizeof(l));
+                kstd::strcat_safe(l, " · certificado de ", sizeof(l)); kstd::strcat_safe(l, web_.tls_peer()[0] ? web_.tls_peer() : "(sem CN)", sizeof(l));
+                con_->line(l, Tone::ACCENT);
+            }
+            const kbuf& b = web_.body();
+            if (looks_binary(b)) {                                   // nao despeja bytes binarios no terminal
+                kstd::strcpy_safe(l, "(conteudo binario: ", sizeof(l)); kstd::cat_u64(l, b.size, sizeof(l)); kstd::strcat_safe(l, " bytes nao exibidos)", sizeof(l));
+                con_->line(l, Tone::DIM);
+            } else {
+                size_t i = 0;
+                for (int shown = 0; shown < 8 && i < b.size; ++shown) {       // comeco do corpo, UTF-8 valido apenas
+                    size_t k = 0;
+                    char ln[170];
+                    while (i < b.size && b.data[i] != '\n' && k < 160) {
+                        uint8_t ch = static_cast<uint8_t>(b.data[i]);
+                        size_t need = ch < 0x80 ? 1 : (ch >> 5) == 6 ? 2 : (ch >> 4) == 14 ? 3 : (ch >> 3) == 30 ? 4 : 0;
+                        bool ok = need && i + need <= b.size;
+                        for (size_t j = 1; ok && j < need; ++j) ok = (static_cast<uint8_t>(b.data[i + j]) & 0xC0) == 0x80;
+                        if (!ok || (need == 1 && ch < 0x20 && ch != '\t')) { ln[k++] = '.'; ++i; continue; }
+                        if (need == 1 && ch == '\t') { ln[k++] = ' '; ++i; continue; }
+                        for (size_t j = 0; j < need; ++j) ln[k++] = b.data[i++];
+                    }
+                    while (i < b.size && b.data[i] != '\n') ++i;
+                    ++i;
+                    ln[k] = 0;
+                    con_->line(ln, Tone::DIM);
+                }
+            }
+        }
+        web_.release();
+        job_.kind = NetJob::NONE;
+    }
+
+    // Heuristica de binario: NUL, ou muitos bytes de controle / UTF-8 invalido no comeco.
+    static bool looks_binary(const kbuf& b) {
+        size_t n = b.size < 4096 ? b.size : 4096, bad = 0;
+        for (size_t i = 0; i < n;) {
+            uint8_t c = static_cast<uint8_t>(b.data[i]);
+            if (c == 0) return true;
+            size_t need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+            bool ok = need && i + need <= n;
+            for (size_t j = 1; ok && j < need; ++j) ok = (static_cast<uint8_t>(b.data[i + j]) & 0xC0) == 0x80;
+            if (!ok || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) { ++bad; ++i; continue; }
+            i += need;
+        }
+        return n && bad * 10 > n;                                    // mais de 10% suspeito
+    }
+
     void finish_job(bool cancelled) {
+        if (job_.kind == NetJob::WEB) { web_.cancel(netstack()); web_.release(); }
         if (job_.kind == NetJob::PING && job_.resolved) {
             char l[160], ip[20];
             net::format_ip(job_.ip, ip, sizeof(ip));
@@ -999,6 +1079,7 @@ private:
     void job_step() {
         net::Stack& s = netstack();
         uint64_t now = s.now_us();
+        if (job_.kind == NetJob::WEB) { web_step(s); return; }
         const char* who = job_.kind == NetJob::PING ? "ping: " : "dns: ";
         char l[192];
         if (!job_.resolved) {
@@ -1091,6 +1172,7 @@ private:
     char         history_[HIST][INPUT_MAX + 1]{};
     int32_t      hist_count_ = 0, hist_pos_ = 0;
     ShellAction  action_ = ShellAction::NONE;
+    char         action_url_[320] = "";
     int          action_node_ = -1;
 
     int need_node(const char* path) {

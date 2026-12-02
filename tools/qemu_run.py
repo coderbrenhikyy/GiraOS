@@ -17,7 +17,13 @@ O roteiro (--script) tem um comando por linha:
   click [left|right]     clique
   shot <nome>            captura <saida_dir>/<nome>.png
   serial <texto>         espera <texto> aparecer na serial (ate o timeout)
+  send <texto>           digita <texto> + Enter pela porta serial (COM1/PL011):
+                         independe do layout de teclado (ABNT2/US)
   quit                   encerra
+
+Rede (--net): placa virtio-net-pci na rede "user" do QEMU (DHCP 10.0.2.15,
+gateway 10.0.2.2, DNS 10.0.2.3). Conexoes TCP para 10.0.2.2:<porta> chegam
+ao 127.0.0.1:<porta> do hospedeiro.
 """
 import os, sys, socket, subprocess, time, shutil, argparse, tempfile
 
@@ -28,7 +34,7 @@ FW = {
 }
 
 KEYMAP = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "_": "shift-minus",
-          ",": "comma", "=": "equal", ";": "semicolon", "\n": "ret"}
+          ",": "comma", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "\n": "ret"}
 
 
 class Hmp:
@@ -84,6 +90,7 @@ def main():
     ap.add_argument("--efi", help="caminho do .EFI (padrao: build/<arch>/EFI/BOOT/...)")
     ap.add_argument("--cfg", help="conteudo de giraos.cfg (ex.: 'modo=firmware')")
     ap.add_argument("--no-virtio", action="store_true", help="sem virtio-input (so USB)")
+    ap.add_argument("--net", action="store_true", help="virtio-net na rede 'user' do QEMU")
     a = ap.parse_args()
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -133,8 +140,14 @@ def main():
             "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + pflash_code,
             "-drive", "if=pflash,format=raw,unit=1,file=" + vars_copy,
             "-drive", "format=raw,file=fat:rw:" + esp,
-            "-display", "none", "-monitor", "unix:%s,server,nowait" % mon,
-            "-serial", "file:" + serial, "-net", "none", "-no-reboot"]
+            "-display", "none", "-monitor", "unix:%s,server,nowait" % mon]
+    ser_sock = os.path.join(work, "ser.sock")
+    cmd += ["-chardev", "socket,id=ser0,path=%s,server=on,wait=off,logfile=%s" % (ser_sock, serial), "-serial", "chardev:ser0"]
+    if a.net:
+        cmd += ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
+    else:
+        cmd += ["-net", "none"]
+    cmd += ["-no-reboot"]
     if a.extra:
         import shlex
         cmd += shlex.split(a.extra)
@@ -143,6 +156,26 @@ def main():
     rc = 0
     try:
         hmp = Hmp(mon)
+        ser = None
+        for _ in range(100):
+            try:
+                ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                ser.connect(ser_sock)
+                break
+            except OSError:
+                ser = None
+                time.sleep(0.05)
+        if ser:
+            # O QEMU para de emitir (e de gravar o logfile) se o cliente do socket
+            # nao le: uma thread esvazia o socket; o texto fica no logfile.
+            import threading
+            def drain(sock):
+                try:
+                    while sock.recv(65536):
+                        pass
+                except OSError:
+                    pass
+            threading.Thread(target=drain, args=(ser,), daemon=True).start()
         t0 = time.time()
         lines = open(a.script).read().splitlines() if a.script else ["wait 20", "shot final", "quit"]
         for ln in lines:
@@ -194,6 +227,13 @@ def main():
                 print("[qemu] serial '%s': %s" % (arg, "OK" if ok else "NAO ENCONTRADO"))
                 if not ok:
                     rc = 2
+            elif op == "send":
+                if ser:
+                    for ch in arg:                                     # devagar: o kernel le a serial por polling
+                        ser.sendall(ch.encode())
+                        time.sleep(0.01)
+                    ser.sendall(b"\r")
+                    time.sleep(0.2)
             elif op == "quit":
                 break
             if time.time() - t0 > a.timeout * 4:

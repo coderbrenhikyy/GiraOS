@@ -1734,6 +1734,31 @@ int showcase(Sim& s) {
     for (int i = 0; i < 300 && d.browser().loading(); ++i) run_ms(10);
     d.browser().navigate("gira://buscador/google", true);
     CHECK(d.browser().search_engine() == 0, "volta ao Google");
+    // Regressao v1.2 (achada abrindo https://example.com no QEMU): depois de uma
+    // quebra de linha, as palavras seguintes voltavam para a margem e eram
+    // desenhadas por cima da palavra que quebrou. Mesmo HTML do site real.
+    {
+        int tmpd = kernel_fs().mkdirs(0, "/tmp");
+        kernel_fs().create(tmpd, "exemplo.html", false,
+            "<!doctype html><html lang=en><head><meta charset=utf-8><title>Example Domain</title><style>body{font:16px/1.6 system-ui}</style></head>"
+            "<body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it "
+            "for testing and monitoring purposes. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore "
+            "et dolore magna aliqua; ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>"
+            "<pre>  recuo   preservado</pre><script src=/s.js></script></body></html>");
+        d.browser().navigate("file:///tmp/exemplo.html", true);   // file:// = arquivo local mesmo vindo de uma pagina da web
+        run_ms(80);
+        const BrowserApp::WordBox* bx = nullptr;
+        int nb = d.browser().word_boxes(bx);
+        int lines = 0, overlaps = 0;
+        for (int i = 1; i < nb; ++i) {
+            if (bx[i].y != bx[i - 1].y) { ++lines; continue; }
+            if (bx[i].x < bx[i - 1].x + bx[i - 1].w) ++overlaps;
+        }
+        CHECK(nb > 40 && lines >= 2 && overlaps == 0, "Navegador: texto com quebra de linha sem palavras sobrepostas (HTML do example.com)");
+        bool wrapped_left = true;                                   // a primeira palavra de cada linha comeca na margem
+        for (int i = 1; i < nb; ++i) if (bx[i].y != bx[i - 1].y && bx[i].x != bx[0].x && bx[i].y < bx[nb - 1].y) wrapped_left = false;
+        CHECK(wrapped_left, "Navegador: linha quebrada comeca na margem (sem espaco inicial)");
+    }
     // abas
     BrowserApp& br = d.browser();
     auto wait_tabs = [&]() { for (int i = 0; i < 500; ++i) { bool any = false; for (int k = 0; k < BrowserApp::MAX_TABS; ++k) any |= br.tab_loading(k); if (!any) break; run_ms(10); } };

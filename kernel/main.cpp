@@ -28,6 +28,8 @@ struct LoopState {
     uint64_t slots = 0;       // oportunidades de quadro atendidas na janela
     uint64_t render_ticks = 0;
     uint64_t last_second = 0;
+    uint32_t net_ip = 0;      // ultimo estado da rede registrado na serial
+    bool     net_up = false;
 };
 constinit LoopState g_loop{};
 
@@ -171,6 +173,24 @@ void kernel_step() {
     uint64_t now = hal::read_ticks();
     uint64_t elapsed = now - L.window_start;
     if (elapsed >= L.freq) {
+        // Mudancas de endereco (DHCP) vao para a serial: diagnostico sem tela.
+        {
+            net::Stack& ns = net::stack();
+            if (ns.up() != L.net_up || ns.ip() != L.net_ip) {
+                L.net_up = ns.up();
+                L.net_ip = ns.ip();
+                char m[160], a[20];
+                if (L.net_up) {
+                    kstd::strcpy_safe(m, "[GiraOS Elite] Rede: IPv4 ", sizeof(m));
+                    net::format_ip(ns.ip(), a, sizeof(a)); kstd::strcat_safe(m, a, sizeof(m));
+                    kstd::strcat_safe(m, "/", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(net::mask_prefix(ns.mask()) < 0 ? 0 : net::mask_prefix(ns.mask())), sizeof(m));
+                    kstd::strcat_safe(m, " gateway ", sizeof(m)); net::format_ip(ns.gateway(), a, sizeof(a)); kstd::strcat_safe(m, a, sizeof(m));
+                    kstd::strcat_safe(m, " DNS ", sizeof(m)); net::format_ip(ns.dns(), a, sizeof(a)); kstd::strcat_safe(m, a, sizeof(m));
+                    kstd::strcat_safe(m, ns.dhcp_state() == net::DhcpState::OFF ? " (manual)\n" : " (DHCP)\n", sizeof(m));
+                } else kstd::strcpy_safe(m, "[GiraOS Elite] Rede: sem endereco IP\n", sizeof(m));
+                hal::serial_write(m);
+            }
+        }
         uint64_t busy = kstd::min_u64(L.busy, elapsed);
         g_stats.cpu_pct_x10 = static_cast<uint32_t>((busy * 1000) / elapsed);
         // arredonda ao mais proximo: 60 oportunidades em 1,004 s sao 60 FPS, nao 59

@@ -1,10 +1,11 @@
 # GiraOS Elite v1.2 — estado real desta rodada
 
 Este documento separa **o que foi feito e verificado** do **que continua pendente**.
-Nada aqui foi testado em hardware físico; tudo foi validado no simulador
-hospedeiro (ASan + UBSan) e pela compilação cruzada UEFI. O QEMU não estava
-disponível neste ambiente, então **o boot em máquina virtual não foi repetido**
-nesta rodada (o da v1.1 não foi reconfirmado).
+Três níveis de validação aparecem abaixo, sempre identificados:
+- **simulador**: o kernel compilado para o hospedeiro, com ASan + UBSan (`./build.sh test`);
+- **QEMU**: as imagens UEFI reais (`BOOTX64.EFI`, `BOOTAA64.EFI`) inicializadas no QEMU 8.2 com
+  OVMF/AAVMF, ou seja hardware **emulado** (`./build.sh qemu`, seção 2.10);
+- **hardware físico**: **nenhum teste**. Nenhum PC, Raspberry Pi, notebook ou periférico real foi usado.
 
 ## 1. Verificação
 
@@ -16,7 +17,8 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 (agora dentro do `./build.sh test`) | 73 aprovadas, 64 capturas (19 em `docs/capturas/`) |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
-| Boot em QEMU / hardware físico | **não executado** |
+| QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
+| Hardware físico | **não testado** |
 
 Reproduzir: `./build.sh test`.
 
@@ -133,8 +135,8 @@ abrindo página http, seguindo link relativo e redirecionamento. Captura: `docs/
 **Limitações conhecidas do TLS:** sem TLS 1.2 (sites só com 1.2 recebem mensagem clara); sem HelloRetryRequest
 (servidor que recusa X25519); **sem verificação de revogação** (OCSP/CRL) e sem Certificate Transparency; sem retomada
 de sessão; a S-box do AES é tabela (sujeita a temporização de cache por código na mesma máquina; ChaCha20 não tem isso);
-`nameConstraints` crítica faz o certificado ser recusado; raízes Ed25519/P-521 não são carregadas. **Nenhum site real
-da Internet foi aberto**: este ambiente não tem QEMU nem rede para o simulador.
+`nameConstraints` crítica faz o certificado ser recusado; raízes Ed25519/P-521 não são carregadas. Um site real
+(`https://example.com/`) foi aberto pelo QEMU (seção 2.10); nenhum outro site foi testado.
 
 ### 2.8 Navegador: abas, favoritos, histórico e cadeado
 
@@ -175,6 +177,42 @@ descarta e pede de novo).
 **Música:** todas as entradas da janela de música (F7, Dock, Iniciar, Arquivos, comando `player`) levam ao app
 redesenhado na v1.1 (capa, controles, abas Fila/Biblioteca/Equalizador/Visualizador, `docs/capturas/v34_musica.png`).
 Não há mais um caminho com o visual antigo em texto, então o item da lista de bugs já estava resolvido.
+
+### 2.10 Validação no QEMU (hardware emulado) e na Internet real
+
+O QEMU 8.2 com OVMF (x86_64) e AAVMF (ARM64) foi instalado neste ambiente. `tests/qemu_net_test.py`
+(também `./build.sh qemu`) inicializa a **imagem UEFI real** com uma `virtio-net-pci` na rede "user" do QEMU,
+desbloqueia a tela, abre o terminal e digita comandos pela porta serial (independe do layout de teclado).
+Verificações, nas duas arquiteturas, **todas aprovadas**:
+
+| Verificação | x86_64 | ARM64 |
+|---|---|---|
+| driver virtio-net encontra a placa (x86: portas 0xCF8; ARM64: ECAM via ACPI MCFG) | OK (PCI 00:02.0) | OK (PCI 00:04.0) |
+| DHCP do QEMU: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3 | OK | OK |
+| `rede`, `dns localhost` | OK | OK |
+| `web http://` (TCP real até um servidor do hospedeiro) | OK | OK |
+| `web https://` — TLS 1.3 com OpenSSL, cadeia ECDSA validada até a raiz de `/disco/certificados` | OK | OK |
+| `https://` de 120 000 bytes | OK | OK |
+| aleatoriedade (RDSEED/RDRAND no x86, RNDR no ARM64) | forte | forte |
+
+E, só registrado (depende da rede do ambiente), **funcionou nas duas**: `ping 10.0.2.2` (0% de perda),
+`dns example.com` (endereço real) e **`https://example.com/` da Internet real**: TLS 1.3 com
+`TLS_AES_128_GCM_SHA256`, CertificateVerify RSA-PSS, cadeia WebPKI real validada pelas 119 raízes do
+sistema. O Navegador abriu a mesma página (`navegador https://example.com/`).
+Capturas: `docs/capturas/qemu/` (terminal e Navegador nas duas arquiteturas).
+
+**Bug real achado assim:** no example.com, depois de uma quebra de linha as palavras seguintes voltavam
+para a margem e eram desenhadas por cima da que quebrou ("relying" + "on it"). Causa: a palavra que
+quebrava a linha não desmarcava `line_start`. Corrigido (e espaços no início de linha quebrada deixaram
+de contar); o teste de regressão usa o HTML do site e foi conferido por mutação (sem a correção ele falha).
+Também: navegar por código (terminal, testes) agora pede redesenho.
+
+**Novos comandos do terminal:** `web <url>` (estado, tipo, tamanho, dados do TLS e começo do corpo;
+corpo binário não é despejado) e `navegador [url]`. O kernel registra na serial cada mudança de
+endereço IP. `tools/qemu_run.py` ganhou `--net` e serial bidirecional (`send`).
+
+**Limites desta validação:** QEMU é emulação. Placas reais (e1000, Realtek, Intel Wi-Fi), USB e
+o Raspberry Pi continuam sem teste; ARMv7 não foi testado.
 
 ## 3. O que NÃO foi feito
 

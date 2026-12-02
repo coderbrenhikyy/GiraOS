@@ -2,6 +2,7 @@
 # GiraOS Elite v0.4.1 — compilacao cruzada (-Werror) para x86_64 e ARM64 + simulador.
 #   ./build.sh          -> BOOTX64.EFI e BOOTAA64.EFI
 #   ./build.sh test     -> tambem compila e roda o simulador/testes no hospedeiro
+#   ./build.sh qemu     -> boot real no QEMU (x86_64 e ARM64) com teste de rede de ponta a ponta
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -26,6 +27,17 @@ $CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
 
 ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
 echo "=== Compilacao concluida sem avisos (-Werror) ==="
+
+if [[ "${1:-}" == "qemu" ]]; then
+    # Boot real das imagens UEFI no QEMU com virtio-net: DHCP, ping, DNS, HTTP,
+    # HTTPS (TLS 1.3) e tentativa de Internet. Requer qemu-system-x86/arm e
+    # OVMF/AAVMF, e as fixtures de ./build.sh test.
+    for arch in x86_64 arm64; do
+        echo "=== QEMU $arch: rede de ponta a ponta ==="
+        python3 tests/qemu_net_test.py $arch
+    done
+    exit 0
+fi
 
 if [[ "${1:-}" == "test" ]]; then
     echo "=== Fixtures reais (ffmpeg, clang/lld, python3, node, gcc) ==="

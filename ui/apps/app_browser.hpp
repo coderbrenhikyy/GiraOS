@@ -180,6 +180,7 @@ public:
         kstd::strcpy_safe(addr_, resolved, sizeof(addr_));
         load();
         scroll_ = 0;
+        redraw();                                                    // navegacao vinda de codigo (terminal, testes) tambem atualiza a tela
     }
 
     bool key(const InputEvent& ev) override {
@@ -761,6 +762,7 @@ private:
         int32_t x0 = area.x, x = x0, y = area.y, line_h = ui.px(22), maxw = area.w;
         int32_t cur_indent = 0;
         bool line_start = true;
+        nboxes_ = 0;
         auto newline = [&](int32_t extra) { y += line_h + extra; x = x0 + cur_indent; line_h = ui.px(22); line_start = true; };
         for (int i = 0; i < ntok_; ++i) {
             const Tok& tk = toks_[i];
@@ -786,7 +788,10 @@ private:
                     else g.fill_circle(static_cast<float>(x - ui.px(12)), static_cast<float>(by), ui.px(3) * 1.0f, txt);
                     break;
                 }
-                case T_SPACE: x += g.text_width(" ", f) * static_cast<int32_t>(tk.len ? tk.len : 1); break;
+                case T_SPACE:                                         // espaco no inicio de linha quebrada nao conta (exceto em <pre>)
+                    if (line_start && !(tk.style & S_PRE)) break;
+                    x += g.text_width(" ", f) * static_cast<int32_t>(tk.len ? tk.len : 1);
+                    break;
                 case T_IMG: {
                     const img::Image& im = imgs_[tk.img];
                     if (!im.px) break;
@@ -817,13 +822,27 @@ private:
                             ui.hot({x, y, w + g.text_width(" ", f), lh}, Hit::APP, app_ctrl(WIN_BROWSER, 1000 + tk.link));
                         }
                     }
+                    if (nboxes_ < MAX_BOXES) boxes_[nboxes_++] = {x, y, w};
                     x += w;
+                    // v1.2: a palavra que quebrou a linha ja ocupa o inicio dela. Sem
+                    // isto a PROXIMA palavra via line_start=true e voltava para a
+                    // margem, desenhando por cima ("relying" + "on it" no example.com).
+                    line_start = false;
                     break;
                 }
             }
         }
         return y + line_h - area.y;
     }
+
+public:
+    // Caixas das palavras desenhadas no ultimo quadro (testes de layout).
+    struct WordBox { int32_t x, y, w; };
+    static constexpr int MAX_BOXES = 1024;
+    int word_boxes(const WordBox*& out) const { out = boxes_; return nboxes_; }
+private:
+    WordBox boxes_[MAX_BOXES]{};
+    int     nboxes_ = 0;
 
     char    url_[256]{};
     char    addr_[256]{};

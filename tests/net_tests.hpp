@@ -524,6 +524,17 @@ void test_net_shell() {
     CHECK(said("renovando") && B.dev.router.c.dhcp_renew_unicast == renew + 1, "rede renovar: REQUEST de renovacao enviado");
     run("ping -c 99 10.0.2.2");
     CHECK(said("de 1 a 20") && !sh.busy(), "ping: -c fora do limite recusado");
+    run("web http://servidor.giraos.test/");
+    pump(400000);
+    CHECK(said("HTTP 200 · text/html; charset=utf-8") && said("Servidor de teste do GiraOS") && !sh.busy(), "web: status, tipo e comeco do corpo");
+    run("web http://servidor.giraos.test/imagem.png");
+    pump(400000);
+    CHECK(said("image/png") && said("conteudo binario") && !said("PNG"), "web: corpo binario nao e despejado no terminal");
+    run("web http://naoexiste.giraos.test/");
+    pump(400000);
+    CHECK(said("web: nao foi possivel encontrar o servidor"), "web: erro de DNS informado");
+    run("navegador https://exemplo.test/");
+    CHECK(sh.take_action() == ShellAction::OPEN_URL && kstd::streq(sh.action_url(), "https://exemplo.test/"), "navegador <url> pede para abrir o Navegador no endereco");
     run("ping");
     CHECK(said("uso: ping"), "ping sem destino: uso");
 }

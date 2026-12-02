@@ -529,6 +529,10 @@ def make_tls_fixtures(base, disk_dir):
     leaf_rsa_k = rsa.generate_private_key(65537, 2048)
     leaf_rsa = cert(HOST, leaf_rsa_k, "GiraOS Teste Raiz RSA", root_rsa_k, hashes.SHA256(), sans=[HOST], ips=["198.51.100.10"], eku=srv)
     save("raiz_rsa", root_rsa); save("folha_rsa", leaf_rsa, leaf_rsa_k, [leaf_rsa])
+    # folha para o teste no QEMU: o convidado chega ao hospedeiro pelo IP 10.0.2.2 (rede "user")
+    qk = ec.generate_private_key(ec.SECP256R1())
+    ql = cert("10.0.2.2", qk, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), ips=["10.0.2.2"], eku=srv)
+    save("folha_qemu", ql, qk, [ql, inter])
     k = ec.generate_private_key(ec.SECP256R1())
     save("expirado", cert(HOST, k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=srv, nb=D(2024, 1, 1), na=D(2026, 1, 1)), k,
          [cert(HOST, k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=srv, nb=D(2024, 1, 1), na=D(2026, 1, 1)), inter])
