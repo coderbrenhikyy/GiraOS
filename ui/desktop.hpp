@@ -22,6 +22,10 @@
 #include "apps/app_forma.hpp"
 #include "apps/app_revela.hpp"
 #include "apps/app_lume.hpp"
+#include "apps/app_camera.hpp"
+#include "apps/app_studio.hpp"
+#include "apps/app_platform.hpp"
+#include "apps/app_usage.hpp"
 
 // Ambiente de desktop do GiraOS Elite 1.0 ("GiraGlass").
 // Hibrido macOS + Windows 11: barra de menus global no topo, dock flutuante
@@ -70,7 +74,7 @@ struct MenuItem { const char* label; uint16_t icon; int32_t action; const char* 
 // Ordem inicial de empilhamento das janelas: precisa conter cada janela uma vez.
 // Antes faltavam Forma 3D e Revela (sobravam dois zeros = Arquivos repetido), e
 // trazer uma delas para frente tirava outra janela da pilha (ela sumia da tela).
-inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_LUME, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
+inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_USAGE, WIN_PLATFORM, WIN_STUDIO, WIN_CAMERA, WIN_LUME, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
                                                  WIN_NOTES, WIN_CALC, WIN_SETTINGS, WIN_IDE, WIN_PLAYER, WIN_TASKS, WIN_TERMINAL, WIN_EXPLORER};
 constexpr bool win_order_ok() {
     for (int id = 0; id < WIN_COUNT; ++id) {
@@ -109,20 +113,30 @@ public:
         apps_[WIN_BROWSER] = &browser_app_; apps_[WIN_GAME] = &game_app_; apps_[WIN_ABOUT] = &about_app_;
         apps_[WIN_PLAYER] = &music_app_; apps_[WIN_FORMA] = &forma_app_; apps_[WIN_REVELA] = &revela_app_;
         apps_[WIN_LUME] = &lume_app_;
+        apps_[WIN_CAMERA] = &camera_app_; apps_[WIN_STUDIO] = &studio_app_; apps_[WIN_PLATFORM] = &platform_app_; apps_[WIN_USAGE] = &usage_app_;
+        studio_app_.set_player(player);
+        usage_app_.bind(&usage_, &pet_, nullptr);
         for (App* a : apps_) if (a) a->attach(env);
         user_profile().load(fs);                 // foto de perfil salva (se houver)
         if (player_) player_->set_volume(settings.volume);
         update_scale();
         layout_windows();
         apply_appearance();
+        load_wellbeing();
         scene_dirty_ = true;
     }
 
     // ---------------------------------------------------------------- entrada
     void handle_input(const InputEvent& ev) {
         ++stats_->events_total;
+        last_input_ms_ = now_ms_;
         if (ev.type == InputEvent::Type::MOUSE) { handle_mouse(ev); return; }
         if (ev.type != InputEvent::Type::KEY) return;
+        if (ev.released) {   // tecla solta: so para o app em foco que pede (jogos); nunca dispara atalhos
+            int fr = screen_ == SystemScreen::DESKTOP && overlay_ == Overlay::NONE ? focused() : -1;
+            if (fr >= 0 && apps_[fr] && apps_[fr]->wants_key_up()) apps_[fr]->key(ev);
+            return;
+        }
         scene_dirty_ = true;
 
         if (screen_ == SystemScreen::BOOT_SPLASH) { finish_boot(); return; }
@@ -138,6 +152,7 @@ public:
         // Atalhos globais do sistema (antes dos apps)
         // Iniciar: tecla Windows/Command sozinha ou Ctrl+Esc (o firmware UEFI nao entrega a tecla Windows isolada)
         if (ev.key == Key::SUPER || (ev.key == Key::ESC && (ev.mods & Mod::CTRL))) { toggle_popup(Popup::START); return; }
+        if (pet_.matches_hotkey(ev)) { toggle_pet(); return; }   // companheiro: Shift + tecla configuravel (padrao F11)
         if (ev.key == Key::CHAR && ev.cp == ' ' && (ctrl || alt || sup) && !(ctrl && alt)) { toggle_popup(Popup::SPOTLIGHT); return; }
         if (ev.key == Key::TAB && alt) { alttab_step(); return; }
         if (sup && ev.key == Key::TAB) { toggle_popup(Popup::TASKVIEW); return; }
@@ -224,6 +239,29 @@ public:
                 scene_dirty_ = true;
         }
         shell_.tick();                     // ping/dns do terminal progridem sem bloquear
+        // tempo de uso (1 vez por segundo de relogio) e companheiro
+        if (screen_ == SystemScreen::DESKTOP) {
+            uint64_t sec = now_ms / 1000;
+            if (last_usage_s_ && sec > last_usage_s_) {
+                uint64_t n = sec - last_usage_s_;
+                if (n > 5) n = 5;
+                for (uint64_t k = 0; k < n; ++k)
+                    if (usage_.tick(usage_today(), focused(), now_ms - last_input_ms_)) {
+                        char m[96] = "Você passou do limite de ";
+                        kstd::cat_u64(m, usage_.limit_min, sizeof(m));
+                        kstd::strcat_safe(m, " min de uso hoje.", sizeof(m));
+                        push_note("Tempo de uso", m, Tone::WARN, -1);
+                    }
+            }
+            last_usage_s_ = sec;
+            if (usage_.dirty && now_ms - last_usage_save_ > 60000) save_usage();
+        }
+        if (usage_app_.take_pet_toggle()) toggle_pet();
+        if (usage_app_.take_settings_changed()) save_pet();
+        if (pet_.cfg.enabled && screen_ == SystemScreen::DESKTOP) {
+            pet_.update(now_ms, work_area(), cursor_x_, cursor_y_, now_ms - last_input_ms_, usage_.session_secs / 60, ui_pct_);
+            scene_dirty_ = true;
+        }
         if (con_->version() != con_version_) { con_version_ = con_->version(); if (windows_[WIN_TERMINAL].open) scene_dirty_ = true; }
         // espectro/progresso do player animam a ~30 Hz enquanto toca
         if (focused() == WIN_IDE && phase != ide_caret_) { ide_caret_ = phase; scene_dirty_ = true; }
@@ -310,7 +348,47 @@ public:
     FormaApp& forma() { return forma_app_; }
     RevelaApp& revela() { return revela_app_; }
     LumeApp& lume() { return lume_app_; }
+    CameraApp& camera() { return camera_app_; }
+    StudioApp& music_studio() { return studio_app_; }
+    PlatformApp& platform() { return platform_app_; }
+    UsageApp& usage_app() { return usage_app_; }
+    UsageTracker& usage() { return usage_; }
+    Companion& pet() { return pet_; }
+    void toggle_pet() {
+        pet_.set_enabled(!pet_.cfg.enabled, work_area());
+        save_pet();
+        push_note("Companheiro", pet_.cfg.enabled ? "Gaspar chegou. Shift+F11 o dispensa." : "Gaspar foi embora.", Tone::NORMAL, -1);
+        scene_dirty_ = true;
+    }
+    int32_t usage_today() const {
+        int64_t e = wallclock::boot_epoch(info_->boot_time) + static_cast<int64_t>(stats_->uptime_sec) + settings_->tz_offset_min * 60;
+        return static_cast<int32_t>(e / 86400);
+    }
+    void save_usage() {
+        kbuf b;
+        usage_.serialize(b);
+        if (write_disk_file("/disco/uso", "tempo.txt", b)) usage_.dirty = false;
+        b.release();
+        last_usage_save_ = now_ms_;
+    }
+    void save_pet() { kbuf b; pet_.serialize(b); write_disk_file("/disco/uso", "companheiro.txt", b); b.release(); }
+    bool write_disk_file(const char* dir, const char* name, const kbuf& b) {
+        int d = fs_->mkdirs(OmniFS::ROOT, dir);
+        if (d < 0) return false;
+        int f = fs_->find_child(d, name);
+        if (f < 0) f = fs_->create(d, name, false, "");
+        if (f < 0 || fs_->write_bin(f, b.data, b.size, false) != FsError::OK) return false;
+        persist_to_boot_volume(*fs_, info_, f);
+        return true;
+    }
+    void load_wellbeing() {
+        int f = fs_->resolve("/disco/uso/tempo.txt", OmniFS::ROOT);
+        if (f >= 0) usage_.parse(fs_->node(f).content, static_cast<size_t>(fs_->node(f).size_bytes));
+        f = fs_->resolve("/disco/uso/companheiro.txt", OmniFS::ROOT);
+        if (f >= 0 && pet_.parse(fs_->node(f).content, static_cast<size_t>(fs_->node(f).size_bytes)) && pet_.cfg.enabled) { pet_.cfg.enabled = false; pet_.set_enabled(true, work_area()); }
+    }
     void focus_for_test(int id) { focus_window(id); }
+    void clear_toasts() { for (int i = 0; i < MAX_NOTES; ++i) notes_[i].until = 0; scene_dirty_ = true; }
     void open_node(int node) { exp_sel_ = node; exp_dir_ = fs_->is_valid(node) ? fs_->node(node).parent_idx : exp_dir_; open_selected(); }
     int viewer_node() const { return viewer_node_; }
     bool viewer_markdown() const { return viewer_md_; }
@@ -1004,7 +1082,14 @@ private:
             press_hit_ = {};
             scene_dirty_ = true;
         }
-        if (pressed) { press_hit_ = hit_test(cursor_x_, cursor_y_); click(press_hit_); }
+        bool pet_click = false;                 // o companheiro so pega cliques em cima dele ou dos bilhetes
+        if (pressed && screen_ == SystemScreen::DESKTOP && pet_.cfg.enabled) {
+            int ni = pet_.note_hit(cursor_x_, cursor_y_, ui_pct_);
+            if (ni >= 0) { if (pet_.note_close(ni, ui_pct_).contains(cursor_x_, cursor_y_)) pet_.close_note(ni); pet_click = true; }
+            else if (pet_.hit(cursor_x_, cursor_y_, ui_pct_)) { pet_.poke(); pet_click = true; }
+            if (pet_click) scene_dirty_ = true;
+        }
+        if (pressed && !pet_click) { press_hit_ = hit_test(cursor_x_, cursor_y_); click(press_hit_); }
         if (rpressed) right_click(hit_test(cursor_x_, cursor_y_));
 
         HitId h = hit_test(cursor_x_, cursor_y_);
@@ -1725,6 +1810,13 @@ private:
     FormaApp        forma_app_{};
     RevelaApp       revela_app_{};
     LumeApp         lume_app_{};
+    CameraApp       camera_app_{};
+    StudioApp       studio_app_{};
+    PlatformApp     platform_app_{};
+    UsageApp        usage_app_{};
+    UsageTracker    usage_{};
+    Companion       pet_{};
+    uint64_t        last_usage_s_ = 0, last_input_ms_ = 0, last_usage_save_ = 0;
     Console         arc_con_{};
     int32_t         arc_cached_ = -1;
     bool            viewer_md_ = false;

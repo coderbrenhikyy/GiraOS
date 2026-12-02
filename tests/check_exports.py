@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Confere os arquivos exportados pelo Lume com o Pillow (decodificador independente).
 
-Uso: check_exports.py <exportado.jpg> <exportado.png>
+Uso: check_exports.py <exportado.jpg> <exportado.png> [estudio.wav]
 O JPEG e o PNG vem da mesma revelacao; o PNG e sem perdas, entao a diferenca
 mede so a perda do JPEG (PSNR minimo de 32 dB na qualidade 90).
 """
+import array
 import math
 import sys
+import wave
 
 from PIL import Image
 
@@ -31,6 +33,16 @@ def main():
             ok = False
         else:
             print(f"  [OK] Pillow abre o JPEG e o PNG {j.size[0]}x{j.size[1]}; PSNR JPEG x PNG = {psnr:.1f} dB")
+    if len(sys.argv) > 3:
+        with wave.open(sys.argv[3], "rb") as w:
+            ch, sw, fr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+            data = array.array("h", w.readframes(n))
+        r = math.sqrt(sum(v * v for v in data) / max(1, len(data))) if data else 0
+        if ch != 2 or sw != 2 or fr != 44100 or n < 44100 * 8 or r < 300:
+            print(f"  [FALHA] WAV do Estudio: {ch} canais, {sw * 8} bits, {fr} Hz, {n} quadros, RMS {r:.0f}")
+            ok = False
+        else:
+            print(f"  [OK] modulo wave do Python le o WAV do Estudio: {ch} canais, {sw * 8} bits, {fr} Hz, {n / fr:.1f} s, RMS {r:.0f}")
     sys.exit(0 if ok else 1)
 
 

@@ -26,6 +26,7 @@ struct InputEvent {
     uint8_t  buttons = 0;   // MOUSE: bit0 esquerdo, bit1 direito, bit2 meio
     uint8_t  absolute = 0;  // MOUSE: 1 = dx/dy sao posicao absoluta 0..65535 (tablet/touch)
     uint8_t  source  = 0;   // 0 teclado/mouse, 1 tela de toque, 2 controle (gamepad)
+    uint8_t  released = 0;  // KEY: 1 = tecla solta (so teclas de jogo; quem nao pede nao recebe)
     int8_t   wheel   = 0;   // MOUSE: roda (+ para cima)
     uint32_t cp      = 0;   // KEY/CHAR: ponto de codigo Unicode
     int32_t  dx      = 0;

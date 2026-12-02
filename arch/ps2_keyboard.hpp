@@ -31,7 +31,24 @@ public:
         if (code == 0x1D) { ctrl_ = !release; return; }
         if (code == 0x38) { if (ext) altgr_ = !release; else alt_ = !release; return; }
         if (code == 0x3A) { if (!release) caps_ = !caps_; return; }
-        if (release) return;
+        if (release) {   // soltar: so as teclas de jogo (setas, espaco, Enter, Z X A D W S)
+            Key k = Key::NONE;
+            uint32_t cp = 0;
+            if (ext) k = code == 0x48 ? Key::UP : code == 0x4B ? Key::LEFT : code == 0x4D ? Key::RIGHT : code == 0x50 ? Key::DOWN : Key::NONE;
+            else switch (code) {
+                case 0x39: k = Key::CHAR; cp = ' '; break;
+                case 0x1C: k = Key::ENTER; break;
+                case 0x2C: k = Key::CHAR; cp = 'z'; break;
+                case 0x2D: k = Key::CHAR; cp = 'x'; break;
+                case 0x1E: k = Key::CHAR; cp = 'a'; break;
+                case 0x20: k = Key::CHAR; cp = 'd'; break;
+                case 0x11: k = Key::CHAR; cp = 'w'; break;
+                case 0x1F: k = Key::CHAR; cp = 's'; break;
+                default: break;
+            }
+            if (k != Key::NONE) { InputEvent e = make_key(k, 0, cp); e.released = 1; out.push(e); }
+            return;
+        }
 
         uint8_t mods = static_cast<uint8_t>((shift_ ? Mod::SHIFT : 0) | (ctrl_ ? Mod::CTRL : 0) | (alt_ ? Mod::ALT : 0) | (super_ ? Mod::SUPER : 0));
 

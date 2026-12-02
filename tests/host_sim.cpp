@@ -249,7 +249,9 @@ void test_keyboard() {
     k.feed(0x3A, q); k.feed(0x1F, q); k.feed(0x3A, q);
     CHECK(q.pop(e) && e.cp == 'S', "CapsLock");
     k.feed(0xE0, q); k.feed(0x48, q); k.feed(0xE0, q); k.feed(0xC8, q);
-    CHECK(q.pop(e) && e.key == Key::UP && q.empty(), "E0 48 = seta (soltura ignorada)");
+    CHECK(q.pop(e) && e.key == Key::UP && !e.released && q.pop(e) && e.key == Key::UP && e.released && q.empty(), "E0 48 = seta; E0 C8 = soltura (so teclas de jogo)");
+    k.feed(0x1E, q); k.feed(0x9E, q); k.feed(0x26, q); k.feed(0xA6, q);   // a (jogo) e l (nao e de jogo)
+    CHECK(q.pop(e) && e.cp == 'a' && !e.released && q.pop(e) && e.cp == 'a' && e.released && q.pop(e) && e.cp == 'l' && q.empty(), "soltura so para teclas de jogo");
     k.feed(0x1D, q); k.feed(0x26, q); k.feed(0x9D, q);
     CHECK(q.pop(e) && e.cp == 'l' && (e.mods & Mod::CTRL), "Ctrl+L");
     k.set_layout(KbLayout::US);
@@ -1714,6 +1716,7 @@ void test_profile_photo(Sim& s) {
 
 #include "lume_tests.hpp"
 #include "jpeg_tests.hpp"
+#include "apps_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2192,6 +2195,7 @@ int showcase(Sim& s) {
     }
     close_all();
     test_lume_showcase(s);
+    test_apps_showcase(s);
 
     // Snap lado a lado e Layouts de Snap
     key(Key::F2);
@@ -2309,6 +2313,7 @@ int main(int argc, char** argv) {
         test_tls();
         test_lume();
         test_jpeg_decode();
+        test_apps_unit();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

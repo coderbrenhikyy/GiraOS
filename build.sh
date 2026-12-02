@@ -78,6 +78,6 @@ if [[ "${1:-}" == "test" ]]; then
     mkdir -p build/vitrine
     ./build/host/giraos_sim showcase build/vitrine 1280 720 $FIX
     echo "=== Lume: arquivos exportados conferidos por um decodificador independente (Pillow) ==="
-    python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png
+    python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png build/vitrine/estudio_exportado.wav
     echo "=== Todos os testes aprovados ==="
 fi

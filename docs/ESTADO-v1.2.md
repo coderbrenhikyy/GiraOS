@@ -12,10 +12,11 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 558 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume e JPEG) |
+| Testes unitários (ASan + UBSan) | 606 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG e os apps da seção 2.14) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 168 aprovadas, 75 capturas (29 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 210 aprovadas, 85 capturas (39 em `docs/capturas/`) |
+| WAV exportado pelo Estúdio lido pelo módulo `wave` do Python | 2 canais, 16 bits, 44,1 kHz, 10,6 s |
 | Leitor JPEG contra o Pillow (libjpeg-turbo), 10 vetores | todos ≥ 51 dB de PSNR (praticamente idênticos) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
@@ -399,6 +400,128 @@ com mensagem clara.
 
 O Navegador ainda não mostra imagens de páginas da web: o leitor existe, mas falta ligá-lo ao HTML.
 
+### 2.14 Apps novos: Câmera, Estúdio, Pipo (jogo 2.5D), Tempo de uso e o companheiro Gaspar
+
+Os quatro apps que faltavam foram feitos nesta rodada. Todos estão no dock, no Iniciar e na busca, e cada um
+tem testes unitários e na vitrine (pelos eventos reais de mouse e teclado).
+
+**Câmera** (`kernel/camera.hpp`, `ui/apps/app_camera.hpp`). O sistema **não tem driver de câmera real**:
+- não há UVC (câmera USB, que depende de um driver xHCI integrado) nem CSI (Raspberry Pi);
+- o app diz isso ("Câmeras reais: 0") e começa sem fonte;
+- a fonte disponível é uma **câmera virtual**, sempre marcada "SIMULAÇÃO".
+
+A câmera virtual tem:
+- três cenas sintéticas: dia com sol, retrato e cidade à noite com estrelas;
+- um sensor simulado: exposição é luz × obturador × ISO; o ruído de fótons e de leitura cresce com o ISO; há
+  saturação e desfoque pela distância de foco com abertura f/2 fixa;
+- uma "lente suja" opcional, para testar o aviso.
+
+Os recursos funcionam sobre esse sensor simulado:
+- exposição automática (programa obturador → ISO → obturador);
+- balanço de branco automático pelos pixels quase neutros;
+- foco automático por contraste, medido no rosto;
+- detecção de rostos (tom de pele em YCbCr + componentes conectados) e de cena (noite, retrato, contraluz,
+  paisagem);
+- aviso de pouca luz e aviso de lente suja (prior do canal escuro de He et al.; névoa real também dispara).
+
+Modos:
+- Auto, Manual (ISO, obturador, compensação, balanço de branco, foco, contraste, saturação e nitidez);
+- Retrato (desfoque do fundo pelo motor do Lume);
+- Noite (8 quadros empilhados), HDR (3 exposições e fusão), Longa exposição (16 quadros) e Astrofotografia
+  (16 quadros de 1 s);
+- Sequência (5 fotos) e temporizador de 3 ou 10 s.
+
+As fotos são gravadas em JPEG, 800×600, em `/disco/fotos/camera`, e aparecem no Lume.
+
+**Indisponíveis, com o motivo na tela:** abertura (fixa), flash, estabilização (sem giroscópio), zoom óptico,
+panorâmica (sem sensor de movimento) e captura por gestos (não implementada).
+
+**Estúdio** (`kernel/audio/studio.hpp`, `ui/apps/app_studio.hpp`). Criação musical com até 6 faixas, piano
+roll (clique cria e apaga notas, com duração escolhida e oitava), grade de bateria de 16 passos por compasso
+e andamento de 60 a 180 BPM.
+
+Os instrumentos são sintetizados aqui:
+- sintetizador subtrativo: osciladores com polyBLEP, filtro de estado variável com ressonância e envelope,
+  ADSR;
+- **Trautônio**: inspirado no Mixtur-Trautonium (Trautwein/Sala). Tem oscilador dente de serra, subharmônicos
+  f/2 a f/5, dois formantes e portamento. Aproxima o princípio do instrumento, não modela o circuito;
+- piano aditivo com inarmonicidade de corda;
+- baixo;
+- bateria: bumbo, caixa, chimbal fechado e aberto, palmas.
+
+Mixer: volume, pan, mudo/solo e envios por faixa. Efeitos: delay pingue-pongue sincronizado, reverb de
+Schroeder/Freeverb e limitador no mestre.
+
+O Estúdio toca pelo player do sistema e exporta **WAV** (16 bits, estéreo, 44,1 kHz) para
+`/disco/exportados`. Os projetos `.gstudio` são texto. Abre com uma música de demonstração.
+
+**Pipo e o Vale dos Ventos** (`ui/apps/app_platform.hpp`). É um jogo de plataforma **original**: personagem,
+fases, arte e nomes próprios, inspirado no gênero sem copiar nenhum jogo. Tem 3 fases.
+
+Física em passo fixo de 120 Hz:
+- aceleração e atrito, corrida;
+- pulo com altura variável, "tempo de coiote" e pulo antecipado;
+- molas, plataformas de mão única e blocos-surpresa;
+- besouros, que se pisa para vencer;
+- espinhos, sementes (50 dão uma vida), lanternas de salvamento e folha planadora.
+
+O visual é 2.5D: blocos com frente, topo e lateral em projeção oblíqua, e fundo em camadas com paralaxe. O
+recorde fica em `/disco/jogos/pipo.txt`.
+
+Para o jogo, o teclado PS/2 passou a informar **tecla solta**, só para as teclas de jogo, e só os apps que
+pedem recebem. Isso tem teste próprio. No modo firmware (UEFI) não existe tecla solta, e o jogo estima a tecla
+segurada pela repetição automática.
+
+Um teste põe um **robô** (anda e pula diante de parede, buraco, espinho ou besouro) para completar a fase 1.
+
+**Tempo de uso e Gaspar, o ganso** (`ui/companion.hpp`, `ui/apps/app_usage.hpp`).
+
+O tempo de uso conta os segundos do app em foco, por dia, e guarda 7 dias:
+- o tempo ocioso (mais de 5 minutos sem entrada) não conta e encerra a sessão;
+- há limite diário com aviso e pausa da contagem;
+- os dados ficam em `/disco/uso/tempo.txt`;
+- o app mostra hoje por app e os últimos 7 dias.
+
+**Gaspar** é um companheiro de área de trabalho no espírito do Desktop Goose, mas com arte, nome e comportamento
+próprios. Ele anda por cima das janelas, deixa pegadas, dorme quando ninguém mexe no computador e foge quando
+é clicado. Depois de 50 minutos (configurável) de uso contínuo, traz um **bilhete sugerindo uma pausa**.
+
+Controle do usuário:
+- vem **desligado**;
+- **Shift+F11** o liga e desliga a qualquer momento. A tecla é configurável (F11, F12, F6 ou F7), sempre com
+  Shift: são teclas de função livres, para não atrapalhar quem digita maiúsculas;
+- pausar, pegadas, bilhetes, seguir o cursor, balões, velocidade e tamanho são todos ajustáveis;
+- ele **nunca move nem prende o cursor**, e só recebe cliques feitos em cima dele ou dos bilhetes.
+
+Testes:
+- **48 unitários.** O robô completa a fase 1, e a física do pulo, da parede, dos besouros, do bloco e da
+  plataforma foi conferida. O Trautônio gera subharmônicos (medidos pelo algoritmo de Goertzel), e o Lá sai em
+  440 Hz. Também foram conferidos o limitador, o reverb, o mudo/pan, o WAV e o projeto (ida e volta e arquivos
+  inválidos). Na câmera: a exposição automática de dia e de noite, o HDR com menos estouro e menos ruído nas
+  sombras, a pilha noturna (ruído menor que a metade), as estrelas, o rosto e a lente suja. No uso: dias, limite
+  e arquivo. No ganso: atalho, pegadas, pausa, bilhete, sono e clique.
+- **42 na vitrine.** Câmera sem fonte; câmera virtual; rosto com foco de cerca de 1,2 m; foto JPEG legível;
+  temporizador; sequência. Notas no piano roll e na bateria; tocar; exportar. Jogo com tecla pressionada e solta
+  de verdade, pulo e pausa. Contagem de uso; Shift+F11; bilhete fechado no ×; clique que não vaza; troca do
+  atalho para Shift+F12.
+
+Capturas: `v68_camera_sem_camera.png`, `v69_camera_retrato.png`, `v70_camera_noite.png`,
+`v71_estudio_bateria.png`, `v72_estudio_trautonio.png`, `v73_pipo_titulo.png`, `v74_pipo_fase1.png`,
+`v75_companheiro_bilhete.png`, `v76_tempo_de_uso_companheiro.png`, `v77_tempo_de_uso_hoje.png`.
+
+**Achados no caminho (corrigidos):**
+- O arquivo de uso perdia o lugar dos dias, porque os dias vazios eram compactados.
+- O balanço de branco "mundo cinza" deixava a pele azulada em fundo verde, e o rosto não era detectado.
+- O foco automático não desfocava recortes pequenos (o limite era medido em pixels da imagem inteira) e
+  escolhia o infinito.
+- O desfoque da lente virtual estava fraco demais para f/2.
+
+**Limites:**
+- a câmera só é real quando houver driver;
+- o Estúdio renderiza a música antes de tocar (não é em tempo real) e não tem MIDI nem gravação de áudio;
+- o jogo não tem som nem editor de fases;
+- o ganso não tem som.
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -409,14 +532,13 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI e NVMe não integrados.
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
-- **Apps novos não criados:** Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e
-  tempo de uso. (O editor de fotos Lume foi criado: seção 2.12; o leitor JPEG, seção 2.13.)
+- **Apps novos:** todos criados (Lume 2.12, leitor JPEG 2.13, Câmera, Estúdio, Pipo, Tempo de uso e o
+  companheiro 2.14). A câmera depende de um driver real (UVC/CSI) que ainda não existe.
 - **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) apps novos, um por rodada (câmera, estúdio musical, jogo de
-plataforma, companheiro de desktop); (2) imagens nas páginas do Navegador (PNG/JPEG via HTTP); (3) kernel
-(preemptivo, MMU, SMP).
+Ordem sugerida para as próximas rodadas: (1) Revela (várias trilhas, áudio, cortes, exportação); (2) imagens
+nas páginas do Navegador; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).
