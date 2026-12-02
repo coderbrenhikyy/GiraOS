@@ -11,7 +11,7 @@ public:
     struct Region { uint64_t base, size; uint8_t* host; char name[16]; };
 
     uint8_t* map(uint64_t base, uint64_t size, const char* name) {
-        if (size == 0 || size > (1ULL << 31)) return nullptr;
+        if (size == 0 || size > (1ULL << 31) || base + size < base) return nullptr;   // regiao que da a volta no espaco de enderecos
         for (size_t i = 0; i < regions_.size; ++i) {
             Region& r = regions_[i];
             if (base < r.base + r.size && r.base < base + size) {

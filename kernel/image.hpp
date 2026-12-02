@@ -176,7 +176,7 @@ inline bool decode_png(const uint8_t* d, size_t n, Image& im, const char** err) 
 inline bool decode_bmp(const uint8_t* d, size_t n, Image& im, const char** err) {
     if (n < 54 || d[0] != 'B' || d[1] != 'M') { if (err) *err = "BMP invalido"; return false; }
     uint32_t off = le32(d + 10), hs = le32(d + 14);
-    if (hs < 40 || 14 + hs > n) { if (err) *err = "cabecalho BMP nao suportado"; return false; }
+    if (hs < 40 || hs > n - 14) { if (err) *err = "cabecalho BMP nao suportado"; return false; }
     int32_t w = static_cast<int32_t>(le32(d + 18)), h = static_cast<int32_t>(le32(d + 22));
     uint16_t bpp = le16(d + 28);
     uint32_t comp = le32(d + 30);

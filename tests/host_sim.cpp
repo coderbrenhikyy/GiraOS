@@ -21,6 +21,7 @@ extern "C" {
 void* malloc(size_t);
 void  free(void*);
 int   printf(const char*, ...);
+char* getenv(const char*);
 int   fflush(void*);
 int   open(const char*, int, ...);
 long  write(int, const void*, size_t);
@@ -311,6 +312,7 @@ void test_vfs() {
 
 void test_heap() {
     KHeap& h = kheap();
+    h.set_quarantine(false);       // semantica do alocador (reuso imediato) sem a quarentena do ASan
     uint64_t base_used = h.used();
     void* a = h.alloc(100);
     void* b = h.alloc(5000);
@@ -329,8 +331,11 @@ void test_heap() {
     for (int i = 1; i < 512; i += 2) if (!blocks[i]) ok = false;
     for (int i = 1; i < 512; i += 2) h.free(blocks[i]);
     CHECK(ok && h.used() == base_used && h.check(), "fragmentacao + realloc sem vazamento");
-    h.free(blocks[0]); // double free ignorado
+#if !KHEAP_ASAN
+    h.free(blocks[0]); // double free ignorado (no simulador com ASan, liberar duas vezes e erro detectado)
+#endif
     CHECK(h.check(), "double free nao corrompe");
+    h.set_quarantine(true);
 }
 
 void test_fat() {
@@ -1718,6 +1723,7 @@ void test_profile_photo(Sim& s) {
 #include "jpeg_tests.hpp"
 #include "apps_tests.hpp"
 #include "media_tests.hpp"
+#include "fuzz_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2335,6 +2341,7 @@ int showcase(Sim& s) {
     }
     close_all();
     test_lume_showcase(s);
+    test_browser_fuzz(s);
     test_apps_showcase(s);
 
     // Snap lado a lado e Layouts de Snap
@@ -2455,6 +2462,7 @@ int main(int argc, char** argv) {
         test_jpeg_decode();
         test_apps_unit();
         test_media();
+        test_fuzz();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

@@ -4,9 +4,40 @@
 // GiraOS Elite 1.0 — KHeap: alocador geral com free (lista livre explicita,
 // first-fit, divisao e coalescencia por boundary tags). Alinhamento de 16 bytes.
 // Sustenta OmniFS dinamico, IDE, audio, GiraForge e GiraCompat.
+//
+// No simulador com AddressSanitizer a arena inteira fica "envenenada": so os bytes
+// pedidos de cada bloco vivo ficam acessiveis. Assim um estouro de 1 byte para o
+// cabecalho do vizinho, a leitura de um bloco ja liberado ou o uso da folga do
+// arredondamento viram erro do ASan na hora (sem isso a arena unica escondia tudo).
+// O kernel UEFI nao muda: as anotacoes so existem com -fsanitize=address.
+#if defined(__SANITIZE_ADDRESS__)
+#define KHEAP_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KHEAP_ASAN 1
+#endif
+#endif
+#if KHEAP_ASAN
+extern "C" int printf(const char*, ...);
+extern "C" void __sanitizer_print_stack_trace();
+extern "C" void __asan_poison_memory_region(void const volatile* addr, size_t size);
+extern "C" void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
+#define KHEAP_NOASAN __attribute__((no_sanitize_address))
+#else
+#define KHEAP_NOASAN
+#endif
+
 class KHeap {
+    struct Block;
 public:
-    void init(void* base, size_t bytes) {
+    KHEAP_NOASAN void init(void* base, size_t bytes) {
+#if KHEAP_ASAN
+        // reiniciar o heap (o simulador usa um heap provisorio antes do kernel_init):
+        // a quarentena guarda blocos da arena antiga e precisa ser descartada
+        if (base_) __asan_unpoison_memory_region(base_, static_cast<size_t>(end_ - base_));
+        qn_ = qhead_ = 0;
+        qbytes_ = 0;
+#endif
         uintptr_t b = (reinterpret_cast<uintptr_t>(base) + 15) & ~static_cast<uintptr_t>(15);
         size_t usable = (bytes - (b - reinterpret_cast<uintptr_t>(base))) & ~static_cast<size_t>(15);
         base_ = reinterpret_cast<uint8_t*>(b);
@@ -18,11 +49,21 @@ public:
         Block* blk = reinterpret_cast<Block*>(base_);
         set_size(blk, usable, false);
         push_free(blk);
+#if KHEAP_ASAN
+        __asan_poison_memory_region(base_, usable);
+#endif
     }
 
     bool ready() const { return base_ != nullptr; }
 
-    void* alloc(size_t n, bool zero = true) {
+    KHEAP_NOASAN void* alloc(size_t n, bool zero = true) {
+        void* p = alloc_once(n, zero);
+#if KHEAP_ASAN
+        if (!p && qn_) { flush_quarantine(); p = alloc_once(n, zero); }
+#endif
+        return p;
+    }
+    KHEAP_NOASAN void* alloc_once(size_t n, bool zero) {
         if (!base_ || n == 0 || n > (1ULL << 40)) return nullptr;
         size_t need = (n + HDR + FTR + 15) & ~static_cast<size_t>(15);
         if (need < MIN_BLOCK) need = MIN_BLOCK;
@@ -37,21 +78,52 @@ public:
                 sz = need;
             }
             set_size(b, sz, true);
+            b->pad = n | LIVE;                            // tamanho pedido (realloc e ASan) + bloco vivo
             used_ += sz;
             if (used_ > peak_) peak_ = used_;
             ++allocs_;
             void* p = reinterpret_cast<uint8_t*>(b) + HDR;
+#if KHEAP_ASAN
+            __asan_unpoison_memory_region(p, n);          // so os bytes pedidos ficam acessiveis
+            if (zero) memset(p, 0, n);
+#else
             if (zero) memset(p, 0, sz - HDR - FTR);
+#endif
             return p;
         }
         return nullptr;
     }
 
-    void free(void* p) {
+    KHEAP_NOASAN void free(void* p) {
         if (!p || !owns(p)) return;
         Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
         if (!is_used(b)) return; // double free ignorado com seguranca
+#if KHEAP_ASAN
+        // quarentena: o bloco fica envenenado por um tempo antes de voltar ao uso, para que
+        // um acesso tardio (uso depois de liberar) caia em memoria envenenada; liberar duas
+        // vezes vira erro do ASan com a pilha de quem chamou
+        if (!(b->pad & LIVE) || (b->pad & QBIT)) { report_bad_free(p); return; }
+        __asan_poison_memory_region(b, size_of(b));
+        if (!qon_) { b->pad = 0; release_block(b); return; }
+        b->pad |= QBIT;
+        if (qn_ == QUAR) release_oldest();
+        quar_[(qhead_ + qn_) % QUAR] = b;
+        ++qn_;
+        qbytes_ += size_of(b);
+        size_t qmax = static_cast<size_t>(end_ - base_) / 16;       // teto proporcional a arena (e no maximo 64 MB)
+        if (qmax > QUAR_BYTES) qmax = QUAR_BYTES;
+        while (qbytes_ > qmax && qn_) release_oldest();
+        return;
+    }
+    KHEAP_NOASAN void release_block(Block* b) {
         size_t sz = size_of(b);
+        __asan_poison_memory_region(b, sz);
+#else
+        release_block(b);
+    }
+    KHEAP_NOASAN void release_block(Block* b) {
+        size_t sz = size_of(b);
+#endif
         used_ -= sz;
         --allocs_;
         // Coalesce com o proximo
@@ -70,10 +142,23 @@ public:
         push_free(b);
     }
 
-    void* realloc(void* p, size_t n) {
+    KHEAP_NOASAN void* realloc(void* p, size_t n) {
         if (!p) return alloc(n);
         if (n == 0) { free(p); return nullptr; }
         size_t cur = usable_size(p);
+#if KHEAP_ASAN
+        {   // cresce no lugar quando cabe na folga: libera e zera so a parte nova
+            Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
+            size_t room = size_of(b) - HDR - FTR;
+            if (n <= cur) return p;
+            if (n <= room) {
+                __asan_unpoison_memory_region(static_cast<uint8_t*>(p) + cur, n - cur);
+                memset(static_cast<uint8_t*>(p) + cur, 0, n - cur);
+                b->pad = n | LIVE;
+                return p;
+            }
+        }
+#endif
         if (n <= cur) return p;
         void* q = alloc(n, false);
         if (!q) return nullptr;
@@ -83,19 +168,41 @@ public:
         return q;
     }
 
-    size_t usable_size(void* p) const {
+    // Bytes utilizaveis do bloco (com ASan: exatamente os pedidos).
+    KHEAP_NOASAN size_t usable_size(void* p) const {
         const Block* b = reinterpret_cast<const Block*>(static_cast<uint8_t*>(p) - HDR);
+#if KHEAP_ASAN
+        return b->pad & SIZE_MASK;
+#else
         return size_of(b) - HDR - FTR;
+#endif
     }
 
+    // Testes da semantica do alocador (reuso imediato, coalescencia): sem quarentena.
+    // No kernel real nao ha quarentena e isto nao faz nada.
+    void set_quarantine(bool on) {
+#if KHEAP_ASAN
+        if (!on) flush_quarantine();
+        qon_ = on;
+#else
+        (void)on;
+#endif
+    }
     bool owns(const void* p) const { return p >= base_ && p < end_; }
-    uint64_t used() const { return used_; }
+    // bytes em uso pelos programas (a quarentena do ASan conta como livre)
+    uint64_t used() const {
+#if KHEAP_ASAN
+        return used_ - qbytes_;
+#else
+        return used_;
+#endif
+    }
     uint64_t peak() const { return peak_; }
     uint64_t capacity() const { return static_cast<uint64_t>(end_ - base_); }
     uint64_t live_allocs() const { return allocs_; }
 
     // Verificacao de integridade (testes): percorre todos os blocos.
-    bool check() const {
+    KHEAP_NOASAN bool check() const {
         uint8_t* p = base_;
         uint64_t used = 0;
         while (p < end_) {
@@ -111,21 +218,23 @@ public:
 
 private:
     struct Block { uint64_t size_flags; uint64_t pad; Block* next; Block* prev; };
+    // campo 'pad' do cabecalho: tamanho pedido + marcas (vivo / em quarentena, so com ASan)
+    static constexpr uint64_t QBIT = 1ULL << 63, LIVE = 1ULL << 62, SIZE_MASK = (1ULL << 48) - 1;
     static constexpr size_t HDR = 16, FTR = 8, MIN_BLOCK = 48;
 
-    static size_t size_of(const Block* b) { return b->size_flags & ~1ULL; }
-    static bool is_used(const Block* b) { return b->size_flags & 1ULL; }
-    static void set_size(Block* b, size_t sz, bool used) {
+    KHEAP_NOASAN static size_t size_of(const Block* b) { return b->size_flags & ~1ULL; }
+    KHEAP_NOASAN static bool is_used(const Block* b) { return b->size_flags & 1ULL; }
+    KHEAP_NOASAN static void set_size(Block* b, size_t sz, bool used) {
         b->size_flags = sz | (used ? 1ULL : 0ULL);
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) + sz - FTR) = sz | (used ? 1ULL : 0ULL);
     }
-    void push_free(Block* b) {
+    KHEAP_NOASAN void push_free(Block* b) {
         b->prev = nullptr;
         b->next = free_head_;
         if (free_head_) free_head_->prev = b;
         free_head_ = b;
     }
-    void remove_free(Block* b) {
+    KHEAP_NOASAN void remove_free(Block* b) {
         if (b->prev) b->prev->next = b->next; else free_head_ = b->next;
         if (b->next) b->next->prev = b->prev;
     }
@@ -134,6 +243,29 @@ private:
     uint8_t* end_ = nullptr;
     Block*   free_head_ = nullptr;
     uint64_t used_ = 0, peak_ = 0, allocs_ = 0;
+#if KHEAP_ASAN
+    static constexpr int QUAR = 512;
+    static constexpr size_t QUAR_BYTES = 64u << 20;
+    Block*   quar_[QUAR] = {};
+    int      qhead_ = 0, qn_ = 0;
+    bool     qon_ = true;
+    size_t   qbytes_ = 0;
+    KHEAP_NOASAN void release_oldest() {
+        Block* b = quar_[qhead_];
+        qhead_ = (qhead_ + 1) % QUAR;
+        --qn_;
+        qbytes_ -= size_of(b);
+        b->pad = 0;                                       // nao esta mais vivo: liberar de novo e erro
+        release_block(b);
+    }
+    KHEAP_NOASAN void flush_quarantine() { while (qn_) release_oldest(); }
+    // liberar duas vezes (ou um ponteiro que nao veio do alloc): erro com a pilha de quem chamou
+    static void report_bad_free(void* p) {
+        printf("KHeap: liberacao invalida ou dupla de %p\n", p);
+        __sanitizer_print_stack_trace();
+        __builtin_trap();
+    }
+#endif
 };
 
 inline constinit KHeap g_kheap{};
@@ -160,8 +292,11 @@ struct kvec {
         return true;
     }
     bool push(const T& v) {
+        // v pode apontar para dentro deste vetor (ex.: push(data[i])): copia antes de
+        // realocar, senao a copia leria o buffer antigo, ja liberado
+        T tmp = v;
         if (!reserve(size + 1)) return false;
-        data[size++] = v;
+        data[size++] = tmp;
         return true;
     }
     bool resize(size_t n) {
@@ -206,8 +341,13 @@ struct kbuf {
         return true;
     }
     bool append(const void* p, size_t n) {
-        if (!reserve(size + n)) return false;
-        memcpy(data + size, p, n);
+        const char* src = static_cast<const char*>(p);
+        if (data && src >= data && src < data + cap) {      // pedaco de si mesmo: reancora apos realocar
+            size_t off = static_cast<size_t>(src - data);
+            if (!reserve(size + n)) return false;
+            src = data + off;
+        } else if (!reserve(size + n)) return false;
+        memmove(data + size, src, n);
         size += n;
         data[size] = '\0';
         return true;

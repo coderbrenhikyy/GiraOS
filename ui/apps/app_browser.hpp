@@ -597,16 +597,32 @@ private:
         t.len = static_cast<uint32_t>(w.size);
         w.clear();
     }
+    // Le um atributo da tag: o nome precisa comecar uma palavra (data-href nao vale por href),
+    // aceita espacos em volta do '=', valor entre aspas simples/duplas ou sem aspas.
+    static bool attr_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
     bool attr(const char* tag, size_t n, const char* name, char* out, size_t cap) {
+        if (!cap) return false;
+        out[0] = 0;
         size_t k = kstd::strlen(name);
         for (size_t i = 0; i + k < n; ++i) {
+            if (i > 0 && !attr_space(tag[i - 1]) && tag[i - 1] != '/' && tag[i - 1] != '"' && tag[i - 1] != '\'') continue;
             bool m = true;
             for (size_t j = 0; j < k; ++j) if (kstd::to_lower(tag[i + j]) != name[j]) { m = false; break; }
-            if (!m || tag[i + k] != '=') continue;
-            size_t p = i + k + 1;
-            char q = (tag[p] == '"' || tag[p] == '\'') ? tag[p++] : ' ';
+            if (!m) continue;
+            size_t p = i + k;
+            while (p < n && attr_space(tag[p])) ++p;
+            if (p >= n || tag[p] != '=') continue;
+            ++p;
+            while (p < n && attr_space(tag[p])) ++p;
+            char q = 0;
+            if (p < n && (tag[p] == '"' || tag[p] == '\'')) q = tag[p++];
             size_t o = 0;
-            while (p < n && tag[p] != q && tag[p] != '>' && o + 1 < cap) out[o++] = tag[p++];
+            while (p < n && o + 1 < cap) {
+                char c = tag[p];
+                if (q ? c == q : (c == '>' || attr_space(c))) break;
+                out[o++] = c;
+                ++p;
+            }
             out[o] = 0;
             return true;
         }

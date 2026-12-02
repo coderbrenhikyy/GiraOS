@@ -228,7 +228,7 @@ private:
     bool comment(const uint8_t* p, size_t n) {
         size_t q = 7;
         if (q + 4 > n) return true;
-        q += 4 + rd32(p + q);
+        q += 4 + static_cast<size_t>(rd32(p + q));
         if (q + 4 > n) return true;
         uint32_t count = rd32(p + q);
         q += 4;

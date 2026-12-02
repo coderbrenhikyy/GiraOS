@@ -199,7 +199,8 @@ public:
                     q += 8 + isz + (isz & 1);
                 }
             }
-            p += 8 + sz + (sz & 1);
+            // em 64 bits: com sz perto de 4 GiB a soma em 32 bits dava zero e o laco nao andava
+            p += 8 + static_cast<size_t>(sz) + (sz & 1);
         }
         if (!have_fmt || !data_) return fail("faltam chunks fmt/data");
         bool pcm = fmt_ == 1 && (bits_ == 8 || bits_ == 16 || bits_ == 24 || bits_ == 32);
@@ -284,7 +285,7 @@ public:
                 have_info = true;
             } else if (type == 4 && len >= 8) {
                 uint32_t vlen = le32(b);
-                size_t q = 4 + vlen;
+                size_t q = 4 + static_cast<size_t>(vlen);
                 if (q + 4 <= len) {
                     uint32_t count = le32(b + q);
                     q += 4;
@@ -347,14 +348,15 @@ protected:
             if (!subframe(br, chan_[c], bs, sb)) { pos_ = start + 1; return true; }
         }
         // descorrelacao
+        // (aritmetica sem sinal/64 bits: um quadro corrompido nao estoura inteiro com sinal)
         int32_t* a = chan_[0];
         int32_t* b = chan_[1];
-        if (ch_code == 8) for (uint32_t i = 0; i < bs; ++i) b[i] = a[i] - b[i];
-        else if (ch_code == 9) for (uint32_t i = 0; i < bs; ++i) a[i] += b[i];
+        if (ch_code == 8) for (uint32_t i = 0; i < bs; ++i) b[i] = static_cast<int32_t>(static_cast<uint32_t>(a[i]) - static_cast<uint32_t>(b[i]));
+        else if (ch_code == 9) for (uint32_t i = 0; i < bs; ++i) a[i] = static_cast<int32_t>(static_cast<uint32_t>(a[i]) + static_cast<uint32_t>(b[i]));
         else if (ch_code == 10) for (uint32_t i = 0; i < bs; ++i) {
-            int32_t mid = (a[i] << 1) | (b[i] & 1), side = b[i];
-            a[i] = (mid + side) >> 1;
-            b[i] = (mid - side) >> 1;
+            int64_t mid = (static_cast<int64_t>(a[i]) * 2) | (b[i] & 1), side = b[i];
+            a[i] = static_cast<int32_t>((mid + side) >> 1);
+            b[i] = static_cast<int32_t>((mid - side) >> 1);
         }
         br.align();
         uint16_t crc16 = static_cast<uint16_t>(br.bits(16));
@@ -409,6 +411,7 @@ private:
         uint32_t type = br.bits(6);
         uint32_t wasted = 0;
         if (br.bit()) wasted = br.unary() + 1;
+        if (wasted >= bps || wasted > 31) return false;              // fluxo invalido
         bps -= wasted;
         if (type == 0) {
             int32_t v = br.sbits(static_cast<int>(bps));
@@ -443,12 +446,12 @@ private:
             for (uint32_t i = order; i < bs; ++i) {
                 int64_t sum = 0;
                 for (uint32_t j = 0; j < order; ++j) sum += static_cast<int64_t>(coef[j]) * out[i - 1 - j];
-                out[i] += static_cast<int32_t>(sum >> shift);
+                out[i] = static_cast<int32_t>(static_cast<int64_t>(out[i]) + (sum >> shift));
             }
         } else {
             return false;
         }
-        if (wasted) for (uint32_t i = 0; i < bs; ++i) out[i] <<= wasted;
+        if (wasted) for (uint32_t i = 0; i < bs; ++i) out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) << wasted);
         return true;
     }
 

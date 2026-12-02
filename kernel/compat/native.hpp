@@ -59,15 +59,20 @@ inline bool load_elf(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     uint64_t bias = type == 3 ? 0x0000555555554000ULL : 0; // PIE: base fixa
     uint64_t lo = ~0ULL, hi = 0;
     uint64_t dyn_off = 0, dyn_size = 0;
+    // cabecalhos de programa: tudo conferido em 64 bits sem somas que dao a volta
+    // (os valores vem do arquivo; um binario hostil nao pode fazer o carregador ler/escrever fora)
+    if (phentsize < 56 || phoff > n) phnum = 0;
+    uint16_t ph_ok = 0;
     for (uint16_t i = 0; i < phnum; ++i) {
+        if (static_cast<uint64_t>(i + 1) * phentsize > n - phoff) break;
         const uint8_t* ph = d + phoff + static_cast<uint64_t>(i) * phentsize;
-        if (phoff + static_cast<uint64_t>(i + 1) * phentsize > n) break;
+        ph_ok = static_cast<uint16_t>(i + 1);
         uint32_t pt = u32(ph);
         if (pt == 3) P.dynamic = true; // PT_INTERP
         if (pt == 2) { dyn_off = u64(ph + 8); dyn_size = u64(ph + 32); }
         if (pt != 1) continue;
         uint64_t off = u64(ph + 8), va = u64(ph + 16) + bias, fsz = u64(ph + 32), msz = u64(ph + 40);
-        if (off + fsz > n || fsz > msz) { P.error = "segmento PT_LOAD invalido"; return false; }
+        if (off > n || fsz > n - off || fsz > msz || msz > (1ULL << 31) || va > (1ULL << 47) || va + msz < va) { P.error = "segmento PT_LOAD invalido"; return false; }
         if (va < lo) lo = va;
         if (va + msz > hi) hi = va + msz;
     }
@@ -75,21 +80,24 @@ inline bool load_elf(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     if (lo >= hi) { P.error = "nenhum segmento carregavel"; return false; }
     lo &= ~0xFFFULL;
     hi = (hi + 0xFFF) & ~0xFFFULL;
+    if (hi - lo > (1ULL << 31)) { P.error = "imagem ELF grande demais"; return false; }
     uint8_t* img = m.map(lo, hi - lo, "imagem");
     if (!img) { P.error = "sem memoria para a imagem"; return false; }
-    for (uint16_t i = 0; i < phnum; ++i) {
+    for (uint16_t i = 0; i < ph_ok; ++i) {
         const uint8_t* ph = d + phoff + static_cast<uint64_t>(i) * phentsize;
         if (u32(ph) != 1) continue;
         uint64_t off = u64(ph + 8), va = u64(ph + 16) + bias, fsz = u64(ph + 32);
+        if (va < lo || va - lo > hi - lo || fsz > (hi - lo) - (va - lo)) continue;   // ja validado acima; confere de novo antes de copiar
         memcpy(img + (va - lo), d + off, fsz);
     }
     // Realocacoes RELATIVE (static-pie) via PT_DYNAMIC: DT_RELA(7)/DT_RELASZ(8).
-    if (dyn_off && dyn_off + dyn_size <= n) {
+    if (dyn_off && dyn_off <= n && dyn_size <= n - dyn_off) {
         uint64_t rela = 0, relasz = 0;
         for (uint64_t o = dyn_off; o + 16 <= dyn_off + dyn_size; o += 16) {
             uint64_t tag = u64(d + o), val = u64(d + o + 8);
             if (tag == 7) rela = val; else if (tag == 8) relasz = val; else if (tag == 0) break;
         }
+        if (relasz > (64u << 20)) relasz = 64u << 20;
         for (uint64_t r = 0; r + 24 <= relasz; r += 24) {
             uint8_t* e = m.host(rela + bias + r, 24);
             if (!e) break;
@@ -99,7 +107,7 @@ inline bool load_elf(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     }
     P.sections = shnum;
     // simbolos (.symtab)
-    for (uint16_t i = 0; i < shnum && shoff + static_cast<uint64_t>(i + 1) * shentsize <= n; ++i) {
+    for (uint16_t i = 0; i < shnum && shentsize >= 40 && shoff <= n && static_cast<uint64_t>(i + 1) * shentsize <= n - shoff; ++i) {
         const uint8_t* sh = d + shoff + static_cast<uint64_t>(i) * shentsize;
         if (u32(sh + 4) == 2) P.symbols += static_cast<uint32_t>(u64(sh + 32) / 24);
     }
@@ -119,11 +127,11 @@ inline void image_str(const uint8_t* img, uint64_t size, uint64_t rva, char* out
 // ------------------------------------------------------------------ PE32+
 inline bool load_pe(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     if (n < 0x40 || memcmp(d, "MZ", 2)) { P.error = "PE sem cabecalho MZ"; return false; }
-    uint32_t pe = u32(d + 0x3C);
+    uint64_t pe = u32(d + 0x3C);                                     // 64 bits: pe + 24 nao da a volta
     if (pe + 24 > n || memcmp(d + pe, "PE\0\0", 4)) { P.error = "assinatura PE ausente"; return false; }
     uint16_t machine = u16(d + pe + 4), nsec = u16(d + pe + 6), optsz = u16(d + pe + 20);
     const uint8_t* opt = d + pe + 24;
-    if (pe + 24 + optsz > n || u16(opt) != 0x20B) { P.error = "somente PE32+ (64 bits) e suportado"; return false; }
+    if (optsz < 112 + 16 || pe + 24 + optsz > n || u16(opt) != 0x20B) { P.error = "somente PE32+ (64 bits) e suportado"; return false; }
     P.fmt = BinFormat::PE;
     P.os = Personality::WINDOWS;
     P.arch = machine == 0x8664 ? Arch::X86_64 : (machine == 0xAA64 ? Arch::ARM64 : Arch::UNKNOWN);
@@ -135,10 +143,11 @@ inline bool load_pe(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     if (ndirs > 16) ndirs = 16;
     uint8_t* img = m.map(base, (static_cast<uint64_t>(size_img) + 0xFFF) & ~0xFFFULL, "imagem PE");
     if (!img) { P.error = "sem memoria para a imagem"; return false; }
-    memcpy(img, d, kstd::min_u64(size_hdr, n));
-    const uint8_t* sec = opt + optsz;
-    for (uint16_t i = 0; i < nsec; ++i, sec += 40) {
-        if (static_cast<size_t>(sec + 40 - d) > n) break;
+    memcpy(img, d, kstd::min_u64(kstd::min_u64(size_hdr, n), size_img));   // cabecalhos nunca alem da imagem mapeada
+    uint64_t sec_off = pe + 24 + optsz;
+    for (uint16_t i = 0; i < nsec; ++i, sec_off += 40) {
+        if (sec_off + 40 > n) break;
+        const uint8_t* sec = d + sec_off;
         uint32_t va = u32(sec + 12), raw = u32(sec + 16), ptr = u32(sec + 20);
         if (ptr + static_cast<uint64_t>(raw) <= n && va + static_cast<uint64_t>(raw) <= size_img) memcpy(img + va, d + ptr, raw);
         ++P.sections;
@@ -146,15 +155,15 @@ inline bool load_pe(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     // importacoes: cada funcao recebe uma ponte (THUNK_BASE + 16*i) escrita na IAT
     if (ndirs > 1) {
         uint32_t imp = u32(opt + 112 + 8);
-        for (uint32_t desc = imp; imp && desc + 20 <= size_img; desc += 20) {
+        for (uint64_t desc = imp; imp && desc + 20 <= size_img; desc += 20) {
             uint32_t oft = u32(img + desc), name = u32(img + desc + 12), ft = u32(img + desc + 16);
             if (!name && !ft) break;
             if (name >= size_img || ft >= size_img || oft >= size_img) break;
             char dll[32];
             image_str(img, size_img, name, dll, sizeof(dll));
             for (char* c = dll; *c; ++c) *c = kstd::to_lower(*c);
-            uint32_t lookup = oft ? oft : ft;
-            for (uint32_t k = 0; lookup + k * 8 + 8 <= size_img; ++k) {
+            uint64_t lookup = oft ? oft : ft;
+            for (uint64_t k = 0; lookup + k * 8 + 8 <= size_img; ++k) {
                 uint64_t th = u64(img + lookup + k * 8);
                 if (!th) break;
                 Import im{};
@@ -171,7 +180,7 @@ inline bool load_pe(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     }
     if (ndirs > 5) { // realocacoes (carregado na ImageBase preferida: apenas contadas)
         uint32_t rel = u32(opt + 112 + 40), relsz = u32(opt + 112 + 44);
-        for (uint32_t o = 0; rel && o + 8 <= relsz && static_cast<uint64_t>(rel) + o + 8 <= size_img;) {
+        for (uint64_t o = 0; rel && o + 8 <= relsz && static_cast<uint64_t>(rel) + o + 8 <= size_img;) {
             uint32_t blk = u32(img + rel + o + 4);
             if (blk < 8) break;
             P.relocs_applied += (blk - 8) / 2;
@@ -198,7 +207,7 @@ inline bool load_macho(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
     for (uint32_t c = 0; c < ncmds && p + 8 <= n; ++c) {
         uint32_t cmd = u32(d + p), size = u32(d + p + 4);
         if (size < 8 || p + size > n) break;
-        if (cmd == 0x19) { // LC_SEGMENT_64
+        if (cmd == 0x19 && size >= 72) { // LC_SEGMENT_64
             char seg[17] = {0};
             memcpy(seg, d + p + 8, 16);
             uint64_t vm = u64(d + p + 24), vms = u64(d + p + 32), fo = u64(d + p + 40), fs = u64(d + p + 48);
@@ -208,19 +217,24 @@ inline bool load_macho(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
             if (vm == 0 || vms == 0 || kstd::streq(seg, "__PAGEZERO")) { p += size; continue; }
             uint8_t* h = m.map(vm, (vms + 0xFFF) & ~0xFFFULL, seg);
             if (!h) { P.error = "segmento Mach-O sobreposto"; return false; }
-            if (fo + fs <= n) memcpy(h, d + fo, kstd::min_u64(fs, vms));
+            if (fo <= n && fs <= n - fo) memcpy(h, d + fo, kstd::min_u64(fs, (vms + 0xFFF) & ~0xFFFULL));
             if (P.image_base == 0 || vm < P.image_base) P.image_base = vm;
             if (vm + vms > P.image_end) P.image_end = vm + vms;
-        } else if (cmd == 0x80000028) { entryoff = u64(d + p + 8); have_main = true; }      // LC_MAIN
-        else if (cmd == 0x5) {                                                               // LC_UNIXTHREAD
+        } else if (cmd == 0x80000028 && size >= 16) { entryoff = u64(d + p + 8); have_main = true; }   // LC_MAIN
+        else if (cmd == 0x5 && size >= 16) {                                                 // LC_UNIXTHREAD
             uint32_t flavor = u32(d + p + 8);
-            if (flavor == 4) thread_pc = u64(d + p + 16 + 16 * 8);   // x86_THREAD_STATE64.rip
-            else if (flavor == 6) thread_pc = u64(d + p + 16 + 32 * 8); // ARM_THREAD_STATE64.pc
-        } else if (cmd == 0xC) {                                                             // LC_LOAD_DYLIB
-            const char* nm = reinterpret_cast<const char*>(d + p + u32(d + p + 8));
+            if (flavor == 4 && size >= 16 + 17 * 8) thread_pc = u64(d + p + 16 + 16 * 8);    // x86_THREAD_STATE64.rip
+            else if (flavor == 6 && size >= 16 + 33 * 8) thread_pc = u64(d + p + 16 + 32 * 8); // ARM_THREAD_STATE64.pc
+        } else if (cmd == 0xC && size >= 24) {                                               // LC_LOAD_DYLIB
+            // nome dentro do proprio comando, sem confiar no terminador
+            uint32_t noff = u32(d + p + 8);
+            char nm[96];
+            size_t k = 0;
+            for (uint32_t q = noff; q < size && k + 1 < sizeof(nm) && d[p + q]; ++q) nm[k++] = static_cast<char>(d[p + q]);
+            nm[k] = 0;
             if (P.dylibs[0]) kstd::strcat_safe(P.dylibs, ", ", sizeof(P.dylibs));
             kstd::strcat_safe(P.dylibs, nm, sizeof(P.dylibs));
-        } else if (cmd == 0x2) { P.symbols = u32(d + p + 12); }                              // LC_SYMTAB
+        } else if (cmd == 0x2 && size >= 16) { P.symbols = u32(d + p + 12); }              // LC_SYMTAB
         p += size;
     }
     P.entry = have_main ? text_base + entryoff : thread_pc;

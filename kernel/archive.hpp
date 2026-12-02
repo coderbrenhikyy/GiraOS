@@ -399,7 +399,7 @@ inline TypeInfo detect(const char* name, const uint8_t* d, size_t n) {
     }
     if (magic(0, "\x7f" "ELF", 4)) return {Kind::ELF, "Executável Linux (ELF)", "executavel"};
     if (magic(0, "MZ", 2) && n >= 0x40) {
-        uint32_t pe = le32(d + 0x3C);
+        uint64_t pe = le32(d + 0x3C);                               // 64 bits: pe + 4 nao da a volta
         if (pe + 4 <= n && memcmp(d + pe, "PE\0\0", 4) == 0) return {Kind::PE, "Executável Windows (PE)", "executavel"};
     }
     if (n >= 4 && (le32(d) == 0xFEEDFACF || le32(d) == 0xFEEDFACE || le32(d) == 0xBEBAFECA)) return {Kind::MACHO, "Executável macOS (Mach-O)", "executavel"};
@@ -479,7 +479,8 @@ inline bool list_zip(const uint8_t* d, size_t n, Listing& L) {
         size_t nl = kstd::strlen(e.name);
         e.is_dir = nl > 0 && e.name[nl - 1] == '/';
         if (e.is_dir) e.name[nl - 1] = 0;
-        if (local + 30 <= n && le32(d + local) == 0x04034b50) e.data_off = local + 30 + le16(d + local + 26) + le16(d + local + 28);
+        // em 64 bits: com 'local' perto de 4 GiB a soma em 32 bits dava a volta e passava no teste
+        if (static_cast<uint64_t>(local) + 30 <= n && le32(d + local) == 0x04034b50) e.data_off = static_cast<uint64_t>(local) + 30 + le16(d + local + 26) + le16(d + local + 28);
         e.supported = !(flags & 1) && (e.method == 0 || e.method == 8) && e.data_off + e.packed <= n;
         L.entries.push(e);
         p += 46 + nlen + xlen + clen;
@@ -569,7 +570,7 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
         uint32_t crc = le32(d + p);
         size_t hs = p + 4;
         uint64_t hsize;
-        if (!rar_vint(d, n, hs, hsize) || hs + hsize > n) { L.error = "cabecalho RAR5 truncado"; return false; }
+        if (!rar_vint(d, n, hs, hsize) || hsize > n - hs) { L.error = "cabecalho RAR5 truncado"; return false; }   // sem somar: hsize vem de 64 bits
         if (crc32(d + p + 4, (hs - (p + 4)) + hsize) != crc) { L.error = "CRC de cabecalho RAR5 invalido"; return false; }
         size_t q = hs, hend = hs + hsize;
         uint64_t type, hflags, extra = 0, dsize = 0;
@@ -582,7 +583,7 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
             rar_vint(d, hend, q, fflags); rar_vint(d, hend, q, usize); rar_vint(d, hend, q, attr);
             if (fflags & 2) q += 4;
             uint32_t fcrc = 0;
-            if (fflags & 4) { fcrc = le32(d + q); q += 4; }
+            if (fflags & 4) { if (q + 4 > hend) { L.error = "cabecalho RAR5 truncado"; return false; } fcrc = le32(d + q); q += 4; }
             rar_vint(d, hend, q, comp); rar_vint(d, hend, q, host); rar_vint(d, hend, q, nlen);
             Entry e{};
             size_t take = kstd::min_u64(nlen, sizeof(e.name) - 1);
@@ -595,7 +596,7 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
             e.crc = fcrc;
             e.method = static_cast<uint16_t>((comp >> 7) & 7);
             e.data_off = hend;
-            e.supported = e.is_dir || (e.method == 0 && !(comp & 0x40) && hend + dsize <= n);
+            e.supported = e.is_dir || (e.method == 0 && !(comp & 0x40) && dsize <= n - hend);
             L.entries.push(e);
         } else if (type == 5) {
             return true;
@@ -603,6 +604,7 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
             L.error = "RAR5 criptografado (nao suportado)";
             return false;
         }
+        if (dsize > n - hend) break;                                       // dados alem do fim: para (sem voltar o cursor)
         p = hend + dsize;
     }
     return true;
