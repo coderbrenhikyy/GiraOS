@@ -12,10 +12,10 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 514 aprovados, 0 falhas (eram 271 na v1.1; 243 novos de rede, criptografia e TLS) |
-| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 51 aprovados (eram 4 × 46) |
+| Testes unitários (ASan + UBSan) | 518 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS e Navegador) |
+| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 52 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 73 aprovadas, 64 capturas (19 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 109 aprovadas, 67 capturas (22 em `docs/capturas/`) |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
 | Hardware físico | **não testado** |
@@ -214,6 +214,42 @@ endereço IP. `tools/qemu_run.py` ganhou `--net` e serial bidirecional (`send`).
 **Limites desta validação:** QEMU é emulação. Placas reais (e1000, Realtek, Intel Wi-Fi), USB e
 o Raspberry Pi continuam sem teste; ARMv7 não foi testado.
 
+### 2.11 Foto de perfil (Ajustes > Conta)
+
+Nova página **Conta** em Ajustes (também aberta pelo usuário no menu Iniciar e pelo cabeçalho da barra
+lateral de Ajustes):
+
+- **Escolher foto…** lista as imagens (PNG, BMP, PPM, QOI) de `/usuarios/admin` e `/disco`;
+- **editor de recorte**: a imagem inteira aparece numa caixa, com o quadrado do recorte e o círculo do
+  avatar; fora do recorte fica escurecido. Para ajustar dá para **arrastar** a imagem com o mouse,
+  usar as **setas** ou o **zoom** (100–400%, botões − / + ou controle deslizante). Há
+  **pré-visualização redonda** ao vivo em dois tamanhos (96 e 44 px);
+- **Salvar foto** reduz o recorte para 256 × 256 por média de área e grava `/disco/usuario/foto.bmp`
+  (volume de boot no modo firmware). **Remover** volta às iniciais e apaga o arquivo; **Cancelar** descarta;
+- a foto aparece **em todo lugar que mostra o perfil**: tela de bloqueio, menu Iniciar, barra lateral e
+  página Conta de Ajustes. Todos usam a mesma função `draw_avatar()` (`ui/profile.hpp`), que tem máscara
+  circular com antialias 4 × 4 e cache por tamanho, invalidado quando a foto muda;
+- a foto é **carregada no boot** a partir do arquivo.
+
+Testes (vitrine, pela rota real de eventos de mouse): o usuário no Iniciar abre a Conta; a lista inclui
+as duas pastas; o recorte começa centralizado; **arrastar** move o recorte durante o gesto e para na
+borda; mover sem botão não altera nada. Com uma imagem sintética metade vermelha, metade azul, o recorte
+salvo é a metade certa (por arraste e pelas setas). `foto.bmp` tem 256 × 256 e é idêntica à foto em
+memória. Também são testados: remover (apaga o arquivo), zoom e setas, e recarregar do arquivo
+("reinício"), que devolve os mesmos pixels. Os pixels do avatar **na tela** do Iniciar e da tela de
+bloqueio são iguais aos da foto, e o canto do avatar é transparente.
+Com 9 páginas, a barra lateral de Ajustes encolhe o espaçamento em janelas baixas. Um cenário novo confere,
+nas 4 resoluções, que **Conta** fica visível; sem o ajuste, ele falha em 640×480 (conferido por mutação).
+Capturas: `v23b_conta_recorte.png`, `v23c_conta_com_foto.png`, `v49_bloqueio_tema_claro.png`.
+Capturas de Ajustes e do Navegador que mudaram foram atualizadas, inclusive as do Navegador que ainda
+mostravam o bug de sobreposição de palavras da seção 2.10.
+
+O que falta: há um usuário só (a conta local "Administrador"). Ainda não há como trocar o nome,
+criar outros usuários ou usar a câmera como fonte da foto, porque não existe driver de câmera.
+
+Infraestrutura de teste: cada falha agora é descarregada na hora (`fflush`). Antes, se um sanitizador
+abortasse, a saída em buffer, com as falhas anteriores, se perdia.
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -222,15 +258,15 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Rede:** base, TCP, HTTP e HTTPS/TLS 1.3 prontos (seções 2.5 a 2.7). Faltam Wi-Fi, IPv6 e outras placas.
 - **Navegador:** HTTPS, busca, abas, favoritos, histórico e cadeado prontos; imagens de páginas da web ainda não aparecem.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
-  xHCI, NVMe e TCP não integrados.
+  xHCI e NVMe não integrados.
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
 - **Apps novos não criados:** editor de fotos tipo Lightroom (o Revela existente não foi ampliado),
   Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e tempo de uso.
 - **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
-- **Ajustes:** sem foto de perfil. **Forma 3D:** só primitivas.
+- **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
 Ordem sugerida para as próximas rodadas: (1) apps novos, um por rodada (editor de fotos, câmera, estúdio
-musical, jogo de plataforma, companheiro de desktop); (2) foto de perfil em Ajustes; (3) kernel (preemptivo, MMU, SMP).
+musical, jogo de plataforma, companheiro de desktop); (2) kernel (preemptivo, MMU, SMP).

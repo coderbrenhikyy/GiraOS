@@ -21,6 +21,7 @@ extern "C" {
 void* malloc(size_t);
 void  free(void*);
 int   printf(const char*, ...);
+int   fflush(void*);
 int   open(const char*, int, ...);
 long  write(int, const void*, size_t);
 int   close(int);
@@ -51,7 +52,8 @@ static bool host_read(const char* rel, kbuf& out) {
 namespace {
 int g_fail = 0, g_pass = 0;
 
-#define CHECK(cond, msg) do { if (cond) { ++g_pass; } else { ++g_fail; printf("  [FALHA] %s (linha %d)\n", msg, __LINE__); } } while (0)
+// fflush: a falha aparece mesmo se um sanitizador abortar logo depois.
+#define CHECK(cond, msg) do { if (cond) { ++g_pass; } else { ++g_fail; printf("  [FALHA] %s (linha %d)\n", msg, __LINE__); fflush(nullptr); } } while (0)
 #include "tls_bridge.hpp"
 
 // ------------------------------------------------------------------ unitarios
@@ -1513,6 +1515,16 @@ int scenario(Sim& s) {
     CHECK(console_has("calc nativo no GiraOS Elite"), "app nativo executado pelo terminal");
     CHECK(kheap().check(), "heap do kernel integro apos todos os apps");
 
+    // Ajustes: as 9 paginas (incluindo Conta) cabem na barra lateral em qualquer resolucao
+    d.focus_for_test(WIN_SETTINGS);
+    run_ms(400);
+    {
+        Rect body = d.hit_rect(Hit::WIN_BODY, WIN_SETTINGS);
+        Rect last = d.hit_rect(Hit::APP, app_ctrl(WIN_SETTINGS, SettingsApp::PAGE_ACCOUNT));
+        CHECK(!body.empty() && !last.empty() && last.y >= body.y && last.bottom() <= body.bottom(), "Ajustes: pagina Conta visivel na barra lateral");
+    }
+    host_push(cw); run_ms(60);
+
     // Tema
     key(Key::F4);
     cmd("tema violeta");
@@ -1556,6 +1568,135 @@ void settle() { run_ms(260); }
 void close_all() {
     for (int i = 0; i < 24 && kernel_desktop().focused_window() >= 0; ++i) { host_push(make_key(Key::CHAR, Mod::CTRL, 'w')); run_ms(30); }
     run_ms(220);
+}
+
+// Foto de perfil (Ajustes > Conta): escolher, recortar arrastando, salvar,
+// remover, recarregar do arquivo e conferir os pixels do avatar.
+bool is_red(uint32_t p) { return ((p >> 16) & 255) > 200 && ((p >> 8) & 255) < 40 && (p & 255) < 40; }
+bool is_blue(uint32_t p) { return ((p >> 16) & 255) < 40 && ((p >> 8) & 255) < 40 && (p & 255) > 200; }
+int find_picture(SettingsApp& st, OmniFS& fs, const char* name) {
+    for (int i = 0; i < st.picture_count(); ++i) if (kstd::streq(fs.node(st.picture_node(i)).name, name)) return i;
+    return -1;
+}
+void test_profile_photo(Sim& s) {
+    DesktopEnvironment& d = kernel_desktop();
+    OmniFS& fs = kernel_fs();
+    SettingsApp& st = d.settings_app();
+    UserProfile& up = user_profile();
+    CHECK(!up.has_photo(), "perfil comeca sem foto (iniciais)");
+    // imagem sintetica 200 x 100: metade esquerda vermelha, direita azul
+    static uint32_t synth[200 * 100];
+    for (int y = 0; y < 100; ++y) for (int x = 0; x < 200; ++x) synth[y * 200 + x] = x < 100 ? 0xFFFF0000u : 0xFF0000FFu;
+    kbuf bmp;
+    CHECK(img::encode_bmp(synth, 200, 100, bmp), "BMP sintetico do perfil");
+    int dir = fs.mkdirs(OmniFS::ROOT, "/usuarios/admin/Imagens");
+    int f = fs.create(dir, "perfil_teste.bmp", false, "");
+    CHECK(f >= 0 && fs.write_bin(f, bmp.data, bmp.size, false) == FsError::OK, "grava imagem de teste do perfil");
+    bmp.release();
+
+    // Iniciar > usuario abre Ajustes direto na pagina Conta
+    key(Key::SUPER);
+    settle();
+    CHECK(click_hit(s, Hit::START_USER, 0), "Iniciar mostra o botao do usuario");
+    settle();
+    CHECK(d.focused_window() == WIN_SETTINGS && st.page() == SettingsApp::PAGE_ACCOUNT, "usuario no Iniciar abre Ajustes > Conta");
+    shot(s, "v23a_conta");
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 300)), "botao Escolher foto");
+    settle();
+    CHECK(st.account_mode() == SettingsApp::AcctMode::PICK && st.picture_count() >= 2, "lista as imagens de /usuarios/admin e /disco");
+    int ti = find_picture(st, fs, "perfil_teste.bmp");
+    CHECK(ti >= 0 && find_picture(st, fs, "entardecer.png") >= 0, "lista inclui Imagens e /disco/fotos");
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + ti)), "escolhe a imagem de teste");
+    settle();
+    int32_t cx = 0, cy = 0;
+    st.crop_center(cx, cy);
+    CHECK(st.account_mode() == SettingsApp::AcctMode::CROP && cx == 100 && cy == 50 && st.crop_zoom() == 100, "recorte comeca centralizado em 100%");
+    // arrastar a imagem 1/4 da largura para a direita leva o recorte para a esquerda (encosta na borda)
+    Rect area = d.hit_rect(Hit::APP, app_ctrl(WIN_SETTINGS, 330));
+    CHECK(!area.empty(), "area de recorte arrastavel");
+    int32_t mx = area.x + area.w / 2, my = area.y + area.h / 2;
+    move_to(s, mx, my, 0); move_to(s, mx, my, 1);
+    move_to(s, mx + area.w / 8, my, 1);
+    st.crop_center(cx, cy);
+    CHECK(cx >= 70 && cx <= 80, "arrastar move o recorte durante o gesto");
+    move_to(s, mx + area.w / 3, my, 1); move_to(s, mx + area.w / 3, my, 0);   // passa da borda
+    st.crop_center(cx, cy);
+    CHECK(cx == 50 && cy == 50, "arrastar ate a borda prende o recorte dentro da imagem");
+    move_to(s, mx - area.w / 4, my, 0);                       // mover sem botao nao arrasta
+    st.crop_center(cx, cy);
+    CHECK(cx == 50, "mover sem botao nao altera o recorte");
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 320)), "botao Salvar foto");
+    settle();
+    CHECK(up.has_photo() && st.account_mode() == SettingsApp::AcctMode::VIEW, "foto salva e editor fechado");
+    const uint32_t* ph = up.photo();
+    CHECK(ph && is_red(ph[0]) && is_red(ph[128 * 256 + 128]) && is_red(ph[255 * 256 + 255]), "recorte da metade vermelha");
+    int fp = fs.resolve("/disco/usuario/foto.bmp", 0);
+    img::Image back;
+    bool same = fp >= 0 && img::decode(reinterpret_cast<const uint8_t*>(fs.node(fp).content), static_cast<size_t>(fs.node(fp).size_bytes), back, nullptr) &&
+                back.w == 256 && back.h == 256;
+    for (int i = 0; same && i < 256 * 256; ++i) same = (back.px[i] & 0xFFFFFF) == (ph[i] & 0xFFFFFF);
+    back.release();
+    CHECK(same, "foto.bmp 256x256 identica a foto em memoria");
+    // remover volta para as iniciais e apaga o arquivo
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 301)), "botao Remover");
+    settle();
+    CHECK(!up.has_photo() && fs.resolve("/disco/usuario/foto.bmp", 0) < 0, "remover apaga foto e arquivo");
+    // setas: a seta direita leva o recorte ate a borda direita (metade azul) e para ali
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 300)), "Escolher foto (setas)");
+    settle();
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + find_picture(st, fs, "perfil_teste.bmp"))), "escolhe a imagem de teste de novo");
+    settle();
+    for (int i = 0; i < 8; ++i) click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 312));
+    st.crop_center(cx, cy);
+    CHECK(cx == 150 && cy == 50, "seta direita para na borda da imagem");
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 320));
+    settle();
+    ph = up.photo();
+    CHECK(ph && is_blue(ph[0]) && is_blue(ph[128 * 256 + 128]) && is_blue(ph[255 * 256 + 255]), "recorte da metade azul");
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 301));
+    settle();
+    CHECK(!up.has_photo(), "foto removida de novo");
+    // setas e zoom: foto real (entardecer.png), zoom 150% e um passo para a direita
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 300)), "Escolher foto de novo");
+    settle();
+    int ei = find_picture(st, fs, "entardecer.png");
+    CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + ei)), "escolhe entardecer.png");
+    settle();
+    int32_t c0x = 0, c0y = 0;
+    st.crop_center(c0x, c0y);
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 316));
+    settle();
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 316));
+    settle();
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 312));
+    settle();
+    st.crop_center(cx, cy);
+    CHECK(st.crop_zoom() == 150 && cx > c0x && cy == c0y, "zoom + e seta direita ajustam o recorte");
+    shot(s, "v23b_conta_recorte");
+    uint32_t ver = up.version;
+    click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 320));
+    settle();
+    CHECK(up.has_photo() && up.version != ver, "foto real salva (versao nova invalida caches)");
+    shot(s, "v23c_conta_com_foto");
+    // "reinicio": descarta a foto da memoria e le de /disco/usuario/foto.bmp
+    static uint32_t keep[256 * 256];
+    for (int i = 0; up.has_photo() && i < 256 * 256; ++i) keep[i] = up.photo()[i];
+    up.clear_photo();
+    CHECK(up.load(fs), "foto recarregada do arquivo");
+    bool eq = up.has_photo();
+    for (int i = 0; eq && i < 256 * 256; ++i) eq = (up.photo()[i] & 0xFFFFFF) == (keep[i] & 0xFFFFFF);
+    CHECK(eq, "foto recarregada igual a salva (BMP sem perdas)");
+    // o avatar do Iniciar mostra a foto (pixel central = centro do circulo)
+    close_all();
+    key(Key::SUPER);
+    settle();
+    Rect sa = d.start_avatar_rect();
+    const uint32_t* c = up.circle(sa.w);
+    uint32_t on_screen = kernel_compositor().pixel(sa.x + sa.w / 2, sa.y + sa.w / 2) & 0xFFFFFF;
+    CHECK(!sa.empty() && c && on_screen == (c[(sa.w / 2) * sa.w + sa.w / 2] & 0xFFFFFF), "Iniciar desenha a foto de perfil");
+    CHECK(c && (c[0] >> 24) < 40 && (c[(sa.w / 2) * sa.w + sa.w / 2] >> 24) == 255, "avatar redondo: canto transparente, centro opaco");
+    key(Key::ESC);
+    settle();
 }
 
 int showcase(Sim& s) {
@@ -1864,6 +2005,7 @@ int showcase(Sim& s) {
     settle();
     CHECK(d.theme().accent.r == Accents::LIST[3].r && d.theme().accent.b == Accents::LIST[3].b, "Configuracoes troca a cor de destaque");
     close_all();
+    test_profile_photo(s);
 
     // Calendario
     d.focus_for_test(WIN_CALENDAR);
@@ -2104,6 +2246,12 @@ int showcase(Sim& s) {
     chord('l', Mod::SUPER);
     settle();
     CHECK(d.screen() == SystemScreen::LOCK_SCREEN, "Win+L bloqueia");
+    {
+        Rect la = d.lock_avatar_rect();
+        const uint32_t* c = user_profile().circle(la.w);
+        uint32_t on_screen = kernel_compositor().pixel(la.x + la.w / 2, la.y + la.w / 2) & 0xFFFFFF;
+        CHECK(!la.empty() && c && on_screen == (c[(la.w / 2) * la.w + la.w / 2] & 0xFFFFFF), "tela de bloqueio desenha a foto de perfil");
+    }
     shot(s, "v49_bloqueio_tema_claro");
     CHECK(kheap().check(), "heap integro apos a vitrine");
     return 0;

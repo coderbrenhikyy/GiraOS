@@ -152,9 +152,9 @@ inline void DesktopEnvironment::render_lock(Compositor& g) {
     int32_t ay = sh() - px(small ? 210 : 260);
     Rect avatar = {(sw() - av) / 2, ay, av, av};
     g.shadow(avatar, av / 2, px(18), 90, px(4));
-    g.fill_round_vgradient(avatar, av / 2, lighten(theme_.accent, 50), darken(theme_.accent, 40));
-    g.text_center(avatar, "AD", white, F(Font{30, Weight::SEMIBOLD, false}));
-    g.text_center({0, avatar.bottom() + px(12), sw(), px(26)}, "Administrador", white, F(Type::subtitle));
+    draw_avatar(g, avatar, theme_.accent, F(Font{30, Weight::SEMIBOLD, false}));
+    lock_avatar_ = avatar;
+    g.text_center({0, avatar.bottom() + px(12), sw(), px(26)}, user_profile().name, white, F(Type::subtitle));
     int32_t bw = px(240), bh = px(40);
     Rect btn = {(sw() - bw) / 2, avatar.bottom() + px(48), bw, bh};
     bool hv = ui_.hot(btn, Hit::LOCK_BTN);
@@ -1001,9 +1001,9 @@ inline void DesktopEnvironment::render_start(Compositor& g) {
     bool uh = ui_.hot(ur, Hit::START_USER);
     if (uh) g.fill_round(ur, px(8), theme_.hover);
     Rect av = {ur.x + px(8), ur.y + px(6), px(28), px(28)};
-    g.fill_round_vgradient(av, av.w / 2, lighten(theme_.accent, 50), darken(theme_.accent, 40));
-    g.text_center(av, "AD", rgba(255, 255, 255), F(Font{11, Weight::SEMIBOLD, false}));
-    g.text(av.right() + px(10), g.vcenter(ur, F(Type::body_med)), "Administrador", theme_.text, F(Type::body_med));
+    draw_avatar(g, av, theme_.accent, F(Font{11, Weight::SEMIBOLD, false}));
+    start_avatar_ = av;
+    g.text(av.right() + px(10), g.vcenter(ur, F(Type::body_med)), user_profile().name, theme_.text, F(Type::body_med), ur.w - px(56));
     Rect pw = {foot.right() - pad - px(32), foot.y + px(14), px(36), px(36)};
     ui_.icon_button(pw, gfont::ICON_POWER, Hit::START_POWER);
 }

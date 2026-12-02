@@ -93,6 +93,7 @@ public:
         apps_[WIN_BROWSER] = &browser_app_; apps_[WIN_GAME] = &game_app_; apps_[WIN_ABOUT] = &about_app_;
         apps_[WIN_PLAYER] = &music_app_; apps_[WIN_FORMA] = &forma_app_; apps_[WIN_REVELA] = &revela_app_;
         for (App* a : apps_) if (a) a->attach(env);
+        user_profile().load(fs);                 // foto de perfil salva (se houver)
         if (player_) player_->set_volume(settings.volume);
         update_scale();
         layout_windows();
@@ -298,6 +299,9 @@ public:
     void click_at(int32_t x, int32_t y) { click(hit_test(x, y)); }
     void render_for_test() { render_scene(*gfx_); }
     bool hit_exists(Hit k, int32_t arg) const { for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == k && hot_[i].arg == arg) return true; return false; }
+    // Onde o avatar foi desenhado no ultimo quadro (testes de regressao).
+    Rect lock_avatar_rect() const { return lock_avatar_; }
+    Rect start_avatar_rect() const { return start_avatar_; }
     Rect hit_rect(Hit k, int32_t arg) const { for (int32_t i = hot_count_ - 1; i >= 0; --i) if (hot_[i].kind == k && hot_[i].arg == arg) return hot_[i].r; return {0, 0, 0, 0}; }
     App* app(int id) { return (id >= 0 && id < WIN_COUNT) ? apps_[id] : nullptr; }
     CalcApp& calc() { return calc_app_; }
@@ -387,6 +391,7 @@ private:
     static constexpr int MAX_NOTES = 4;
 
     int32_t px(int32_t v) const { return (v * ui_pct_ + 50) / 100; }
+    Rect lock_avatar_{0, 0, 0, 0}, start_avatar_{0, 0, 0, 0};
     Font F(const Font& f) const { return ui_.font(f); }
     int32_t sw() const { return static_cast<int32_t>(gfx_->width()); }
     int32_t sh() const { return static_cast<int32_t>(gfx_->height()); }
@@ -1076,7 +1081,7 @@ private:
             case Hit::START_FILE: close_popups(); open_node(h.arg); return;
             case Hit::START_ALL: start_all_ = !start_all_; return;
             case Hit::START_POWER: build_power_menu(); menu_sel_ = -1; ctx_x_ = cursor_x_; ctx_y_ = cursor_y_; open_popup(Popup::POWER); return;
-            case Hit::START_USER: close_popups(); focus_window(WIN_SETTINGS); return;
+            case Hit::START_USER: close_popups(); settings_app_.go_page(SettingsApp::PAGE_ACCOUNT); focus_window(WIN_SETTINGS); return;
             case Hit::SPOT_RESULT: activate_search(popup_ == Popup::START ? start_q_ : spot_q_, h.arg); return;
             case Hit::SPOT_BOX: case Hit::START_SEARCH: return;
             case Hit::CC_TILE: control_tile(h.arg); return;

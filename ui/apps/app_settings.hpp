@@ -1,14 +1,17 @@
 #pragma once
 // Configuracoes do GiraOS Elite 1.0 (estilo Windows 11): navegacao lateral e
 // paginas com cartoes — Personalizacao, Sistema, Teclado e mouse, Rede, Som,
-// Data e hora, Armazenamento e Sobre. As mudancas sao aplicadas na hora e
-// podem ser gravadas na NVRAM do UEFI.
+// Data e hora, Armazenamento, Sobre e (v1.2) Conta, com a foto de perfil:
+// escolher imagem, recortar (zoom, setas ou arrastar), pre-visualizar e salvar.
+// As mudancas sao aplicadas na hora e podem ser gravadas na NVRAM do UEFI.
 #include "../app_base.hpp"
+#include "../profile.hpp"
 #include "../../net/net.hpp"
 
 class SettingsApp final : public App {
 public:
-    static constexpr int PAGES = 8;
+    static constexpr int PAGES = 9;
+    static constexpr int PAGE_ACCOUNT = 8;
     void go_page(int p) { page_ = kstd::clamp_i32(p, 0, PAGES - 1); scroll_ = 0; }
     int page() const { return page_; }
 
@@ -20,9 +23,10 @@ public:
     }
     void wheel(int32_t d) override { scroll_ = kstd::max_i32(0, scroll_ - d * 40); }
 
-    void click(int32_t ctrl, int32_t mx, int32_t) override {
+    void click(int32_t ctrl, int32_t mx, int32_t my) override {
         Settings& s = *env_.settings;
         if (ctrl >= 0 && ctrl < PAGES) { go_page(ctrl); return; }
+        if (ctrl >= 300 && ctrl < 400 + MAX_PICS) { account_click(ctrl, mx, my); if (env_.desk) env_.desk->request_redraw(); return; }
         bool appearance = false;
         switch (ctrl) {
             case 100: case 101: s.theme = static_cast<uint8_t>(ctrl - 100); appearance = true; break;
@@ -69,25 +73,28 @@ public:
         int32_t nav_w = b.w >= ui.px(640) ? ui.px(220) : ui.px(60);
         bool icons_only = nav_w < ui.px(100);
         Rect nav = {b.x, b.y, nav_w, b.h};
-        // perfil
+        // perfil (clicar abre a pagina Conta)
         int32_t y = nav.y + ui.px(16);
         if (!icons_only) {
+            Rect head = {nav.x + ui.px(8), y - ui.px(6), nav_w - ui.px(16), ui.px(56)};
+            if (ui.hot(head, Hit::APP, app_ctrl(WIN_SETTINGS, PAGE_ACCOUNT))) g.fill_round(head, ui.px(8), t.hover);
             Rect av = {nav.x + ui.px(16), y, ui.px(44), ui.px(44)};
-            g.fill_round_vgradient(av, av.w / 2, lighten(t.accent, 50), darken(t.accent, 40));
-            g.text_center(av, "AD", rgba(255, 255, 255), ui.font(Font{15, Weight::SEMIBOLD, false}));
-            g.text(av.right() + ui.px(12), av.y + ui.px(4), "Administrador", t.text, ui.font(Type::body_bold), nav_w - ui.px(80));
+            draw_avatar(g, av, t.accent, ui.font(Font{15, Weight::SEMIBOLD, false}));
+            g.text(av.right() + ui.px(12), av.y + ui.px(4), user_profile().name, t.text, ui.font(Type::body_bold), nav_w - ui.px(80));
             g.text(av.right() + ui.px(12), av.y + ui.px(24), "Conta local", t.text3, ui.font(Type::caption));
             y = av.bottom() + ui.px(18);
         }
+        // 9 paginas: em janelas baixas o espacamento encolhe (40 -> 28 px) para todas caberem
+        int32_t pitch = kstd::clamp_i32((nav.bottom() - y - ui.px(8)) / PAGES, ui.px(28), ui.px(40));
         for (int i = 0; i < PAGES; ++i) {
-            Rect it = {nav.x + ui.px(8), y, nav_w - ui.px(16), ui.px(36)};
+            Rect it = {nav.x + ui.px(8), y, nav_w - ui.px(16), pitch - ui.px(4)};
             bool hv = ui.hot(it, Hit::APP, app_ctrl(WIN_SETTINGS, i));
             if (i == page_) g.fill_round(it, ui.px(6), t.dark ? rgba(255, 255, 255, 18) : rgba(0, 0, 0, 10));
             else if (hv) g.fill_round(it, ui.px(6), t.hover);
-            if (i == page_) g.fill_round({it.x, it.y + ui.px(10), ui.px(3), it.h - ui.px(20)}, ui.px(2), t.accent);
+            if (i == page_) g.fill_round({it.x, it.y + (it.h - ui.px(16)) / 2, ui.px(3), ui.px(16)}, ui.px(2), t.accent);
             g.icon(it.x + ui.px(12), it.y + (it.h - ui.px(18)) / 2, ui.px(18), PAGE_ICON[i], i == page_ ? t.accent : t.text2);
             if (!icons_only) g.text(it.x + ui.px(42), g.vcenter(it, ui.font(Type::body)), PAGE_NAME[i], t.text, ui.font(Type::body), it.w - ui.px(46));
-            y += ui.px(40);
+            y += pitch;
         }
         // conteudo
         Rect c = {nav.right(), b.y, b.w - nav_w, b.h};
@@ -97,6 +104,7 @@ public:
         int32_t pad = ui.px(28);
         cx_ = c.x + pad; cw_ = c.w - 2 * pad;
         cy_ = c.y + ui.px(20) - scroll_;
+        cbot_ = c.bottom();
         g.text(cx_, cy_, PAGE_NAME[page_], t.text, ui.font(Type::title_lg));
         cy_ += ui.px(52);
         switch (page_) {
@@ -107,7 +115,8 @@ public:
             case 4: page_sound(ui); break;
             case 5: page_time(ui); break;
             case 6: page_storage(ui); break;
-            default: page_about(ui); break;
+            case 7: page_about(ui); break;
+            default: page_account(ui); break;
         }
         int32_t content_h = cy_ + scroll_ - c.y;
         if (content_h < c.h) scroll_ = 0;
@@ -116,9 +125,252 @@ public:
     }
 
 private:
-    static constexpr const char* PAGE_NAME[PAGES] = {"Personalização", "Sistema", "Teclado e mouse", "Rede", "Som", "Data e hora", "Armazenamento", "Sobre"};
+    static constexpr const char* PAGE_NAME[PAGES] = {"Personalização", "Sistema", "Teclado e mouse", "Rede", "Som", "Data e hora", "Armazenamento", "Sobre", "Conta"};
     static constexpr uint16_t PAGE_ICON[PAGES] = {gfont::ICON_PALETTE, gfont::ICON_MONITOR, gfont::ICON_KEYBOARD, gfont::ICON_NETWORK,
-                                                  gfont::ICON_VOLUME, gfont::ICON_CLOCK, gfont::ICON_DISK, gfont::ICON_INFO};
+                                                  gfont::ICON_VOLUME, gfont::ICON_CLOCK, gfont::ICON_DISK, gfont::ICON_INFO, gfont::ICON_USER};
+
+public:
+    // ---------------------------------------------------------------- Conta: foto de perfil
+    enum class AcctMode : uint8_t { VIEW, PICK, CROP };
+    static constexpr int MAX_PICS = 48;
+    AcctMode account_mode() const { return acct_; }
+    int  picture_count() const { return static_cast<int>(pics_.size); }
+    int  picture_node(int i) const { return i >= 0 && i < picture_count() ? pics_[static_cast<size_t>(i)] : -1; }
+    int32_t crop_zoom() const { return zoom_; }
+    void crop_center(int32_t& x, int32_t& y) const { x = crop_cx_; y = crop_cy_; }
+    // Mesmo efeito dos botoes (para testes e atalhos).
+    void account_action(int32_t ctrl, int32_t mx = 0, int32_t my = 0) { account_click(ctrl, mx, my); }
+
+    void pointer(int32_t mx, int32_t my, uint8_t buttons, bool down, bool up) override {
+        (void)buttons; (void)down;
+        if (!dragging_) return;
+        drag_to(mx, my);
+        if (up) dragging_ = false;
+        if (env_.desk) env_.desk->request_redraw();
+    }
+
+private:
+    AcctMode   acct_ = AcctMode::VIEW;
+    kvec<int>  pics_{};
+    img::Image src_{};
+    int32_t    crop_cx_ = 0, crop_cy_ = 0, zoom_ = 100;   // zoom: 100% = maior quadrado que cabe
+    Rect       crop_box_{0, 0, 0, 0}, img_rect_{0, 0, 0, 0}, zoom_rect_{0, 0, 0, 0};
+    bool       dragging_ = false;
+    int32_t    drag_mx_ = 0, drag_my_ = 0, drag_cx_ = 0, drag_cy_ = 0;
+    uint32_t*  preview_ = nullptr;
+    int32_t    preview_key_[3] = {-1, -1, -1};
+    int32_t    cbot_ = 0;                                     // fim visivel da area de conteudo
+
+    int32_t crop_side() const { return kstd::max_i32(16, kstd::min_i32(src_.w, src_.h) * 100 / kstd::max_i32(100, zoom_)); }
+    void clamp_crop() {
+        int32_t half = crop_side() / 2;
+        crop_cx_ = kstd::clamp_i32(crop_cx_, half, kstd::max_i32(half, src_.w - half));
+        crop_cy_ = kstd::clamp_i32(crop_cy_, half, kstd::max_i32(half, src_.h - half));
+    }
+    void drag_to(int32_t mx, int32_t my) {
+        if (img_rect_.w <= 0 || !src_.px) return;
+        // pixels de tela -> pixels da imagem (arrastar a imagem move o recorte no sentido oposto)
+        crop_cx_ = drag_cx_ - static_cast<int32_t>(static_cast<int64_t>(mx - drag_mx_) * src_.w / img_rect_.w);
+        crop_cy_ = drag_cy_ - static_cast<int32_t>(static_cast<int64_t>(my - drag_my_) * src_.h / img_rect_.h);
+        clamp_crop();
+    }
+    void scan_pictures(int dir, int depth) {
+        if (depth > 4 || pics_.size >= MAX_PICS || dir < 0) return;
+        OmniFS& fs = *env_.fs;
+        kvec<int> kids;
+        fs.children_of(dir, kids);
+        for (size_t i = 0; i < kids.size && pics_.size < MAX_PICS; ++i) {
+            const OmniNode& n = fs.node(kids[i]);
+            if (n.is_dir) scan_pictures(kids[i], depth + 1);
+            else if (img::is_image_name(n.name) && n.size_bytes) pics_.push(kids[i]);
+        }
+        kids.release();
+    }
+    void close_editor() {
+        src_.release();
+        if (preview_) kfree(preview_);
+        preview_ = nullptr;
+        preview_key_[0] = preview_key_[1] = preview_key_[2] = -1;
+        acct_ = AcctMode::VIEW; dragging_ = false; pics_.clear();
+    }
+
+    void account_click(int32_t ctrl, int32_t mx, int32_t my) {
+        UserProfile& up = user_profile();
+        if (ctrl == 300) {                                            // escolher foto
+            pics_.clear();
+            scan_pictures(env_.fs->resolve("/usuarios/admin", OmniFS::ROOT), 0);
+            scan_pictures(env_.fs->resolve("/disco", OmniFS::ROOT), 0);
+            acct_ = AcctMode::PICK;
+            scroll_ = 0;
+        } else if (ctrl == 301) {                                     // remover
+            if (!up.has_photo()) return;
+            up.clear_photo();
+            up.save(*env_.fs, env_.info);
+            if (env_.desk) env_.desk->notify("Conta", "Foto de perfil removida");
+        } else if (ctrl == 302) {
+            close_editor();
+        } else if (ctrl >= 400 && ctrl < 400 + MAX_PICS && static_cast<size_t>(ctrl - 400) < pics_.size) {
+            const OmniNode& n = env_.fs->node(pics_[static_cast<size_t>(ctrl - 400)]);
+            const char* err = nullptr;
+            src_.release();
+            if (!img::decode(reinterpret_cast<const uint8_t*>(n.content), static_cast<size_t>(n.size_bytes), src_, &err) || src_.w < 16 || src_.h < 16) {
+                src_.release();
+                if (env_.desk) env_.desk->notify("Conta", err ? err : "Imagem pequena demais (minimo 16 x 16)", Tone::ERR);
+                return;
+            }
+            acct_ = AcctMode::CROP;
+            zoom_ = 100;
+            crop_cx_ = src_.w / 2; crop_cy_ = src_.h / 2;
+            clamp_crop();
+        } else if (acct_ == AcctMode::CROP) {
+            int32_t step = kstd::max_i32(1, crop_side() / 10);
+            switch (ctrl) {
+                case 310: zoom_ = 100 + Ui::slider_value(zoom_rect_, mx, false, pct_) * 300 / 1000; break;
+                case 311: crop_cx_ -= step; break;
+                case 312: crop_cx_ += step; break;
+                case 313: crop_cy_ -= step; break;
+                case 314: crop_cy_ += step; break;
+                case 315: zoom_ = kstd::max_i32(100, zoom_ - 25); break;
+                case 316: zoom_ = kstd::min_i32(400, zoom_ + 25); break;
+                case 320: {                                           // salvar
+                    uint32_t* out = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * UserProfile::SIZE * UserProfile::SIZE));
+                    if (!out) { if (env_.desk) env_.desk->notify("Conta", "Memoria insuficiente", Tone::ERR); return; }
+                    UserProfile::crop_square(src_, crop_cx_, crop_cy_, crop_side(), out);
+                    bool ok = up.set_photo(out) && up.save(*env_.fs, env_.info);
+                    kfree(out);
+                    if (env_.desk) env_.desk->notify("Conta", ok ? "Foto de perfil atualizada" : "Nao foi possivel gravar a foto", ok ? Tone::OK : Tone::ERR);
+                    close_editor();
+                    return;
+                }
+                case 330:                                             // arrastar o recorte
+                    if (!dragging_) { dragging_ = true; drag_mx_ = mx; drag_my_ = my; drag_cx_ = crop_cx_; drag_cy_ = crop_cy_; }
+                    else drag_to(mx, my);
+                    break;
+                default: break;
+            }
+            zoom_ = kstd::clamp_i32(zoom_, 100, 400);
+            clamp_crop();
+        }
+    }
+
+    void page_account(Ui& ui) {
+        Compositor& g = *ui.g;
+        const Theme& t = *ui.t;
+        UserProfile& up = user_profile();
+        if (acct_ == AcctMode::VIEW) {
+            Rect card = {cx_, cy_, cw_, ui.px(120)};
+            ui.card(card, ui.px(8));
+            Rect av = {card.x + ui.px(20), card.y + ui.px(16), ui.px(88), ui.px(88)};
+            draw_avatar(g, av, t.accent, ui.font(Font{30, Weight::SEMIBOLD, false}));
+            g.text(av.right() + ui.px(20), card.y + ui.px(30), up.name, t.text, ui.font(Type::title), card.w - ui.px(140));
+            g.text(av.right() + ui.px(20), card.y + ui.px(62), up.has_photo() ? "Conta local · administrador · com foto" : "Conta local · administrador · sem foto (iniciais)",
+                   t.text3, ui.font(Type::caption), card.w - ui.px(140));
+            cy_ += card.h + ui.px(12);
+            Rect r = row(ui, "Foto de perfil", "Tela de bloqueio, menu Iniciar e Ajustes", gfont::ICON_IMAGE);
+            ui.button({r.right() - ui.px(300), r.y + (r.h - ui.px(32)) / 2, ui.px(150), ui.px(32)}, "Escolher foto…", Hit::APP, app_ctrl(WIN_SETTINGS, 300), Ui::Btn::PRIMARY, gfont::ICON_IMAGE);
+            ui.button({r.right() - ui.px(140), r.y + (r.h - ui.px(32)) / 2, ui.px(120), ui.px(32)}, "Remover", Hit::APP, app_ctrl(WIN_SETTINGS, 301), Ui::Btn::SECONDARY, 0xFFFF, up.has_photo());
+            g.text(cx_, cy_ + ui.px(4), "A foto fica em /disco/usuario/foto.bmp (256 x 256) e vai para o volume de boot quando o firmware permite.", t.text3, ui.font(Type::caption), cw_);
+            cy_ += ui.px(28);
+            return;
+        }
+        // Escolher/recortar: o cabecalho leva o Cancelar, sempre visivel.
+        cy_ += ui.px(8);
+        g.text(cx_, cy_ + ui.px(6), acct_ == AcctMode::PICK ? "Escolha uma imagem (PNG, BMP, PPM ou QOI)" : "Arraste a imagem, use as setas ou o zoom",
+               t.text, ui.font(Type::body_bold), cw_ - ui.px(140));
+        ui.button({cx_ + cw_ - ui.px(120), cy_, ui.px(120), ui.px(32)}, "Cancelar", Hit::APP, app_ctrl(WIN_SETTINGS, 302));
+        cy_ += ui.px(44);
+        if (acct_ == AcctMode::PICK) {
+            if (!pics_.size) { g.text(cx_, cy_, "Nenhuma imagem em /usuarios/admin nem em /disco.", t.text2, ui.font(Type::body)); cy_ += ui.px(30); }
+            for (size_t i = 0; i < pics_.size; ++i) {
+                const OmniNode& n = env_.fs->node(pics_[i]);
+                char p[160];
+                env_.fs->build_path(pics_[i], p, sizeof(p));
+                Rect it = {cx_, cy_, cw_, ui.px(34)};
+                bool hv = ui.hot(it, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + static_cast<int32_t>(i)));
+                g.fill_round(it, ui.px(6), hv ? t.hover : t.card);
+                g.icon(it.x + ui.px(12), it.y + (it.h - ui.px(16)) / 2, ui.px(16), gfont::ICON_IMAGE, t.accent);
+                g.text(it.x + ui.px(40), g.vcenter(it, ui.font(Type::body)), n.name, t.text, ui.font(Type::body), it.w / 3);
+                g.text(it.x + it.w / 3 + ui.px(56), g.vcenter(it, ui.font(Type::caption)), p, t.text3, ui.font(Type::caption), it.w - it.w / 3 - ui.px(66));
+                cy_ += ui.px(38);
+            }
+            cy_ += ui.px(12);
+            return;
+        }
+        // editor de recorte: a imagem inteira cabe na caixa; fora do quadrado fica escurecido
+        int32_t box = kstd::min_i32(ui.px(360), kstd::min_i32(cw_ - ui.px(230), cbot_ - cy_ - ui.px(16)));
+        box = kstd::max_i32(box, ui.px(140));
+        Rect area = {cx_, cy_, box, box};
+        g.fill_round(area, ui.px(8), t.dark ? rgba(0, 0, 0, 120) : rgba(0, 0, 0, 30));
+        int32_t iw = src_.w >= src_.h ? box : static_cast<int32_t>(static_cast<int64_t>(box) * src_.w / src_.h);
+        int32_t ih = src_.h >= src_.w ? box : static_cast<int32_t>(static_cast<int64_t>(box) * src_.h / src_.w);
+        img_rect_ = {area.x + (box - iw) / 2, area.y + (box - ih) / 2, iw, ih};
+        g.blit_scaled(img_rect_, src_.px, src_.w, src_.h, src_.w, src_.has_alpha);
+        int32_t side = crop_side();
+        int32_t sx = img_rect_.x + static_cast<int32_t>(static_cast<int64_t>(crop_cx_ - side / 2) * iw / src_.w);
+        int32_t sy = img_rect_.y + static_cast<int32_t>(static_cast<int64_t>(crop_cy_ - side / 2) * ih / src_.h);
+        int32_t ss = static_cast<int32_t>(static_cast<int64_t>(side) * iw / src_.w);
+        crop_box_ = {sx, sy, ss, ss};
+        Color shade = rgba(0, 0, 0, 140);
+        g.fill_rect(img_rect_.x, img_rect_.y, img_rect_.w, kstd::max_i32(0, sy - img_rect_.y), shade);
+        g.fill_rect(img_rect_.x, crop_box_.bottom(), img_rect_.w, kstd::max_i32(0, img_rect_.bottom() - crop_box_.bottom()), shade);
+        g.fill_rect(img_rect_.x, sy, kstd::max_i32(0, sx - img_rect_.x), ss, shade);
+        g.fill_rect(crop_box_.right(), sy, kstd::max_i32(0, img_rect_.right() - crop_box_.right()), ss, shade);
+        g.stroke_round(crop_box_, ss / 2, rgba(255, 255, 255, 230));   // contorno do avatar
+        g.stroke_round(crop_box_, ui.px(2), rgba(255, 255, 255, 90));
+        ui.hot(img_rect_, Hit::APP, app_ctrl(WIN_SETTINGS, 330));
+        // coluna da direita: pre-visualizacao, setas, zoom e salvar
+        int32_t px0 = area.right() + ui.px(24);
+        int32_t colw = kstd::max_i32(ui.px(160), cx_ + cw_ - px0);
+        if (!preview_) preview_ = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * UserProfile::SIZE * UserProfile::SIZE));
+        if (preview_ && (preview_key_[0] != crop_cx_ || preview_key_[1] != crop_cy_ || preview_key_[2] != side)) {
+            UserProfile::crop_square(src_, crop_cx_, crop_cy_, side, preview_);
+            preview_key_[0] = crop_cx_; preview_key_[1] = crop_cy_; preview_key_[2] = side;
+        }
+        g.text(px0, cy_, "Pré-visualização", t.text2, ui.font(Type::caption));
+        if (preview_) {
+            draw_preview(g, {px0, cy_ + ui.px(22), ui.px(96), ui.px(96)});
+            draw_preview(g, {px0 + ui.px(112), cy_ + ui.px(22 + 52), ui.px(44), ui.px(44)});
+        }
+        int32_t by = cy_ + ui.px(136);
+        int32_t bs = ui.px(34);
+        ui.icon_button({px0, by, bs, bs}, gfont::ICON_CHEV_LEFT, Hit::APP, app_ctrl(WIN_SETTINGS, 311));
+        ui.icon_button({px0 + bs + ui.px(4), by, bs, bs}, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_SETTINGS, 312));
+        ui.icon_button({px0 + 2 * (bs + ui.px(4)), by, bs, bs}, gfont::ICON_CHEV_UP, Hit::APP, app_ctrl(WIN_SETTINGS, 313));
+        ui.icon_button({px0 + 3 * (bs + ui.px(4)), by, bs, bs}, gfont::ICON_CHEV_DOWN, Hit::APP, app_ctrl(WIN_SETTINGS, 314));
+        int32_t zy = by + bs + ui.px(12);
+        char z[24] = "Zoom ";
+        kstd::cat_u64(z, static_cast<uint64_t>(zoom_), sizeof(z));
+        kstd::strcat_safe(z, "%", sizeof(z));
+        g.text(px0, zy, z, t.text2, ui.font(Type::caption));
+        ui.icon_button({px0, zy + ui.px(20), bs, bs}, gfont::ICON_MINIMIZE, Hit::APP, app_ctrl(WIN_SETTINGS, 315));
+        zoom_rect_ = {px0 + bs + ui.px(8), zy + ui.px(25), kstd::min_i32(ui.px(220), colw - 2 * bs - ui.px(16)), ui.px(24)};
+        ui.slider(zoom_rect_, (zoom_ - 100) * 1000 / 300, Hit::APP, app_ctrl(WIN_SETTINGS, 310));
+        ui.icon_button({zoom_rect_.right() + ui.px(8), zy + ui.px(20), bs, bs}, gfont::ICON_PLUS, Hit::APP, app_ctrl(WIN_SETTINGS, 316));
+        ui.button({px0, zy + ui.px(70), ui.px(150), ui.px(34)}, "Salvar foto", Hit::APP, app_ctrl(WIN_SETTINGS, 320), Ui::Btn::PRIMARY, gfont::ICON_CHECK);
+        cy_ += kstd::max_i32(box, ui.px(136) + bs + ui.px(12 + 70 + 34)) + ui.px(16);
+    }
+
+    // Pre-visualizacao redonda do recorte (mesma mascara do avatar do sistema).
+    void draw_preview(Compositor& g, Rect r) {
+        int32_t n = r.w;
+        uint32_t* c = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * static_cast<size_t>(n) * static_cast<size_t>(n)));
+        if (!c) return;
+        int64_t r2 = static_cast<int64_t>(n) * n * 16;
+        for (int32_t y = 0; y < n; ++y)
+            for (int32_t x = 0; x < n; ++x) {
+                int cover = 0;
+                for (int sy = 0; sy < 4; ++sy)
+                    for (int sx = 0; sx < 4; ++sx) {
+                        int64_t dx = static_cast<int64_t>(x) * 8 + sx * 2 + 1 - static_cast<int64_t>(n) * 4;
+                        int64_t dy = static_cast<int64_t>(y) * 8 + sy * 2 + 1 - static_cast<int64_t>(n) * 4;
+                        if (dx * dx + dy * dy <= r2) ++cover;
+                    }
+                uint32_t p = preview_[(y * UserProfile::SIZE / n) * UserProfile::SIZE + x * UserProfile::SIZE / n];
+                c[static_cast<size_t>(y) * static_cast<size_t>(n) + static_cast<size_t>(x)] = (static_cast<uint32_t>(cover * 255 / 16) << 24) | (p & 0xFFFFFF);
+            }
+        g.blit_scaled(r, c, n, n, n, true);
+        kfree(c);
+    }
 
     // cartao de configuracao com titulo, descricao e area de controle a direita
     Rect row(Ui& ui, const char* title, const char* desc, uint16_t icon, int32_t h = 0) {
