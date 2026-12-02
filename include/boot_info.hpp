@@ -89,7 +89,8 @@ struct PersistedSettings {
     uint8_t  mouse_speed;    // 1..10
     uint8_t  ui_font;        // v3: 0 = Inter (contorno), 1 = GiraSans (autoral)
     uint8_t  touch_mode;     // v3: 0 = automatico, 1 = sempre, 2 = nunca
-    uint8_t  reserved[11];
+    uint8_t  search_engine;  // v4: 0 = Google, 1 = DuckDuckGo, 2 = Bing
+    uint8_t  reserved[10];
 };
 static_assert(sizeof(PersistedSettings) == 32, "PersistedSettings deve ter 32 bytes");
 constexpr uint32_t SETTINGS_MAGIC = 0x47434647u;
@@ -152,6 +153,9 @@ struct BootInfo {
     char              smbios_product[64];  // tipo 1: produto
     uint32_t          midr;                // MIDR_EL1 do nucleo de boot (ARM)
     uint32_t          dczid;               // DCZID_EL0 (ARM64)
+    // ---- v1.2: semente do EFI_RNG_PROTOCOL (lida antes do ExitBootServices)
+    uint8_t           rng_seed[64];
+    uint32_t          rng_seed_len;        // 0 = firmware sem gerador
 };
 
 inline const char* boot_mode_reason_str(uint32_t r) {

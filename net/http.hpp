@@ -4,12 +4,14 @@
 //
 // Suporta: GET, Host com porta, corpo por Content-Length, "chunked" e ate o
 // fechamento; redirecionamentos 301/302/303/307/308 (ate 5, so http://).
-// HTTPS: ainda nao (falta TLS) — informado com clareza, sem simular.
+// HTTPS: TLS 1.3 (net/tls.hpp) com validacao de certificado; um corpo
+// delimitado pelo fechamento sem close_notify e tratado como truncado.
 //
 // Limites contra servidores hostis: cabecalho ate 32 KiB, corpo ate 8 MiB,
 // linha de tamanho de bloco ate 7 digitos hexadecimais, Content-Length
 // duplicado e divergente recusado, 30 s sem progresso = tempo esgotado.
 #include "net.hpp"
+#include "tls.hpp"
 #include "../kernel/heap.hpp"
 
 namespace net::http {
@@ -150,7 +152,7 @@ inline bool resolve(const char* base, const char* ref, char* out, size_t cap) {
 
 class Client {
 public:
-    enum class State : uint8_t { IDLE, RESOLVING, CONNECTING, WAITING, DONE, FAILED };
+    enum class State : uint8_t { IDLE, RESOLVING, CONNECTING, SECURING, WAITING, DONE, FAILED };
     static constexpr size_t   MAX_HEADER = 32768;
     static constexpr size_t   MAX_BODY = 8u << 20;
     static constexpr int      MAX_REDIRECTS = 5;
@@ -180,27 +182,50 @@ public:
             TcpState ts = s.tcp_state(sock_);
             if (ts == TcpState::CLOSED) { fail(s, s.tcp_error(sock_)); return; }
             if (ts == TcpState::SYN_SENT) return;                // o TCP tem o proprio tempo de desistencia
+            if (url_.https) {
+                tls::Config c = tls_cfg_;
+                c.now = s.epoch_now();
+                if (!c.extra) { c.extra = tls::user_anchors().a; c.nextra = tls::user_anchors().n; }
+                tls_.start(s, sock_, url_.host, c);
+                st_ = State::SECURING;
+                last_us_ = now;
+            } else {
+                build_request();
+                st_ = State::WAITING;
+                last_us_ = now;
+            }
+        }
+        if (st_ == State::SECURING) {
+            tls_.poll(s);
+            if (tls_.state() == tls::Client::State::FAILED) { set_err("conexao segura falhou: ", tls_.error()); fail(s, nullptr); return; }
+            if (tls_.state() != tls::Client::State::OPEN) { check_idle(s, now); return; }
+            secure_ = true;
             build_request();
             st_ = State::WAITING;
             last_us_ = now;
         }
         if (st_ != State::WAITING) return;
+        if (url_.https) tls_.poll(s);
         if (req_off_ < req_.size) {
-            size_t w = s.tcp_write(sock_, req_.data + req_off_, req_.size - req_off_);
+            size_t w = url_.https ? tls_.write(s, req_.data + req_off_, req_.size - req_off_) : s.tcp_write(sock_, req_.data + req_off_, req_.size - req_off_);
             req_off_ += w;
             if (w) last_us_ = now;
         }
         uint8_t buf[4096];
         for (int guard = 0; guard < 64; ++guard) {
-            size_t n = s.tcp_read(sock_, buf, sizeof(buf));
+            size_t n = url_.https ? tls_.read(buf, sizeof(buf)) : s.tcp_read(sock_, buf, sizeof(buf));
             if (!n) break;
             last_us_ = now;
             received_ += n;
             if (!feed(s, buf, n)) return;                        // falhou, terminou ou redirecionou
             if (st_ != State::WAITING) return;
+            if (url_.https) tls_.poll(s);
         }
-        if (s.tcp_eof(sock_)) { finish_at_eof(s); return; }
-        if (s.tcp_state(sock_) == TcpState::CLOSED) { fail(s, s.tcp_error(sock_) ? s.tcp_error(sock_) : "conexao encerrada"); return; }
+        if (url_.https) {
+            if (tls_.state() == tls::Client::State::FAILED) { set_err("conexao segura falhou: ", tls_.error()); fail(s, nullptr); return; }
+            if (tls_.eof()) { finish_at_eof(s); return; }
+        } else if (s.tcp_eof(sock_)) { finish_at_eof(s); return; }
+        if (s.tcp_state(sock_) == TcpState::CLOSED && !s.tcp_eof(sock_)) { fail(s, s.tcp_error(sock_) ? s.tcp_error(sock_) : "conexao encerrada"); return; }
         check_idle(s, now);
     }
 
@@ -209,10 +234,15 @@ public:
         st_ = State::IDLE;
     }
 
-    void release() { body_.release(); head_.release(); req_.release(); }
+    void release() { body_.release(); head_.release(); req_.release(); tls_.release(); }
+    void set_tls_config(const tls::Config& c) { tls_cfg_ = c; }
+    bool        secure() const { return secure_; }                 // ultima pagina veio por TLS valido
+    const char* tls_suite() const { return tls_.suite_name(); }
+    const char* tls_signature() const { return tls_.sig_name(); }
+    const char* tls_peer() const { return tls_.peer_name(); }
 
     State       state() const { return st_; }
-    bool        busy() const { return st_ == State::RESOLVING || st_ == State::CONNECTING || st_ == State::WAITING; }
+    bool        busy() const { return st_ == State::RESOLVING || st_ == State::CONNECTING || st_ == State::SECURING || st_ == State::WAITING; }
     int         status() const { return status_; }
     const kbuf& body() const { return body_; }
     const char* content_type() const { return ctype_; }
@@ -228,7 +258,7 @@ private:
 
     void begin(Stack& s) {
         format_url(url_, url_str_, sizeof(url_str_));
-        if (url_.https) { fail(s, "HTTPS ainda nao e suportado pelo GiraOS (falta TLS)"); return; }
+        secure_ = false;
         if (!s.has_nic()) { fail(s, "nenhuma placa de rede"); return; }
         if (!s.up()) { fail(s, "sem conexao de rede (a placa nao tem endereco IP)"); return; }
         head_.clear(); req_.clear();
@@ -264,6 +294,7 @@ private:
     }
 
     void done(Stack& s) {
+        if (url_.https) tls_.close(s);                          // close_notify
         if (sock_ >= 0) { s.tcp_close(sock_); sock_ = -1; }
         st_ = State::DONE;
     }
@@ -446,6 +477,7 @@ private:
         if (!head_done_) { fail(s, head_.size ? "resposta HTTP malformada" : "o servidor fechou a conexao sem responder"); return; }
         if (chunked_ && cstate_ != C_DONE) { fail(s, "conexao encerrada antes do fim da resposta"); return; }
         if (!chunked_ && clen_ >= 0 && body_.size < static_cast<uint64_t>(clen_)) { fail(s, "conexao encerrada antes do fim da resposta"); return; }
+        if (url_.https && !chunked_ && clen_ < 0 && tls_.truncated()) { fail(s, "conexao segura encerrada sem aviso (resposta possivelmente truncada)"); return; }
         done(s);
     }
 
@@ -472,6 +504,9 @@ private:
     char     err_[200] = "";
     uint64_t last_us_ = 0;
     uint64_t received_ = 0;
+    tls::Client tls_{};
+    tls::Config tls_cfg_{};
+    bool     secure_ = false;
 };
 
 } // namespace net::http

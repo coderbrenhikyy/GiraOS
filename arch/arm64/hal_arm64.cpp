@@ -246,5 +246,17 @@ bool save_settings(const BootInfo& info, const PersistedSettings& s) { return ef
 void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
 net::Nic* net_nic() { return net_native::g_ok ? &net_native::g_vnet : nullptr; }
 const char* net_status() { return net_native::g_status; }
+size_t entropy(uint8_t* out, size_t n) {
+    if (!cpu::features().rndr) return 0;
+    size_t got = 0;
+    while (got < n) {
+        uint64_t v = 0, ok = 0;
+        for (int tries = 0; tries < 16 && !ok; ++tries)
+            asm volatile("mrs %0, s3_3_c2_c4_0\n\tcset %1, ne" : "=r"(v), "=r"(ok) :: "cc");   // RNDR: Z=1 = falhou
+        if (!ok) return got;
+        for (int i = 0; i < 8 && got < n; ++i) out[got++] = static_cast<uint8_t>(v >> (8 * i));
+    }
+    return got;
+}
 } // namespace hal
 #endif

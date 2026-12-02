@@ -11,10 +11,11 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 445 aprovados, 0 falhas (eram 271 na v1.1; 154 novos de rede) |
+| Testes unitários (ASan + UBSan) | 514 aprovados, 0 falhas (eram 271 na v1.1; 243 novos de rede, criptografia e TLS) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 50 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 | 52 aprovadas, 60 capturas (15 em `docs/capturas/`) |
+| Vitrine 1280×720 | 56 aprovadas, 61 capturas (16 em `docs/capturas/`) |
+| TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | Boot em QEMU / hardware físico | **não executado** |
 
 Reproduzir: `./build.sh test`.
@@ -104,18 +105,49 @@ lados, porta recusada, SYN sem resposta (desiste após 31 s), controle de fluxo 
 RST para segmento perdido, 20 000 segmentos TCP mutados, 9 casos de resolução de URL e o Navegador
 abrindo página http, seguindo link relativo e redirecionamento. Captura: `docs/capturas/v18b_navegador_http.png`.
 
-**Pendências da rede:** TLS/HTTPS (e por isso a busca pelo Google, que exige HTTPS); imagens de páginas
-da web (só imagens locais aparecem); IPv6; Wi-Fi e outras placas Ethernet (e1000, RTL8139, USB); rede no
-modo firmware (SNP); remontagem de fragmentos IPv4; recepção TCP fora de ordem (hoje descarta e pede de novo).
+### 2.7 HTTPS: TLS 1.3, certificados e criptografia própria
+
+| Peça | Arquivo | O que faz |
+|---|---|---|
+| Hashes | `kernel/crypto/sha2.hpp` | SHA-256/384/512, HMAC, HKDF, comparação em tempo constante |
+| Cifras | `kernel/crypto/chacha.hpp`, `aes.hpp` | ChaCha20-Poly1305 (RFC 8439) e AES-128/256-GCM |
+| Troca de chaves | `kernel/crypto/x25519.hpp` | X25519 (RFC 7748), tempo constante |
+| Assinaturas | `kernel/crypto/bignum.hpp`, `rsa.hpp`, `ecc.hpp` | Montgomery até 4096 bits; RSA PKCS#1 v1.5 e PSS; ECDSA P-256/P-384 (só verificação) |
+| Aleatoriedade | `kernel/crypto/random.hpp` + HALs + boot | gerador ChaCha20 com troca de chave a cada pedido; fontes: RDSEED/RDRAND, RNDR, `EFI_RNG_PROTOCOL` lido antes do ExitBootServices, jitter de ciclos e de chegada de pacotes. `rede` mostra se a fonte é forte ou fraca |
+| X.509 | `net/x509.hpp` | DER estrito, cadeia até a raiz, basicConstraints, pathLen, keyUsage, EKU, validade, nome por subjectAltName (curinga de um rótulo, IP); extensão crítica desconhecida = recusa |
+| Raízes | `net/roots.hpp` (gerado por `tools/gen_roots.py`) | 119 raízes do pacote Mozilla do sistema (licença em `docs/licencas/raizes-mozilla.txt`); raízes extras em `/disco/certificados/*.der` |
+| TLS 1.3 | `net/tls.hpp` | X25519; TLS_AES_128_GCM_SHA256 e TLS_CHACHA20_POLY1305_SHA256; CertificateVerify ECDSA e RSA-PSS; KeyUpdate; modo de compatibilidade; certificado de cliente vazio quando pedido |
+| HTTP | `net/http.hpp` | `https://` e redirecionamentos para `https://`; corpo até o fechamento sem `close_notify` é tratado como truncado |
+| Navegador | `ui/apps/app_browser.hpp` | abre `https://`; erro de certificado vira página "Conexão segura falhou" sem carregar nada; texto com espaços busca no **Google (padrão)**, com DuckDuckGo e Bing na página inicial (gravado em `Settings.search_engine`, NVRAM v4) |
+
+**Validação (tudo em software, nenhum hardware):**
+- vetores oficiais: FIPS 180-4, RFC 4231, RFC 5869, RFC 8439, FIPS 197, GCM (McGrew/Viega), RFC 7748 com 1000 iterações;
+- assinaturas ECDSA P-256/P-384 e RSA 2048/3072/4096 (PKCS#1 e PSS) geradas pela biblioteca `cryptography`, e versões adulteradas recusadas;
+- **as 119 raízes reais lidas pelo parser e as 116 autoassinaturas SHA-2 conferidas** (as outras 3 usam SHA-1, que não é verificado);
+- cadeias de teste com um defeito cada (expirada, ainda não válida, outro nome, autoassinada, intermediária sem CA, EKU só de cliente, sem intermediária) e 20 000 certificados mutados;
+- **TLS 1.3 de ponta a ponta contra OpenSSL 3.5** (`tests/tls_server.py`), passando pela virtio-net simulada e pelo roteador virtual, que encaminha a porta 443 para o servidor real (`tests/sock_bridge.cpp`): ECDSA e RSA, as duas cifras, IP literal, 120 000 bytes, `close_notify`, truncamento, todos os certificados defeituosos, raiz desconhecida, relógio ausente, servidor só com TLS 1.2 e **um byte adulterado no caminho (no handshake e nos dados), sempre detectado**;
+- vitrine: o Navegador abre `https://servidor.giraos.test/` com a raiz importada de `/disco/certificados`, mostra a página de erro para certificado expirado e monta as URLs de busca. Captura: `docs/capturas/v18c_navegador_https.png`.
+
+`./build.sh test` sobe o servidor TLS de teste sozinho (precisa de Python com `ssl` e do pacote `cryptography`).
+
+**Limitações conhecidas do TLS:** sem TLS 1.2 (sites só com 1.2 recebem mensagem clara); sem HelloRetryRequest
+(servidor que recusa X25519); **sem verificação de revogação** (OCSP/CRL) e sem Certificate Transparency; sem retomada
+de sessão; a S-box do AES é tabela (sujeita a temporização de cache por código na mesma máquina; ChaCha20 não tem isso);
+`nameConstraints` crítica faz o certificado ser recusado; raízes Ed25519/P-521 não são carregadas; o Navegador ainda
+não tem ícone de cadeado (falta o glifo na fonte de ícones). **Nenhum site real da Internet foi aberto**: este ambiente
+não tem QEMU nem rede para o simulador.
+
+**Pendências da rede:** imagens de páginas da web (só imagens locais aparecem); IPv6; Wi-Fi e outras placas Ethernet
+(e1000, RTL8139, USB); rede no modo firmware (SNP); remontagem de fragmentos IPv4; recepção TCP fora de ordem (hoje
+descarta e pede de novo).
 
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
 a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:**
 
-- **Rede:** base, TCP e HTTP prontos (seções 2.5 e 2.6). Falta TLS, então `https://` não abre.
-  Também faltam Wi-Fi, IPv6 e outras placas.
-- **Navegador:** sem favoritos, histórico persistente, abas ou motor de busca (o Google exige HTTPS).
+- **Rede:** base, TCP, HTTP e HTTPS/TLS 1.3 prontos (seções 2.5 a 2.7). Faltam Wi-Fi, IPv6 e outras placas.
+- **Navegador:** busca e HTTPS prontos; faltam favoritos, histórico persistente, abas e o ícone de cadeado.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI, NVMe e TCP não integrados.
 - **IDE e Música:** não foram redesenhadas.
@@ -127,6 +159,5 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas, por dependência: (1) TLS 1.3 (SHA-256, HKDF, X25519,
-ChaCha20-Poly1305/AES-GCM, X.509 e raízes) para abrir `https://` e a busca; (2) (3) favoritos/busca no Navegador; (4) redesenho da IDE e da Música;
-(5) apps novos, um por rodada.
+Ordem sugerida para as próximas rodadas: (1) favoritos, histórico, abas e cadeado no Navegador;
+(2) redesenho da IDE e da Música; (3) apps novos, um por rodada; (4) kernel (preemptivo, MMU, SMP).

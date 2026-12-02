@@ -43,6 +43,14 @@ void        reboot(const BootInfo&)   { ++g_reboots; }
 void        shutdown(const BootInfo&) { ++g_reboots; }
 bool        save_settings(const BootInfo&, const PersistedSettings&) { return true; }
 } // namespace hal
+extern "C" int getentropy(void* buf, size_t len);
+namespace hal {
+size_t entropy(uint8_t* out, size_t n) {                  // simulador: entropia do proprio Linux
+    size_t got = 0;
+    while (got < n) { size_t k = n - got > 256 ? 256 : n - got; if (getentropy(out + got, k) != 0) break; got += k; }
+    return got;
+}
+} // namespace hal
 
 // ---------------------------------------------------------------- audio do simulador
 // Mixer PCM virtual: consome quadros no ritmo do relogio virtual (48 kHz) e

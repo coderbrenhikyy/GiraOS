@@ -39,7 +39,13 @@ if [[ "${1:-}" == "test" ]]; then
     HOST_CXX="${HOST_CXX:-g++}"   # g++ traz o runtime do ASan/UBSan na maioria das distros
     $HOST_CXX -std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra -Werror \
         -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-        kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp -o build/host/giraos_sim
+        kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp tests/sock_bridge.cpp -o build/host/giraos_sim
+    echo "=== Servidor TLS de teste (Python ssl / OpenSSL) ==="
+    rm -f $FIX/tls/portas.txt
+    python3 tests/tls_server.py $FIX/tls &
+    TLS_PID=$!
+    trap 'kill $TLS_PID 2>/dev/null || true' EXIT
+    for _ in $(seq 100); do [[ -f $FIX/tls/portas.txt ]] && break; sleep 0.1; done
     ./build/host/giraos_sim unit $FIX
     echo "=== Execucao NATIVA dos ELF x86_64 gerados pelo GiraForge CC ==="
     for app in c_app c_torture conta_cpp; do

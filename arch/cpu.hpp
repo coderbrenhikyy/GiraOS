@@ -13,7 +13,7 @@ struct Features {
     // x86_64
     bool sse2 = false, sse3 = false, ssse3 = false, sse41 = false, sse42 = false;
     bool popcnt = false, aes = false, avx = false, avx2 = false, avx512f = false;
-    bool bmi2 = false, erms = false, fsrm = false, sha = false;
+    bool bmi2 = false, erms = false, fsrm = false, sha = false, rdrand = false, rdseed = false;
     // ARM
     bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_sha2 = false;
     bool dotprod = false, sve = false, sve2 = false, mops = false, bf16 = false, i8mm = false;
@@ -47,7 +47,7 @@ inline void detect(bool enable_avx) {
     cpuid(1, 0, a, b, c, d);
     f.sse2 = d & (1u << 26);
     f.sse3 = c & 1u; f.ssse3 = c & (1u << 9); f.sse41 = c & (1u << 19); f.sse42 = c & (1u << 20);
-    f.popcnt = c & (1u << 23); f.aes = c & (1u << 25);
+    f.popcnt = c & (1u << 23); f.aes = c & (1u << 25); f.rdrand = c & (1u << 30);
     bool has_xsave = c & (1u << 26), has_avx_hw = c & (1u << 28);
     bool osxsave = c & (1u << 27);
     if (has_xsave && has_avx_hw && !osxsave && enable_avx) {
@@ -72,6 +72,7 @@ inline void detect(bool enable_avx) {
         f.avx2 = f.avx && (b & (1u << 5));
         f.bmi2 = b & (1u << 8);
         f.erms = b & (1u << 9);
+        f.rdseed = b & (1u << 18);
         f.avx512f = false; // nao usado (estado ZMM nao e habilitado)
         f.sha = b & (1u << 29);
         f.fsrm = d & (1u << 4);

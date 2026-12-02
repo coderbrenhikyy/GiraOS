@@ -207,6 +207,15 @@ void read_firmware_clock(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
     info.boot_time = {t.Year, t.Month, t.Day, t.Hour, t.Minute, t.Second, 1, t.TimeZone};
 }
 
+// Semente de entropia do firmware (EFI_RNG_PROTOCOL), se existir. Alimenta o
+// gerador de numeros aleatorios do kernel junto com RDSEED/RDRAND/RNDR.
+void read_firmware_rng(EFI_BOOT_SERVICES* bs, BootInfo& info) {
+    info.rng_seed_len = 0;
+    EFI_RNG_PROTOCOL* rng = nullptr;
+    if (!bs || bs->LocateProtocol(&EfiGuid::RNG, nullptr, reinterpret_cast<void**>(&rng)) != EFI_SUCCESS || !rng || !rng->GetRNG) return;
+    if (rng->GetRNG(rng, nullptr, sizeof(info.rng_seed), info.rng_seed) == EFI_SUCCESS) info.rng_seed_len = sizeof(info.rng_seed);
+}
+
 void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
     if (!rt || !rt->GetVariable) return;
     PersistedSettings s{};
@@ -583,6 +592,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     g_boot_info.runtime_services = reinterpret_cast<uintptr_t>(SystemTable->RuntimeServices);
     read_firmware_clock(SystemTable->RuntimeServices, g_boot_info);
     load_settings(SystemTable->RuntimeServices, g_boot_info);
+    read_firmware_rng(bs, g_boot_info);
 
     // 5. Video GOP.
     setup_graphics(bs, g_boot_info);

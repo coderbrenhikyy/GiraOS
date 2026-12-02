@@ -639,8 +639,8 @@ void test_net_tcp_http() {
     CHECK(fetch("http://servidor.giraos.test/redir") && C.redirects() == 1 && kstd::streq(C.url(), "http://servidor.giraos.test/sobre") && body_has("Sobre"),
           "HTTP: redirecionamento 302 seguido");
     CHECK(!fetch("http://servidor.giraos.test/laco") && has_c(C.error(), "redirecionamentos demais"), "HTTP: laco de redirecionamento interrompido em 5");
-    CHECK(!fetch("http://servidor.giraos.test/seguro") && has_c(C.error(), "HTTPS"), "HTTP: redirecionamento para https informado (sem TLS)");
-    CHECK(!fetch("https://servidor.giraos.test/") && has_c(C.error(), "HTTPS"), "HTTP: https:// recusado com mensagem clara");
+    CHECK(!fetch("http://servidor.giraos.test/seguro") && C.redirects() == 1 && has_c(C.error(), "recusada"), "HTTP: redirecionamento para https:// seguido (porta 443 fechada neste roteador)");
+    CHECK(!fetch("https://servidor.giraos.test/") && has_c(C.error(), "recusada"), "HTTP: https:// tenta a porta 443");
     CHECK(fetch("http://servidor.giraos.test/fecha") && C.content_length() == -1 && body_has("corpo ate o fechamento"), "HTTP: corpo delimitado pelo fechamento");
     CHECK(!fetch("http://servidor.giraos.test/curto") && has_c(C.error(), "antes do fim"), "HTTP: Content-Length maior que o enviado = erro");
     CHECK(!fetch("http://servidor.giraos.test/reset") && has_c(C.error(), "reiniciada"), "HTTP: RST no meio da resposta = erro");

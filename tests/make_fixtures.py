@@ -482,6 +482,93 @@ _mf.make(disk)
 
 # indice do volume (o simulador le cada arquivo e monta a tabela DiskEntry,
 # exatamente como o carregador UEFI faz com EFI_SIMPLE_FILE_SYSTEM_PROTOCOL)
+# ------------------------------------------------------------------ PKI de teste do TLS (biblioteca 'cryptography')
+# Cadeias reais assinadas por uma implementacao independente (OpenSSL por baixo),
+# usadas para validar o X.509/ECDSA/RSA do GiraOS e o servidor TLS de teste.
+def make_tls_fixtures(base, disk_dir):
+    import datetime
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa, padding
+    os.makedirs(base, exist_ok=True)
+    D = lambda y, m, d: datetime.datetime(y, m, d, tzinfo=datetime.timezone.utc)
+    def name(cn): return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn), x509.NameAttribute(NameOID.ORGANIZATION_NAME, "GiraOS Testes")])
+    def cert(subject_cn, key, issuer_cn, issuer_key, alg, ca=False, pathlen=None, sans=None, ips=None, eku=None,
+             nb=D(2025, 1, 1), na=D(2030, 1, 1), ku=True):
+        b = (x509.CertificateBuilder().subject_name(name(subject_cn)).issuer_name(name(issuer_cn)).public_key(key.public_key())
+             .serial_number(x509.random_serial_number()).not_valid_before(nb).not_valid_after(na)
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=pathlen if ca else None), critical=True))
+        if ku:
+            b = b.add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                              key_agreement=False, key_cert_sign=ca, crl_sign=ca, encipher_only=False, decipher_only=False), critical=True)
+        alt = [x509.DNSName(n) for n in (sans or [])]
+        import ipaddress
+        alt += [x509.IPAddress(ipaddress.ip_address(a)) for a in (ips or [])]
+        if alt: b = b.add_extension(x509.SubjectAlternativeName(alt), critical=False)
+        if eku: b = b.add_extension(x509.ExtendedKeyUsage(eku), critical=False)
+        return b.sign(issuer_key, alg)
+    def save(n, c=None, key=None, chain=None):
+        if c is not None:
+            write(os.path.join(base, n + ".der"), c.public_bytes(serialization.Encoding.DER))
+        if key is not None:
+            write(os.path.join(base, n + ".key"), key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        if chain is not None:
+            write(os.path.join(base, n + ".chain.pem"), b"".join(x.public_bytes(serialization.Encoding.PEM) for x in chain))
+    HOST = "servidor.giraos.test"
+    srv = [ExtendedKeyUsageOID.SERVER_AUTH]
+    root_ec_k = ec.generate_private_key(ec.SECP384R1())
+    root_ec = cert("GiraOS Teste Raiz ECDSA", root_ec_k, "GiraOS Teste Raiz ECDSA", root_ec_k, hashes.SHA384(), ca=True, pathlen=1)
+    inter_k = ec.generate_private_key(ec.SECP256R1())
+    inter = cert("GiraOS Teste Intermediaria", inter_k, "GiraOS Teste Raiz ECDSA", root_ec_k, hashes.SHA384(), ca=True, pathlen=0)
+    leaf_k = ec.generate_private_key(ec.SECP256R1())
+    leaf = cert(HOST, leaf_k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=srv)
+    save("raiz_ec", root_ec); save("inter_ec", inter); save("folha_ec", leaf, leaf_k, [leaf, inter])
+    root_rsa_k = rsa.generate_private_key(65537, 4096)
+    root_rsa = cert("GiraOS Teste Raiz RSA", root_rsa_k, "GiraOS Teste Raiz RSA", root_rsa_k, hashes.SHA256(), ca=True)
+    leaf_rsa_k = rsa.generate_private_key(65537, 2048)
+    leaf_rsa = cert(HOST, leaf_rsa_k, "GiraOS Teste Raiz RSA", root_rsa_k, hashes.SHA256(), sans=[HOST], ips=["198.51.100.10"], eku=srv)
+    save("raiz_rsa", root_rsa); save("folha_rsa", leaf_rsa, leaf_rsa_k, [leaf_rsa])
+    k = ec.generate_private_key(ec.SECP256R1())
+    save("expirado", cert(HOST, k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=srv, nb=D(2024, 1, 1), na=D(2026, 1, 1)), k,
+         [cert(HOST, k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=srv, nb=D(2024, 1, 1), na=D(2026, 1, 1)), inter])
+    k = ec.generate_private_key(ec.SECP256R1())
+    c = cert("outro.test", k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=["outro.test", "*.outro.test"], eku=srv)
+    save("outro_nome", c, k, [c, inter])
+    k = ec.generate_private_key(ec.SECP256R1())
+    c = cert(HOST, k, HOST, k, hashes.SHA256(), sans=[HOST], eku=srv)
+    save("autoassinado", c, k, [c])
+    nk = ec.generate_private_key(ec.SECP256R1())
+    notca = cert("Falsa Autoridade", nk, "GiraOS Teste Raiz ECDSA", root_ec_k, hashes.SHA384(), ca=False, ku=False)
+    k = ec.generate_private_key(ec.SECP256R1())
+    c = cert(HOST, k, "Falsa Autoridade", nk, hashes.SHA256(), sans=[HOST], eku=srv)
+    save("sem_ca", c, k, [c, notca])
+    save("falsa_ac", notca)
+    k = ec.generate_private_key(ec.SECP256R1())
+    c = cert(HOST, k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=[HOST], eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+    save("so_cliente", c, k, [c, inter])
+    k = ec.generate_private_key(ec.SECP256R1())
+    save("curinga", cert("*.giraos.test", k, "GiraOS Teste Intermediaria", inter_k, hashes.SHA256(), sans=["*.giraos.test"], eku=srv))
+    # vetores de assinatura (mensagem fixa)
+    msg = b"GiraOS: assinatura de teste"
+    v = {"msg": msg}
+    for nm, curve, h in (("ec256", ec.SECP256R1(), hashes.SHA256()), ("ec384", ec.SECP384R1(), hashes.SHA384())):
+        kk = ec.generate_private_key(curve)
+        v[nm + "_pub"] = kk.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        v[nm + "_sig"] = kk.sign(msg, ec.ECDSA(h))
+    for bits, h, hn in ((2048, hashes.SHA256(), "sha256"), (4096, hashes.SHA384(), "sha384"), (3072, hashes.SHA512(), "sha512")):
+        kk = rsa.generate_private_key(65537, bits)
+        pn = kk.public_key().public_numbers()
+        tag = "rsa%d_%s" % (bits, hn)
+        v[tag + "_n"] = pn.n.to_bytes((bits + 7) // 8, "big")
+        v[tag + "_e"] = pn.e.to_bytes(3, "big")
+        v[tag + "_pkcs1"] = kk.sign(msg, padding.PKCS1v15(), h)
+        v[tag + "_pss"] = kk.sign(msg, padding.PSS(mgf=padding.MGF1(h), salt_length=h.digest_size), h)
+    write(os.path.join(base, "vetores.txt"), "".join("%s %s\n" % (kk, vv.hex()) for kk, vv in v.items()).encode())
+    # raiz ECDSA de teste importada pelo kernel do simulador (recurso /disco/certificados)
+    os.makedirs(os.path.join(disk_dir, "certificados"), exist_ok=True)
+    write(os.path.join(disk_dir, "certificados", "raiz_teste_ec.der"), root_ec.public_bytes(serialization.Encoding.DER))
+make_tls_fixtures(os.path.join(OUT, "tls"), disk)
 with open(os.path.join(OUT, "disk.lst"), "w") as lst:
     for root, dirs, files in os.walk(disk):
         dirs.sort(); files.sort()

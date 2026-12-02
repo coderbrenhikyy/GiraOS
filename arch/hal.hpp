@@ -65,6 +65,9 @@ namespace net { class Nic; }
 namespace hal {
 void        net_init(const BootInfo& info);
 net::Nic*   net_nic();                           // nullptr se nao ha placa suportada
+// Bytes de entropia de hardware (RDSEED/RDRAND, RNDR, getentropy no simulador).
+// Retorna quantos bytes foram obtidos (0 = sem fonte de hardware).
+size_t      entropy(uint8_t* out, size_t n);
 const char* net_status();                        // descricao para diagnostico
 } // namespace hal
 

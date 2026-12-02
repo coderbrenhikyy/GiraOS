@@ -937,6 +937,7 @@ private:
         kstd::cat_u64(v, st.rx_bad_checksum, sizeof(v)); kstd::strcat_safe(v, " somas invalidas · ", sizeof(v));
         kstd::cat_u64(v, st.tx_failed, sizeof(v)); kstd::strcat_safe(v, " falhas de envio", sizeof(v));
         kv("Erros", v, (st.rx_bad_checksum || st.tx_failed) ? Tone::WARN : Tone::DIM);
+        kv("Aleatoriedade", crypto::rng().status(), crypto::rng().strength() == crypto::Rng::Strength::HARDWARE ? Tone::NORMAL : Tone::WARN);
     }
 
     void cmd_ping(int argc, char** argv) {

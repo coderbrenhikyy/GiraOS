@@ -19,6 +19,7 @@ struct Settings {
     uint8_t mouse_speed = 5;
     uint8_t ui_font = 0;         // 0 Inter (padrao), 1 GiraSans autoral
     uint8_t touch_mode = 0;      // 0 automatico (liga ao detectar toque), 1 sempre, 2 nunca
+    uint8_t search_engine = 0;   // 0 Google (padrao), 1 DuckDuckGo, 2 Bing
 
     static constexpr uint8_t ACCENTS = 8;
     static constexpr uint8_t WALLPAPERS = 6;
@@ -42,11 +43,12 @@ struct Settings {
             ui_font = p.ui_font <= 1 ? p.ui_font : 0;
             touch_mode = p.touch_mode <= 2 ? p.touch_mode : 0;
         }
+        if (p.version >= 4) search_engine = p.search_engine <= 2 ? p.search_engine : 0;
     }
     PersistedSettings to_persisted() const {
         PersistedSettings p{};
         p.magic = SETTINGS_MAGIC;
-        p.version = 3;
+        p.version = 4;
         p.tz_offset_min = tz_offset_min;
         p.kb_layout = kb_layout;
         p.accent = accent;
@@ -61,6 +63,7 @@ struct Settings {
         p.mouse_speed = mouse_speed;
         p.ui_font = ui_font;
         p.touch_mode = touch_mode;
+        p.search_engine = search_engine;
         return p;
     }
 };

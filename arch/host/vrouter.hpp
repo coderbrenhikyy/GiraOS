@@ -37,6 +37,14 @@ inline uint64_t pseudo(uint32_t s, uint32_t d, uint8_t proto, size_t len) {
 }
 constexpr uint32_t A(int a, int b, int c, int d) { return uint32_t(a) << 24 | uint32_t(b) << 16 | uint32_t(c) << 8 | uint32_t(d); }
 
+// Ponte opcional para um servidor TCP real (o servidor TLS de teste em Python).
+struct Backend {
+    virtual int  open(int port) = 0;                                  // -1 = falhou
+    virtual long send(int fd, const uint8_t* d, size_t n) = 0;
+    virtual long recv(int fd, uint8_t* d, size_t n, int wait_ms) = 0;  // >0 bytes, 0 nada, -1 fechado
+    virtual void close(int fd) = 0;
+};
+
 class Router {
 public:
     static constexpr uint32_t GW = A(10, 0, 2, 2), DNS = A(10, 0, 2, 3), CLIENT = A(10, 0, 2, 15), MASK = 0xFFFFFF00u;
@@ -54,6 +62,9 @@ public:
     bool     link = true;
     int      drop_client_tcp_data = 0;   // descarta os proximos N segmentos com dados do cliente
     int      skip_server_segment = 0;    // "perde" o N-esimo segmento de dados enviado pelo servidor
+    long     corrupt_proxy_at = -1;      // troca um byte do fluxo do servidor real neste deslocamento (adulteracao)
+    Backend* backend = nullptr;          // porta 443 de REMOTE -> servidor real (preservado no reset)
+    int      tls_port = 0;
 
     // ---- contadores observados
     struct Counters {
@@ -71,7 +82,13 @@ public:
 
     static constexpr uint8_t MAC[6] = {0x52, 0x55, 0x0A, 0x00, 0x02, 0x02};
 
-    void reset() { *this = Router{}; }
+    void reset() {
+        for (auto& t : tcp_) if (t.used && t.fd >= 0 && backend) backend->close(t.fd);
+        Backend* b = backend;
+        int port = tls_port;
+        *this = Router{};
+        backend = b; tls_port = port;
+    }
 
     // Quadro enviado pelo GiraOS (o "fio" entrega aqui).
     void input(const uint8_t* f, size_t n, uint64_t now) {
@@ -159,6 +176,12 @@ private:
         bool     big = false;
         size_t   resp_len = 0;            // total que o servidor vai mandar
         size_t   reset_at = 0;            // >0: manda RST ao atingir este deslocamento
+        // modo ponte (porta 443): bytes do servidor real ainda nao confirmados pelo cliente
+        uint16_t sport = 80;
+        int      fd = -1;
+        bool     proxy = false, backend_eof = false, awaiting = false;
+        size_t   proxy_base = 0, proxy_len = 0;
+        uint8_t  proxy_buf[65536] = {};
     };
     Tcp tcp_[4];
     Q q_[QCAP];
@@ -332,6 +355,7 @@ private:
     }
 
     uint8_t resp_byte(const Tcp& t, size_t o) const {
+        if (t.proxy) return t.proxy_buf[o - t.proxy_base];
         if (o < t.head_len) return t.head[o];
         o -= t.head_len;
         return t.big ? big_byte(o) : t.small[o];
@@ -418,14 +442,14 @@ private:
     }
 
     void tcp_push(Tcp& t, uint64_t now) {
-        if (!t.responding) return;
+        if (!t.responding || t.snd_una == t.iss) return;      // so depois do ACK do SYN-ACK
         for (;;) {
             size_t off = t.snd_nxt - t.iss - 1;
             if (off >= t.resp_len) break;
             uint32_t inflight = t.snd_nxt - t.snd_una;
             if (inflight >= t.cwnd) break;
             if (t.reset_at && off >= t.reset_at) {             // /reset: aborta no meio
-                tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x04 | 0x10, 0, nullptr, 0, now + remote_latency_us);
+                tcp_send(CLIENT, t.sport, t.cport, t.snd_nxt, t.rcv_nxt, 0x04 | 0x10, 0, nullptr, 0, now + remote_latency_us);
                 ++c.tcp_rst_sent;
                 t = Tcp{};
                 return;
@@ -440,25 +464,52 @@ private:
             ++t.segs_sent;
             bool lose = skip_server_segment && int(t.segs_sent) == skip_server_segment;
             if (lose) skip_server_segment = 0;
-            else tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x18, 8192, d, n, now + remote_latency_us);
+            else tcp_send(CLIENT, t.sport, t.cport, t.snd_nxt, t.rcv_nxt, 0x18, 8192, d, n, now + remote_latency_us);
             t.snd_nxt += uint32_t(n);
         }
-        if (t.snd_nxt - t.iss - 1 >= t.resp_len && !t.fin_sent) {
-            tcp_send(CLIENT, 80, t.cport, t.snd_nxt, t.rcv_nxt, 0x11, 8192, nullptr, 0, now + remote_latency_us);
+        if (t.snd_nxt - t.iss - 1 >= t.resp_len && !t.fin_sent && (!t.proxy || t.backend_eof)) {
+            tcp_send(CLIENT, t.sport, t.cport, t.snd_nxt, t.rcv_nxt, 0x11, 8192, nullptr, 0, now + remote_latency_us);
             t.snd_nxt += 1;
             t.fin_sent = true;
         }
         t.last_tx = now;
     }
 
+    // Ponte: traz bytes do servidor real para o buffer da conexao.
+    void proxy_pump(Tcp& t, uint64_t now) {
+        if (!t.proxy || t.backend_eof || t.fd < 0 || !backend) return;
+        size_t room = sizeof(t.proxy_buf) - t.proxy_len;
+        if (!room) return;
+        long k = backend->recv(t.fd, t.proxy_buf + t.proxy_len, room, t.awaiting ? 1 : 0);
+        if (k > 0) {
+            size_t at = t.proxy_base + t.proxy_len;             // deslocamento do primeiro byte novo no fluxo
+            if (corrupt_proxy_at >= 0 && size_t(corrupt_proxy_at) >= at && size_t(corrupt_proxy_at) < at + size_t(k)) {
+                t.proxy_buf[t.proxy_len + (size_t(corrupt_proxy_at) - at)] ^= 0x01;
+                corrupt_proxy_at = -1;
+            }
+            t.proxy_len += size_t(k);
+            t.awaiting = false;
+        }
+        else if (k < 0) t.backend_eof = true;
+        else return;
+        t.resp_len = t.proxy_base + t.proxy_len;
+        tcp_push(t, now);
+    }
+
     void tcp_timers(uint64_t now) {                            // retransmissao go-back-N apos 200 ms sem progresso
+        for (auto& t : tcp_) if (t.used && t.proxy) proxy_pump(t, now);
         for (auto& t : tcp_) {
-            if (!t.used || !t.responding || t.snd_nxt == t.snd_una || now - t.last_tx < 200000) continue;
+            if (!t.used || !t.responding || t.snd_una == t.iss || t.snd_nxt == t.snd_una || now - t.last_tx < 200000) continue;
             ++c.server_retransmits;
             t.snd_nxt = t.snd_una;
             t.fin_sent = false;
             tcp_push(t, now);
         }
+    }
+
+    void free_conn(Tcp& t) {
+        if (t.fd >= 0 && backend) backend->close(t.fd);
+        t = Tcp{};
     }
 
     void tcp(uint32_t src, uint32_t dst, const uint8_t* p, size_t n, uint64_t now) {
@@ -472,7 +523,8 @@ private:
         uint16_t wnd = be16(p + 14);
         size_t dlen = n - hl;
         if (dst == REMOTE_MUTE) return;
-        if (dst != REMOTE || dp != 80) {                       // porta fechada: RST
+        bool tls_port_open = dp == 443 && backend && tls_port;
+        if (dst != REMOTE || (dp != 80 && !tls_port_open)) {   // porta fechada: RST
             if (fl & 0x04) return;
             uint32_t a = seq + uint32_t(dlen) + ((fl & 0x02) ? 1 : 0) + ((fl & 0x01) ? 1 : 0);
             tcp_send(src, dp, sp, (fl & 0x10) ? ack : 0, a, 0x14, 0, nullptr, 0, now + remote_latency_us);
@@ -480,14 +532,19 @@ private:
             return;
         }
         Tcp* t = nullptr;
-        for (auto& x : tcp_) if (x.used && x.cport == sp) t = &x;
-        if (fl & 0x04) { ++c.tcp_rst_from_client; last_rst_to_server = now; if (t) *t = Tcp{}; return; }
+        for (auto& x : tcp_) if (x.used && x.cport == sp && x.sport == dp) t = &x;
+        if (fl & 0x04) { ++c.tcp_rst_from_client; last_rst_to_server = now; if (t) free_conn(*t); return; }
         if ((fl & 0x02) && !(fl & 0x10)) {                      // SYN novo
             if (!t) { for (auto& x : tcp_) if (!x.used) { t = &x; break; } }
             if (!t) return;
-            *t = Tcp{};
+            free_conn(*t);
             ++c.tcp_syn;
-            t->used = true; t->cport = sp;
+            t->used = true; t->cport = sp; t->sport = dp;
+            if (dp == 443) {                                    // ponte para o servidor TLS real
+                t->fd = backend->open(tls_port);
+                if (t->fd < 0) { free_conn(*t); return; }
+                t->proxy = true; t->responding = true;
+            }
             t->iss = 0x10000000u + uint32_t(sp) * 977u;
             t->snd_una = t->iss; t->snd_nxt = t->iss + 1; t->rcv_nxt = seq + 1; t->cwnd = wnd;
             for (size_t i = 20; i + 3 < hl;) {                  // opcao MSS
@@ -497,11 +554,11 @@ private:
                 if (p[i + 1] < 2) break;
                 i += p[i + 1];
             }
-            tcp_send(src, 80, sp, t->iss, t->rcv_nxt, 0x12, 8192, nullptr, 0, now + remote_latency_us, true);
+            tcp_send(src, dp, sp, t->iss, t->rcv_nxt, 0x12, 8192, nullptr, 0, now + remote_latency_us, true);
             return;
         }
         if (!t) {                                              // segmento de conexao desconhecida
-            tcp_send(src, 80, sp, (fl & 0x10) ? ack : 0, seq + uint32_t(dlen), 0x14, 0, nullptr, 0, now + remote_latency_us);
+            tcp_send(src, dp, sp, (fl & 0x10) ? ack : 0, seq + uint32_t(dlen), 0x14, 0, nullptr, 0, now + remote_latency_us);
             ++c.tcp_rst_sent;
             return;
         }
@@ -510,6 +567,16 @@ private:
                 t->snd_una = ack;
                 t->dup = 0;
                 if (t->fin_sent && ack == t->snd_nxt) t->fin_acked = true;
+                if (t->proxy) {                                 // descarta o que o cliente ja confirmou
+                    size_t acked = t->snd_una - t->iss - 1;
+                    if (t->fin_acked) acked -= 1;
+                    if (acked > t->proxy_base) {
+                        size_t drop = acked - t->proxy_base;
+                        if (drop > t->proxy_len) drop = t->proxy_len;
+                        memmove(t->proxy_buf, t->proxy_buf + drop, t->proxy_len - drop);
+                        t->proxy_len -= drop; t->proxy_base += drop;
+                    }
+                }
             } else if (ack == t->snd_una && t->snd_nxt != t->snd_una && dlen == 0 && !(fl & 0x01) && wnd == t->cwnd) {
                 if (++t->dup >= 2) {                            // ACKs duplicados: reenvia a partir do buraco
                     ++c.server_retransmits;
@@ -523,7 +590,11 @@ private:
         }
         if (dlen) {
             if (drop_client_tcp_data > 0) { --drop_client_tcp_data; ++c.dropped_client_data; return; }
-            if (seq == t->rcv_nxt) {
+            if (seq == t->rcv_nxt && t->proxy) {               // ponte: repassa ao servidor real
+                if (backend->send(t->fd, p + hl, dlen) < 0) t->backend_eof = true;
+                t->rcv_nxt += uint32_t(dlen);
+                t->awaiting = true;
+            } else if (seq == t->rcv_nxt) {
                 size_t room = sizeof(t->req) - t->req_len;
                 size_t take = dlen < room ? dlen : room;
                 memcpy(t->req + t->req_len, p + hl, take);
@@ -533,13 +604,14 @@ private:
                 for (size_t j = 0; j + 3 < t->req_len; ++j) if (!memcmp(t->req + j, "\r\n\r\n", 4)) complete = true;
                 if (complete && !t->responding) respond(*t);
             }
-            tcp_send(src, 80, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
+            tcp_send(src, dp, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
         }
         if ((fl & 0x01) && seq + uint32_t(dlen) == t->rcv_nxt - (t->client_fin ? 1u : 0u)) {
             if (!t->client_fin) { t->client_fin = true; t->rcv_nxt += 1; }
-            tcp_send(src, 80, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
+            tcp_send(src, dp, sp, t->snd_nxt, t->rcv_nxt, 0x10, 8192, nullptr, 0, now + remote_latency_us);
         }
-        if (t->fin_acked && t->client_fin) { ++c.tcp_closed_clean; *t = Tcp{}; return; }
+        if (t->fin_acked && t->client_fin) { ++c.tcp_closed_clean; free_conn(*t); return; }
+        if (t->proxy) proxy_pump(*t, now);
         tcp_push(*t, now);
     }
 

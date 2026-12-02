@@ -1,0 +1,17 @@
+Raízes TLS embutidas em net/roots.hpp
+=====================================
+
+Os certificados raiz em net/roots.hpp foram extraídos do pacote de autoridades
+certificadoras do sistema (/etc/ssl/certs/ca-certificates.crt), que é derivado
+da lista de CAs do Mozilla (NSS "certdata.txt").
+
+A lista do Mozilla é distribuída sob a Mozilla Public License 2.0
+(https://www.mozilla.org/MPL/2.0/). Os certificados em si são dados públicos
+publicados pelas próprias autoridades.
+
+Para regenerar (por exemplo, quando o Mozilla remover ou incluir uma raiz):
+
+    python3 tools/gen_roots.py [pacote.pem]
+
+O gerador mantém só as raízes cujo tipo de chave o kernel sabe verificar
+(RSA de 2048 a 4096 bits, ECDSA P-256 e P-384).

@@ -17,6 +17,7 @@
 #include "nic.hpp"
 #include "dhcp.hpp"
 #include "dns.hpp"
+#include "../kernel/crypto/random.hpp"
 
 namespace net {
 
@@ -155,6 +156,7 @@ public:
     // Entrega um quadro Ethernet recebido (a placa chama via poll; os testes
     // usam direto para injetar quadros arbitrarios).
     void input(const uint8_t* f, size_t len) {
+        crypto::rng().add_timing(now_us_ ^ (static_cast<uint64_t>(len) << 48) ^ (len >= 14 ? rd32(f + len - 4) : 0));   // jitter de chegada
         ++stats_.rx_frames;
         stats_.rx_bytes += len;
         if (len < ETH_HDR || len > ETH_MAX) { ++stats_.rx_dropped; return; }
@@ -177,6 +179,9 @@ public:
     const uint8_t* mac() const { return mac_; }
     const Stats& stats() const { return stats_; }
     uint64_t    now_us() const { return now_us_; }
+    // Relogio de parede (validade de certificados): segundos desde 1970, 0 = desconhecido.
+    void        set_epoch_base(int64_t e) { epoch_base_ = e; }
+    int64_t     epoch_now() const { return epoch_base_ ? epoch_base_ + static_cast<int64_t>(now_us_ / SEC) : 0; }
 
     // ------------------------------------------------------------ DHCP
     void request_dhcp() { ++dhcp_requests_; renew_dhcp(); }
@@ -1182,6 +1187,7 @@ private:
     Stats    stats_{};
     bool     link_ = false;
     uint64_t now_us_ = 0;
+    int64_t  epoch_base_ = 0;
     // Tudo zero por padrao (o objeto global fica na .bss); attach() da os valores.
     uint64_t rng_ = 0;
     uint16_t ip_id_ = 0;

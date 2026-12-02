@@ -4,8 +4,10 @@
 // ul/ol/li, blockquote, img (PNG/BMP/PPM/QOI locais), table/tr/td/th, div,
 // span, title; entidades nomeadas comuns e numericas; UTF-8.
 // Paginas: gira://inicio (embutida), arquivos .html do OmniFS (caminhos
-// absolutos e relativos) e sites http:// pela pilha de rede (net/http.hpp),
-// carregados sem travar a interface. https:// ainda nao (falta TLS).
+// absolutos e relativos) e sites http:// e https:// (TLS 1.3 com certificado
+// validado) pela pilha de rede, carregados sem travar a interface. Texto com
+// espacos na barra de enderecos vira busca (Google por padrao; DuckDuckGo e
+// Bing selecionaveis na pagina inicial, gravado nas configuracoes).
 #include "../app_base.hpp"
 #include "../../kernel/image.hpp"
 #include "../../net/net.hpp"
@@ -29,6 +31,25 @@ public:
     // Equivale a digitar na barra de enderecos e apertar Enter.
     void type_address(const char* a) { kstd::strcpy_safe(addr_, a, sizeof(addr_)); addr_focus_ = false; submit_address(); }
     int  http_status() const { return last_status_; }
+    bool secure() const { return secure_; }
+
+    static constexpr const char* ENGINE_NAMES[3] = {"Google", "DuckDuckGo", "Bing"};
+    int search_engine() const { return env_.settings ? env_.settings->search_engine % 3 : 0; }
+    // Monta a URL de busca do mecanismo escolhido (consulta codificada em %XX, espaco = +).
+    void search_url(const char* q, char* out, size_t cap) const {
+        static constexpr const char* BASE[3] = {"https://www.google.com/search?q=", "https://html.duckduckgo.com/html/?q=", "https://www.bing.com/search?q="};
+        kstd::strcpy_safe(out, BASE[search_engine()], cap);
+        static constexpr char H[] = "0123456789ABCDEF";
+        size_t o = kstd::strlen(out);
+        for (const char* p = q; *p && o + 4 < cap; ++p) {
+            uint8_t c = static_cast<uint8_t>(*p);
+            bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+            if (c == ' ') out[o++] = '+';
+            else if (plain) out[o++] = static_cast<char>(c);
+            else { out[o++] = '%'; out[o++] = H[c >> 4]; out[o++] = H[c & 15]; }
+        }
+        out[o] = 0;
+    }
     bool animating() const override { return fetching_; }
 
     // Carregamento de paginas http:// em andamento (chamado a cada quadro).
@@ -171,6 +192,12 @@ private:
             navigate(w, true);
             return;
         }
+        if (!scheme && a[0] && a[0] != '/' && !kstd::starts_with(a, "gira:")) {   // texto livre: busca
+            char w[256];
+            search_url(a, w, sizeof(w));
+            navigate(w, true);
+            return;
+        }
         navigate(a, true);
     }
 
@@ -214,7 +241,17 @@ private:
         if (fetching_) { fetch_.cancel(net::stack()); fetching_ = false; }
         last_status_ = 0;
         clear_page();
+        secure_ = false;
         if (kstd::starts_with(url_, "gira://inicio") || kstd::streq(url_, "gira://")) { start_page(); return; }
+        if (kstd::starts_with(url_, "gira://buscador/")) {                // escolha do mecanismo de busca
+            const char* n = url_ + 16;
+            int e = kstd::streq(n, "duckduckgo") ? 1 : kstd::streq(n, "bing") ? 2 : 0;
+            if (env_.settings) env_.settings->search_engine = static_cast<uint8_t>(e);
+            kstd::strcpy_safe(url_, "gira://inicio", sizeof(url_));
+            kstd::strcpy_safe(addr_, url_, sizeof(addr_));
+            start_page();
+            return;
+        }
         if (is_web(url_)) {
             shown_rx_ = 0;
             fetch_.start(net::stack(), url_);
@@ -270,11 +307,10 @@ private:
             const char* e = fetch_.error();
             kbuf b;
             const char* title = "Não foi possível abrir a página";
-            if (has_sub(e, "HTTPS")) {
-                title = "HTTPS ainda não é suportado";
-                b.append("<p>O GiraOS ainda não tem TLS, então não consegue abrir endereços <code>https://</code> com segurança. "
-                         "Isso será implementado numa próxima versão; nada aqui finge uma conexão segura.</p>");
-                if (kstd::starts_with(url_, "https://")) { b.append("<p>Se o site também funcionar sem criptografia, tente <a href=\"http://"); esc(b, url_ + 8); b.append("\">a versão http://</a>.</p>"); }
+            if (has_sub(e, "conexao segura")) {
+                title = "Conexão segura falhou";
+                b.append("<p><b>"); esc(b, e); b.append(".</b></p><p>O GiraOS não abriu a página porque não conseguiu confirmar que o servidor é quem diz ser, "
+                         "ou porque a conexão foi adulterada. Nenhum dado foi enviado ao site.</p><p><code>"); esc(b, url_); b.append("</code></p>");
             } else if (has_sub(e, "sem conexao") || has_sub(e, "placa")) {
                 title = "Sem conexão com a internet";
                 b.append("<p>"); esc(b, e); b.append(".</p><p>Veja o estado em <b>Ajustes → Rede</b> ou com o comando <code>rede</code> no terminal.</p>");
@@ -288,6 +324,7 @@ private:
             return;
         }
         last_status_ = fetch_.status();
+        secure_ = fetch_.secure();
         kstd::strcpy_safe(url_, fetch_.url(), sizeof(url_));        // URL final, depois de redirecionamentos
         if (!addr_focus_) kstd::strcpy_safe(addr_, url_, sizeof(addr_));
         const char* ct = fetch_.content_type();
@@ -348,8 +385,17 @@ private:
         h.append("</ul><h2>Atalhos</h2><table><tr><th>Tecla</th><th>Ação</th></tr>"
                  "<tr><td>Ctrl+L</td><td>barra de endereços</td></tr><tr><td>Backspace</td><td>voltar</td></tr>"
                  "<tr><td>F5</td><td>recarregar</td></tr><tr><td>Espaço / PgDn</td><td>rolar a página</td></tr></table>"
-                 "<blockquote>Sites <code>http://</code> abrem pela rede (digite o endereço com Ctrl+L). "
-                 "Endereços <code>https://</code> ainda não: o TLS está em desenvolvimento.</blockquote>"
+                 "<blockquote>Sites <code>http://</code> e <code>https://</code> (TLS 1.3, certificado verificado) abrem pela rede: "
+                 "Ctrl+L e digite o endereço. Texto com espaços vira busca.</blockquote>");
+        h.append("<h2>Mecanismo de busca</h2><ul>");
+        for (int i = 0; i < 3; ++i) {
+            static constexpr const char* KEYS[3] = {"google", "duckduckgo", "bing"};
+            h.append("<li>");
+            if (i == search_engine()) { h.append("<b>"); h.append(ENGINE_NAMES[i]); h.append("</b> (atual)"); }
+            else { h.append("<a href=\"gira://buscador/"); h.append(KEYS[i]); h.append("\">"); h.append(ENGINE_NAMES[i]); h.append("</a>"); }
+            h.append("</li>");
+        }
+        h.append("</ul>"
                  "<hr><p><small>GiraOS Elite 1.0 · Navegador Gira</small></p>");
         parse(h.data, h.size);
         h.release();
@@ -642,4 +688,5 @@ private:
     bool     fetching_ = false;
     uint64_t shown_rx_ = 0;
     int      last_status_ = 0;
+    bool     secure_ = false;
 };

@@ -52,6 +52,7 @@ namespace {
 int g_fail = 0, g_pass = 0;
 
 #define CHECK(cond, msg) do { if (cond) { ++g_pass; } else { ++g_fail; printf("  [FALHA] %s (linha %d)\n", msg, __LINE__); } } while (0)
+#include "tls_bridge.hpp"
 
 // ------------------------------------------------------------------ unitarios
 void test_strings() {
@@ -1283,6 +1284,8 @@ void boot_sim(Sim& s) {
         }
     }
 
+    host_vnet().dev.router.backend = &g_bridge;              // porta 443 -> servidor TLS de teste (Python/OpenSSL)
+    host_vnet().dev.router.tls_port = tls_port("ec");
     kernel_init(&bi);
 }
 
@@ -1705,8 +1708,27 @@ int showcase(Sim& s) {
     d.browser().navigate("http://servidor.giraos.test/redir", true);
     for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
     CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre") && kstd::streq(d.browser().title(), "Sobre o servidor"), "redirecionamento atualiza a barra de enderecos");
+    // https:// de verdade: TLS 1.3 com o servidor Python/OpenSSL; a raiz de teste vem de /disco/certificados
     d.browser().navigate("https://servidor.giraos.test/", true);
-    CHECK(!d.browser().loading() && has_c(d.browser().title(), "HTTPS"), "https:// mostra aviso honesto (sem TLS)");
+    for (int i = 0; i < 500 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(!d.browser().loading() && kstd::streq(d.browser().title(), "Servidor seguro de teste") && d.browser().secure(),
+          "Navegador abre https:// (TLS 1.3, cadeia validada ate raiz importada)");
+    run_ms(60);
+    shot(s, "v18c_navegador_https");
+    host_vnet().dev.router.tls_port = tls_port("expirado");
+    d.browser().navigate("https://servidor.giraos.test/", true);
+    for (int i = 0; i < 500 && d.browser().loading(); ++i) run_ms(10);
+    CHECK(has_c(d.browser().title(), "Conex") && has_c(d.browser().title(), "segura falhou") && !d.browser().secure(), "certificado expirado: pagina de erro, nada carregado");
+    host_vnet().dev.router.tls_port = tls_port("ec");
+    d.browser().type_address("giraos sistema operacional");
+    CHECK(kstd::starts_with(d.browser().url(), "https://www.google.com/search?q=giraos+sistema+operacional"), "texto na barra de enderecos busca no Google (padrao)");
+    for (int i = 0; i < 300 && d.browser().loading(); ++i) run_ms(10);
+    d.browser().navigate("gira://buscador/duckduckgo", true);
+    d.browser().type_address("c++ 20");
+    CHECK(d.browser().search_engine() == 1 && kstd::starts_with(d.browser().url(), "https://html.duckduckgo.com/html/?q=c%2B%2B+20"), "mecanismo de busca trocado para DuckDuckGo (consulta codificada)");
+    for (int i = 0; i < 300 && d.browser().loading(); ++i) run_ms(10);
+    d.browser().navigate("gira://buscador/google", true);
+    CHECK(d.browser().search_engine() == 0, "volta ao Google");
     d.browser().navigate("http://naoexiste.giraos.test/", true);
     for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
     CHECK(has_c(d.browser().title(), "Servidor n"), "dominio inexistente: pagina de erro");
@@ -1999,6 +2021,7 @@ int showcase(Sim& s) {
 }
 
 #include "net_tests.hpp"
+#include "tls_tests.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2029,6 +2052,7 @@ int main(int argc, char** argv) {
         test_ide();
         test_shell_apps();
         test_net();
+        test_tls();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

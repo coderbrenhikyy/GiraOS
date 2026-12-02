@@ -2,6 +2,7 @@
 #include "kernel.hpp"
 #include "fat.hpp"
 #include "../net/net.hpp"
+#include "../net/tls.hpp"
 
 namespace {
 constinit MemoryManager      g_mm{};
@@ -72,6 +73,34 @@ void kernel_init(BootInfo* bi) {
     g_fs.init(*bi, hal::arch_name(), hal::hw_bus_info());
     g_player.init(&g_fs, hal::audio_sink());
     g_disk = import_boot_disk(*bi, g_fs);
+    // Gerador aleatorio criptografico: RDSEED/RDRAND/RNDR + semente do EFI_RNG + jitter.
+    crypto::rng().seed_hardware(bi->rng_seed, bi->rng_seed_len);
+    hal::serial_write("[GiraOS Elite] Aleatoriedade: ");
+    hal::serial_write(crypto::rng().status());
+    hal::serial_write("\n");
+    // Relogio de parede para a validade dos certificados TLS (UTC = local + fuso do EFI).
+    {
+        int64_t e = wallclock::boot_epoch(bi->boot_time);
+        if (e && bi->boot_time.efi_timezone != 2047) e += static_cast<int64_t>(bi->boot_time.efi_timezone) * 60;
+        net::stack().set_epoch_base(e);
+    }
+    // Raizes TLS adicionadas pelo usuario: /disco/certificados/*.der (copiadas para memoria propria).
+    {
+        int dir = g_fs.resolve("/disco/certificados", OmniFS::ROOT);
+        if (dir >= 0) {
+            kvec<int> kids;
+            g_fs.children_of(dir, kids);
+            for (size_t i = 0; i < kids.size; ++i) {
+                const OmniNode& n = g_fs.node(kids[i]);
+                if (n.is_dir || !archive::ends_with_ci(n.name, ".der") || !n.size_bytes || n.size_bytes > 16384) continue;
+                uint8_t* copy = static_cast<uint8_t*>(kmalloc(n.size_bytes));
+                if (!copy) continue;
+                memcpy(copy, n.content, n.size_bytes);
+                if (!net::tls::user_anchors().add(copy, n.size_bytes)) kfree(copy);
+            }
+            kids.release();
+        }
+    }
     hal::serial_write("[GiraOS Elite] /disco: ");
     char num[24];
     kstd::u64_to_str(g_disk.files, num); hal::serial_write(num); hal::serial_write(" arquivos, ");
