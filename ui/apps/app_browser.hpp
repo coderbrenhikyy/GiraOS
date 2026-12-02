@@ -8,6 +8,11 @@
 // validado) pela pilha de rede, carregados sem travar a interface. Texto com
 // espacos na barra de enderecos vira busca (Google por padrao; DuckDuckGo e
 // Bing selecionaveis na pagina inicial, gravado nas configuracoes).
+//
+// v1.2: abas (cada uma com historico, conexao e documento proprios; abas em
+// segundo plano continuam carregando), favoritos com pastas e historico de
+// navegacao gravados em /disco/navegador/ (persistidos no volume de boot quando
+// o firmware permite), cadeado na barra de enderecos para paginas TLS validas.
 #include "../app_base.hpp"
 #include "../../kernel/image.hpp"
 #include "../../net/net.hpp"
@@ -26,8 +31,94 @@ public:
         return true;
     }
     void on_open() override { if (!url_[0]) navigate("gira://inicio", true); }
+
+    // ---------------------------------------------------------------- abas
+    static constexpr int MAX_TABS = 6;
+    int  tab_count() const { int n = 0; for (const auto& t : tabs_) n += t.used ? 1 : 0; return n; }
+    int  active_tab() const { return active_; }
+    const char* tab_title(int i) const { return (i >= 0 && i < MAX_TABS && tabs_[i].used) ? (i == active_ ? title_ : tabs_[i].title) : ""; }
+    const char* tab_url(int i) const { return (i >= 0 && i < MAX_TABS && tabs_[i].used) ? (i == active_ ? url_ : tabs_[i].url) : ""; }
+    bool tab_loading(int i) const { return i >= 0 && i < MAX_TABS && tabs_[i].used && tabs_[i].fetching; }
+    // Abre uma aba nova (com o endereco dado ou a pagina inicial). false = limite atingido.
+    bool new_tab(const char* target = nullptr) {
+        int k = -1;
+        for (int i = 0; i < MAX_TABS; ++i) if (!tabs_[i].used) { k = i; break; }
+        if (k < 0) return false;
+        save_view();
+        tabs_[k].reset();
+        tabs_[k].used = true;
+        active_ = k;
+        load_view();
+        navigate(target ? target : "gira://inicio", false);
+        if (!target) addr_focus_ = true;
+        return true;
+    }
+    void switch_tab(int i) {
+        if (i < 0 || i >= MAX_TABS || !tabs_[i].used || i == active_) return;
+        save_view();
+        active_ = i;
+        load_view();
+        redraw();
+    }
+    void close_tab(int i) {
+        if (i < 0 || i >= MAX_TABS || !tabs_[i].used) return;
+        if (tabs_[i].fetching) tabs_[i].fetch.cancel(net::stack());
+        tabs_[i].fetch.release();
+        tabs_[i].src.release();
+        tabs_[i].used = false;
+        if (i == active_) {
+            int next = -1;
+            for (int d = 1; d < MAX_TABS && next < 0; ++d) { if (i + d < MAX_TABS && tabs_[i + d].used) next = i + d; else if (i - d >= 0 && tabs_[i - d].used) next = i - d; }
+            if (next < 0) { tabs_[i].reset(); tabs_[i].used = true; active_ = i; url_[0] = 0; title_[0] = 0; back_n_ = fwd_n_ = 0; navigate("gira://inicio", false); return; }
+            active_ = next;
+            load_view();
+        }
+        redraw();
+    }
+    void cycle_tab(int dir) {
+        for (int d = 1; d <= MAX_TABS; ++d) { int k = ((active_ + dir * d) % MAX_TABS + MAX_TABS) % MAX_TABS; if (tabs_[k].used) { switch_tab(k); return; } }
+    }
+
+    // ---------------------------------------------------------------- favoritos
+    static constexpr int MAX_FAV = 64;
+    static constexpr const char* FOLDERS[4] = {"Geral", "Trabalho", "Estudos", "Lazer"};
+    int  favorite_count() const { return nfav_; }
+    const char* favorite_url(int i) const { return (i >= 0 && i < nfav_) ? favs_[i].url : ""; }
+    const char* favorite_folder(int i) const { return (i >= 0 && i < nfav_) ? FOLDERS[favs_[i].folder % 4] : ""; }
+    int  find_favorite(const char* u) const { for (int i = 0; i < nfav_; ++i) if (kstd::streq(favs_[i].url, u)) return i; return -1; }
+    bool is_favorite() const { return find_favorite(url_) >= 0; }
+    // Liga/desliga o favorito da pagina atual (Ctrl+D ou estrela).
+    void toggle_favorite() {
+        int i = find_favorite(url_);
+        if (i >= 0) remove_favorite(i);
+        else if (url_[0] && !kstd::starts_with(url_, "gira://") && nfav_ < MAX_FAV) {
+            Fav& f = favs_[nfav_++];
+            kstd::strcpy_safe(f.url, url_, sizeof(f.url));
+            kstd::strcpy_safe(f.title, title_[0] ? title_ : url_, sizeof(f.title));
+            f.folder = 0;
+            save_favorites();
+        }
+        redraw();
+    }
+    void remove_favorite(int i) {
+        if (i < 0 || i >= nfav_) return;
+        for (int k = i; k < nfav_ - 1; ++k) favs_[k] = favs_[k + 1];
+        --nfav_;
+        save_favorites();
+    }
+    void move_favorite(int i, int folder) { if (i >= 0 && i < nfav_ && folder >= 0 && folder < 4) { favs_[i].folder = static_cast<uint8_t>(folder); save_favorites(); } }
+    void raise_favorite(int i) { if (i > 0 && i < nfav_) { Fav t = favs_[i]; favs_[i] = favs_[i - 1]; favs_[i - 1] = t; save_favorites(); } }
+
+    // ---------------------------------------------------------------- historico
+    static constexpr int MAX_HIST = 200;
+    int  history_count() const { return nhist_; }
+    const char* history_url(int i) const { return (i >= 0 && i < nhist_) ? hist_[i].url : ""; }   // 0 = mais antigo
+    void clear_history() { nhist_ = 0; save_history(); }
+    // Rele favoritos e historico dos arquivos (ex.: depois de restaurar /disco).
+    void reload_user_data() { loaded_files_ = true; load_favorites(); load_history(); }
     const char* url() const { return url_; }
-    bool loading() const { return fetching_; }
+    bool loading() const { return T().fetching; }
+    void go_back_public() { go_back(); }
     // Equivale a digitar na barra de enderecos e apertar Enter.
     void type_address(const char* a) { kstd::strcpy_safe(addr_, a, sizeof(addr_)); addr_focus_ = false; submit_address(); }
     int  http_status() const { return last_status_; }
@@ -50,20 +141,28 @@ public:
         }
         out[o] = 0;
     }
-    bool animating() const override { return fetching_; }
+    bool animating() const override { for (const auto& t : tabs_) if (t.used && t.fetching) return true; return false; }
 
     // Carregamento de paginas http:// em andamento (chamado a cada quadro).
     void tick(uint64_t) override {
-        if (!fetching_) return;
+        if (!loaded_files_ && env_.fs) { loaded_files_ = true; load_favorites(); load_history(); }
         net::Stack& s = net::stack();
-        fetch_.poll(s);
-        if (fetch_.busy()) {
-            if (fetch_.received() / 4096 != shown_rx_ / 4096) { shown_rx_ = fetch_.received(); loading_page(); redraw(); }
-            return;
+        for (int i = 0; i < MAX_TABS; ++i) {
+            Tab& tb = tabs_[i];
+            if (!tb.used || !tb.fetching) continue;
+            tb.fetch.poll(s);
+            if (i != active_) {                                      // aba em segundo plano
+                if (!tb.fetch.busy()) { int keep = active_; save_view(); active_ = i; load_view(); T().fetching = false; finish_fetch(); save_view(); active_ = keep; load_view(); redraw(); }
+                continue;
+            }
+            if (F().busy()) {
+                if (F().received() / 4096 != T().shown_rx / 4096) { T().shown_rx = F().received(); loading_page(); redraw(); }
+                continue;
+            }
+            T().fetching = false;
+            finish_fetch();
+            redraw();
         }
-        fetching_ = false;
-        finish_fetch();
-        redraw();
     }
     const char* title() const { return title_; }
     int32_t link_count() const { return nlinks_; }
@@ -86,6 +185,11 @@ public:
     bool key(const InputEvent& ev) override {
         bool ctrl = (ev.mods & Mod::CTRL) != 0;
         if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'l') { addr_focus_ = true; return true; }
+        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 't') { new_tab(); return true; }
+        if (ev.key == Key::TAB && ctrl) { cycle_tab((ev.mods & Mod::SHIFT) ? -1 : 1); return true; }
+        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'd') { toggle_favorite(); return true; }
+        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'h') { navigate("gira://historico", true); return true; }
+        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'b') { navigate("gira://favoritos", true); return true; }
         if (addr_focus_) {
             if (ev.key == Key::ENTER) { addr_focus_ = false; submit_address(); return true; }
             if (ev.key == Key::ESC) { addr_focus_ = false; kstd::strcpy_safe(addr_, url_, sizeof(addr_)); return true; }
@@ -111,6 +215,12 @@ public:
         else if (ctrl == 3) load();
         else if (ctrl == 4) navigate("gira://inicio", true);
         else if (ctrl == 5) { addr_focus_ = true; }
+        else if (ctrl == 7) toggle_favorite();
+        else if (ctrl == 8) navigate("gira://favoritos", true);
+        else if (ctrl == 9) navigate("gira://historico", true);
+        else if (ctrl >= 2000 && ctrl < 2000 + MAX_TABS) { addr_focus_ = false; switch_tab(ctrl - 2000); }
+        else if (ctrl >= 2100 && ctrl < 2100 + MAX_TABS) close_tab(ctrl - 2100);
+        else if (ctrl == 2200) new_tab();
         else if (ctrl >= 1000 && ctrl < 1000 + MAX_LINKS) { addr_focus_ = false; char l[256]; kstd::strcpy_safe(l, links_[ctrl - 1000], sizeof(l)); navigate(l, true); }
         else addr_focus_ = false;
     }
@@ -118,8 +228,35 @@ public:
     void render(Ui& ui, Rect b, bool focused) override {
         Compositor& g = *ui.g;
         const Theme& t = *ui.t;
+        // abas
+        Rect strip = {b.x, b.y, b.w, ui.px(36)};
+        g.fill_rect(strip, t.window_alt);
+        {
+            int32_t plus = ui.px(30);
+            int n = tab_count();
+            int32_t tw = kstd::min_i32(ui.px(220), (strip.w - plus - ui.px(16)) / (n ? n : 1));
+            int32_t tx = strip.x + ui.px(8);
+            Font tf = ui.font(12, Weight::MEDIUM);
+            for (int i = 0; i < MAX_TABS; ++i) {
+                if (!tabs_[i].used) continue;
+                Rect tr = {tx, strip.y + ui.px(5), tw - ui.px(4), strip.h - ui.px(5)};
+                bool act = i == active_;
+                bool hv = ui.hot(tr, Hit::APP, app_ctrl(WIN_BROWSER, 2000 + i));
+                g.fill_round(tr, ui.px(7), act ? (t.dark ? rgba(24, 24, 28) : rgba(255, 255, 255)) : (hv ? t.hover : t.window_alt), corner::TL | corner::TR);
+                int32_t ix = tr.x + ui.px(10);
+                if (tabs_[i].fetching) g.icon_center({ix, tr.y, ui.px(14), tr.h}, ui.px(12), gfont::ICON_REFRESH, t.accent);
+                else g.icon_center({ix, tr.y, ui.px(14), tr.h}, ui.px(12), (i == active_ ? secure_ : tabs_[i].secure) ? gfont::ICON_LOCK : gfont::ICON_GLOBE, t.text3);
+                int32_t cb = ui.px(22);
+                const char* tt = tab_title(i);
+                g.text(ix + ui.px(20), g.vcenter(tr, tf), tt[0] ? tt : "Nova aba", act ? t.text : t.text2, tf, tr.w - ui.px(30) - cb - ui.px(14));
+                if (n > 1 || !kstd::starts_with(tab_url(i), "gira://inicio"))
+                    ui.icon_button({tr.right() - cb - ui.px(4), tr.y + (tr.h - cb) / 2, cb, cb}, gfont::ICON_CLOSE, Hit::APP, app_ctrl(WIN_BROWSER, 2100 + i));
+                tx += tw;
+            }
+            if (n < MAX_TABS) ui.icon_button({tx + ui.px(2), strip.y + ui.px(4), plus - ui.px(2), plus - ui.px(2)}, gfont::ICON_PLUS, Hit::APP, app_ctrl(WIN_BROWSER, 2200));
+        }
         // barra do navegador
-        Rect bar = {b.x, b.y, b.w, ui.px(50)};
+        Rect bar = {b.x, strip.bottom(), b.w, ui.px(50)};
         g.fill_rect(bar, t.window_alt);
         g.hline(bar.x, bar.right(), bar.bottom() - 1, t.divider);
         int32_t bs = ui.px(32), by = bar.y + (bar.h - bs) / 2, x = bar.x + ui.px(8);
@@ -127,10 +264,21 @@ public:
         ui.icon_button({x, by, bs, bs}, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_BROWSER, 2)); x += bs + ui.px(2);
         ui.icon_button({x, by, bs, bs}, gfont::ICON_REFRESH, Hit::APP, app_ctrl(WIN_BROWSER, 3)); x += bs + ui.px(2);
         ui.icon_button({x, by, bs, bs}, gfont::ICON_HOME, Hit::APP, app_ctrl(WIN_BROWSER, 4)); x += bs + ui.px(8);
-        Rect addr = {x, by, bar.right() - x - ui.px(10), bs};
+        int32_t right_btns = 3 * (bs + ui.px(2)) + ui.px(8);
+        Rect addr = {x, by, bar.right() - x - right_btns - ui.px(10), bs};
         ui.hot(addr, Hit::APP, app_ctrl(WIN_BROWSER, 5));
         ui.text_field(addr, addr_, "Digite um endereço ou caminho de arquivo", addr_focus_ && focused,
-                      kstd::starts_with(url_, "gira://") ? gfont::ICON_LOGO : (kstd::starts_with(url_, "http") ? gfont::ICON_GLOBE : gfont::ICON_FILE), !((ui.now_ms / 530) & 1));
+                      kstd::starts_with(url_, "gira://") ? gfont::ICON_LOGO : (secure_ ? gfont::ICON_LOCK : (kstd::starts_with(url_, "http") ? gfont::ICON_GLOBE : gfont::ICON_FILE)),
+                      !((ui.now_ms / 530) & 1));
+        {
+            int32_t rx = addr.right() + ui.px(8);
+            bool fav = is_favorite();
+            ui.icon_button({rx, by, bs, bs}, fav ? gfont::ICON_STAR_FILL : gfont::ICON_STAR, Hit::APP, app_ctrl(WIN_BROWSER, 7), fav, fav ? t.yellow : Color{0, 0, 0, 0});
+            rx += bs + ui.px(2);
+            ui.icon_button({rx, by, bs, bs}, gfont::ICON_LAYERS, Hit::APP, app_ctrl(WIN_BROWSER, 8));
+            rx += bs + ui.px(2);
+            ui.icon_button({rx, by, bs, bs}, gfont::ICON_CLOCK, Hit::APP, app_ctrl(WIN_BROWSER, 9));
+        }
         // pagina
         Rect page = {b.x, bar.bottom(), b.w, b.bottom() - bar.bottom()};
         g.fill_rect(page, t.dark ? rgba(24, 24, 28) : rgba(255, 255, 255));
@@ -238,11 +386,13 @@ private:
     }
 
     void load() {
-        if (fetching_) { fetch_.cancel(net::stack()); fetching_ = false; }
+        if (T().fetching) { F().cancel(net::stack()); T().fetching = false; }
         last_status_ = 0;
         clear_page();
         secure_ = false;
         if (kstd::starts_with(url_, "gira://inicio") || kstd::streq(url_, "gira://")) { start_page(); return; }
+        if (kstd::starts_with(url_, "gira://favoritos")) { favorites_page(); return; }
+        if (kstd::starts_with(url_, "gira://historico")) { history_page(); return; }
         if (kstd::starts_with(url_, "gira://buscador/")) {                // escolha do mecanismo de busca
             const char* n = url_ + 16;
             int e = kstd::streq(n, "duckduckgo") ? 1 : kstd::streq(n, "bing") ? 2 : 0;
@@ -253,10 +403,10 @@ private:
             return;
         }
         if (is_web(url_)) {
-            shown_rx_ = 0;
-            fetch_.start(net::stack(), url_);
-            if (!fetch_.busy()) { finish_fetch(); return; }          // falhou na hora (https, sem rede...)
-            fetching_ = true;
+            T().shown_rx = 0;
+            F().start(net::stack(), url_);
+            if (!F().busy()) { finish_fetch(); return; }          // falhou na hora (https, sem rede...)
+            T().fetching = true;
             loading_page();
             return;
         }
@@ -273,9 +423,11 @@ private:
             h.append("</pre>");
             parse(h.data, h.size);
             h.release();
+            add_history();
             return;
         }
         parse(nd.content, static_cast<size_t>(nd.size_bytes));
+        add_history();
     }
 
     static void esc(kbuf& h, const char* s) {
@@ -286,7 +438,7 @@ private:
         clear_page();
         kbuf h;
         h.append("<title>Carregando…</title><h1>Carregando…</h1><p><code>"); esc(h, url_); h.append("</code></p><p>");
-        if (fetch_.received()) { h.append_u64(fetch_.received() >> 10); h.append(" KiB recebidos</p>"); }
+        if (F().received()) { h.append_u64(F().received() >> 10); h.append(" KiB recebidos</p>"); }
         else h.append("Conectando ao servidor…</p>");
         parse(h.data, h.size);
         h.release();
@@ -303,8 +455,8 @@ private:
 
     void finish_fetch() {
         clear_page();
-        if (fetch_.state() != net::http::Client::State::DONE) {
-            const char* e = fetch_.error();
+        if (F().state() != net::http::Client::State::DONE) {
+            const char* e = F().error();
             kbuf b;
             const char* title = "Não foi possível abrir a página";
             if (has_sub(e, "conexao segura")) {
@@ -320,15 +472,15 @@ private:
             }
             error_page(title, b.data ? b.data : "");
             b.release();
-            fetch_.release();
+            F().release();
             return;
         }
-        last_status_ = fetch_.status();
-        secure_ = fetch_.secure();
-        kstd::strcpy_safe(url_, fetch_.url(), sizeof(url_));        // URL final, depois de redirecionamentos
+        last_status_ = F().status();
+        secure_ = F().secure();
+        kstd::strcpy_safe(url_, F().url(), sizeof(url_));        // URL final, depois de redirecionamentos
         if (!addr_focus_) kstd::strcpy_safe(addr_, url_, sizeof(addr_));
-        const char* ct = fetch_.content_type();
-        const kbuf& body = fetch_.body();
+        const char* ct = F().content_type();
+        const kbuf& body = F().body();
         bool html = ct[0] ? (net::http::starts_ci(ct, "text/html") || net::http::starts_ci(ct, "application/xhtml")) : true;
         if (last_status_ >= 400 && body.size == 0) {
             char t[48] = "Erro HTTP ";
@@ -343,7 +495,8 @@ private:
             b.release();
         }
         if (!title_[0]) { net::http::Url u; if (net::http::parse_url(url_, u)) kstd::strcpy_safe(title_, u.host, sizeof(title_)); }
-        fetch_.release();
+        add_history();
+        F().release();
     }
 
     static bool has_sub(const char* h, const char* n) {
@@ -459,7 +612,14 @@ private:
         return false;
     }
 
+    // Todo documento exibido passa por aqui: guarda a fonte na aba (para trocar
+    // de aba sem baixar de novo) e monta os tokens.
     void parse(const char* s, size_t n) {
+        Tab& tb = T();
+        if (s != tb.src.data) { tb.src.clear(); tb.src.append(s, n); }
+        parse_doc(tb.src.data ? tb.src.data : "", tb.src.size);
+    }
+    void parse_doc(const char* s, size_t n) {
         style_ = 0; heading_ = 0; indent_ = 0; cur_link_ = -1; list_depth_ = 0;
         kbuf word;
         bool pre = false, skip = false, in_title = false;
@@ -684,9 +844,213 @@ private:
     uint8_t heading_ = 0;
     int     indent_ = 0, list_depth_ = 0;
     int16_t cur_link_ = -1;
-    net::http::Client fetch_{};
-    bool     fetching_ = false;
-    uint64_t shown_rx_ = 0;
     int      last_status_ = 0;
     bool     secure_ = false;
+
+    // ---------------------------------------------------------------- estado por aba
+    struct Tab {
+        bool     used = false;
+        char     url[256] = "", addr[256] = "", title[96] = "";
+        char     back[HIST][256] = {}, fwd[HIST][256] = {};
+        int      back_n = 0, fwd_n = 0;
+        int32_t  scroll = 0;
+        int      status = 0;
+        bool     secure = false, fetching = false;
+        uint64_t shown_rx = 0;
+        kbuf     src{};                              // documento exibido (HTML)
+        net::http::Client fetch{};
+        void reset() { url[0] = addr[0] = title[0] = 0; back_n = fwd_n = 0; scroll = 0; status = 0; secure = fetching = false; shown_rx = 0; src.clear(); }
+    };
+    Tab  tabs_[MAX_TABS]{};
+    int  active_ = 0;
+    Tab& T() { if (!tabs_[active_].used) tabs_[active_].used = true; return tabs_[active_]; }
+    const Tab& T() const { return tabs_[active_]; }
+    net::http::Client& F() { return T().fetch; }
+
+    void save_view() {
+        Tab& t = T();
+        kstd::strcpy_safe(t.url, url_, sizeof(t.url)); kstd::strcpy_safe(t.addr, addr_, sizeof(t.addr)); kstd::strcpy_safe(t.title, title_, sizeof(t.title));
+        memcpy(t.back, back_, sizeof(back_)); memcpy(t.fwd, fwd_, sizeof(fwd_));
+        t.back_n = back_n_; t.fwd_n = fwd_n_; t.scroll = scroll_; t.status = last_status_; t.secure = secure_;
+    }
+    void load_view() {
+        Tab& t = T();
+        kstd::strcpy_safe(url_, t.url, sizeof(url_)); kstd::strcpy_safe(addr_, t.addr, sizeof(addr_));
+        memcpy(back_, t.back, sizeof(back_)); memcpy(fwd_, t.fwd, sizeof(fwd_));
+        back_n_ = t.back_n; fwd_n_ = t.fwd_n; last_status_ = t.status; secure_ = t.secure;
+        addr_focus_ = false;
+        clear_page();
+        parse_doc(t.src.data ? t.src.data : "", t.src.size);
+        if (!title_[0]) kstd::strcpy_safe(title_, t.title, sizeof(title_));
+        scroll_ = t.scroll;
+    }
+
+    // ---------------------------------------------------------------- favoritos e historico (arquivos)
+    struct Fav { char url[256] = ""; char title[96] = ""; uint8_t folder = 0; };
+    struct HistItem { char url[256] = ""; char title[96] = ""; int64_t when = 0; };
+    Fav      favs_[MAX_FAV]{};
+    int      nfav_ = 0;
+    HistItem hist_[MAX_HIST]{};
+    int      nhist_ = 0;
+    bool     loaded_files_ = false;
+
+    static void clean_field(char* s) { for (; *s; ++s) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' '; }
+    int data_file(const char* name, bool create) {
+        if (!env_.fs) return -1;
+        OmniFS& fs = *env_.fs;
+        int dir = create ? fs.mkdirs(OmniFS::ROOT, "/disco/navegador") : fs.resolve("/disco/navegador", OmniFS::ROOT);
+        if (dir < 0) return -1;
+        int n = fs.find_child(dir, name);
+        if (n < 0 && create) n = fs.create(dir, name, false, "");
+        return n;
+    }
+    void store(const char* name, const kbuf& b) {
+        int n = data_file(name, true);
+        if (n < 0) return;
+        env_.fs->write_bin(n, b.data ? b.data : "", b.size, false);
+        persist_to_boot_volume(*env_.fs, env_.info, n);
+    }
+    // Le linhas "campo1<TAB>campo2<TAB>campo3" de um arquivo de dados.
+    template <typename F>
+    void read_lines(const char* name, F&& fn) {
+        int n = data_file(name, false);
+        if (n < 0) return;
+        const OmniNode& nd = env_.fs->node(n);
+        const char* p = nd.content;
+        const char* end = p + nd.size_bytes;
+        while (p < end) {
+            const char* e = p;
+            while (e < end && *e != '\n') ++e;
+            char line[400];
+            size_t l = static_cast<size_t>(e - p) < sizeof(line) - 1 ? static_cast<size_t>(e - p) : sizeof(line) - 1;
+            memcpy(line, p, l); line[l] = 0;
+            char* f[3] = {line, nullptr, nullptr};
+            int k = 1;
+            for (char* q = line; *q && k < 3; ++q) if (*q == '\t') { *q = 0; f[k++] = q + 1; }
+            if (k == 3) fn(f[0], f[1], f[2]);
+            p = e + 1;
+        }
+    }
+    void save_favorites() {
+        kbuf b;
+        for (int i = 0; i < nfav_; ++i) {
+            char u[256], t[96];
+            kstd::strcpy_safe(u, favs_[i].url, sizeof(u)); kstd::strcpy_safe(t, favs_[i].title, sizeof(t));
+            clean_field(u); clean_field(t);
+            b.append(FOLDERS[favs_[i].folder % 4]); b.push('\t'); b.append(t); b.push('\t'); b.append(u); b.push('\n');
+        }
+        store("favoritos.txt", b);
+        b.release();
+    }
+    void load_favorites() {
+        nfav_ = 0;
+        read_lines("favoritos.txt", [&](const char* folder, const char* title, const char* u) {
+            if (nfav_ >= MAX_FAV || !u[0]) return;
+            Fav& f = favs_[nfav_++];
+            f.folder = 0;
+            for (uint8_t k = 0; k < 4; ++k) if (kstd::streq(folder, FOLDERS[k])) f.folder = k;
+            kstd::strcpy_safe(f.title, title, sizeof(f.title));
+            kstd::strcpy_safe(f.url, u, sizeof(f.url));
+        });
+    }
+    void save_history() {
+        kbuf b;
+        for (int i = 0; i < nhist_; ++i) {
+            char u[256], t[96];
+            kstd::strcpy_safe(u, hist_[i].url, sizeof(u)); kstd::strcpy_safe(t, hist_[i].title, sizeof(t));
+            clean_field(u); clean_field(t);
+            b.append_u64(static_cast<uint64_t>(hist_[i].when)); b.push('\t'); b.append(t); b.push('\t'); b.append(u); b.push('\n');
+        }
+        store("historico.txt", b);
+        b.release();
+    }
+    void load_history() {
+        nhist_ = 0;
+        read_lines("historico.txt", [&](const char* when, const char* title, const char* u) {
+            if (!u[0]) return;
+            if (nhist_ == MAX_HIST) { for (int i = 0; i < MAX_HIST - 1; ++i) hist_[i] = hist_[i + 1]; --nhist_; }
+            HistItem& h = hist_[nhist_++];
+            int64_t w = 0; kstd::parse_i64(when, w);
+            h.when = w;
+            kstd::strcpy_safe(h.title, title, sizeof(h.title));
+            kstd::strcpy_safe(h.url, u, sizeof(h.url));
+        });
+    }
+    void add_history() {
+        if (!url_[0] || kstd::starts_with(url_, "gira://")) return;
+        if (!loaded_files_ && env_.fs) { loaded_files_ = true; load_favorites(); load_history(); }
+        if (nhist_ && kstd::streq(hist_[nhist_ - 1].url, url_)) { hist_[nhist_ - 1].when = now_epoch(); save_history(); return; }   // recarregar nao duplica
+        if (nhist_ == MAX_HIST) { for (int i = 0; i < MAX_HIST - 1; ++i) hist_[i] = hist_[i + 1]; --nhist_; }
+        HistItem& h = hist_[nhist_++];
+        kstd::strcpy_safe(h.url, url_, sizeof(h.url));
+        kstd::strcpy_safe(h.title, title_[0] ? title_ : url_, sizeof(h.title));
+        h.when = now_epoch();
+        save_history();
+    }
+    static int64_t now_epoch() { return net::stack().epoch_now(); }
+
+    void favorites_page() {
+        const char* q = url_ + 16;                                  // "gira://favoritos"
+        int64_t a = -1, b2 = -1;
+        auto num = [](const char* s, int64_t& v) { v = 0; if (*s < '0' || *s > '9') return false; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return true; };
+        if (kstd::starts_with(q, "/remover/") && num(q + 9, a)) remove_favorite(static_cast<int>(a));
+        else if (kstd::starts_with(q, "/subir/") && num(q + 7, a)) raise_favorite(static_cast<int>(a));
+        else if (kstd::starts_with(q, "/pasta/") && num(q + 7, a)) {
+            const char* s2 = q + 7; while (*s2 >= '0' && *s2 <= '9') ++s2;
+            if (*s2 == '/' && num(s2 + 1, b2)) move_favorite(static_cast<int>(a), static_cast<int>(b2));
+        }
+        if (q[0]) { kstd::strcpy_safe(url_, "gira://favoritos", sizeof(url_)); kstd::strcpy_safe(addr_, url_, sizeof(addr_)); }
+        kbuf h;
+        h.append("<title>Favoritos</title><h1>Favoritos</h1>");
+        if (!nfav_) h.append("<p>Nenhum favorito ainda. Abra uma página e aperte <b>Ctrl+D</b> ou a estrela da barra de endereços.</p>");
+        for (int f = 0; f < 4; ++f) {
+            bool any = false;
+            for (int i = 0; i < nfav_; ++i) if (favs_[i].folder == f) any = true;
+            if (!any) continue;
+            h.append("<h2>"); h.append(FOLDERS[f]); h.append("</h2><ul>");
+            for (int i = 0; i < nfav_; ++i) {
+                if (favs_[i].folder != f) continue;
+                h.append("<li><a href=\""); esc(h, favs_[i].url); h.append("\">"); esc(h, favs_[i].title); h.append("</a> <small>");
+                esc(h, favs_[i].url); h.append(" · <a href=\"gira://favoritos/remover/"); h.append_u64(static_cast<uint64_t>(i)); h.append("\">remover</a>");
+                if (i) { h.append(" · <a href=\"gira://favoritos/subir/"); h.append_u64(static_cast<uint64_t>(i)); h.append("\">subir</a>"); }
+                for (int k = 0; k < 4; ++k) {
+                    if (k == f) continue;
+                    h.append(" · <a href=\"gira://favoritos/pasta/"); h.append_u64(static_cast<uint64_t>(i)); h.push('/'); h.append_u64(static_cast<uint64_t>(k));
+                    h.append("\">→ "); h.append(FOLDERS[k]); h.append("</a>");
+                }
+                h.append("</small></li>");
+            }
+            h.append("</ul>");
+        }
+        h.append("<hr><p><small>Arquivo: /disco/navegador/favoritos.txt · Ctrl+B abre esta página</small></p>");
+        parse(h.data, h.size);
+        h.release();
+    }
+
+    void history_page() {
+        if (kstd::streq(url_ + 16, "/limpar")) { clear_history(); kstd::strcpy_safe(url_, "gira://historico", sizeof(url_)); kstd::strcpy_safe(addr_, url_, sizeof(addr_)); }
+        kbuf h;
+        h.append("<title>Histórico</title><h1>Histórico</h1>");
+        if (!nhist_) h.append("<p>Nenhuma página visitada ainda.</p>");
+        int32_t last_day = -1;
+        for (int i = nhist_ - 1; i >= 0; --i) {
+            const HistItem& it = hist_[i];
+            int32_t day = it.when > 0 ? static_cast<int32_t>(it.when / 86400) : -2;
+            if (day != last_day) {
+                if (last_day != -1) h.append("</ul>");
+                h.append("<h2>");
+                if (it.when > 0) { char d[64]; wallclock::format_date_long(wallclock::from_epoch(it.when), d, sizeof(d)); h.append(d); }
+                else h.append("Data desconhecida");
+                h.append("</h2><ul>");
+                last_day = day;
+            }
+            h.append("<li>");
+            if (it.when > 0) { char t[16]; wallclock::format_hms(wallclock::from_epoch(it.when), t, sizeof(t), false); h.append("<code>"); h.append(t); h.append("</code> "); }
+            h.append("<a href=\""); esc(h, it.url); h.append("\">"); esc(h, it.title); h.append("</a> <small>"); esc(h, it.url); h.append("</small></li>");
+        }
+        if (nhist_) h.append("</ul><p><a href=\"gira://historico/limpar\">Limpar histórico</a></p>");
+        h.append("<hr><p><small>Até 200 páginas · arquivo /disco/navegador/historico.txt · Ctrl+H abre esta página</small></p>");
+        parse(h.data, h.size);
+        h.release();
+    }
 };

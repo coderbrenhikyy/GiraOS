@@ -163,6 +163,10 @@ public:
             case Key::F10: toggle_popup(Popup::START); return;
             default: break;
         }
+        if (ev.key == Key::CHAR && ctrl && ev.cp == 'w' && f == WIN_BROWSER && browser_app_.tab_count() > 1) {   // fecha a aba, nao a janela
+            browser_app_.close_tab(browser_app_.active_tab());
+            return;
+        }
         if (ev.key == Key::CHAR && ctrl && ev.cp == 'w') { if (f >= 0) close_window(f); return; }
         if (ev.key == Key::CHAR && ctrl && ev.cp == 'q' && f >= 0) { close_window(f); return; }
         if (f >= 0 && apps_[f]) { if (apps_[f]->key(ev)) return; }

@@ -14,7 +14,7 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 | Testes unitários (ASan + UBSan) | 514 aprovados, 0 falhas (eram 271 na v1.1; 243 novos de rede, criptografia e TLS) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 50 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 | 56 aprovadas, 61 capturas (16 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 73 aprovadas, 64 capturas (19 em `docs/capturas/`) |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | Boot em QEMU / hardware físico | **não executado** |
 
@@ -133,9 +133,23 @@ abrindo página http, seguindo link relativo e redirecionamento. Captura: `docs/
 **Limitações conhecidas do TLS:** sem TLS 1.2 (sites só com 1.2 recebem mensagem clara); sem HelloRetryRequest
 (servidor que recusa X25519); **sem verificação de revogação** (OCSP/CRL) e sem Certificate Transparency; sem retomada
 de sessão; a S-box do AES é tabela (sujeita a temporização de cache por código na mesma máquina; ChaCha20 não tem isso);
-`nameConstraints` crítica faz o certificado ser recusado; raízes Ed25519/P-521 não são carregadas; o Navegador ainda
-não tem ícone de cadeado (falta o glifo na fonte de ícones). **Nenhum site real da Internet foi aberto**: este ambiente
-não tem QEMU nem rede para o simulador.
+`nameConstraints` crítica faz o certificado ser recusado; raízes Ed25519/P-521 não são carregadas. **Nenhum site real
+da Internet foi aberto**: este ambiente não tem QEMU nem rede para o simulador.
+
+### 2.8 Navegador: abas, favoritos, histórico e cadeado
+
+- **Abas** (até 6): cada uma com endereço, histórico de voltar/avançar, rolagem, conexão HTTP/TLS e documento próprios.
+  Abas em segundo plano continuam carregando; trocar de aba reexibe o documento guardado sem baixar de novo.
+  Ctrl+T nova aba, Ctrl+W fecha a aba (a janela só fecha na última), Ctrl+Tab / Ctrl+Shift+Tab alternam, botões na faixa de abas.
+- **Favoritos** com pastas (Geral, Trabalho, Estudos, Lazer): estrela na barra de endereços ou Ctrl+D; página
+  `gira://favoritos` (Ctrl+B) para abrir, remover, reordenar e mover entre pastas.
+- **Histórico** (até 200 páginas, sem duplicar recarregamentos): página `gira://historico` (Ctrl+H) agrupada por dia, com "Limpar histórico".
+- Favoritos e histórico ficam em `/disco/navegador/favoritos.txt` e `historico.txt` (texto, um item por linha) e são
+  gravados no volume de boot quando o firmware permite (modo firmware); no modo nativo duram até desligar.
+- **Cadeado** na barra de endereços e nas abas para páginas que vieram por TLS com certificado validado.
+- Testes (vitrine): abrir/trocar/fechar abas, carregamento em segundo plano, voltar por aba, favoritos (adicionar,
+  pasta, reordenar, remover, reler do arquivo com linha inválida), histórico (registro, página, limpar), Ctrl+W.
+  Capturas: `v18d_navegador_abas_favorito.png`, `v18e_navegador_favoritos.png`, `v18f_navegador_historico.png`.
 
 **Pendências da rede:** imagens de páginas da web (só imagens locais aparecem); IPv6; Wi-Fi e outras placas Ethernet
 (e1000, RTL8139, USB); rede no modo firmware (SNP); remontagem de fragmentos IPv4; recepção TCP fora de ordem (hoje
@@ -147,7 +161,7 @@ O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bug
 a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:**
 
 - **Rede:** base, TCP, HTTP e HTTPS/TLS 1.3 prontos (seções 2.5 a 2.7). Faltam Wi-Fi, IPv6 e outras placas.
-- **Navegador:** busca e HTTPS prontos; faltam favoritos, histórico persistente, abas e o ícone de cadeado.
+- **Navegador:** HTTPS, busca, abas, favoritos, histórico e cadeado prontos; imagens de páginas da web ainda não aparecem.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI, NVMe e TCP não integrados.
 - **IDE e Música:** não foram redesenhadas.
@@ -159,5 +173,5 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) favoritos, histórico, abas e cadeado no Navegador;
-(2) redesenho da IDE e da Música; (3) apps novos, um por rodada; (4) kernel (preemptivo, MMU, SMP).
+Ordem sugerida para as próximas rodadas: (1) redesenho da IDE e da Música; (2) apps novos, um por rodada;
+(3) kernel (preemptivo, MMU, SMP).

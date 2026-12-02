@@ -62,5 +62,8 @@ if [[ "${1:-}" == "test" ]]; then
     ./build/host/giraos_sim scenario build/screens 1366 768 1376 0 $FIX
     ./build/host/giraos_sim scenario build/screens 1920 1080 1920 1 $FIX
     ./build/host/giraos_sim scenario build/screens 3840 2160 3840 1 $FIX
+    echo "=== Vitrine (todos os apps, inclusive Navegador com HTTPS, abas e favoritos) ==="
+    mkdir -p build/vitrine
+    ./build/host/giraos_sim showcase build/vitrine 1280 720 $FIX
     echo "=== Todos os testes aprovados ==="
 fi
