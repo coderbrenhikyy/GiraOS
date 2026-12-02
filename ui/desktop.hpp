@@ -115,6 +115,7 @@ public:
         apps_[WIN_LUME] = &lume_app_;
         apps_[WIN_CAMERA] = &camera_app_; apps_[WIN_STUDIO] = &studio_app_; apps_[WIN_PLATFORM] = &platform_app_; apps_[WIN_USAGE] = &usage_app_;
         studio_app_.set_player(player);
+        revela_app_.set_player(player);
         usage_app_.bind(&usage_, &pet_, nullptr);
         for (App* a : apps_) if (a) a->attach(env);
         user_profile().load(fs);                 // foto de perfil salva (se houver)
@@ -1357,6 +1358,7 @@ private:
             case ShellAction::OPEN_PLAYER: focus_window(WIN_PLAYER); break;
             case ShellAction::OPEN_VIEWER: viewer_node_ = shell_.action_node(); viewer_scroll_ = 0; viewer_md_ = true; overlay_ = Overlay::VIEWER; break;
             case ShellAction::OPEN_URL: focus_window(WIN_BROWSER); browser_app_.navigate(shell_.action_url(), true); break;
+            case ShellAction::OPEN_FILE: open_node(shell_.action_node()); break;
             default: return;
         }
         scene_dirty_ = true;
@@ -1521,6 +1523,14 @@ private:
         archive::TypeInfo t = apps::type_of(*fs_, exp_sel_);
         if (images_app_.can_open(*fs_, exp_sel_)) { images_app_.open_node(exp_sel_); focus_window(WIN_IMAGES); return; }
         if (BrowserApp::is_html(fs_->node(exp_sel_).name)) { browser_app_.open_node(exp_sel_); focus_window(WIN_BROWSER); return; }
+        {   // videos (MP4/MOV/M4V/GVQ) e projetos do Revela
+            const OmniNode& vn = fs_->node(exp_sel_);
+            if (media::sniff_video(reinterpret_cast<const uint8_t*>(vn.content), static_cast<size_t>(vn.size_bytes)) || archive::ends_with_ci(vn.name, ".revela")) {
+                focus_window(WIN_REVELA);
+                if (revela_app_.open_node(exp_sel_)) toast("Aberto no Revela", Tone::OK);
+                return;
+            }
+        }
         switch (t.kind) {
             case K::WAV: case K::MP3: case K::FLAC: case K::OGG:
                 if (player_) {

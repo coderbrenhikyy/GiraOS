@@ -50,6 +50,19 @@ inline bool ends_with(const char* s, const char* suffix) {
     return true;
 }
 
+// s contem sub? (busca simples, sem alocar)
+inline bool contains(const char* s, const char* sub) {
+    if (!s || !sub) return false;
+    if (!*sub) return true;
+    for (; *s; ++s) {
+        const char* a = s;
+        const char* b = sub;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
 inline char to_lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
 
 // Comparacao sem diferenciar maiusculas (ordenacao do explorador).

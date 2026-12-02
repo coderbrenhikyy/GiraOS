@@ -62,7 +62,7 @@ inline const AppInfo& app_info(int id) {
         {"Jogos", "Jogos — Serpente", "jogo jogos serpente cobra arcade diversao", gfont::ICON_GAME, {156, 224, 84, 255}, {60, 160, 44, 255}, 620, 560},
         {"Sobre", "Sobre o GiraOS", "sobre sistema versao hardware informacoes", gfont::ICON_INFO, {124, 134, 156, 255}, {62, 66, 84, 255}, 560, 520},
         {"Forma 3D", "Forma 3D — Modelagem", "3d modelagem modelo render blender malha cubo esfera obj", gfont::ICON_CUBE, {255, 170, 90, 255}, {232, 92, 36, 255}, 1240, 760},
-        {"Revela", "Revela — Vídeo e Cor", "video edicao cor color grading pelicula filme kodak resolve dehancer lut", gfont::ICON_FILM, {90, 90, 110, 255}, {20, 20, 28, 255}, 1280, 780},
+        {"Revela", "Revela — Vídeo e Cor", "video edicao editor mp4 h264 mov montagem corte transicao trilha audio cor color grading pelicula filme kodak resolve premiere lut", gfont::ICON_FILM, {90, 90, 110, 255}, {20, 20, 28, 255}, 1280, 780},
         {"Lume", "Lume — Revelação de fotos", "fotos foto revelar revelacao lightroom editor edicao lente helios petzval bokeh desfoque filme kodak portra predefinicoes exportar jpeg",
          gfont::ICON_APERTURE, {255, 196, 92, 255}, {214, 84, 40, 255}, 1280, 800},
         {"Câmera", "Câmera", "camera fotografar foto retrato noite hdr astrofotografia iso obturador temporizador", gfont::ICON_CAMERA, {130, 130, 142, 255}, {36, 36, 44, 255}, 1180, 760},

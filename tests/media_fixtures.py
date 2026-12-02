@@ -189,6 +189,7 @@ def make(disk):
     land = landscape(W, H)
     write_png(os.path.join(fotos, "entardecer.png"), W, H, land, 2)
     make_jpeg_vectors(os.path.dirname(os.path.abspath(disk)), disk, land, W, H)
+    make_h264_vectors(os.path.dirname(os.path.abspath(disk)), disk)
     # PNG entrelacado (Adam7) com o mesmo conteudo
     write_png(os.path.join(fotos, "entardecer_adam7.png"), W, H, land, 2, interlace=True)
     # PNG RGBA com transparencia (circulos coloridos)
@@ -320,6 +321,68 @@ def make_jpeg_vectors(base, disk, land, W, H):
     ex2[0x0112] = 6
     upright = src.crop((160, 0, 480, 400))
     upright.transpose(Image.ROTATE_90).save(os.path.join(disk, "fotos", "camera_vertical.jpg"), "JPEG", quality=88, exif=ex2.tobytes())
+
+
+def make_h264_vectors(base, disk):
+    """Vetores H.264/MP4 gravados pelo ffmpeg (libx264, perfil Baseline) e a decodificacao do
+    proprio ffmpeg (.yuv, 4:2:0 planar, ja recortado) como referencia bit a bit para o leitor
+    do GiraOS. Tambem grava os videos MP4 de exemplo usados pelo Revela."""
+    import shutil, subprocess
+    if not shutil.which("ffmpeg"):
+        print("  [aviso] ffmpeg ausente: vetores H.264 nao gerados")
+        return
+    out = os.path.join(base, "h264")
+    os.makedirs(out, exist_ok=True)
+    def ff(args):
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin"] + args, check=True)
+    x264 = ["-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-bf", "0"]
+    vectors = [
+        # nome, largura, altura, quadros, fonte extra, parametros
+        ("basico", 200, 120, 24, "", ["-crf", "23", "-g", "12"]),
+        ("refs_fatias", 176, 144, 30, "", ["-crf", "20", "-x264-params", "ref=4:slices=3:keyint=15:min-keyint=15:scenecut=0"]),
+        ("qp_baixo", 96, 64, 6, ",noise=alls=40:allf=t", ["-qp", "2"]),
+        ("qp_alto", 96, 64, 8, "", ["-qp", "51"]),
+        ("desbloqueio", 128, 96, 12, ",noise=alls=12:allf=t", ["-crf", "30", "-x264-params", "deblock=3,-3"]),
+        ("sem_desbloqueio", 128, 96, 12, "", ["-crf", "26", "-x264-params", "no-deblock=1"]),
+        ("intra_restrito", 96, 64, 40, "", ["-crf", "24", "-x264-params", "constrained-intra=1:intra-refresh=1:keyint=10"]),
+        ("particoes", 160, 96, 16, ",noise=alls=8:allf=t", ["-crf", "16", "-x264-params", "partitions=all:subme=9:me=umh:ref=3:mixed-refs=1:trellis=2"]),
+        ("mandelbrot", 128, 96, 20, "", ["-crf", "22", "-x264-params", "ref=2:partitions=all"]),
+    ]
+    for name, w, h, n, extra, args in vectors:
+        mp4 = os.path.join(out, name + ".mp4")
+        src = ("mandelbrot=size=%dx%d:rate=24" if name == "mandelbrot" else "testsrc2=size=%dx%d:rate=24") % (w, h)
+        ff(["-f", "lavfi", "-i", src + extra, "-frames:v", str(n)] + x264 + args + ["-an", mp4])
+        ff(["-i", mp4, "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, name + ".yuv")])
+    # o mesmo fluxo em Annex B (codigos de inicio), sem contêiner
+    ff(["-i", os.path.join(out, "basico.mp4"), "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", os.path.join(out, "basico.264")])
+    # audio dentro do MP4: MP3, FLAC e PCM (suportados) e AAC (recusado com mensagem clara)
+    tone = "aevalsrc=0.4*sin(2*PI*440*t)|0.3*sin(2*PI*660*t):s=44100:d=1.5"
+    small = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24", "-f", "lavfi", "-i", tone, "-t", "1.5"] + x264 + ["-crf", "28"]
+    ff(small + ["-c:a", "libmp3lame", "-b:a", "128k", os.path.join(out, "com_mp3.mp4")])
+    ff(small + ["-c:a", "flac", "-strict", "-2", os.path.join(out, "com_flac.mp4")])
+    ff(small + ["-c:a", "pcm_s16le", os.path.join(out, "com_pcm.mov")])
+    ff(small + ["-c:a", "aac", "-b:a", "96k", os.path.join(out, "com_aac.mp4")])
+    for name in ("com_mp3.mp4", "com_flac.mp4", "com_pcm.mov"):
+        ff(["-i", os.path.join(out, name), "-map", "0:a", "-f", "s16le", "-ac", "2", "-ar", "44100", os.path.join(out, name + ".s16")])
+    ff(["-i", os.path.join(out, "com_mp3.mp4"), "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, "com_mp3.yuv")])
+    # perfil High (CABAC, quadros B): o leitor precisa recusar com mensagem clara
+    ff(["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24", "-frames:v", "8", "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", os.path.join(out, "high.mp4")])
+    # videos de exemplo do Revela: H.264 Baseline + MP3, gerados a partir das cenas sinteticas
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    vid = os.path.join(disk, "videos")
+    os.makedirs(vid, exist_ok=True)
+    def encode(frames, fps, path, audio_expr, dur):
+        hh, ww = frames[0].shape[0], frames[0].shape[1]
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (ww, hh), "-r", str(fps), "-i", "-",
+               "-f", "lavfi", "-i", "aevalsrc=%s:s=44100:d=%.3f" % (audio_expr, dur), "-shortest"] + x264 + ["-crf", "24", "-g", "24", "-c:a", "libmp3lame", "-b:a", "96k", path]
+        subprocess.run(cmd, input=b"".join(f.tobytes() for f in frames), check=True)
+    waves = "0.25*(0.6+0.4*sin(2*PI*0.25*t))*sin(2*PI*110*t+2*sin(2*PI*0.5*t))|0.25*(0.6+0.4*sin(2*PI*0.25*t+1))*sin(2*PI*111*t+2*sin(2*PI*0.5*t))"
+    encode(video_sunset(np, 320, 180, 72), 24, os.path.join(vid, "mar_ao_entardecer.mp4"), waves, 3.0)
+    city = "0.18*sin(2*PI*196*t)*(0.5+0.5*sin(2*PI*2*t))|0.18*sin(2*PI*247*t)*(0.5+0.5*sin(2*PI*2*t+1.5))"
+    encode(video_city(np, 320, 180, 72), 24, os.path.join(vid, "cidade_a_noite.mp4"), city, 3.0)
 
 
 def write_list(out_dir):

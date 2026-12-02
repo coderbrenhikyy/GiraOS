@@ -77,7 +77,8 @@ if [[ "${1:-}" == "test" ]]; then
     echo "=== Vitrine (todos os apps, inclusive Navegador com HTTPS, abas e favoritos) ==="
     mkdir -p build/vitrine
     ./build/host/giraos_sim showcase build/vitrine 1280 720 $FIX
-    echo "=== Lume: arquivos exportados conferidos por um decodificador independente (Pillow) ==="
-    python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png build/vitrine/estudio_exportado.wav
+    echo "=== Arquivos exportados conferidos por decodificadores independentes (Pillow, wave, ffmpeg) ==="
+    python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png build/vitrine/estudio_exportado.wav \
+        --revela build/vitrine/revela_exportado.mp4 build/vitrine/revela_exportado.yuv build/vitrine/revela_trilha.wav
     echo "=== Todos os testes aprovados ==="
 fi

@@ -11,7 +11,7 @@
 #include "../net/http.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
-enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL };
+enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE };
 
 struct LsOpts { bool longf = false, all = false, human = false; };
 
@@ -373,7 +373,7 @@ private:
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : stress bench   Energia: bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
-        con_->line("Apps     : executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
+        con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
         con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>  web <url>  navegador [url]", Tone::NORMAL);
         con_->line("Musica   : tocar <arq|pasta> (sem arg alterna) parar proxima anterior volume <0-100> buscar <seg> fila player", Tone::NORMAL);
@@ -1248,6 +1248,12 @@ private:
         if (is(c, "ide", "studio")) {
             action_node_ = argc > 1 ? need_node(argv[1]) : cwd_;
             if (action_node_ >= 0) action_ = ShellAction::OPEN_IDE;
+            return true;
+        }
+        if (is(c, "abrir", "open")) {                // abre o arquivo no app padrao (video no Revela, foto em Imagens...)
+            if (!need(argc, 2, "abrir <arquivo>")) return true;
+            action_node_ = need_node(argv[1]);
+            if (action_node_ >= 0) action_ = ShellAction::OPEN_FILE;
             return true;
         }
         if (is(c, "md", "ver")) {

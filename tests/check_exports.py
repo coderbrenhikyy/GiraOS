@@ -1,19 +1,57 @@
 #!/usr/bin/env python3
-"""Confere os arquivos exportados pelo Lume com o Pillow (decodificador independente).
+"""Confere arquivos exportados pelos apps com decodificadores independentes.
 
-Uso: check_exports.py <exportado.jpg> <exportado.png> [estudio.wav]
-O JPEG e o PNG vem da mesma revelacao; o PNG e sem perdas, entao a diferenca
+Uso: check_exports.py <exportado.jpg> <exportado.png> [estudio.wav] [--revela <video.mp4> <quadros.yuv> <trilha.wav>]
+O JPEG e o PNG vem da mesma revelacao (Lume); o PNG e sem perdas, entao a diferenca
 mede so a perda do JPEG (PSNR minimo de 32 dB na qualidade 90).
+Revela: o ffmpeg decodifica o MP4 exportado (H.264 + FLAC); o video precisa sair
+igual, bit a bit, aos quadros que o proprio GiraOS decodificou, e o audio FLAC igual
+a mistura exportada em WAV.
 """
 import array
 import math
+import shutil
+import subprocess
 import sys
+import tempfile
 import wave
 
 from PIL import Image
 
 
+def check_revela(mp4, yuv, wav):
+    if not shutil.which("ffmpeg"):
+        print("  [aviso] ffmpeg ausente: MP4 do Revela nao conferido")
+        return True
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        v = tmp + "/v.yuv"
+        a = tmp + "/a.s16"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", v], check=True)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:a", "-f", "s16le", a], check=True)
+        got, want = open(v, "rb").read(), open(yuv, "rb").read()
+        if got != want:
+            print(f"  [FALHA] Revela: video do MP4 decodificado pelo ffmpeg ({len(got)} B) difere do GiraOS ({len(want)} B)")
+            ok = False
+        else:
+            print(f"  [OK] ffmpeg decodifica o MP4 do Revela igual ao GiraOS, bit a bit ({len(got) // (640 * 360 * 3 // 2)} quadros H.264)")
+        with wave.open(wav, "rb") as w:
+            pcm = w.readframes(w.getnframes())
+        fl = open(a, "rb").read()
+        if fl != pcm:
+            print(f"  [FALHA] Revela: audio FLAC do MP4 ({len(fl)} B) difere da mistura em WAV ({len(pcm)} B)")
+            ok = False
+        else:
+            print(f"  [OK] audio FLAC do MP4 (via ffmpeg) igual a mistura exportada em WAV ({len(pcm) // 4} amostras, sem perdas)")
+    return ok
+
+
 def main():
+    revela = None
+    if "--revela" in sys.argv:
+        i = sys.argv.index("--revela")
+        revela = sys.argv[i + 1:i + 4]
+        sys.argv = sys.argv[:i]
     jpg, png = sys.argv[1], sys.argv[2]
     j = Image.open(jpg)
     j.load()
@@ -43,6 +81,8 @@ def main():
             ok = False
         else:
             print(f"  [OK] modulo wave do Python le o WAV do Estudio: {ch} canais, {sw * 8} bits, {fr} Hz, {n / fr:.1f} s, RMS {r:.0f}")
+    if revela and not check_revela(*revela):
+        ok = False
     sys.exit(0 if ok else 1)
 
 

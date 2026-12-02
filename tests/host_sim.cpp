@@ -1717,6 +1717,7 @@ void test_profile_photo(Sim& s) {
 #include "lume_tests.hpp"
 #include "jpeg_tests.hpp"
 #include "apps_tests.hpp"
+#include "media_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2140,58 +2141,197 @@ int showcase(Sim& s) {
         CHECK(on >= 0 && fs.node(on).size_bytes > 1000 && kstd::starts_with(fs.node(on).content, "# Forma 3D"), "forma 3d: arquivo OBJ valido no VFS");
         f.set_shading(FormaApp::SOLID);
     }
-    // Revela: linha do tempo, cor, pelicula, escopos e exportacoes
+    // Revela: edicao multifaixa, transicoes, audio, cor, pelicula, escopos e exportacao MP4
     close_all();
     d.focus_for_test(WIN_REVELA);
     settle();
     {
         RevelaApp& r = d.revela();
-        CHECK(r.clips() == 3 && r.total_frames() == 48 + 48 + 72, "revela: linha do tempo padrao (2 videos GVQ + 1 foto)");
+        CHECK(r.clips_on(revela::V1) == 4 && r.clips_on(revela::A1) == 1, "revela: projeto padrao (V1: 2 MP4 H.264, GVQ, foto; A1: trilha FLAC)");
+        CHECK(r.total_frames() == 72 + 72 + 48 + 72, "revela: duracao do projeto padrao (11 s a 24 qps)");
+        const revela::Clip* c0 = r.clip(r.nth_on(revela::V1, 0));
+        const media::Source* s0 = c0 ? r.source(c0->src) : nullptr;
+        CHECK(s0 && s0->kind == media::Kind::MP4 && s0->w == 320 && s0->h == 180 && s0->has_audio, "revela: MP4 H.264 com audio MP3 aberto pela camada de midia");
         r.seek(20);
+        r.set_page(RevelaApp::P_CLIP);
         settle();
-        shot(s, "v56_revela_cor");
+        shot(s, "v56_revela_edicao");
         uint32_t lum_film = r.luma_mean();
         r.film().amount = 0;
         settle();
         uint32_t lum_plain = r.luma_mean();
         CHECK(lum_film != lum_plain, "revela: pelicula altera a imagem");
         r.film().amount = 1;
-        r.set_page(RevelaApp::P_FILM);
-        r.set_scope(RevelaApp::S_VECTOR);
-        r.seek(70);
+        // dissolver no corte 72 (entardecer claro -> cidade escura): o quadro do meio fica entre os dois
+        const int32_t QW = 160, QH = 90;
+        uint32_t* q = static_cast<uint32_t*>(kmalloc(QW * QH * 4));
+        auto mean_luma = [&](int32_t t) {
+            r.render_frame(t, QW, QH, q, true, false);
+            uint64_t acc = 0;
+            for (int i = 0; i < QW * QH; ++i) { uint32_t p = q[i]; acc += (54 * ((p >> 16) & 255) + 183 * ((p >> 8) & 255) + 19 * (p & 255)) >> 8; }
+            return static_cast<int>(acc / (QW * QH));
+        };
+        int la = mean_luma(60), lm = mean_luma(72), lb = mean_luma(84);
+        printf("  revela: luma media antes/no meio/depois do dissolver: %d / %d / %d\n", la, lm, lb);
+        CHECK(lm < la && lm > lb, "revela: dissolver mistura os dois clipes no corte");
+        // dividir no cursor: o quadro mostrado nao muda e a V1 ganha um clipe
+        uint32_t* before = static_cast<uint32_t*>(kmalloc(QW * QH * 4));
+        r.render_frame(40, QW, QH, before, true, false);
+        r.select(r.nth_on(revela::V1, 0));
+        r.seek(30);
+        bool split = r.split_at_playhead();
+        r.render_frame(40, QW, QH, q, true, false);
+        CHECK(split && r.clips_on(revela::V1) == 5 && memcmp(before, q, QW * QH * 4) == 0, "revela: dividir no cursor (S) mantem a imagem e cria 2 clipes");
+        // excluir a segunda metade: a V1 fecha o buraco
+        int32_t tot = r.total_frames();
+        bool del = r.delete_selected(true);
+        CHECK(del && r.clips_on(revela::V1) == 4 && r.total_frames() == tot - 42, "revela: excluir fecha o buraco na V1 (edicao magnetica)");
+        CHECK(r.undo() && r.clips_on(revela::V1) == 5 && r.total_frames() == tot, "revela: desfazer (Ctrl+Z) traz o clipe de volta");
+        CHECK(r.redo() && r.clips_on(revela::V1) == 4, "revela: refazer (Ctrl+Y)");
+        r.undo();
+        r.undo();
+        CHECK(r.clips_on(revela::V1) == 4 && r.total_frames() == 264, "revela: desfazer ate o estado inicial");
+        // aparar o inicio do segundo clipe: entra mais tarde na fonte
+        int c1 = r.nth_on(revela::V1, 1);
+        r.select(c1);
+        int32_t in0 = r.clip(c1)->in;
+        bool trimmed = r.trim_selected(12, 0);
+        CHECK(trimmed && r.clip(c1)->in == in0 + 12 && r.clip(c1)->len == 60, "revela: aparar o inicio avanca o ponto de entrada na fonte");
+        // reorganizar: o clipe da foto troca de lugar com o anterior
+        int photo = r.nth_on(revela::V1, 3);
+        r.select(photo);
+        CHECK(r.nudge_selected(-1) && r.nth_on(revela::V1, 2) == photo, "revela: reorganizar clipes (mover para a esquerda)");
+        // imagem sobre imagem: a foto vai para a V2
+        CHECK(r.set_track(revela::V2) && r.clips_on(revela::V2) == 1 && r.clips_on(revela::V1) == 3, "revela: mover clipe para a V2 (imagem sobre imagem)");
+        int v2 = r.nth_on(revela::V2, 0);
+        r.seek(r.clip(v2)->start + 30);
+        r.set_page(RevelaApp::P_CLIP);
         settle();
-        shot(s, "v57_revela_pelicula");
+        shot(s, "v57_revela_imagem_sobre_imagem");
+        // audio: mistura com volume e silenciar
+        int16_t* pcm = static_cast<int16_t*>(kmalloc(48000 * 4));
+        auto rms = [&](int64_t from) {
+            r.mix_audio(from, 48000, pcm);
+            double a = 0;
+            for (int i = 0; i < 96000; ++i) a += static_cast<double>(pcm[i]) * pcm[i];
+            return kmath::sqrt(a / 96000);
+        };
+        double with = rms(48000);
+        int a1 = r.nth_on(revela::A1, 0);
+        r.select(a1);
+        CHECK(r.set_track(revela::A2) && r.clips_on(revela::A2) == 1, "revela: clipe de audio troca de faixa (A1 -> A2)");
+        double moved = rms(48000);
+        printf("  revela: RMS da mistura (1 s a 2 s): %.0f, apos mover a trilha: %.0f\n", with, moved);
+        CHECK(with > 300 && moved > 300, "revela: mistura audio dos videos + trilha (48 kHz estereo)");
+        // transicao e cor no clipe 0, telas de cor e pelicula
+        r.select(r.nth_on(revela::V1, 1));
+        CHECK(r.set_transition(revela::TR_WIPE, 18), "revela: transicao cortina de 0,75 s");
+        r.select(r.nth_on(revela::V1, 0));
+        r.set_page(RevelaApp::P_COLOR);
+        r.set_scope(RevelaApp::S_VECTOR);
+        if (revela::Grade* gr = r.grade()) { gr->gain[0] = 0.06f; gr->sat = 1.2f; }
+        r.seek(20);
+        settle();
+        shot(s, "v58_revela_cor");
         r.set_compare(true);
         r.film().stock = 2;
+        r.set_page(RevelaApp::P_FILM);
         r.set_scope(RevelaApp::S_HIST);
         settle();
-        shot(s, "v58_revela_antes_depois");
+        shot(s, "v59_revela_pelicula_antes_depois");
         r.set_compare(false);
-        r.film().stock = 4;
-        r.seek(130);
+        r.film().stock = 1;
+        // projeto em texto: salva e reabre igual
+        char proj[128];
+        int nclips = r.clips();
+        int32_t tf = r.total_frames();
+        bool saved = r.save_project(proj, sizeof(proj));
+        int pn = fs.resolve(proj, OmniFS::ROOT);
+        bool loaded = saved && pn >= 0 && r.load_project(pn);
+        CHECK(loaded && r.clips() == nclips && r.total_frames() == tf, "revela: projeto .revela salvo e reaberto (mesmos clipes e duracao)");
+        // exportacao MP4 (H.264 + FLAC) em 360p
         r.set_page(RevelaApp::P_EXPORT);
-        r.set_scope(RevelaApp::S_WAVE);
+        r.set_export(RevelaApp::F_MP4, 0, 1);
         settle();
-        shot(s, "v59_revela_pb_exportar");
+        shot(s, "v59b_revela_exportar");
+        bool started = r.start_export();
+        for (int i = 0; i < 4000 && r.exporting(); ++i) r.step_export(6);
+        int en = fs.resolve(r.last_output(), OmniFS::ROOT);
+        bool mp4_ok = false;
+        int vframes = 0, aframes = 0;
+        if (started && en >= 0) {
+            const OmniNode& n = fs.node(en);
+            write_host("build/vitrine/revela_exportado.mp4", n.content, static_cast<size_t>(n.size_bytes));
+            mp4::Demuxer m;
+            if (m.open(reinterpret_cast<const uint8_t*>(n.content), static_cast<size_t>(n.size_bytes)) && m.video() >= 0 && m.audio() >= 0) {
+                mp4::Track& vt = m.tracks[m.video()];
+                mp4::Track& at = m.tracks[m.audio()];
+                h264::Decoder* dec = static_cast<h264::Decoder*>(kmalloc(sizeof(h264::Decoder)));
+                new (dec) h264::Decoder();
+                // quadros decodificados pelo GiraOS: o verificador compara com o ffmpeg
+                int yfd = open("build/vitrine/revela_exportado.yuv", 0x241, 0644);
+                if (dec->set_avcc(vt.cfg, vt.cfg_len))
+                    for (uint32_t k = 0; k < vt.n; ++k) {
+                        uint32_t len;
+                        const uint8_t* sm = m.sample(vt, k, len);
+                        if (!sm || !dec->decode_sample(sm, len)) continue;
+                        ++vframes;
+                        const h264::Picture& pp = dec->output();
+                        for (int pl = 0; pl < 3 && yfd >= 0; ++pl) {
+                            int w = pl ? 320 : 640, h = pl ? 180 : 360, S = pl ? pp.w / 2 : pp.w;
+                            const uint8_t* src = pl == 0 ? pp.y : pl == 1 ? pp.u : pp.v;
+                            for (int y = 0; y < h; ++y) write(yfd, src + static_cast<size_t>(y) * static_cast<size_t>(S), static_cast<size_t>(w));
+                        }
+                    }
+                if (yfd >= 0) close(yfd);
+                dec->~Decoder();
+                kfree(dec);
+                aframes = static_cast<int>(at.n);
+                mp4_ok = vt.width == 640 && vt.height == 360 && vframes == r.total_frames() && at.codec == mp4::Codec::FLAC && at.rate == 48000 && vt.fps_milli() == 24000;
+            }
+            m.release();
+        }
+        printf("  revela: MP4 360p com %d quadros H.264 e %d blocos FLAC (%s)\n", vframes, aframes, r.last_output());
+        CHECK(mp4_ok, "revela: exporta MP4 (H.264 Baseline + FLAC 48 kHz) legivel pelo proprio leitor, todos os quadros");
+        r.set_export(RevelaApp::F_WAV, 0, 1);
+        bool wav = r.start_export();
+        for (int i = 0; i < 400 && r.exporting(); ++i) r.step_export(8);
+        int wn = fs.resolve(r.last_output(), OmniFS::ROOT);
+        bool wav_ok = wav && wn >= 0 && kstd::starts_with(fs.node(wn).content, "RIFF") && fs.node(wn).size_bytes == 44 + static_cast<uint64_t>(r.total_frames()) * 2000 * 4;
+        if (wav_ok) write_host("build/vitrine/revela_trilha.wav", fs.node(wn).content, static_cast<size_t>(fs.node(wn).size_bytes));
+        CHECK(wav_ok, "revela: exporta a mistura de audio em WAV (48 kHz, duracao exata)");
         char lut[96];
         CHECK(r.export_lut(lut, sizeof(lut)), "revela: exporta LUT .cube");
         int ln = fs.resolve(lut, OmniFS::ROOT);
         CHECK(ln >= 0 && kstd::starts_with(fs.node(ln).content, "TITLE") && fs.node(ln).size_bytes > 33u * 33 * 33 * 27, "revela: LUT 33^3 completa");
-        CHECK(r.export_frame(), "revela: exporta quadro BMP 1280x720");
-        r.film().stock = 1;
-        r.start_render();
-        for (int i = 0; i < 400 && r.rendering(); ++i) r.step_render(8);
-        int vn = fs.resolve(r.last_output(), OmniFS::ROOT);
-        CHECK(vn >= 0 && fs.node(vn).size_bytes > 12 && kstd::starts_with(fs.node(vn).content, "GVQ1"), "revela: video GVQ exportado");
-        if (vn >= 0) {
-            revela::Gvq v;
-            CHECK(v.open(reinterpret_cast<const uint8_t*>(fs.node(vn).content), static_cast<size_t>(fs.node(vn).size_bytes)) && v.frames == r.total_frames() && v.w == 480,
-                  "revela: video exportado e legivel (todos os quadros)");
-            img::Image im;
-            CHECK(v.frame(v.frames - 1, im) && im.w == 480 && im.h == 270, "revela: ultimo quadro decodifica");
-            im.release();
+        CHECK(r.export_frame(), "revela: exporta quadro PNG");
+        // trecho curto (1 s): GVQ sem perdas e FLAC so de audio
+        for (int tr = 0; tr < revela::NTRACKS; ++tr)
+            while (r.clips_on(tr) > (tr == revela::V1 ? 1 : 0)) { r.select(r.nth_on(tr, tr == revela::V1 ? 1 : 0)); r.delete_selected(true); }
+        r.select(r.nth_on(revela::V1, 0));
+        r.trim_selected(0, 24 - r.clip(r.nth_on(revela::V1, 0))->len);
+        CHECK(r.clips() == 1 && r.total_frames() == 24, "revela: linha do tempo reduzida a 1 s (excluir em todas as faixas, aparar o fim)");
+        r.set_export(RevelaApp::F_GVQ, 0, 1);
+        bool gv = r.start_export();
+        for (int i = 0; i < 400 && r.exporting(); ++i) r.step_export(8);
+        int gn = fs.resolve(r.last_output(), OmniFS::ROOT);
+        media::Source gs;
+        bool gvq_ok = gv && gn >= 0 && gs.open(fs, gn, 4242) && gs.kind == media::Kind::GVQ && gs.frames == 24 && gs.w == 640 && gs.h == 360 && gs.proxy(23) != nullptr;
+        gs.release();
+        CHECK(gvq_ok, "revela: exporta GVQ sem perdas (640x360, 24 quadros) que a camada de midia reabre");
+        r.set_export(RevelaApp::F_FLAC, 0, 1);
+        bool fl = r.start_export();
+        for (int i = 0; i < 400 && r.exporting(); ++i) r.step_export(8);
+        int fn = fs.resolve(r.last_output(), OmniFS::ROOT);
+        bool flac_ok = false;
+        if (fl && fn >= 0) {
+            audio::FlacDecoder fd;
+            flac_ok = fd.open(reinterpret_cast<const uint8_t*>(fs.node(fn).content), static_cast<size_t>(fs.node(fn).size_bytes)) && fd.total_frames() == 48000 && fd.rate() == 48000 && fd.channels() == 2;
+            fd.release();
         }
-        r.set_page(RevelaApp::P_COLOR);
+        CHECK(flac_ok, "revela: exporta o audio em FLAC (48 kHz, 1 s exato) lido pelo decodificador FLAC");
+        kfree(q); kfree(before); kfree(pcm);
+        r.set_page(RevelaApp::P_CLIP);
     }
     close_all();
     test_lume_showcase(s);
@@ -2314,6 +2454,7 @@ int main(int argc, char** argv) {
         test_lume();
         test_jpeg_decode();
         test_apps_unit();
+        test_media();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

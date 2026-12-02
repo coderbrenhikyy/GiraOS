@@ -351,7 +351,7 @@ inline bool gunzip(const uint8_t* in, size_t len, kbuf& out, const char** err = 
 // ------------------------------------------------------------------ deteccao de tipo
 enum class Kind : uint8_t {
     UNKNOWN, TEXT, MARKDOWN, JSON, CSV, WAV, MP3, FLAC, OGG, ZIP, TAR, GZIP, TARGZ, RAR, PE, ELF, MACHO, APK, DEX,
-    DISK_IMAGE, GAPP, SRC_PY, SRC_JS, SRC_C, SRC_CPP, SRC_H, SRC_JAVA, SRC_KOTLIN, SRC_SWIFT, SRC_SHELL, MANIFEST, BINARY
+    DISK_IMAGE, VIDEO, GAPP, SRC_PY, SRC_JS, SRC_C, SRC_CPP, SRC_H, SRC_JAVA, SRC_KOTLIN, SRC_SWIFT, SRC_SHELL, MANIFEST, BINARY
 };
 
 struct TypeInfo { Kind kind; const char* label; const char* category; };
@@ -387,6 +387,12 @@ inline TypeInfo detect(const char* name, const uint8_t* d, size_t n) {
     if (magic(0, "OggS", 4)) return {Kind::OGG, "Áudio Ogg Vorbis", "audio"};
     if (magic(0, "ID3", 3) || (n >= 2 && d[0] == 0xFF && (d[1] & 0xE0) == 0xE0 && ends_with_ci(name, ".mp3"))) return {Kind::MP3, "Áudio MP3", "audio"};
     if (magic(0, "Rar!\x1a\x07", 6)) return {Kind::RAR, "Arquivo RAR", "compactado"};
+    if (magic(0, "GVQ1", 4)) return {Kind::VIDEO, "Vídeo GVQ (GiraOS)", "video"};
+    if (magic(4, "ftyp", 4)) {
+        if (ends_with_ci(name, ".mov") || magic(8, "qt  ", 4)) return {Kind::VIDEO, "Vídeo QuickTime (MOV)", "video"};
+        if (ends_with_ci(name, ".m4a")) return {Kind::VIDEO, "Áudio MP4 (M4A)", "audio"};
+        return {Kind::VIDEO, "Vídeo MP4", "video"};
+    }
     if (n >= 2 && d[0] == 0x1F && d[1] == 0x8B) {
         if (ends_with_ci(name, ".tar.gz") || ends_with_ci(name, ".tgz")) return {Kind::TARGZ, "TAR compactado (tar.gz)", "compactado"};
         return {Kind::GZIP, "Arquivo GZIP", "compactado"};

@@ -12,10 +12,12 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 606 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG e os apps da seção 2.14) |
+| Testes unitários (ASan + UBSan) | 619 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, os apps da seção 2.14 e a mídia do Revela, 2.15) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 210 aprovadas, 85 capturas (39 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 227 aprovadas, 86 capturas (42 em `docs/capturas/`) |
+| Decodificador H.264 contra a decodificação do ffmpeg, 9 fluxos do libx264 + Annex B | todos os quadros iguais **bit a bit** |
+| MP4 exportado pelo Revela (H.264 + FLAC) decodificado pelo ffmpeg | vídeo igual bit a bit ao do GiraOS; áudio igual à mistura em WAV |
 | WAV exportado pelo Estúdio lido pelo módulo `wave` do Python | 2 canais, 16 bits, 44,1 kHz, 10,6 s |
 | Leitor JPEG contra o Pillow (libjpeg-turbo), 10 vetores | todos ≥ 51 dB de PSNR (praticamente idênticos) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
@@ -522,6 +524,121 @@ Capturas: `v68_camera_sem_camera.png`, `v69_camera_retrato.png`, `v70_camera_noi
 - o jogo não tem som nem editor de fases;
 - o ganso não tem som.
 
+### 2.15 Revela: editor de vídeo multifaixa, com H.264/MP4 e áudio
+
+A seção 12 do pedido listava 14 itens. O que cada um virou:
+
+| Pedido | Feito |
+|---|---|
+| Múltiplas trilhas | 4 faixas: **V1** (principal, edição "magnética"), **V2** (imagem sobre imagem: opacidade, tamanho, posição), **A1** e **A2** (áudio) |
+| Edição de áudio | volume por clipe (0–200%), entrada e saída suaves, silenciar clipe ou faixa, áudio embutido dos vídeos com transição cruzada no corte, forma de onda na faixa |
+| Cortes, divisão e reorganização | dividir no cursor (S), excluir fechando o buraco na V1, aparar arrastando as bordas, mover arrastando (com ímã no cursor e nas bordas), duplicar, trocar de lugar com o vizinho, mudar de faixa |
+| Linha do tempo | régua em segundos, zoom (−, +, ajustar), rolagem, miniaturas dos clipes, marcadores das transições |
+| Controles de reprodução | tocar/pausar (espaço, K, L), quadro a quadro (←/→), 1 s (Shift+←/→), início/fim; o áudio da prévia sai pelo player do sistema |
+| Transições | dissolver, pelo preto, cortina e deslizar, centradas no corte; usam os quadros além do ponto de corte quando a fonte tem, senão congelam a ponta |
+| Ajustes de vídeo | velocidade 0,25×–4× (o áudio acompanha, mudando o tom como fita), cor por clipe (rodas Lift/Gamma/Gain e 6 parâmetros), película |
+| Importação de formatos | MP4, MOV e M4V (H.264 + áudio MP3, FLAC ou PCM), GVQ, PNG, JPEG, BMP, QOI, PPM, WAV, MP3, FLAC e Ogg Vorbis |
+| H.264 e MP4 | decodificador e codificador H.264 próprios; leitor e gravador MP4 próprios (detalhes abaixo) |
+| Exportação em resoluções | MP4 em 360p, 480p, 720p ou 1080p, em 3 qualidades; GVQ sem perdas (até 480p); só o áudio em WAV ou FLAC; LUT `.cube`; quadro PNG |
+| Desempenho de renderização | prévia na resolução do visor; quadros de "proxy" ≤ 960×540 em cache; LUT 3D por clipe guardada (6 em cache); efeitos espaciais da película ficam fora da reprodução (entram na exportação); exportação em segundo plano, 1–3 quadros por tique, com progresso e cancelar |
+| Gerenciamento de memória | cache LRU de quadros com orçamento em bytes (48 MB) compartilhado por todas as fontes; fotos reduzidas a 1920×1080 ao abrir; áudio decodificado uma vez por fonte (até 8 min); a exportação estima a memória e recusa antes de começar, com aviso |
+| Arquitetura de mídia expansível | `kernel/media/source.hpp` (uma interface para vídeo, foto e áudio), `h264.hpp`, `h264_enc.hpp`, `mp4.hpp`, `kernel/audio/flac_enc.hpp`; novo codec = novo caso em `Source::open` |
+
+O Revela também abre direto do Explorador (MP4/MOV/M4V/GVQ e projetos `.revela`), salva o projeto em texto
+(`.revela`), tem desfazer/refazer em pilha (Ctrl+Z, Ctrl+Y; o arrasto inteiro vira um passo só) e se ajusta a
+janelas baixas: o visor fica com pelo menos ~42% da altura e as páginas viram grades que cabem na altura.
+
+**Decodificador H.264** (`kernel/media/h264.hpp`, perfil Baseline restrito):
+- **Entropia e predição:** CAVLC, fatias I e P (várias por quadro), intra 4×4 (9 modos), 16×16 e PCM.
+- **Movimento:** partições P de 16×16 a 4×4 e P_Skip; luma em 1/4 de pixel (6 taps), croma em 1/8.
+- **Referências:** até 16, com reordenação e marcação por janela deslizante e MMCO.
+- **Pós-processamento:** filtro de desbloqueio e recorte.
+- **Entrada:** amostras de MP4 ou fluxo Annex B.
+- **Verificação:** **9 fluxos do libx264 saem iguais, bit a bit, à decodificação do próprio ffmpeg.**
+  - Os vetores cobrem fatias, 4 referências, QP 2 e 51, desbloqueio com deslocamentos e desligado, intra restrito
+    com atualização intra e partições 4×4.
+  - Mutações de propósito no filtro, no 1/4 de pixel, na predição intra e na de vetor são todas detectadas.
+- **Velocidade:** 720p a cerca de 100 qps no hospedeiro (sem SIMD).
+- **Robustez:** 300 arquivos corrompidos (bits trocados, bytes aleatórios, truncados) rodam sob ASan/UBSan.
+
+Bugs que o *fuzzing* achou, todos corrigidos:
+- um SPS novo no meio do quadro mudava o tamanho da imagem em montagem;
+- referência de outro tamanho fazia a compensação escrever fora do buffer;
+- um modo intra pedindo vizinho inexistente lia memória não inicializada;
+- níveis enormes estouravam inteiros (agora limitados à faixa de 16 bits da norma).
+
+Também apareceu um padrão de código que o GCC compila errado com `-fsanitize=undefined`:
+`(c ? v : u)[i] = f()` carrega um registrador só num dos ramos. Foi reescrito.
+
+**Codificador H.264** (`h264_enc.hpp`):
+- **Ferramentas:** macroblocos I16×16 (4 modos de luma e 4 de croma), P16×16 com vetor em 1/4 de pixel e P_Skip, CAVLC.
+- **Busca de movimento:** candidatos, passos 8/4/2/1 e refinamento em planos de meio pixel.
+- **Cor:** BT.601 sinalizado no VUI.
+- **Consistência:** a reconstrução usa as mesmas rotinas do decodificador, e a referência de cada quadro P é o
+  próprio decodificador do GiraOS lendo o quadro anterior.
+- **Verificação:** a cada `./build.sh test`, **o ffmpeg decodifica o MP4 exportado pelo Revela igual, bit a bit,
+  aos quadros que o GiraOS decodifica** (216 quadros em 360p). A versão do teste isolado foi conferida também em
+  176×144, 96×64, 34×18, 640×360 e 1280×720, com QP 18 a 40.
+- **Eficiência** (conteúdo de teste 720p com ruído), comparada ao x264 Baseline:
+  - 943 KB a 44,5 dB contra 867 KB a 43,5 dB;
+  - 1,34 MB a 47,2 dB contra 1,19 MB a 47,6 dB.
+  Em vídeo natural a diferença deve ser maior, porque faltam intra 4×4, subpartições, várias referências e decisão
+  por taxa-distorção.
+- **Velocidade:** cerca de 40 qps em 720p no hospedeiro.
+
+**MP4** (`mp4.hpp`):
+- **Leitor:**
+  - tabelas de amostras completas, lista de edição (atraso do MP3) e QuickTime v1/v2;
+  - recusa explícita de MP4 fragmentado;
+  - avisos claros para HEVC, AV1, VP9, MPEG-4 Parte 2, AAC, Opus, AC-3 e ALAC.
+- **Gravador:** "faststart" (o índice vem antes dos dados), H.264 + FLAC.
+- **Verificação:** o ffprobe vê "Constrained Baseline, smpte170m, 24/1" e o áudio FLAC com a mesma duração do vídeo.
+
+**FLAC** (`kernel/audio/flac_enc.hpp`):
+- **Ferramentas:** preditores fixos de ordem 0 a 4, Rice particionado e o melhor arranjo estéreo (L/R, L/S, R/S ou M/S).
+- **Verificação:** sem perdas, conferido pelo nosso decodificador e pelo ffmpeg. O áudio FLAC dentro do MP4
+  exportado é idêntico à mistura exportada em WAV (432 000 amostras).
+
+**Testes novos:**
+- **13 unitários:**
+  - H.264: os 9 fluxos bit a bit, Annex B, perfil High recusado, ida e volta do codificador (PSNR ≥ 36 dB),
+    tamanhos inválidos e 300 arquivos corrompidos;
+  - MP4: áudio MP3/FLAC/PCM e AAC recusado;
+  - FLAC: ida e volta sem perdas;
+  - fontes e cache: abertura das fontes, acesso aleatório igual ao sequencial e orçamento do cache.
+- **Vitrine:**
+  - projeto padrão e dissolver no corte;
+  - edição: dividir sem mudar a imagem, excluir com fechamento, desfazer e refazer, aparar, reorganizar;
+  - faixas e áudio: V2, troca de faixa de áudio e mistura;
+  - projeto salvo e reaberto;
+  - exportações: MP4 360p, WAV, LUT e PNG.
+- **Conferência externa** (`tests/check_exports.py`): o ffmpeg decodifica o MP4 exportado e compara vídeo e áudio
+  com o GiraOS.
+
+Capturas: `v56_revela_edicao.png`, `v57_revela_imagem_sobre_imagem.png`, `v58_revela_cor.png`,
+`v59_revela_pelicula_antes_depois.png`, `v59b_revela_exportar.png`.
+
+**No QEMU (imagens UEFI reais):** o comando novo do terminal `abrir <arquivo>` abre qualquer arquivo no app
+padrão. Com `abrir /disco/videos/mar_ao_entardecer.mp4`, o Revela abriu o MP4 e decodificou o H.264 nas duas
+arquiteturas:
+- x86_64 em 1920×1080: `docs/capturas/qemu/x86_64_revela.png`;
+- ARM64 em 1024×768, onde a janela se ajusta e esconde o painel de mídia: `docs/capturas/qemu/arm64_revela.png`.
+Isso foi um roteiro com captura de tela, conferido a olho; não é um teste automático do `./build.sh qemu`.
+
+**Limites (honestos):**
+- **H.264 só no perfil Baseline.** Vídeos de celular e câmera quase sempre são High (CABAC, quadros B) e são
+  recusados com a mensagem "CABAC (perfis Main/High) não suportado". Para editar, converta antes para Baseline.
+- **Áudio AAC não é decodificado.** O vídeo abre sem som, com aviso.
+- **O codificador é mais simples que o x264** (tamanhos acima) e usa QP constante, sem controle de taxa de bits.
+- **Prévia:**
+  - o áudio é misturado à frente (até 2 min) e tocado pelo player do sistema;
+  - o vídeo segue o relógio;
+  - a velocidade da prévia de 1080p no QEMU não foi medida.
+- **Ainda faltam** títulos/texto, quadros-chave de animação, importação de LUT e gravação de áudio.
+- **A exportação fica na memória** (o sistema de arquivos é em RAM): exportações longas em 1080p são limitadas
+  pela memória. A estimativa aparece e é conferida antes de começar.
+- **Nada testado em hardware físico.**
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -534,11 +651,13 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
 - **Apps novos:** todos criados (Lume 2.12, leitor JPEG 2.13, Câmera, Estúdio, Pipo, Tempo de uso e o
   companheiro 2.14). A câmera depende de um driver real (UVC/CSI) que ainda não existe.
-- **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
+- **Revela:** editor multifaixa com H.264/MP4 pronto (2.15). Faltam H.264 Main/High (CABAC, quadros B), áudio
+  AAC, títulos e animação por quadros-chave.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
-- **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
+- **Otimização (AVX2 etc.) e auditoria de segurança ampla:** não feitas. *Fuzzing* só no caso FAT acima e no
+  H.264/MP4 (2.15, 300 arquivos corrompidos a cada execução dos testes).
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) Revela (várias trilhas, áudio, cortes, exportação); (2) imagens
-nas páginas do Navegador; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).
+Ordem sugerida para as próximas rodadas: (1) imagens nas páginas do Navegador; (2) H.264 High (CABAC) e AAC,
+para abrir vídeos de celular no Revela; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).
