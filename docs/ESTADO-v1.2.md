@@ -12,7 +12,7 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
 | Testes unitários (ASan + UBSan) | 514 aprovados, 0 falhas (eram 271 na v1.1; 243 novos de rede, criptografia e TLS) |
-| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 50 aprovados (eram 4 × 46) |
+| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 51 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 (agora dentro do `./build.sh test`) | 73 aprovadas, 64 capturas (19 em `docs/capturas/`) |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
@@ -155,6 +155,27 @@ da Internet foi aberto**: este ambiente não tem QEMU nem rede para o simulador.
 (e1000, RTL8139, USB); rede no modo firmware (SNP); remontagem de fragmentos IPv4; recepção TCP fora de ordem (hoje
 descarta e pede de novo).
 
+### 2.9 IDE (GiraStudio) no visual do sistema, e o bug dos vãos entre tokens
+
+- **Bug corrigido:** o editor posicionava cada token numa grade fixa de 9 px por caractere, mas a fonte
+  monoespaçada da IDE avança 8 px (13 px de corpo). Resultado: um vão depois de cada palavra realçada
+  (`#include   <stdio.h>`, `int  fib (int  n)`). A grade agora é o avanço medido da própria fonte, e um teste
+  de regressão nos 4 cenários confere isso depois que a janela termina de abrir. A primeira linha do painel de
+  saída também era cortada (cálculo de linha de base do texto antigo) e foi corrigida.
+- **Visual refeito sobre o tema do sistema** (claro/escuro, cor de destaque): barra de ferramentas com ícone e
+  rótulo (Executar em destaque, Salvar, Verificar, Novo, Assistente), seletor de perfil em pílula, explorador com
+  ícones de pasta/arquivo coloridos por linguagem e setas, abas com ícone, indicador de modificado e botão de
+  fechar, barra de busca/renomear em campo arredondado, popup de autocompletar em cartão, painel inferior com abas
+  com ícones e contador de problemas, problemas com ícone de erro/aviso, terminal em fundo próprio, barra de
+  estado com perfil, caminho, posição, linguagem e codificação. Interface em Inter; código em JetBrains Mono;
+  cores de sintaxe próprias para tema claro e escuro.
+- Nenhuma função da IDE mudou: os testes existentes (abrir projeto, autocompletar, renomear, F12, F5, Ctrl+F7,
+  perfis) continuam passando. Captura: `docs/capturas/v33_ide.png`.
+
+**Música:** todas as entradas da janela de música (F7, Dock, Iniciar, Arquivos, comando `player`) levam ao app
+redesenhado na v1.1 (capa, controles, abas Fila/Biblioteca/Equalizador/Visualizador, `docs/capturas/v34_musica.png`).
+Não há mais um caminho com o visual antigo em texto, então o item da lista de bugs já estava resolvido.
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -164,7 +185,7 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Navegador:** HTTPS, busca, abas, favoritos, histórico e cadeado prontos; imagens de páginas da web ainda não aparecem.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI, NVMe e TCP não integrados.
-- **IDE e Música:** não foram redesenhadas.
+- **IDE e Música:** ambas no visual do sistema (seção 2.9).
 - **Apps novos não criados:** editor de fotos tipo Lightroom (o Revela existente não foi ampliado),
   Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e tempo de uso.
 - **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
@@ -173,5 +194,5 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) redesenho da IDE e da Música; (2) apps novos, um por rodada;
-(3) kernel (preemptivo, MMU, SMP).
+Ordem sugerida para as próximas rodadas: (1) apps novos, um por rodada (editor de fotos, câmera, estúdio
+musical, jogo de plataforma, companheiro de desktop); (2) foto de perfil em Ajustes; (3) kernel (preemptivo, MMU, SMP).

@@ -1478,6 +1478,11 @@ int scenario(Sim& s) {
     run_ms(80);
     CHECK(d.focused_window() == WIN_IDE && d.studio().tab_count() >= 1, "ide abre o GiraStudio no projeto");
     shot(s, "16_ide_visualstudio");
+    run_ms(400);                                             // fim da animacao de abertura (antes ela mostra um instantaneo)
+    // Regressao v1.2: a grade do editor era fixa (9 px) e a fonte avancava menos,
+    // abrindo vaos entre os tokens realcados. A grade tem de ser o avanco real.
+    CHECK(d.studio().cell_width() == kernel_compositor().mono_advance(Font{static_cast<uint16_t>(13 * d.studio().ui_scale()), Weight::REGULAR, true}) &&
+          d.studio().cell_width() != 9 * d.studio().ui_scale(), "IDE: grade do editor igual ao avanco da fonte monoespacada");
     key(Key::F5);
     run_ms(80);
     CHECK(d.studio().last_run_ok(), "F5 no GiraStudio compila e executa");

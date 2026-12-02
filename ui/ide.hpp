@@ -594,31 +594,51 @@ public:
     }
 
     // ------------------------------------------------------------ desenho
-    void render(Compositor& g, Rect b, bool focused, Color accent_base, int32_t s) {
-        (void)accent_base;
-        g_ = &g; s_ = s; cw_ = 9 * s; lh_ = 13 * s;
+    // v1.2: visual do sistema (tema claro/escuro, Inter na interface, JetBrains
+    // Mono no codigo com a grade medida pela propria fonte). Antes a grade era
+    // fixa em 9 px por caractere e a fonte avancava ~7 px: abria um vao depois
+    // de cada token realcado.
+    int32_t cell_width() const { return cw_; }      // grade do editor (testes)
+    int32_t ui_scale() const { return s_; }
+    void render(Compositor& g, Rect b, bool focused, const Theme& th, int32_t s) {
+        g_ = &g; s_ = s; th_ = &th;
+        cw_ = kstd::max_i32(1, g.mono_advance(code_font()));
+        lh_ = 19 * s;
         nhot_ = 0;
         const ProfileInfo& pi = profile_info(profile_);
-        Color acc = pi.accent;
+        Color acc = th.accent;
         focused_ = focused;
-        g.fill_rect(b, Color{16, 18, 24, 255});
+        g.fill_rect(b, th.window);
         // barra de ferramentas
-        Rect tb = {b.x, b.y, b.w, 26 * s};
-        g.fill_rect(tb, Color{24, 27, 36, 255});
-        int32_t x = tb.x + 8 * s;
-        x = tool_button(g, x, tb, pi.name, acc, H::PROFILE, true);
-        x = tool_button(g, x, tb, "\xE2\x96\xB6 Compilar e Executar (F5)", Palette::ACCENT_GREEN, H::RUN, false);
-        x = tool_button(g, x, tb, "Salvar", Palette::TEXT_PRIMARY, H::SAVE, false);
-        x = tool_button(g, x, tb, "Verificar", Palette::ACCENT_AMBER, H::CHECK, false);
-        x = tool_button(g, x, tb, "Novo", Palette::TEXT_MUTED, H::NEWFILE, false);
-        x = tool_button(g, x, tb, assistant_ ? "Assistente \xE2\x9C\x93" : "Assistente", Palette::ACCENT_VIOLET, H::ASSIST, false);
+        Rect tb = {b.x, b.y, b.w, 40 * s};
+        g.fill_rect(tb, th.window_alt);
+        g.hline(tb.x, tb.right(), tb.bottom() - 1, th.divider);
+        int32_t x = tb.x + 10 * s;
+        {
+            Font f = ui_font(13, Weight::MEDIUM);
+            int32_t w = 30 * s + g.text_width(pi.name, f) + 22 * s;
+            Rect r = {x, tb.y + 7 * s, w, tb.h - 14 * s};
+            g.fill_round(r, 13 * s, th.input);
+            g.fill_round({r.x + 10 * s, r.y + (r.h - 8 * s) / 2, 8 * s, 8 * s}, 4 * s, pi.accent);   // identidade do perfil
+            g.text(r.x + 24 * s, g.vcenter(r, f), pi.name, th.text, f);
+            g.icon_center({r.right() - 20 * s, r.y, 14 * s, r.h}, 10 * s, gfont::ICON_CHEV_DOWN, th.text3);
+            hot(r, H::PROFILE);
+            x = r.right() + 10 * s;
+            g.fill_rect(x, tb.y + 10 * s, 1, tb.h - 20 * s, th.divider);
+            x += 10 * s;
+        }
+        x = tool_button(g, x, tb, gfont::ICON_RUN, "Executar", H::RUN, true);
+        x = tool_button(g, x, tb, gfont::ICON_SAVE, "Salvar", H::SAVE, false);
+        x = tool_button(g, x, tb, gfont::ICON_CHECK, "Verificar", H::CHECK, false);
+        x = tool_button(g, x, tb, gfont::ICON_PLUS, "Novo", H::NEWFILE, false);
+        x = tool_button(g, x, tb, gfont::ICON_SPLIT, "Assistente", H::ASSIST, false, assistant_);
         (void)x;
-        // status
-        Rect sb = {b.x, b.bottom() - 18 * s, b.w, 18 * s};
-        int32_t bottom_h = b.h >= 420 * s ? 130 * s : (b.h >= 300 * s ? 90 * s : 0);
+        // barra de estado e paineis
+        Rect sb = {b.x, b.bottom() - 24 * s, b.w, 24 * s};
+        int32_t bottom_h = b.h >= 460 * s ? 170 * s : (b.h >= 320 * s ? 110 * s : 0);
         Rect area = {b.x, tb.bottom(), b.w, sb.y - tb.bottom() - bottom_h};
-        int32_t tree_w = b.w >= 640 * s ? 190 * s : 0;
-        int32_t assist_w = (assistant_ && b.w >= 860 * s) ? 230 * s : 0;
+        int32_t tree_w = b.w >= 640 * s ? 220 * s : 0;
+        int32_t assist_w = (assistant_ && b.w >= 860 * s) ? 250 * s : 0;
         if (tree_w) render_tree(g, {area.x, area.y, tree_w, area.h}, acc, pi.tree_title);
         Rect ed = {area.x + tree_w, area.y, area.w - tree_w - assist_w, area.h};
         render_editor(g, ed, acc);
@@ -657,7 +677,11 @@ private:
     uint64_t last_click_ms_ = 0;
     size_t last_click_off_ = ~size_t(0);
     Compositor* g_ = nullptr;
+    const Theme* th_ = nullptr;
     int32_t s_ = 1, cw_ = 9, lh_ = 13;
+    Font ui_font(int32_t size, Weight w = Weight::REGULAR) const { return Font{static_cast<uint16_t>(size * s_), w, false}; }
+    Font code_font() const { return Font{static_cast<uint16_t>(13 * s_), Weight::REGULAR, true}; }
+    Font out_font() const { return Font{static_cast<uint16_t>(12 * s_), Weight::REGULAR, true}; }
     int32_t editor_rows_ = 20, editor_cols_ = 80;
     HotIde hot_[256]{};
     int nhot_ = 0;
@@ -1437,30 +1461,34 @@ private:
     }
 
     // ------------------------------------------------------------ desenho
-    int32_t tool_button(Compositor& g, int32_t x, Rect tb, const char* label, Color c, H kind, bool filled) {
+    int32_t tool_button(Compositor& g, int32_t x, Rect tb, uint16_t icon, const char* label, H kind, bool primary, bool toggled = false) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        int32_t w = g.text_width(label, s) + 16 * s;
-        if (x + w > tb.right() - 4 * s) return x;
-        Rect r = {x, tb.y + 4 * s, w, tb.h - 8 * s};
-        g.panel(r, 5 * s, filled ? with_alpha(c, 70) : Color{32, 36, 48, 255}, with_alpha(c, 170));
-        g.text(r.x + 8 * s, r.y + (r.h - 8 * s) / 2, label, filled ? Palette::TEXT_PRIMARY : c, s);
+        Font f = ui_font(13, Weight::MEDIUM);
+        int32_t w = 34 * s + g.text_width(label, f) + 12 * s;
+        if (x + w > tb.right() - 8 * s) return x;
+        Rect r = {x, tb.y + 7 * s, w, tb.h - 14 * s};
+        g.fill_round(r, 7 * s, primary ? th.accent : (toggled ? th.accent_soft : th.input));
+        g.icon_center({r.x + 9 * s, r.y, 16 * s, r.h}, 14 * s, icon, primary ? th.on_accent : (toggled ? th.accent : th.text2));
+        g.text(r.x + 31 * s, g.vcenter(r, f), label, primary ? th.on_accent : th.text, f);
         hot(r, kind);
         return x + w + 6 * s;
     }
 
     void render_tree(Compositor& g, Rect r, Color acc, const char* title) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        g.fill_rect(r, Color{19, 21, 28, 255});
-        g.fill_rect(r.right() - 1, r.y, 1, r.h, Palette::GLASS_BORDER);
-        g.text(r.x + 8 * s, r.y + 6 * s, title, focus_ == Focus::TREE && focused_ ? acc : Palette::TEXT_DIM, s, r.w - 16 * s);
-        char p[96];
-        fs_->build_path(workspace_, p, sizeof(p));
-        g.text(r.x + 8 * s, r.y + 20 * s, p, Palette::TEXT_MUTED, s, r.w - 16 * s);
+        g.fill_rect(r, th.window_alt);
+        g.fill_rect(r.right() - 1, r.y, 1, r.h, th.divider);
+        Font cap = ui_font(11, Weight::SEMIBOLD), f = ui_font(13), fb = ui_font(13, Weight::SEMIBOLD);
+        g.text(r.x + 14 * s, r.y + 10 * s, title, focus_ == Focus::TREE && focused_ ? acc : th.text3, cap, r.w - 28 * s);
+        g.icon_center({r.x + 12 * s, r.y + 26 * s, 16 * s, 20 * s}, 14 * s, gfont::ICON_FOLDER, th.yellow);
+        g.text(r.x + 32 * s, g.vcenter({r.x, r.y + 26 * s, r.w, 20 * s}, fb), fs_->node(workspace_).name, th.text, fb, r.w - 44 * s);
         kvec<int> rows, depths;
         flatten_tree(workspace_, 0, rows, &depths);
-        int32_t rh = 16 * s;
-        int32_t y0 = r.y + 36 * s;
-        int32_t vis = (r.bottom() - y0) / rh;
+        int32_t rh = 24 * s;
+        int32_t y0 = r.y + 52 * s;
+        int32_t vis = kstd::max_i32(1, (r.bottom() - y0) / rh);
         int sel_pos = 0;
         for (size_t i = 0; i < rows.size; ++i) if (rows[i] == tree_sel_) sel_pos = static_cast<int>(i);
         if (sel_pos < tree_scroll_) tree_scroll_ = sel_pos;
@@ -1471,15 +1499,14 @@ private:
             size_t k = static_cast<size_t>(tree_scroll_ + i);
             int node = rows[k];
             const OmniNode& nd = fs_->node(node);
-            Rect row = {r.x + 2 * s, y0 + i * rh, r.w - 6 * s, rh - s};
+            Rect row = {r.x + 6 * s, y0 + i * rh, r.w - 12 * s, rh - 2 * s};
             bool open_tab = active_tab() && active_tab()->node == node;
-            if (node == tree_sel_ && focus_ == Focus::TREE) g.fill_round(row, 4 * s, with_alpha(acc, 60));
-            else if (open_tab) g.fill_round(row, 4 * s, Color{34, 40, 54, 255});
-            int32_t x = row.x + (4 + depths[k] * 12) * s;
-            if (nd.is_dir) g.text(x, row.y + 4 * s, is_expanded(node) ? "\xE2\x96\xBE" : "\xE2\x96\xB8", Palette::TEXT_MUTED, s);
-            Color ic = nd.is_dir ? Palette::ACCENT_AMBER : lang_color(lang_of(nd.name));
-            g.fill_round({x + 12 * s, row.y + 4 * s, 7 * s, 7 * s}, 2 * s, ic);
-            g.text(x + 24 * s, row.y + 4 * s, nd.name, Palette::TEXT_PRIMARY, s, row.right() - x - 26 * s);
+            if (node == tree_sel_ && focus_ == Focus::TREE) g.fill_round(row, 6 * s, with_alpha(acc, th.dark ? 70 : 45));
+            else if (open_tab) g.fill_round(row, 6 * s, th.hover);
+            int32_t x = row.x + (6 + depths[k] * 14) * s;
+            if (nd.is_dir) g.icon_center({x, row.y, 12 * s, row.h}, 10 * s, is_expanded(node) ? gfont::ICON_CHEV_DOWN : gfont::ICON_CHEV_RIGHT, th.text3);
+            g.icon_center({x + 14 * s, row.y, 16 * s, row.h}, 14 * s, nd.is_dir ? gfont::ICON_FOLDER : gfont::ICON_FILE, nd.is_dir ? th.yellow : lang_color(lang_of(nd.name)));
+            g.text(x + 36 * s, g.vcenter(row, f), nd.name, open_tab ? th.text : th.text2, f, row.right() - x - 40 * s);
             hot(row, H::TREE_ROW, node);
         }
         g.set_clip(c);
@@ -1501,77 +1528,93 @@ private:
             default: return {150, 160, 180, 255};
         }
     }
-    static Color tk_color(Tk k, Color acc) {
+    Color tk_color(Tk k, Color acc) const {
+        bool dark = !th_ || th_->dark;
         switch (k) {
-            case Tk::KEYWORD: return {198, 120, 221, 255};
-            case Tk::TYPE: return {86, 182, 194, 255};
-            case Tk::STRING: return {152, 195, 121, 255};
-            case Tk::NUMBER: return {209, 154, 102, 255};
-            case Tk::COMMENT: return {110, 120, 140, 255};
-            case Tk::PREPROC: return {224, 108, 117, 255};
-            case Tk::FUNC: return {97, 175, 239, 255};
+            case Tk::KEYWORD: return dark ? Color{198, 120, 221, 255} : Color{166, 38, 164, 255};
+            case Tk::TYPE:    return dark ? Color{86, 182, 194, 255}  : Color{1, 132, 188, 255};
+            case Tk::STRING:  return dark ? Color{152, 195, 121, 255} : Color{80, 161, 79, 255};
+            case Tk::NUMBER:  return dark ? Color{209, 154, 102, 255} : Color{152, 104, 1, 255};
+            case Tk::COMMENT: return dark ? Color{110, 120, 140, 255} : Color{160, 161, 167, 255};
+            case Tk::PREPROC: return dark ? Color{224, 108, 117, 255} : Color{228, 86, 73, 255};
+            case Tk::FUNC:    return dark ? Color{97, 175, 239, 255}  : Color{64, 120, 242, 255};
             case Tk::HEADING: return acc;
-            case Tk::KEY: return {229, 192, 123, 255};
-            case Tk::PUNCT: return {171, 178, 191, 255};
-            default: return {220, 223, 228, 255};
+            case Tk::KEY:     return dark ? Color{229, 192, 123, 255} : Color{193, 132, 1, 255};
+            case Tk::PUNCT:   return dark ? Color{171, 178, 191, 255} : Color{56, 58, 66, 255};
+            default:          return th_ ? th_->text : Color{220, 223, 228, 255};
         }
     }
 
     void render_editor(Compositor& g, Rect r, Color acc) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        g.fill_rect(r, Color{22, 24, 31, 255});
+        g.fill_rect(r, th.code_bg);
         // abas
-        Rect tabs = {r.x, r.y, r.w, 22 * s};
-        g.fill_rect(tabs, Color{18, 20, 26, 255});
-        int32_t x = tabs.x + 2 * s;
+        Rect tabs = {r.x, r.y, r.w, 34 * s};
+        g.fill_rect(tabs, th.window_alt);
+        g.hline(tabs.x, tabs.right(), tabs.bottom() - 1, th.divider);
+        Font tf = ui_font(13), tfa = ui_font(13, Weight::MEDIUM);
+        int32_t x = tabs.x;
         for (int i = 0; i < ntabs_; ++i) {
             const char* nm = fs_->node(tabs_[i].node).name;
-            int32_t w = kstd::min_i32(g.text_width(nm, s) + 34 * s, 170 * s);
-            if (x + w > tabs.right()) break;
-            Rect tr = {x, tabs.y + 2 * s, w, tabs.h - 2 * s};
             bool act = i == active_;
-            g.fill_rect(tr, act ? Color{22, 24, 31, 255} : Color{28, 31, 40, 255});
-            if (act) g.fill_rect(tr.x, tr.y, tr.w, 2 * s, acc);
-            g.fill_round({tr.x + 6 * s, tr.y + 7 * s, 6 * s, 6 * s}, 2 * s, lang_color(tabs_[i].lang));
-            g.text(tr.x + 16 * s, tr.y + 6 * s, nm, act ? Palette::TEXT_PRIMARY : Palette::TEXT_MUTED, s, w - 34 * s);
+            int32_t w = kstd::min_i32(g.text_width(nm, act ? tfa : tf) + 60 * s, 200 * s);
+            if (x + w > tabs.right()) break;
+            Rect tr = {x, tabs.y, w, tabs.h};
+            if (act) { g.fill_rect(tr, th.code_bg); g.fill_rect(tr.x, tr.y, tr.w, 2 * s, acc); }
+            g.fill_rect(tr.right() - 1, tr.y + 8 * s, 1, tr.h - 16 * s, th.divider);
+            g.icon_center({tr.x + 10 * s, tr.y, 16 * s, tr.h}, 13 * s, gfont::ICON_FILE, lang_color(tabs_[i].lang));
+            g.text(tr.x + 30 * s, g.vcenter(tr, act ? tfa : tf), nm, act ? th.text : th.text2, act ? tfa : tf, w - 58 * s);
             hot(tr, H::TAB, i);
-            Rect cx = {tr.right() - 14 * s, tr.y + 4 * s, 10 * s, 10 * s};
-            g.text(cx.x + s, cx.y + s, tabs_[i].dirty ? "\xE2\x97\x8F" : "x", tabs_[i].dirty ? acc : Palette::TEXT_DIM, s);
+            Rect cx = {tr.right() - 24 * s, tr.y + (tr.h - 16 * s) / 2, 16 * s, 16 * s};
+            if (tabs_[i].dirty) g.fill_round({cx.x + 4 * s, cx.y + 4 * s, 8 * s, 8 * s}, 4 * s, acc);
+            else g.icon_center(cx, 9 * s, gfont::ICON_CLOSE, act ? th.text2 : th.text3);
             hot(cx, H::TAB_CLOSE, i);
-            x += w + 2 * s;
+            x += w;
         }
         Rect body = {r.x, tabs.bottom(), r.w, r.h - tabs.h};
         // barra de busca/renomear
         if (focus_ == Focus::FIND || focus_ == Focus::REPLACE || focus_ == Focus::RENAME || focus_ == Focus::ASK) {
-            Rect fb = {body.x, body.y, body.w, 22 * s};
-            g.fill_rect(fb, Color{30, 34, 46, 255});
+            Rect fb = {body.x, body.y, body.w, 36 * s};
+            g.fill_rect(fb, th.window_alt);
+            g.hline(fb.x, fb.right(), fb.bottom() - 1, th.divider);
             char l[220];
-            if (focus_ == Focus::RENAME) { kstd::strcpy_safe(l, "Renomear '", sizeof(l)); kstd::strcat_safe(l, rename_from_, sizeof(l)); kstd::strcat_safe(l, "' para: ", sizeof(l)); kstd::strcat_safe(l, rename_, sizeof(l)); }
-            else if (focus_ == Focus::ASK) { kstd::strcpy_safe(l, "Assistente — simbolo: ", sizeof(l)); kstd::strcat_safe(l, ask_, sizeof(l)); }
+            uint16_t ic = gfont::ICON_SEARCH;
+            if (focus_ == Focus::RENAME) { ic = gfont::ICON_EDIT; kstd::strcpy_safe(l, "Renomear '", sizeof(l)); kstd::strcat_safe(l, rename_from_, sizeof(l)); kstd::strcat_safe(l, "' para: ", sizeof(l)); kstd::strcat_safe(l, rename_, sizeof(l)); }
+            else if (focus_ == Focus::ASK) { ic = gfont::ICON_SPLIT; kstd::strcpy_safe(l, "Assistente — símbolo: ", sizeof(l)); kstd::strcat_safe(l, ask_, sizeof(l)); }
             else { kstd::strcpy_safe(l, "Buscar: ", sizeof(l)); kstd::strcat_safe(l, find_, sizeof(l)); if (replace_mode_) { kstd::strcat_safe(l, "   Substituir por: ", sizeof(l)); kstd::strcat_safe(l, replace_, sizeof(l)); } }
-            kstd::strcat_safe(l, "_", sizeof(l));
-            g.text(fb.x + 8 * s, fb.y + 7 * s, l, acc, s, fb.w - 16 * s);
+            Rect field = {fb.x + 10 * s, fb.y + 6 * s, kstd::min_i32(fb.w - 20 * s, 560 * s), fb.h - 12 * s};
+            g.fill_round(field, 7 * s, th.input);
+            g.icon_center({field.x + 8 * s, field.y, 16 * s, field.h}, 13 * s, ic, acc);
+            Font ff = ui_font(13);
+            int32_t ex = g.text(field.x + 30 * s, g.vcenter(field, ff), l, th.text, ff, field.w - 40 * s);
+            g.fill_rect(ex + s, field.y + 6 * s, 2 * s, field.h - 12 * s, acc);
             body.y += fb.h; body.h -= fb.h;
         }
         Tab* t = cur();
         if (!t) {
-            g.text_center(body, "Abra um arquivo na arvore (Ctrl+1) ou Ctrl+N para criar", Palette::TEXT_DIM, s);
+            Font f = ui_font(14);
+            g.icon_center({body.x, body.y + body.h / 2 - 60 * s, body.w, 48 * s}, 40 * s, gfont::ICON_CODE, th.text3);
+            g.text_center({body.x, body.y + body.h / 2, body.w, 20 * s}, "Abra um arquivo no explorador (Ctrl+1) ou crie um com Ctrl+N", th.text2, f);
             return;
         }
         layout(*t);
+        Font cf = code_font(), nf = out_font();
         int32_t nlines = static_cast<int32_t>(t->lines.size);
-        int32_t gutter = (static_cast<int32_t>(kstd::strlen("00000")) + 1) * cw_;
-        Rect text = {body.x + gutter + 6 * s, body.y + 4 * s, body.w - gutter - 10 * s, body.h - 6 * s};
+        int32_t digits = nlines >= 10000 ? 5 : nlines >= 1000 ? 4 : 3;
+        int32_t gutter = (digits + 2) * g.mono_advance(nf) + 8 * s;
+        Rect text = {body.x + gutter + 10 * s, body.y + 6 * s, body.w - gutter - 18 * s, body.h - 8 * s};
         editor_rows_ = kstd::max_i32(1, text.h / lh_);
         editor_cols_ = kstd::max_i32(10, text.w / cw_);
         ensure_visible(*t);
         t->top = kstd::clamp_i32(t->top, 0, kstd::max_i32(0, nlines - 1));
-        g.fill_rect(body.x, body.y, gutter, body.h, Color{19, 21, 27, 255});
+        g.fill_rect(body.x + gutter, body.y, 1, body.h, th.divider);
         hot(text, H::EDITOR);
         int32_t cur_line = line_of(*t, t->cursor);
         size_t sa = 0, sb = 0;
         bool has_sel = sel_range(*t, sa, sb);
         Rect clip = g.clip();
+        Color cur_bg = th.dark ? Color{255, 255, 255, 10} : Color{0, 0, 0, 10};
         for (int32_t row = 0; row < editor_rows_ && t->top + row < nlines; ++row) {
             int32_t li = t->top + row;
             int32_t y = text.y + row * lh_;
@@ -1579,20 +1622,20 @@ private:
             char num[12];
             kstd::u64_to_str(static_cast<uint64_t>(li + 1), num);
             g.set_clip(clip);
-            g.text_right(body.x + gutter - 4 * s, y + 2 * s, num, li == cur_line ? Palette::TEXT_PRIMARY : Palette::TEXT_DIM, s);
-            if (li == cur_line) g.fill_rect(text.x - 4 * s, y, text.w + 4 * s, lh_, Color{30, 33, 43, 255});
+            if (li == cur_line) g.fill_rect(body.x, y, body.w, lh_, cur_bg);
+            g.text_right(body.x + gutter - 10 * s, g.vcenter({0, y, 1, lh_}, nf), num, li == cur_line ? th.text : th.text3, nf);
             g.set_clip(text.intersect(clip));
             // selecao
             if (has_sel && sb > b && sa <= e) {
                 size_t x0 = sa > b ? sa : b, x1 = sb < e ? sb : e;
                 int32_t c0 = col_of(*t, x0) - t->left, c1 = col_of(*t, x1) - t->left + (sb > e ? 1 : 0);
-                g.fill_rect(text.x + c0 * cw_, y, (c1 - c0) * cw_, lh_, with_alpha(acc, 70));
+                g.fill_rect(text.x + c0 * cw_, y, (c1 - c0) * cw_, lh_, with_alpha(acc, th.dark ? 80 : 60));
             }
-            // texto com realce
+            // texto com realce (cada token na coluna exata da grade monoespacada)
             const char* s0 = t->text.c_str() + b;
             int32_t left = t->left;
+            int32_t ty = g.vcenter({0, y, 1, lh_}, cf);
             Highlighter::line(t->lang, s0, e - b, t->states[static_cast<size_t>(li)], [&](size_t a, size_t z, Tk k) {
-                // coluna de a
                 int32_t col = 0;
                 for (const char* p = s0; p < s0 + a;) { kstd::utf8_next(p); ++col; }
                 char tmp[256];
@@ -1607,50 +1650,55 @@ private:
                 int32_t skip = left - col;
                 while (skip > 0 && *draw) { kstd::utf8_next(draw); --skip; ++col; }
                 int32_t px = text.x + (col - left) * cw_;
-                if (px < text.right() && *draw) g.text(px, y + 2 * s, draw, tk_color(k, acc), s);
+                if (px < text.right() && *draw) g.text(px, ty, draw, tk_color(k, acc), cf);
             });
             // cursor
             if (li == cur_line && focused_ && focus_ == Focus::EDITOR) {
                 int32_t cc = col_of(*t, t->cursor) - t->left;
-                g.fill_rect(text.x + cc * cw_, y + s, 2 * s, lh_ - 2 * s, acc);
+                g.fill_rect(text.x + cc * cw_, y + 2 * s, 2 * s, lh_ - 4 * s, acc);
             }
         }
         g.set_clip(clip);
         // barra de rolagem
         if (nlines > editor_rows_) {
-            Rect track = {body.right() - 5 * s, body.y, 4 * s, body.h};
-            g.fill_rect(track, Color{30, 33, 43, 255});
-            int32_t th = kstd::max_i32(14 * s, track.h * editor_rows_ / nlines);
-            int32_t ty = track.y + (track.h - th) * t->top / kstd::max_i32(1, nlines - editor_rows_);
-            g.fill_round({track.x, ty, track.w, th}, 2 * s, with_alpha(acc, 160));
+            Rect track = {body.right() - 8 * s, body.y + 4 * s, 4 * s, body.h - 8 * s};
+            int32_t th_h = kstd::max_i32(24 * s, track.h * editor_rows_ / nlines);
+            int32_t ty = track.y + (track.h - th_h) * t->top / kstd::max_i32(1, nlines - editor_rows_);
+            g.fill_round({track.x, ty, track.w, th_h}, 2 * s, with_alpha(th.text, 70));
         }
         // popup de autocompletar
         if (completing_ && completions_.size) {
+            Font pf = ui_font(13), kf = ui_font(11);
             int32_t cc = col_of(*t, t->cursor) - t->left;
             int32_t cy = text.y + (cur_line - t->top + 1) * lh_;
-            int32_t pw = 220 * s, ph = static_cast<int32_t>(completions_.size) * 15 * s + 6 * s;
+            int32_t ih = 24 * s;
+            int32_t pw = 260 * s, ph = static_cast<int32_t>(completions_.size) * ih + 8 * s;
             Rect pr = {kstd::min_i32(text.x + cc * cw_, text.right() - pw), cy, pw, ph};
             if (pr.bottom() > body.bottom()) pr.y = cy - lh_ - ph;
-            g.shadow(pr, 6 * s);
-            g.panel(pr, 6 * s, Color{34, 38, 52, 255}, acc);
+            g.shadow(pr, 10 * s);
+            g.fill_round(pr, 8 * s, th.card);
             for (size_t i = 0; i < completions_.size; ++i) {
-                Rect it = {pr.x + 3 * s, pr.y + 3 * s + static_cast<int32_t>(i) * 15 * s, pw - 6 * s, 14 * s};
-                if (static_cast<int>(i) == complete_sel_) g.fill_round(it, 3 * s, with_alpha(acc, 80));
+                Rect it = {pr.x + 4 * s, pr.y + 4 * s + static_cast<int32_t>(i) * ih, pw - 8 * s, ih};
+                if (static_cast<int>(i) == complete_sel_) g.fill_round(it, 5 * s, with_alpha(acc, th.dark ? 90 : 60));
                 int c = completions_[i];
-                g.text(it.x + 4 * s, it.y + 3 * s, completion_text(c), Palette::TEXT_PRIMARY, s, 140 * s);
-                g.text_right(it.right() - 4 * s, it.y + 3 * s, c >= 0 ? symbols_[static_cast<size_t>(c)].kind : "palavra", Palette::TEXT_DIM, s);
+                g.icon_center({it.x + 4 * s, it.y, 16 * s, it.h}, 12 * s, c >= 0 ? gfont::ICON_CODE : gfont::ICON_TEXT, c >= 0 ? acc : th.text3);
+                g.text(it.x + 26 * s, g.vcenter(it, pf), completion_text(c), th.text, pf, 150 * s);
+                g.text_right(it.right() - 8 * s, g.vcenter(it, kf), c >= 0 ? symbols_[static_cast<size_t>(c)].kind : "palavra", th.text3, kf);
                 hot(it, H::COMPLETE_ITEM, static_cast<int32_t>(i));
             }
         }
     }
 
     void render_assistant(Compositor& g, Rect r, Color acc) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        g.fill_rect(r, Color{19, 21, 28, 255});
-        g.fill_rect(r.x, r.y, 1, r.h, Palette::GLASS_BORDER);
-        g.text(r.x + 10 * s, r.y + 8 * s, "ASSISTENTE LOCAL", acc, s, r.w - 20 * s);
-        g.text(r.x + 10 * s, r.y + 22 * s, "analise estatica, sem rede", Palette::TEXT_DIM, s, r.w - 20 * s);
-        int32_t y = r.y + 40 * s;
+        g.fill_rect(r, th.window_alt);
+        g.fill_rect(r.x, r.y, 1, r.h, th.divider);
+        Font cap = ui_font(11, Weight::SEMIBOLD), f = ui_font(13), fs = ui_font(12);
+        g.icon_center({r.x + 12 * s, r.y + 8 * s, 16 * s, 16 * s}, 14 * s, gfont::ICON_SPLIT, acc);
+        g.text(r.x + 34 * s, r.y + 10 * s, "ASSISTENTE LOCAL", th.text3, cap, r.w - 44 * s);
+        g.text(r.x + 14 * s, r.y + 30 * s, "Análise estática do projeto, sem rede", th.text3, fs, r.w - 28 * s);
+        int32_t y = r.y + 54 * s;
         Tab* t = cur();
         char l[128];
         if (t) {
@@ -1662,87 +1710,101 @@ private:
             kstd::cat_u64(l, t->lines.size, sizeof(l));
             kstd::strcat_safe(l, " linhas · ", sizeof(l));
             kstd::cat_u64(l, static_cast<uint64_t>(defs), sizeof(l));
-            kstd::strcat_safe(l, " simbolos", sizeof(l));
-            g.text(r.x + 10 * s, y, l, Palette::TEXT_PRIMARY, s, r.w - 20 * s);
-            y += 16 * s;
+            kstd::strcat_safe(l, " símbolos", sizeof(l));
+            g.text(r.x + 14 * s, y, l, th.text, f, r.w - 28 * s);
+            y += 22 * s;
             char w[48];
             word_at_cursor(*t, w, sizeof(w));
             if (ask_[0]) kstd::strcpy_safe(w, ask_, sizeof(w));
             if (w[0]) {
                 int refs = count_references(w);
-                kstd::strcpy_safe(l, "'", sizeof(l)); kstd::strcat_safe(l, w, sizeof(l)); kstd::strcat_safe(l, "': ", sizeof(l));
-                kstd::cat_u64(l, static_cast<uint64_t>(refs), sizeof(l)); kstd::strcat_safe(l, " ref. no projeto", sizeof(l));
-                g.text(r.x + 10 * s, y, l, Palette::ACCENT_AMBER, s, r.w - 20 * s);
-                y += 14 * s;
+                Rect card = {r.x + 10 * s, y, r.w - 20 * s, 48 * s};
+                g.fill_round(card, 8 * s, th.card);
+                kstd::strcpy_safe(l, w, sizeof(l));
+                g.text(card.x + 10 * s, card.y + 8 * s, l, acc, ui_font(13, Weight::SEMIBOLD), card.w - 20 * s);
+                l[0] = 0; kstd::cat_u64(l, static_cast<uint64_t>(refs), sizeof(l)); kstd::strcat_safe(l, " referências no projeto", sizeof(l));
                 for (size_t i = 0; i < symbols_.size; ++i) if (kstd::streq(symbols_[i].name, w)) {
-                    kstd::strcpy_safe(l, "def: ", sizeof(l)); kstd::strcat_safe(l, fs_->node(symbols_[i].node).name, sizeof(l)); kstd::strcat_safe(l, ":", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(symbols_[i].line), sizeof(l));
-                    g.text(r.x + 10 * s, y, l, Palette::TEXT_MUTED, s, r.w - 20 * s);
-                    y += 14 * s;
+                    kstd::strcat_safe(l, " · ", sizeof(l)); kstd::strcat_safe(l, fs_->node(symbols_[i].node).name, sizeof(l)); kstd::strcat_safe(l, ":", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(symbols_[i].line), sizeof(l));
                     break;
                 }
+                g.text(card.x + 10 * s, card.y + 27 * s, l, th.text2, fs, card.w - 20 * s);
+                y += card.h + 8 * s;
             }
-            g.text(r.x + 10 * s, y, "F12 definicao · F2 renomear · Ctrl+Espaco completar", Palette::TEXT_DIM, s, r.w - 20 * s);
-            y += 18 * s;
+            g.text(r.x + 14 * s, y, "F12 definição · F2 renomear · Ctrl+Espaço completar", th.text3, fs, r.w - 28 * s);
+            y += 24 * s;
         }
-        g.hline(r.x + 8 * s, r.right() - 8 * s, y, Palette::GLASS_BORDER);
-        y += 6 * s;
-        g.text(r.x + 10 * s, y, "SIMBOLOS DO PROJETO", Palette::TEXT_DIM, s);
-        y += 16 * s;
+        g.hline(r.x + 12 * s, r.right() - 12 * s, y, th.divider);
+        y += 10 * s;
+        g.text(r.x + 14 * s, y, "SÍMBOLOS DO PROJETO", th.text3, cap);
+        y += 20 * s;
         Rect c = g.clip();
         g.set_clip(r.intersect(c));
-        for (size_t i = 0; i < symbols_.size && y + 14 * s < r.bottom(); ++i) {
-            Rect it = {r.x + 4 * s, y, r.w - 8 * s, 14 * s};
+        for (size_t i = 0; i < symbols_.size && y + 22 * s < r.bottom(); ++i) {
+            Rect it = {r.x + 8 * s, y, r.w - 16 * s, 22 * s};
             bool here = t && symbols_[i].node == t->node;
-            g.text(it.x + 6 * s, it.y + 3 * s, symbols_[i].name, here ? Palette::TEXT_PRIMARY : Palette::TEXT_MUTED, s, it.w - 90 * s);
-            g.text_right(it.right() - 4 * s, it.y + 3 * s, symbols_[i].kind, kstd::streq(symbols_[i].kind, "classe") || kstd::streq(symbols_[i].kind, "tipo") ? Palette::ACCENT_CYAN : Palette::TEXT_DIM, s);
+            bool type = kstd::streq(symbols_[i].kind, "classe") || kstd::streq(symbols_[i].kind, "tipo");
+            g.icon_center({it.x + 2 * s, it.y, 16 * s, it.h}, 12 * s, type ? gfont::ICON_CUBE : gfont::ICON_CODE, type ? th.teal : (here ? acc : th.text3));
+            g.text(it.x + 24 * s, g.vcenter(it, f), symbols_[i].name, here ? th.text : th.text2, f, it.w - 100 * s);
+            g.text_right(it.right() - 4 * s, g.vcenter(it, fs), symbols_[i].kind, th.text3, fs);
             hot(it, H::ASSIST_ITEM, static_cast<int32_t>(i));
-            y += 15 * s;
+            y += 24 * s;
         }
         g.set_clip(c);
     }
 
     void render_bottom(Compositor& g, Rect r, Color acc, const char* out_title) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        g.fill_rect(r, Color{17, 19, 25, 255});
-        g.fill_rect(r.x, r.y, r.w, 1, Palette::GLASS_BORDER);
+        g.fill_rect(r, th.window_alt);
+        g.fill_rect(r.x, r.y, r.w, 1, th.divider);
         const char* names[3] = {out_title, "Problemas", "Terminal"};
+        const uint16_t icons[3] = {gfont::ICON_LIST, gfont::ICON_WARN, gfont::ICON_TERMINAL};
+        Font tf = ui_font(12, Weight::MEDIUM), bf = ui_font(11, Weight::SEMIBOLD);
         int32_t x = r.x + 8 * s;
         for (int i = 0; i < 3; ++i) {
-            char lbl[48];
-            kstd::strcpy_safe(lbl, names[i], sizeof(lbl));
-            if (i == 1 && problems_.size) { kstd::strcat_safe(lbl, " (", sizeof(lbl)); kstd::cat_u64(lbl, problems_.size, sizeof(lbl)); kstd::strcat_safe(lbl, ")", sizeof(lbl)); }
-            int32_t w = g.text_width(lbl, s) + 16 * s;
-            Rect tr = {x, r.y + 3 * s, w, 16 * s};
             bool act = static_cast<int>(bottom_) == i;
-            g.text(tr.x + 8 * s, tr.y + 4 * s, lbl, act ? Palette::TEXT_PRIMARY : Palette::TEXT_DIM, s);
-            if (act) g.fill_rect(tr.x + 4 * s, tr.bottom(), w - 8 * s, 2 * s, acc);
+            int32_t w = 30 * s + g.text_width(names[i], tf) + 12 * s;
+            char badge[12] = "";
+            if (i == 1 && problems_.size) { kstd::cat_u64(badge, problems_.size, sizeof(badge)); w += g.text_width(badge, bf) + 14 * s; }
+            Rect tr = {x, r.y + 4 * s, w, 26 * s};
+            if (act) g.fill_round(tr, 6 * s, th.hover);
+            g.icon_center({tr.x + 8 * s, tr.y, 14 * s, tr.h}, 12 * s, icons[i], act ? acc : th.text3);
+            int32_t ex = g.text(tr.x + 28 * s, g.vcenter(tr, tf), names[i], act ? th.text : th.text2, tf);
+            if (badge[0]) {
+                Rect br = {ex + 6 * s, tr.y + 6 * s, g.text_width(badge, bf) + 10 * s, tr.h - 12 * s};
+                g.fill_round(br, br.h / 2, th.red);
+                g.text_center(br, badge, th.on_accent, bf);
+            }
             hot(tr, H::BOTTOM_TAB, i);
             x += w + 4 * s;
         }
-        Rect body = {r.x + 8 * s, r.y + 24 * s, r.w - 16 * s, r.h - 28 * s};
+        Rect body = {r.x + 12 * s, r.y + 36 * s, r.w - 24 * s, r.h - 40 * s};
+        if (bottom_ == Bottom::TERMINAL) g.fill_round({body.x - 6 * s, body.y - 4 * s, body.w + 12 * s, body.h + 4 * s}, 6 * s, th.term_bg);
         hot(body, H::BOTTOM);
         Rect c = g.clip();
         g.set_clip(body.intersect(c));
-        int32_t lh = 12 * s;
+        Font of = out_font(), pf = ui_font(13);
+        int32_t lh = 18 * s;
         int32_t rows = kstd::max_i32(1, body.h / lh);
+        int32_t ocw = kstd::max_i32(1, g.mono_advance(of));
         if (bottom_ == Bottom::PROBLEMS) {
-            if (!problems_.size) g.text(body.x, body.y, "Nenhum problema encontrado (Ctrl+F7 verifica o arquivo atual)", Palette::TEXT_DIM, s);
+            if (!problems_.size) {
+                g.icon_center({body.x, body.y, 16 * s, lh}, 13 * s, gfont::ICON_CHECK, th.green);
+                g.text(body.x + 22 * s, g.vcenter({0, body.y, 1, lh}, pf), "Nenhum problema encontrado (Ctrl+F7 verifica o arquivo atual)", th.text2, pf);
+            }
             for (size_t i = 0; i < problems_.size && static_cast<int32_t>(i) < rows; ++i) {
                 const Problem& p = problems_[i];
-                char l[260];
-                kstd::strcpy_safe(l, p.file, sizeof(l));
-                kstd::strcat_safe(l, ":", sizeof(l));
-                kstd::cat_u64(l, static_cast<uint64_t>(p.line), sizeof(l));
-                kstd::strcat_safe(l, "  ", sizeof(l));
-                kstd::strcat_safe(l, p.msg, sizeof(l));
                 Rect it = {body.x, body.y + static_cast<int32_t>(i) * lh, body.w, lh};
-                g.fill_round({it.x, it.y + 2 * s, 6 * s, 6 * s}, 3 * s, p.error ? Palette::ACCENT_RED : Palette::ACCENT_AMBER);
-                g.text(it.x + 12 * s, it.y + s, l, Palette::TEXT_PRIMARY, s, it.w - 12 * s);
+                g.icon_center({it.x, it.y, 16 * s, it.h}, 13 * s, p.error ? gfont::ICON_BUG : gfont::ICON_WARN, p.error ? th.red : th.orange);
+                int32_t xx = g.text(it.x + 22 * s, g.vcenter(it, pf), p.msg, th.text, pf, it.w * 2 / 3);
+                char loc[160];
+                kstd::strcpy_safe(loc, p.file, sizeof(loc)); kstd::strcat_safe(loc, ":", sizeof(loc)); kstd::cat_u64(loc, static_cast<uint64_t>(p.line), sizeof(loc));
+                g.text(xx + 10 * s, g.vcenter(it, pf), loc, th.text3, pf, it.right() - xx - 10 * s);
                 hot(it, H::PROBLEM, static_cast<int32_t>(i));
             }
         } else {
             Console& con = bottom_ == Bottom::TERMINAL ? term_con_ : out_con_;
-            con.set_columns(kstd::max_i32(20, body.w / cw_));
+            con.set_columns(kstd::max_i32(20, body.w / ocw));
             int32_t total = con.line_count();
             int32_t hist = bottom_ == Bottom::TERMINAL ? rows - 1 : rows;
             int32_t first = kstd::max_i32(0, total - hist);
@@ -1750,51 +1812,54 @@ private:
             for (int32_t i = 0; i < hist && first + i < total; ++i, ++drawn) {
                 Tone tn;
                 const char* l = con.text_at(first + i, tn);
-                Color col = tn == Tone::ERR ? Palette::ACCENT_RED : tn == Tone::OK ? Palette::ACCENT_GREEN : tn == Tone::WARN ? Palette::ACCENT_AMBER : tn == Tone::ACCENT ? acc : tn == Tone::DIM ? Palette::TEXT_DIM : Palette::TEXT_PRIMARY;
-                g.text(body.x, body.y + i * lh, l, col, s, body.w);
+                Color col = tn == Tone::ERR ? th.red : tn == Tone::OK ? th.green : tn == Tone::WARN ? th.orange : tn == Tone::ACCENT ? acc : tn == Tone::DIM ? th.text3 : th.text;
+                g.text(body.x, g.vcenter({0, body.y + i * lh, 1, lh}, of), l, col, of, body.w);
             }
             if (bottom_ == Bottom::TERMINAL) {
                 char pr[200];
                 term_.prompt(pr, sizeof(pr));
                 int32_t y = body.y + drawn * lh;
-                int32_t xx = g.text(body.x, y, pr, acc, s);
-                xx = g.text(xx, y, term_.input(), Palette::TEXT_PRIMARY, s, body.right() - xx);
-                if (focus_ == Focus::TERMINAL && focused_) g.fill_rect(body.x + (static_cast<int32_t>(kstd::utf8_len(pr)) + term_.cursor_cp()) * cw_, y - s, 2 * s, 10 * s, acc);
+                int32_t yy = g.vcenter({0, y, 1, lh}, of);
+                int32_t xx = g.text(body.x, yy, pr, acc, of);
+                xx = g.text(xx, yy, term_.input(), th.text, of, body.right() - xx);
+                if (focus_ == Focus::TERMINAL && focused_) g.fill_rect(body.x + (static_cast<int32_t>(kstd::utf8_len(pr)) + term_.cursor_cp()) * ocw, y + 3 * s, 2 * s, lh - 6 * s, acc);
             }
         }
         g.set_clip(c);
     }
 
     void render_status(Compositor& g, Rect r, Color acc) {
+        const Theme& th = *th_;
         int32_t s = s_;
-        g.fill_rect(r, with_alpha(acc, 255));
-        Color fg = Palette::OLED_BLACK;
-        char l[200];
-        kstd::strcpy_safe(l, profile_info(profile_).name, sizeof(l));
+        g.fill_rect(r, acc);
+        Color fg = th.on_accent;
+        Font f = ui_font(12), fb = ui_font(12, Weight::SEMIBOLD);
+        int32_t x = r.x + 10 * s;
+        g.icon_center({x, r.y, 14 * s, r.h}, 12 * s, gfont::ICON_BRANCH, fg);
+        x = g.text(x + 20 * s, g.vcenter(r, fb), profile_info(profile_).name, fg, fb) + 16 * s;
         Tab* t = cur();
-        if (t) {
-            char p[96];
-            fs_->build_path(t->node, p, sizeof(p));
-            kstd::strcat_safe(l, "  |  ", sizeof(l));
-            kstd::strcat_safe(l, p, sizeof(l));
-            if (t->dirty) kstd::strcat_safe(l, " *", sizeof(l));
-        }
         char rgt[160] = "";
-        if (status_[0]) { kstd::strcat_safe(rgt, status_, sizeof(rgt)); kstd::strcat_safe(rgt, "  |  ", sizeof(rgt)); }
+        if (status_[0]) { kstd::strcat_safe(rgt, status_, sizeof(rgt)); kstd::strcat_safe(rgt, "    ", sizeof(rgt)); }
         if (t) {
             kstd::strcat_safe(rgt, "Ln ", sizeof(rgt)); kstd::cat_u64(rgt, static_cast<uint64_t>(line_of(*t, t->cursor) + 1), sizeof(rgt));
             kstd::strcat_safe(rgt, ", Col ", sizeof(rgt)); kstd::cat_u64(rgt, static_cast<uint64_t>(col_of(*t, t->cursor) + 1), sizeof(rgt));
-            kstd::strcat_safe(rgt, "  ", sizeof(rgt)); kstd::strcat_safe(rgt, lang_name(t->lang), sizeof(rgt));
-            kstd::strcat_safe(rgt, "  UTF-8  LF", sizeof(rgt));
+            kstd::strcat_safe(rgt, "    ", sizeof(rgt)); kstd::strcat_safe(rgt, lang_name(t->lang), sizeof(rgt));
+            kstd::strcat_safe(rgt, "    UTF-8    LF", sizeof(rgt));
         }
-        int32_t rw = kstd::min_i32(g.text_width(rgt, s), r.w * 3 / 5);
-        if (rw < g.text_width(rgt, s)) { // nao cabe: mostra so posicao e linguagem
+        if (g.text_width(rgt, f) > r.w * 3 / 5 && t) {               // nao cabe: so posicao e linguagem
             rgt[0] = 0;
-            if (t) { kstd::strcat_safe(rgt, "Ln ", sizeof(rgt)); kstd::cat_u64(rgt, static_cast<uint64_t>(line_of(*t, t->cursor) + 1), sizeof(rgt)); kstd::strcat_safe(rgt, ":", sizeof(rgt)); kstd::cat_u64(rgt, static_cast<uint64_t>(col_of(*t, t->cursor) + 1), sizeof(rgt)); kstd::strcat_safe(rgt, " ", sizeof(rgt)); kstd::strcat_safe(rgt, lang_name(t->lang), sizeof(rgt)); }
-            rw = g.text_width(rgt, s);
+            kstd::strcat_safe(rgt, "Ln ", sizeof(rgt)); kstd::cat_u64(rgt, static_cast<uint64_t>(line_of(*t, t->cursor) + 1), sizeof(rgt)); kstd::strcat_safe(rgt, ":", sizeof(rgt));
+            kstd::cat_u64(rgt, static_cast<uint64_t>(col_of(*t, t->cursor) + 1), sizeof(rgt)); kstd::strcat_safe(rgt, "  ", sizeof(rgt)); kstd::strcat_safe(rgt, lang_name(t->lang), sizeof(rgt));
         }
-        g.text_right(r.right() - 8 * s, r.y + 5 * s, rgt, fg, s);
-        g.text(r.x + 8 * s, r.y + 5 * s, l, fg, s, kstd::max_i32(0, r.w - rw - 28 * s));
+        int32_t rw = g.text_width(rgt, f);
+        g.text_right(r.right() - 10 * s, g.vcenter(r, f), rgt, fg, f);
+        if (t) {
+            char p[96];
+            fs_->build_path(t->node, p, sizeof(p));
+            if (t->dirty) kstd::strcat_safe(p, "  ●", sizeof(p));
+            g.icon_center({x, r.y, 14 * s, r.h}, 12 * s, gfont::ICON_FILE, fg);
+            g.text(x + 20 * s, g.vcenter(r, f), p, fg, f, kstd::max_i32(0, r.right() - rw - x - 46 * s));
+        }
     }
 };
 } // namespace ide

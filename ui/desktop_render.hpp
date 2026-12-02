@@ -477,7 +477,7 @@ inline void DesktopEnvironment::render_window(Compositor& g, int id, bool focus)
     g.set_clip(bd.intersect(saved));
     if (id == WIN_EXPLORER) render_explorer(g, bd, focus);
     else if (id == WIN_TASKS) render_tasks(g, bd, focus);
-    else if (id == WIN_IDE) ide_.render(g, bd, focus, theme_.accent, S());
+    else if (id == WIN_IDE) ide_.render(g, bd, focus, theme_, S());
     else if (id == WIN_TERMINAL) render_terminal(g, bd, focus, id);
     else if (apps_[id]) apps_[id]->render(ui_, bd, focus);
     g.set_clip(saved);
