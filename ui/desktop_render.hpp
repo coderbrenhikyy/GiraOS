@@ -956,7 +956,7 @@ inline void DesktopEnvironment::render_start(Compositor& g) {
         int32_t cols = kstd::max_i32(3, kstd::min_i32(6, body.w / px(96)));
         int32_t cw = body.w / cols, ch = px(88);
         static constexpr uint8_t PIN[] = {WIN_EXPLORER, WIN_BROWSER, WIN_TERMINAL, WIN_IDE, WIN_SETTINGS, WIN_NOTES, WIN_CALC, WIN_CALENDAR,
-                                          WIN_PAINT, WIN_IMAGES, WIN_PLAYER, WIN_TASKS, WIN_GAME, WIN_ABOUT};
+                                          WIN_PAINT, WIN_IMAGES, WIN_LUME, WIN_PLAYER, WIN_TASKS, WIN_GAME, WIN_ABOUT};
         int32_t gy = body.y + px(34);
         int32_t rows_avail = kstd::max_i32(1, (start_all_ ? body.bottom() : body.y + body.h * 52 / 100) - gy) / ch;
         int nshow = kstd::min_i32(static_cast<int32_t>(sizeof(PIN)), rows_avail * cols);

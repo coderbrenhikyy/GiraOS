@@ -306,4 +306,124 @@ inline bool encode_bmp(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
     }
     return true;
 }
+// PNG RGB 8 bits (Lume, exportacao): filtro escolhido por linha (menor soma
+// de |residuo|, a heuristica usual) e zlib com DEFLATE de Huffman fixo.
+inline bool encode_png(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    size_t stride = static_cast<size_t>(w) * 3;
+    kbuf raw;
+    if (!raw.reserve((stride + 1) * static_cast<size_t>(h))) return false;
+    uint8_t* cur = static_cast<uint8_t*>(kmalloc(stride));
+    uint8_t* prv = static_cast<uint8_t*>(kmalloc(stride));
+    uint8_t* cand = static_cast<uint8_t*>(kmalloc(stride * 5));
+    bool ok = cur && prv && cand;
+    if (ok) memset(prv, 0, stride);
+    for (int32_t y = 0; ok && y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            uint32_t p = px[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)];
+            cur[x * 3] = static_cast<uint8_t>(p >> 16); cur[x * 3 + 1] = static_cast<uint8_t>(p >> 8); cur[x * 3 + 2] = static_cast<uint8_t>(p);
+        }
+        uint64_t best_sum = ~0ull;
+        int best = 0;
+        for (int f = 0; f < 5; ++f) {
+            uint8_t* o = cand + stride * static_cast<size_t>(f);
+            uint64_t sum = 0;
+            for (size_t i = 0; i < stride; ++i) {
+                int a = i >= 3 ? cur[i - 3] : 0, b = prv[i], c = i >= 3 ? prv[i - 3] : 0;
+                int pred = f == 0 ? 0 : f == 1 ? a : f == 2 ? b : f == 3 ? (a + b) / 2 : paeth(a, b, c);
+                o[i] = static_cast<uint8_t>(cur[i] - pred);
+                sum += o[i] < 128 ? o[i] : 256 - o[i];
+            }
+            if (sum < best_sum) { best_sum = sum; best = f; }
+        }
+        raw.push(static_cast<char>(best));
+        raw.append(cand + stride * static_cast<size_t>(best), stride);
+        uint8_t* t = prv; prv = cur; cur = t;
+    }
+    if (cur) kfree(cur);
+    if (prv) kfree(prv);
+    if (cand) kfree(cand);
+    kbuf z;
+    ok = ok && archive::zlib_compress(reinterpret_cast<const uint8_t*>(raw.data), raw.size, z);
+    raw.release();
+    out.clear();
+    auto chunk = [&](const char* type, const uint8_t* d, size_t n) {
+        uint8_t len[4] = {static_cast<uint8_t>(n >> 24), static_cast<uint8_t>(n >> 16), static_cast<uint8_t>(n >> 8), static_cast<uint8_t>(n)};
+        out.append(len, 4);
+        out.append(type, 4);
+        if (n) out.append(d, n);
+        uint32_t crc = archive::crc32_update(archive::crc32_update(0, reinterpret_cast<const uint8_t*>(type), 4), d, n);
+        uint8_t c[4] = {static_cast<uint8_t>(crc >> 24), static_cast<uint8_t>(crc >> 16), static_cast<uint8_t>(crc >> 8), static_cast<uint8_t>(crc)};
+        out.append(c, 4);
+    };
+    if (ok) {
+        static constexpr uint8_t SIG[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        out.append(SIG, 8);
+        uint8_t ihdr[13] = {static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w),
+                            static_cast<uint8_t>(h >> 24), static_cast<uint8_t>(h >> 16), static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h), 8, 2, 0, 0, 0};
+        chunk("IHDR", ihdr, 13);
+        chunk("IDAT", reinterpret_cast<const uint8_t*>(z.data), z.size);
+        chunk("IEND", nullptr, 0);
+    }
+    z.release();
+    return ok;
+}
+
+// QOI (qoiformat.org), RGB.
+inline bool encode_qoi(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
+    if (w <= 0 || h <= 0) return false;
+    out.clear();
+    if (!out.reserve(14 + static_cast<size_t>(w) * static_cast<size_t>(h) * 4 + 8)) return false;
+    uint8_t hdr[14] = {'q', 'o', 'i', 'f', static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w),
+                       static_cast<uint8_t>(h >> 24), static_cast<uint8_t>(h >> 16), static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h), 3, 0};
+    out.append(hdr, 14);
+    uint32_t index[64] = {};
+    uint32_t prev = 0xFF000000u;
+    int run = 0;
+    size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t p = px[i] | 0xFF000000u;
+        if (p == prev) {
+            if (++run == 62 || i + 1 == n) { out.push(static_cast<char>(0xC0 | (run - 1))); run = 0; }
+            continue;
+        }
+        if (run) { out.push(static_cast<char>(0xC0 | (run - 1))); run = 0; }
+        uint32_t r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+        uint32_t hi = (r * 3 + g * 5 + b * 7 + 255 * 11) % 64;
+        if (index[hi] == p) { out.push(static_cast<char>(hi)); }
+        else {
+            index[hi] = p;
+            int dr = static_cast<int>(r) - static_cast<int>((prev >> 16) & 255);
+            int dg = static_cast<int>(g) - static_cast<int>((prev >> 8) & 255);
+            int db = static_cast<int>(b) - static_cast<int>(prev & 255);
+            dr = static_cast<int8_t>(dr); dg = static_cast<int8_t>(dg); db = static_cast<int8_t>(db);
+            int dr_dg = dr - dg, db_dg = db - dg;
+            if (dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1)
+                out.push(static_cast<char>(0x40 | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2)));
+            else if (dg >= -32 && dg <= 31 && dr_dg >= -8 && dr_dg <= 7 && db_dg >= -8 && db_dg <= 7) {
+                out.push(static_cast<char>(0x80 | (dg + 32)));
+                out.push(static_cast<char>(((dr_dg + 8) << 4) | (db_dg + 8)));
+            } else {
+                uint8_t rgb[4] = {0xFE, static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b)};
+                out.append(rgb, 4);
+            }
+        }
+        prev = p;
+    }
+    static constexpr uint8_t END[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    out.append(END, 8);
+    return true;
+}
+
+// PPM binario (P6).
+inline bool encode_ppm(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
+    if (w <= 0 || h <= 0) return false;
+    out.clear();
+    out.append("P6\n"); out.append_u64(static_cast<uint64_t>(w)); out.push(' '); out.append_u64(static_cast<uint64_t>(h)); out.append("\n255\n");
+    for (size_t i = 0, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
+        uint8_t rgb[3] = {static_cast<uint8_t>(px[i] >> 16), static_cast<uint8_t>(px[i] >> 8), static_cast<uint8_t>(px[i])};
+        if (!out.append(rgb, 3)) return false;
+    }
+    return true;
+}
 } // namespace img

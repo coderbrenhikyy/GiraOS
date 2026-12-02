@@ -32,8 +32,8 @@ enum WinId : uint8_t {
     WIN_EXPLORER = 0, WIN_TASKS = 1, WIN_TERMINAL = 2, WIN_IDE = 3, WIN_PLAYER = 4,
     WIN_SETTINGS = 5, WIN_CALC = 6, WIN_NOTES = 7, WIN_CALENDAR = 8, WIN_PAINT = 9,
     WIN_IMAGES = 10, WIN_BROWSER = 11, WIN_GAME = 12, WIN_ABOUT = 13,
-    WIN_FORMA = 14, WIN_REVELA = 15,
-    WIN_COUNT = 16
+    WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16,
+    WIN_COUNT = 17
 };
 
 struct AppInfo {
@@ -63,6 +63,8 @@ inline const AppInfo& app_info(int id) {
         {"Sobre", "Sobre o GiraOS", "sobre sistema versao hardware informacoes", gfont::ICON_INFO, {124, 134, 156, 255}, {62, 66, 84, 255}, 560, 520},
         {"Forma 3D", "Forma 3D — Modelagem", "3d modelagem modelo render blender malha cubo esfera obj", gfont::ICON_CUBE, {255, 170, 90, 255}, {232, 92, 36, 255}, 1240, 760},
         {"Revela", "Revela — Vídeo e Cor", "video edicao cor color grading pelicula filme kodak resolve dehancer lut", gfont::ICON_FILM, {90, 90, 110, 255}, {20, 20, 28, 255}, 1280, 780},
+        {"Lume", "Lume — Revelação de fotos", "fotos foto revelar revelacao lightroom editor edicao lente helios petzval bokeh desfoque filme kodak portra predefinicoes exportar jpeg",
+         gfont::ICON_APERTURE, {255, 196, 92, 255}, {214, 84, 40, 255}, 1280, 800},
     };
     return APPS[(id >= 0 && id < WIN_COUNT) ? id : 0];
 }
@@ -99,6 +101,8 @@ public:
     // Arrasto/movimento dentro do corpo da janela (pintura, sliders).
     virtual void pointer(int32_t mx, int32_t my, uint8_t buttons, bool down, bool up) { (void)mx; (void)my; (void)buttons; (void)down; (void)up; }
     virtual void wheel(int32_t delta) { (void)delta; }
+    // Roda com o controle do app sob o cursor (-1 = nenhum): permite rolar o painel certo.
+    virtual void wheel_ctrl(int32_t delta, int32_t ctrl) { (void)ctrl; wheel(delta); }
     // true = o app recebe tambem o arrasto com o botao direito (pointer com buttons & 2).
     virtual bool wants_right() const { return false; }
     virtual bool animating() const { return false; }

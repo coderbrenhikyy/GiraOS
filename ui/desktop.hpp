@@ -21,6 +21,7 @@
 #include "apps/app_music.hpp"
 #include "apps/app_forma.hpp"
 #include "apps/app_revela.hpp"
+#include "apps/app_lume.hpp"
 
 // Ambiente de desktop do GiraOS Elite 1.0 ("GiraGlass").
 // Hibrido macOS + Windows 11: barra de menus global no topo, dock flutuante
@@ -66,6 +67,21 @@ enum Act : int32_t {
 
 struct MenuItem { const char* label; uint16_t icon; int32_t action; const char* hint; bool sep_after; };
 
+// Ordem inicial de empilhamento das janelas: precisa conter cada janela uma vez.
+// Antes faltavam Forma 3D e Revela (sobravam dois zeros = Arquivos repetido), e
+// trazer uma delas para frente tirava outra janela da pilha (ela sumia da tela).
+inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_LUME, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
+                                                 WIN_NOTES, WIN_CALC, WIN_SETTINGS, WIN_IDE, WIN_PLAYER, WIN_TASKS, WIN_TERMINAL, WIN_EXPLORER};
+constexpr bool win_order_ok() {
+    for (int id = 0; id < WIN_COUNT; ++id) {
+        int n = 0;
+        for (int i = 0; i < WIN_COUNT; ++i) if (WIN_ORDER[i] == id) ++n;
+        if (n != 1) return false;
+    }
+    return true;
+}
+static_assert(win_order_ok(), "WIN_ORDER precisa listar cada janela exatamente uma vez");
+
 class DesktopEnvironment final : public DeskServices {
 public:
     static constexpr int32_t MAX_DESKTOPS = 4;
@@ -92,6 +108,7 @@ public:
         apps_[WIN_CALENDAR] = &calendar_app_; apps_[WIN_PAINT] = &paint_app_; apps_[WIN_IMAGES] = &images_app_;
         apps_[WIN_BROWSER] = &browser_app_; apps_[WIN_GAME] = &game_app_; apps_[WIN_ABOUT] = &about_app_;
         apps_[WIN_PLAYER] = &music_app_; apps_[WIN_FORMA] = &forma_app_; apps_[WIN_REVELA] = &revela_app_;
+        apps_[WIN_LUME] = &lume_app_;
         for (App* a : apps_) if (a) a->attach(env);
         user_profile().load(fs);                 // foto de perfil salva (se houver)
         if (player_) player_->set_volume(settings.volume);
@@ -292,6 +309,7 @@ public:
     MusicApp& music() { return music_app_; }
     FormaApp& forma() { return forma_app_; }
     RevelaApp& revela() { return revela_app_; }
+    LumeApp& lume() { return lume_app_; }
     void focus_for_test(int id) { focus_window(id); }
     void open_node(int node) { exp_sel_ = node; exp_dir_ = fs_->is_valid(node) ? fs_->node(node).parent_idx : exp_dir_; open_selected(); }
     int viewer_node() const { return viewer_node_; }
@@ -301,6 +319,7 @@ public:
     bool hit_exists(Hit k, int32_t arg) const { for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == k && hot_[i].arg == arg) return true; return false; }
     // Onde o avatar foi desenhado no ultimo quadro (testes de regressao).
     Rect lock_avatar_rect() const { return lock_avatar_; }
+    int hit_count(Hit k, int32_t arg) const { int n = 0; for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == k && hot_[i].arg == arg) ++n; return n; }
     Rect start_avatar_rect() const { return start_avatar_; }
     Rect hit_rect(Hit k, int32_t arg) const { for (int32_t i = hot_count_ - 1; i >= 0; --i) if (hot_[i].kind == k && hot_[i].arg == arg) return hot_[i].r; return {0, 0, 0, 0}; }
     App* app(int id) { return (id >= 0 && id < WIN_COUNT) ? apps_[id] : nullptr; }
@@ -463,9 +482,7 @@ private:
             for (auto& win : windows_) win.restore = win.r;
         }
         int n = 0;
-        static constexpr uint8_t ORDER[WIN_COUNT] = {WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR, WIN_NOTES,
-                                                    WIN_CALC, WIN_SETTINGS, WIN_IDE, WIN_PLAYER, WIN_TASKS, WIN_TERMINAL, WIN_EXPLORER};
-        for (uint8_t id : ORDER) order_[n++] = id;
+        for (uint8_t id : WIN_ORDER) order_[n++] = id;
     }
 
     bool visible(int id) const {
@@ -1022,7 +1039,7 @@ private:
         if (id == WIN_TERMINAL) term_scroll_ = kstd::max_i32(0, term_scroll_ + d * 3);
         else if (id == WIN_EXPLORER) exp_scroll_ = kstd::max_i32(0, exp_scroll_ - d * 3);
         else if (id == WIN_TASKS) tm_scroll_ = kstd::max_i32(0, tm_scroll_ - d);
-        else if (id >= 0 && id < WIN_COUNT && apps_[id]) apps_[id]->wheel(d);
+        else if (id >= 0 && id < WIN_COUNT && apps_[id]) apps_[id]->wheel_ctrl(d, h.kind == Hit::APP ? static_cast<int32_t>(h.arg & 0xFFFF) : -1);
         scene_dirty_ = true;
     }
 
@@ -1707,6 +1724,7 @@ private:
     MusicApp        music_app_{};
     FormaApp        forma_app_{};
     RevelaApp       revela_app_{};
+    LumeApp         lume_app_{};
     Console         arc_con_{};
     int32_t         arc_cached_ = -1;
     bool            viewer_md_ = false;

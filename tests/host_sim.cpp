@@ -1525,6 +1525,19 @@ int scenario(Sim& s) {
     }
     host_push(cw); run_ms(60);
 
+    // Visao de tarefas (F8): cada janela aberta aparece uma vez. A ordem antiga tinha tres
+    // entradas do Explorador (dois zeros sobrando) e ele aparecia em tres cartoes.
+    d.focus_for_test(WIN_EXPLORER);
+    d.focus_for_test(WIN_TERMINAL);
+    run_ms(400);
+    key(Key::F8);
+    run_ms(400);
+    CHECK(d.hit_count(Hit::TASKVIEW_WIN, WIN_EXPLORER) == 1 && d.hit_count(Hit::TASKVIEW_WIN, WIN_TERMINAL) == 1, "visao de tarefas: cada janela em um cartao so");
+    key(Key::ESC);
+    run_ms(300);
+    host_push(cw); run_ms(60);
+    host_push(cw); run_ms(60);
+
     // Tema
     key(Key::F4);
     cmd("tema violeta");
@@ -1698,6 +1711,8 @@ void test_profile_photo(Sim& s) {
     key(Key::ESC);
     settle();
 }
+
+#include "lume_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2175,6 +2190,7 @@ int showcase(Sim& s) {
         r.set_page(RevelaApp::P_COLOR);
     }
     close_all();
+    test_lume_showcase(s);
 
     // Snap lado a lado e Layouts de Snap
     key(Key::F2);
@@ -2290,6 +2306,7 @@ int main(int argc, char** argv) {
         test_shell_apps();
         test_net();
         test_tls();
+        test_lume();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

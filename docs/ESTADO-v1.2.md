@@ -12,10 +12,11 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 518 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS e Navegador) |
-| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 52 aprovados (eram 4 × 46) |
+| Testes unitários (ASan + UBSan) | 550 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador e Lume) |
+| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 109 aprovadas, 67 capturas (22 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 166 aprovadas, 74 capturas (28 em `docs/capturas/`) |
+| Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
 | Hardware físico | **não testado** |
@@ -250,6 +251,118 @@ criar outros usuários ou usar a câmera como fonte da foto, porque não existe 
 Infraestrutura de teste: cada falha agora é descarregada na hora (`fflush`). Antes, se um sanitizador
 abortasse, a saída em buffer, com as falhas anteriores, se perdia.
 
+### 2.12 Lume: revelação de fotos no estilo Lightroom (app novo)
+
+App novo **Lume** (dock, Iniciar e busca). O motor fica em `kernel/photo/develop.hpp` e a interface em
+`ui/apps/app_lume.hpp`. Todo o processamento é próprio, em C++ sem bibliotecas.
+
+**Biblioteca e fluxo.** Tira de miniaturas com as fotos de `/disco/fotos` e `/usuarios/admin/Imagens`. As
+miniaturas são geradas aos poucos, uma por quadro. Há histograma RGB ao vivo e comparação antes/depois com
+divisória arrastável (`\`). O histórico registra uma entrada por ação; arrastar um controle vira uma entrada
+só. Funcionam desfazer/refazer (Ctrl+Z, Ctrl+Y) e clicar em qualquer estado anterior sem perder os seguintes.
+**Edição não destrutiva:** o original nunca é alterado (a vitrine confere o hash do arquivo). Os ajustes ficam
+num arquivo `foto.png.lume` de texto ao lado da foto. Ele é gravado 1,5 s depois da última mudança e lido
+de volta ao reabrir a foto.
+
+**Ferramentas.**
+- **Básico:** temperatura, matiz, exposição, contraste, realces, sombras, brancos, pretos, vibração (protege
+  tons de pele) e saturação.
+- **Curva** de pontos: Hermite monótona, com até 8 pontos, criar e arrastar na tela.
+- **Detalhe:** nitidez (máscara de nitidez na luminância), redução de ruído de luminância (filtro bilateral) e
+  de cor, correção manual de lente (distorção, aberração cromática, vinheta), vinheta de efeito e granulação.
+- **Máscaras locais:** radial e linear (posicionadas arrastando na foto) e "assunto" (automática), cada uma
+  com exposição, contraste, saturação, temperatura e suavidade da borda. Também dá para inverter e ver a
+  máscara sobreposta.
+- **Exportar** em JPEG (gravador baseline próprio, 4:2:0, qualidade ajustável), PNG (DEFLATE próprio), BMP,
+  QOI ou PPM, nos tamanhos original, 2048 px, 1080 px ou 50%. Os arquivos vão para `/disco/exportados`.
+
+**Óptica (simulação).** Há 8 perfis de lente: Helios-44-2 58 mm, Jupiter-9 85 mm (soviéticas), Petzval 58 e
+85 mm, Optex 4 mm e 8 mm, ARRI/Zeiss Ultra Prime 10 mm e Master Zoom 16,5–110 mm (este com controle de
+distância focal). Dois perfis podem ser misturados (A ↔ B), com intensidade e redemoinho ajustáveis.
+
+Cada perfil combina:
+- distorção radial (olho de peixe nas Optex);
+- aberração cromática;
+- vinheta e curvatura de campo (bordas suaves nas Petzval);
+- brilho difuso e véu;
+- formato do bokeh: disco, olho de gato e borda de bolha de sabão;
+- redemoinho tangencial.
+
+O desfoque usa uma pirâmide gaussiana com **convolução normalizada**: o assunto nítido não "vaza" para o
+fundo em volta dele. A primeira versão tinha essa auréola, e ela foi vista e corrigida nesta rodada. Os
+realces desfocados viram discos com o formato da lente. O **Desfoque automático** estima o assunto e o mapa
+de profundidade e liga o desfoque.
+
+**Filmes (inspirados em Kodak).** Há 14 perfis:
+- negativos coloridos: Portra 160, 400 e 800, Ektar 100, Gold 200, UltraMax 400 e ColorPlus 200;
+- positivos (cromo): Ektachrome E100 e Kodachrome 64;
+- negativos de cinema: Vision3 250D e 500T, com halação;
+- preto e branco: Tri-X 400, T-Max 100 e T-Max P3200.
+
+Cada perfil é uma LUT 3D 33³ gerada de um modelo com curva característica por camada (pé e ombro), balanço,
+desvio de matiz e saturação por setor, tratamento de tons de pele, tonalidade de sombras e realces, granulação
+e halação. Há ajustes individuais de intensidade, contraste, saturação, calor, grão e halação.
+
+**Predefinições.** São 12 de fábrica (combinações de filme, lente e ajustes). O usuário pode:
+- **salvar** com nome digitado (em `/usuarios/admin/Lume/predefinicoes`);
+- **compartilhar**, que grava o arquivo `.lumepreset` em `/disco/predefinicoes` (volume de boot);
+- **importar** arquivos `.lumepreset` de `/disco` e `/usuarios/admin`; arquivos inválidos são recusados.
+
+Uma predefinição aplica só o "visual": não mexe nas máscaras nem no ponto de foco.
+
+**Honestidade sobre o que é aproximado:**
+- Os perfis de lente e de filme são **aproximações visuais ajustadas a olho** a partir de características
+  publicamente descritas. **Não são medições** de lentes ou filmes reais e não reproduzem a física exata. A
+  interface diz isso no painel de filmes.
+- Kodak, Portra, Ektar, Ektachrome, Kodachrome, Vision3, Tri-X, T-Max, Gold, UltraMax e ColorPlus são marcas
+  da Eastman Kodak Company. Helios, Jupiter, Petzval, Optex, ARRI e Zeiss são marcas de seus donos. Os nomes
+  só identificam o que se tenta imitar.
+- A detecção de assunto e profundidade é **heurística, sem IA**: nitidez local, tons de pele (YCbCr) e
+  posição no quadro. Funciona quando o assunto é a parte mais nítida ou tem pele. Em fotos com tudo em foco,
+  o resultado se apoia só na posição.
+- Uma foto 2D não guarda perspectiva. A "compressão" de teleobjetiva **não é recriada**: a distância focal do
+  zoom muda o enquadramento (recorte central, até 3×), a distorção e a quantidade de desfoque.
+
+Testes:
+- **32 unitários:**
+  - parâmetros padrão devolvem a foto original (erro ≤ 1/255);
+  - +1 EV dobra a luz;
+  - o tom nunca inverte a ordem, mesmo com ajustes extremos;
+  - realces recuperam luz estourada;
+  - curva e arquivo `.lume` (ida e volta);
+  - arquivos inválidos ou enormes não estouram buffers (ASan);
+  - olho de peixe em barril;
+  - plano de foco nítido com fundo desfocado;
+  - bokeh redondo na lente neutra e em olho de gato na Helios;
+  - P&B neutro e os 14 filmes;
+  - máscaras;
+  - estimativa de assunto;
+  - grão repetível;
+  - redução de ruído e nitidez;
+  - zlib, PNG, QOI e PPM sem perdas, e estrutura do JPEG.
+- **57 na vitrine**, pelos eventos reais de mouse, roda e teclado. Cobrem: deslizar a exposição,
+  Ctrl+Z/Ctrl+Y, predefinição, filme, Helios com desfoque automático (pessoa nítida, fundo desfocado),
+  antes/depois, curva, máscara arrastada, salvar predefinição com nome digitado, compartilhar, importar,
+  histórico, exportar JPEG e PNG e reabrir a edição.
+- O JPEG e o PNG exportados são **abertos pelo Pillow** no `./build.sh test`: um decodificador independente,
+  com PSNR de 40,4 dB entre os dois.
+
+Capturas: `v60_lume_biblioteca.png`, `v61_lume_filme_trix.png`, `v62_lume_helios_desfoque.png`,
+`v63_lume_antes_depois.png`, `v64_lume_curva.png`, `v65_lume_mascara.png`.
+
+**Limites atuais:**
+- **não abre JPEG** de câmera, porque ainda não há decodificador JPEG, só o gravador; abre PNG, BMP, QOI e PPM;
+- sem RAW, recorte/rotação, painel HSL nem pincel;
+- a revelação roda inteira a cada ajuste e não é progressiva, então em máquinas lentas a interface espera;
+- a exportação usa cerca de 70 bytes por pixel e recusa, com aviso, tamanhos que não cabem na memória
+  (por exemplo, 12 MP pede uns 840 MB: use 2048 px).
+
+**Achado no caminho (corrigido):** a tabela inicial de empilhamento de janelas listava só 14 das 16 janelas.
+Sobravam duas cópias do Explorador, e Forma 3D e Revela ficavam de fora. Com o Explorador aberto, a visão de
+tarefas (F8) o mostrava em vários cartões, e ele era desenhado mais de uma vez por quadro. Agora a tabela é
+conferida na compilação (`static_assert`: cada janela uma vez). Um cenário novo nas 4 resoluções confere
+"cada janela em um cartão só"; com a tabela antiga ele falha (conferido por mutação).
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -260,13 +373,14 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI e NVMe não integrados.
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
-- **Apps novos não criados:** editor de fotos tipo Lightroom (o Revela existente não foi ampliado),
-  Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e tempo de uso.
+- **Apps novos não criados:** Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e
+  tempo de uso. (O editor de fotos Lume foi criado: seção 2.12; falta o decodificador JPEG.)
 - **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) apps novos, um por rodada (editor de fotos, câmera, estúdio
-musical, jogo de plataforma, companheiro de desktop); (2) kernel (preemptivo, MMU, SMP).
+Ordem sugerida para as próximas rodadas: (1) decodificador JPEG (o Lume e o Navegador passam a abrir JPEG);
+(2) apps novos, um por rodada (câmera, estúdio musical, jogo de plataforma, companheiro de desktop);
+(3) kernel (preemptivo, MMU, SMP).

@@ -216,6 +216,113 @@ inline bool zlib_decompress(const uint8_t* in, size_t len, kbuf& out, const char
     return true;
 }
 
+// ------------------------------------------------------------------ DEFLATE (compressao)
+// Codificador DEFLATE com codigos de Huffman fixos (RFC 1951 3.2.6) e LZ77
+// guloso com cadeias de hash (janela de 32 KiB, ate 32 candidatos). Usado
+// pelos gravadores PNG. Nao e o menor arquivo possivel (sem Huffman dinamico),
+// mas e valido para qualquer descompactador.
+class Deflater {
+public:
+    bool run(const uint8_t* in, size_t n, kbuf& out) {
+        out_ = &out; bits_ = 0; nbits_ = 0; ok_ = true;
+        put(1, 1); put(1, 2);                                   // BFINAL = 1, BTYPE = 01 (fixo)
+        int32_t* head = static_cast<int32_t*>(kmalloc(sizeof(int32_t) * HSIZE));
+        int32_t* prev = static_cast<int32_t*>(kmalloc(sizeof(int32_t) * WIN));
+        if (!head || !prev) { if (head) kfree(head); if (prev) kfree(prev); return false; }
+        for (size_t i = 0; i < HSIZE; ++i) head[i] = -1;
+        auto insert = [&](size_t p) {
+            if (p + 2 >= n) return;
+            uint32_t h = hash3(in + p);
+            prev[p & (WIN - 1)] = head[h];
+            head[h] = static_cast<int32_t>(p);
+        };
+        size_t i = 0;
+        while (i < n && ok_) {
+            size_t best = 0, dist = 0;
+            if (i + 2 < n) {
+                size_t maxl = n - i < 258 ? n - i : 258;
+                int32_t cand = head[hash3(in + i)];
+                for (int chain = 0; cand >= 0 && chain < 32; ++chain) {
+                    size_t c = static_cast<size_t>(cand);
+                    if (c >= i || i - c > WIN) break;
+                    if (in[c + best] == in[i + best]) {
+                        size_t l = 0;
+                        while (l < maxl && in[c + l] == in[i + l]) ++l;
+                        if (l > best) { best = l; dist = i - c; if (l == maxl) break; }
+                    }
+                    cand = prev[c & (WIN - 1)];
+                }
+            }
+            if (best >= 3) {
+                emit_length(best);
+                emit_distance(dist);
+                for (size_t k = 0; k < best; ++k) insert(i + k);
+                i += best;
+            } else {
+                insert(i);
+                emit_symbol(in[i]);
+                ++i;
+            }
+        }
+        emit_symbol(256);
+        if (nbits_) out_->push(static_cast<char>(bits_ & 0xFF));
+        kfree(head); kfree(prev);
+        return ok_;
+    }
+
+private:
+    static constexpr size_t HSIZE = 1u << 15, WIN = 32768;
+    static uint32_t hash3(const uint8_t* p) { return ((static_cast<uint32_t>(p[0]) << 10) ^ (static_cast<uint32_t>(p[1]) << 5) ^ p[2]) & (HSIZE - 1); }
+    void put(uint32_t v, int n) {
+        bits_ |= static_cast<uint64_t>(v) << nbits_;
+        nbits_ += n;
+        while (nbits_ >= 8) { if (!out_->push(static_cast<char>(bits_ & 0xFF))) ok_ = false; bits_ >>= 8; nbits_ -= 8; }
+    }
+    void put_rev(uint32_t code, int n) {                      // codigos de Huffman vao do bit mais alto
+        uint32_t r = 0;
+        for (int k = 0; k < n; ++k) r |= ((code >> k) & 1u) << (n - 1 - k);
+        put(r, n);
+    }
+    void emit_symbol(uint32_t s) {
+        if (s < 144) put_rev(0x30 + s, 8);
+        else if (s < 256) put_rev(0x190 + (s - 144), 9);
+        else if (s < 280) put_rev(s - 256, 7);
+        else put_rev(0xC0 + (s - 280), 8);
+    }
+    void emit_length(size_t len) {
+        static constexpr uint16_t BASE[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+        static constexpr uint8_t EXT[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+        int c = 28;
+        while (c > 0 && BASE[c] > len) --c;
+        emit_symbol(257 + static_cast<uint32_t>(c));
+        if (EXT[c]) put(static_cast<uint32_t>(len - BASE[c]), EXT[c]);
+    }
+    void emit_distance(size_t d) {
+        static constexpr uint16_t BASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+        static constexpr uint8_t EXT[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+        int c = 29;
+        while (c > 0 && BASE[c] > d) --c;
+        put_rev(static_cast<uint32_t>(c), 5);
+        if (EXT[c]) put(static_cast<uint32_t>(d - BASE[c]), EXT[c]);
+    }
+    kbuf*    out_ = nullptr;
+    uint64_t bits_ = 0;
+    int      nbits_ = 0;
+    bool     ok_ = true;
+};
+
+// zlib (RFC 1950): cabecalho 78 9C, DEFLATE e Adler-32.
+inline bool zlib_compress(const uint8_t* in, size_t n, kbuf& out) {
+    out.clear();
+    out.push(static_cast<char>(0x78));
+    out.push(static_cast<char>(0x9C));
+    Deflater d;
+    if (!d.run(in, n, out)) return false;
+    uint32_t a = adler32(in, n);
+    for (int k = 3; k >= 0; --k) out.push(static_cast<char>((a >> (k * 8)) & 0xFF));
+    return true;
+}
+
 // GZIP (RFC 1952) com verificacao de CRC32 e ISIZE.
 inline bool gunzip(const uint8_t* in, size_t len, kbuf& out, const char** err = nullptr, char* orig_name = nullptr, size_t name_cap = 0) {
     auto e = [&](const char* m) { if (err) *err = m; return false; };

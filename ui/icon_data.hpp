@@ -102,7 +102,8 @@ enum Icon : uint16_t {
     ICON_TOUCH = 92,
     ICON_SPHERE = 93,
     ICON_LAYERS = 94,
-    ICON_COUNT = 95
+    ICON_APERTURE = 95,
+    ICON_COUNT = 96
 };
 
 constexpr IconDef ICONS[] = {
@@ -201,7 +202,9 @@ constexpr IconDef ICONS[] = {
     {ICON_TOUCH, 70, "D 500 500 95 O 500 500 240 240 O 500 500 390 390"},
     {ICON_SPHERE, 70, "O 500 500 380 380 A 500 500 380 130 180 360 A 500 500 130 380 270 450"},
     {ICON_LAYERS, 70, "M 500 880 L 880 680 L 500 480 L 120 680 L 500 880 M 120 500 L 500 300 L 880 500 M 120 320 L 500 120 L 880 320"},
+    {ICON_APERTURE, 70, "O 500 500 400 400 M 500 325 L 898 535 M 652 412 L 669 863 M 652 588 L 271 828 M 500 675 L 102 465 M 348 588 L 331 137 M 348 412 L 729 172"},
 };
+static_assert(sizeof(ICONS) / sizeof(ICONS[0]) == ICON_COUNT, "cada icone precisa de um desenho, na ordem do id");
 
 // Pas do logotipo (catavento) para desenho colorido.
 constexpr const char* LOGO_BLADES[4] = {

@@ -43,6 +43,12 @@ inline bool starts_with(const char* s, const char* prefix) {
     while (*prefix) { if (*s++ != *prefix++) return false; }
     return true;
 }
+inline bool ends_with(const char* s, const char* suffix) {
+    size_t a = strlen(s), b = strlen(suffix);
+    if (b > a) return false;
+    for (size_t i = 0; i < b; ++i) if (s[a - b + i] != suffix[i]) return false;
+    return true;
+}
 
 inline char to_lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
 
