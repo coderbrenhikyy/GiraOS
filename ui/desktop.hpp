@@ -201,6 +201,7 @@ public:
                 (f == WIN_TERMINAL || (f >= 0 && apps_[f]) || popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || exp_search_focus_))
                 scene_dirty_ = true;
         }
+        shell_.tick();                     // ping/dns do terminal progridem sem bloquear
         if (con_->version() != con_version_) { con_version_ = con_->version(); if (windows_[WIN_TERMINAL].open) scene_dirty_ = true; }
         // espectro/progresso do player animam a ~30 Hz enquanto toca
         if (focused() == WIN_IDE && phase != ide_caret_) { ide_caret_ = phase; scene_dirty_ = true; }

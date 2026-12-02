@@ -12,6 +12,7 @@
 #include "../ps2_mouse.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../net_native.hpp"
 
 namespace {
 constexpr uint16_t COM1 = 0x3F8;
@@ -281,5 +282,9 @@ void shutdown(const BootInfo& info) {
 }
 
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+
+void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
+net::Nic* net_nic() { return net_native::g_ok ? &net_native::g_vnet : nullptr; }
+const char* net_status() { return net_native::g_status; }
 } // namespace hal
 #endif

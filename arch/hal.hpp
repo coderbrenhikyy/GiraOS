@@ -59,6 +59,15 @@ bool        write_boot_file(const char* path, const void* data, size_t size); //
 const char* cpu_features();                      // extensoes detectadas (SSE4.2/AVX2/NEON/SVE2/...)
 } // namespace hal
 
+// v1.2: rede. A placa e descoberta no init da HAL (somente no modo nativo:
+// no modo firmware o driver do proprio UEFI e dono do dispositivo).
+namespace net { class Nic; }
+namespace hal {
+void        net_init(const BootInfo& info);
+net::Nic*   net_nic();                           // nullptr se nao ha placa suportada
+const char* net_status();                        // descricao para diagnostico
+} // namespace hal
+
 namespace audio { class Sink; }
 namespace hal {
 void         audio_init(const BootInfo& info);  // chamado apos o KHeap (precisa de memoria DMA)

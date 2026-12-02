@@ -7,6 +7,7 @@
 #include "../kernel/vfs.hpp"
 #include "compositor.hpp"
 #include "apps.hpp"
+#include "../net/net.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
 enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER };
@@ -22,6 +23,7 @@ struct ShellContext {
     SystemStats*    stats = nullptr;
     Compositor*     gfx = nullptr;
     audio::Player*  player = nullptr;
+    net::Stack*     net = nullptr;      // nullptr = pilha global do kernel
 };
 
 class Shell {
@@ -38,6 +40,11 @@ public:
         len_ = cursor_ = 0;
         con_->line("GiraShell 1.0 — digite 'ajuda' para ver os comandos.", Tone::ACCENT);
     }
+
+    // Avanca o comando de rede em andamento (ping/dns). A area de trabalho
+    // chama a cada quadro; nada aqui bloqueia.
+    void tick() { if (job_.kind != NetJob::NONE) job_step(); }
+    bool busy() const { return job_.kind != NetJob::NONE; }
 
     int  cwd() const { return cwd_; }
     void set_cwd(int dir) { if (ctx_.fs->is_valid(dir) && ctx_.fs->node(dir).is_dir) cwd_ = dir; }
@@ -72,7 +79,12 @@ public:
             case Key::TAB: complete(); return true;
             case Key::CHAR:
                 if (ev.mods & Mod::CTRL) {
-                    if (ev.cp == 'c') { con_->line("^C", Tone::DIM); set_input(""); return true; }
+                    if (ev.cp == 'c') {
+                        con_->line("^C", Tone::DIM);
+                        if (job_.kind != NetJob::NONE) finish_job(true);
+                        set_input("");
+                        return true;
+                    }
                     if (ev.cp == 'l') { con_->clear(); return true; }
                     if (ev.cp == 'u') { set_input(""); return true; }
                     if (ev.cp == 'a') { cursor_ = 0; return true; }
@@ -106,6 +118,10 @@ public:
         int argc = tokenize(buf, argv, 12);
         if (argc == 0) return;
         const char* c = argv[0];
+        if (job_.kind != NetJob::NONE) {
+            con_->line("aguarde o comando de rede terminar (Ctrl+C cancela)", Tone::WARN);
+            return;
+        }
 
         if (is(c, "ajuda", "help")) cmd_help();
         else if (is(c, "limpar", "clear")) con_->clear();
@@ -145,6 +161,9 @@ public:
         else if (is(c, "reiniciar", "reboot")) { con_->line("Reiniciando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::REBOOT; }
         else if (is(c, "desligar", "shutdown")) { con_->line("Desligando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::SHUTDOWN; }
         else if (is(c, "sobre", "about")) cmd_about();
+        else if (is(c, "rede", "net")) cmd_net(argc > 1 ? argv[1] : nullptr);
+        else if (is(c, "ping")) cmd_ping(argc, argv);
+        else if (is(c, "dns", "nslookup")) { if (need(argc, 2, "dns <nome>")) start_job(NetJob::DNS, argv[1], 0); }
         else if (apps_command(argc, argv)) {}
         else {
             char msg[96];
@@ -349,6 +368,7 @@ private:
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
+        con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>", Tone::NORMAL);
         con_->line("Musica   : tocar <arq|pasta> (sem arg alterna) parar proxima anterior volume <0-100> buscar <seg> fila player", Tone::NORMAL);
         con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+L limpa, Ctrl+C cancela, PgUp/PgDn rolam", Tone::DIM);
     }
@@ -821,6 +841,245 @@ private:
         con_->line("GiraOS Elite 1.0 — sistema operacional bare-metal escrito do zero", Tone::ACCENT);
         con_->line("C++20 freestanding + Assembly inline, sem libc, POSIX ou kernel de terceiros.");
         con_->line("Boot UEFI nativo em x86_64 e ARM64, compositor proprio, OmniFS em RAM.");
+    }
+
+    // ---------- rede ----------
+    struct NetJob {
+        enum Kind : uint8_t { NONE, PING, DNS };
+        static constexpr int MAX = 20;
+        Kind     kind = NONE;
+        bool     resolved = false;
+        char     host[96] = "";
+        uint32_t ip = 0;
+        int      count = 0, sent = 0, received = 0, lost = 0, unreachable = 0, corrupt = 0, errors = 0;
+        uint16_t base_seq = 0;
+        uint64_t start_us = 0, next_send_us = 0;
+        uint64_t sent_at[MAX] = {};
+        uint8_t  done[MAX] = {};
+        uint32_t rtt_min = 0, rtt_max = 0;
+        uint64_t rtt_sum = 0;
+    };
+    NetJob job_{};
+
+    net::Stack& netstack() { return ctx_.net ? *ctx_.net : net::stack(); }
+
+    static void fmt_ms(char* out, size_t cap, uint64_t us) {      // 1234 us -> "1,23 ms"
+        out[0] = 0;
+        kstd::cat_u64(out, us / 1000, cap);
+        kstd::strcat_safe(out, ",", cap);
+        kstd::cat_u64_pad(out, (us % 1000) / 10, 2, cap);
+        kstd::strcat_safe(out, " ms", cap);
+    }
+
+    void cmd_net(const char* sub) {
+        net::Stack& s = netstack();
+        char v[160];
+        if (sub && is(sub, "renovar", "renew")) {
+            if (!s.has_nic()) { con_->line("rede: nenhuma placa de rede", Tone::ERR); return; }
+            s.request_dhcp();
+            con_->line(s.up() ? "DHCP: renovando a concessao (REQUEST ao servidor)" : "DHCP: procurando servidor (DISCOVER)", Tone::OK);
+            return;
+        }
+        if (sub && is(sub, "arp")) {
+            int shown = 0;
+            for (int i = 0; i < net::Stack::ARP_N; ++i) {
+                const net::ArpEntry& e = s.arp_table()[i];
+                if (e.state == net::ARP_FREE) continue;
+                char ip[20], mac[24];
+                net::format_ip(e.ip, ip, sizeof(ip));
+                net::format_mac(e.mac, mac, sizeof(mac));
+                kstd::strcpy_safe(v, e.state == net::ARP_RESOLVED ? mac : "(aguardando resposta)", sizeof(v));
+                kv(ip, v);
+                ++shown;
+            }
+            if (!shown) con_->line("(tabela ARP vazia)", Tone::DIM);
+            return;
+        }
+        if (sub) { con_->line("uso: rede [renovar|arp]", Tone::WARN); return; }
+        if (!s.has_nic()) {
+            kv("Placa", s.nic_name(), Tone::WARN);
+            kv("Estado", hal::net_status(), Tone::DIM);
+            return;
+        }
+        kstd::strcpy_safe(v, s.nic_name(), sizeof(v));
+        kstd::strcat_safe(v, s.link() ? " · enlace ativo" : " · enlace desligado", sizeof(v));
+        kv("Placa", v, s.link() ? Tone::NORMAL : Tone::WARN);
+        net::format_mac(s.mac(), v, sizeof(v)); kv("MAC", v);
+        if (s.ip()) {
+            net::format_ip(s.ip(), v, sizeof(v));
+            kstd::strcat_safe(v, "/", sizeof(v));
+            int pfx = net::mask_prefix(s.mask());
+            kstd::cat_u64(v, static_cast<uint64_t>(pfx < 0 ? 0 : pfx), sizeof(v));
+            kv("IPv4", v, Tone::OK);
+            net::format_ip(s.mask(), v, sizeof(v)); kv("Mascara", v);
+        } else kv("IPv4", "— (sem endereco)", Tone::WARN);
+        if (s.gateway()) { net::format_ip(s.gateway(), v, sizeof(v)); kv("Gateway", v); } else kv("Gateway", "—");
+        if (s.dns()) { net::format_ip(s.dns(), v, sizeof(v)); kv("DNS", v); } else kv("DNS", "—");
+        kstd::strcpy_safe(v, net::dhcp_state_str(s.dhcp_state()), sizeof(v));
+        if (s.dhcp_state() == net::DhcpState::BOUND || s.dhcp_state() == net::DhcpState::RENEWING || s.dhcp_state() == net::DhcpState::REBINDING) {
+            char ip[20];
+            net::format_ip(s.dhcp_server(), ip, sizeof(ip));
+            kstd::strcat_safe(v, " por ", sizeof(v)); kstd::strcat_safe(v, ip, sizeof(v));
+            kstd::strcat_safe(v, " · renova em ", sizeof(v)); kstd::cat_u64(v, s.renew_in_s(), sizeof(v));
+            kstd::strcat_safe(v, " s · expira em ", sizeof(v)); kstd::cat_u64(v, s.lease_remaining_s(), sizeof(v));
+            kstd::strcat_safe(v, " s", sizeof(v));
+        }
+        kv("DHCP", v);
+        const net::Stats& st = s.stats();
+        v[0] = 0;
+        kstd::cat_u64(v, st.rx_frames, sizeof(v)); kstd::strcat_safe(v, " recebidos (", sizeof(v));
+        kstd::cat_u64(v, st.rx_bytes >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB) · ", sizeof(v));
+        kstd::cat_u64(v, st.tx_frames, sizeof(v)); kstd::strcat_safe(v, " enviados (", sizeof(v));
+        kstd::cat_u64(v, st.tx_bytes >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB)", sizeof(v));
+        kv("Quadros", v);
+        v[0] = 0;
+        kstd::cat_u64(v, st.rx_dropped, sizeof(v)); kstd::strcat_safe(v, " descartados · ", sizeof(v));
+        kstd::cat_u64(v, st.rx_bad_checksum, sizeof(v)); kstd::strcat_safe(v, " somas invalidas · ", sizeof(v));
+        kstd::cat_u64(v, st.tx_failed, sizeof(v)); kstd::strcat_safe(v, " falhas de envio", sizeof(v));
+        kv("Erros", v, (st.rx_bad_checksum || st.tx_failed) ? Tone::WARN : Tone::DIM);
+    }
+
+    void cmd_ping(int argc, char** argv) {
+        const char* host = nullptr;
+        int64_t count = 4;
+        for (int i = 1; i < argc; ++i) {
+            if (is(argv[i], "-c") && i + 1 < argc) {
+                if (!kstd::parse_i64(argv[++i], count) || count < 1 || count > NetJob::MAX) {
+                    con_->line("ping: -c aceita de 1 a 20", Tone::ERR);
+                    return;
+                }
+            } else if (!host) host = argv[i];
+        }
+        if (!host) { con_->line("uso: ping <ip|nome> [-c N]", Tone::WARN); return; }
+        start_job(NetJob::PING, host, static_cast<int>(count));
+    }
+
+    void start_job(NetJob::Kind kind, const char* host, int count) {
+        net::Stack& s = netstack();
+        if (!s.has_nic()) { con_->line(kind == NetJob::PING ? "ping: nenhuma placa de rede" : "dns: nenhuma placa de rede", Tone::ERR); return; }
+        job_ = NetJob{};
+        job_.kind = kind;
+        job_.count = count;
+        kstd::strcpy_safe(job_.host, host, sizeof(job_.host));
+        job_.start_us = s.now_us();
+        job_.base_seq = static_cast<uint16_t>(s.now_us() * 2654435761ULL >> 7);
+        job_step();
+    }
+
+    void finish_job(bool cancelled) {
+        if (job_.kind == NetJob::PING && job_.resolved) {
+            char l[160], ip[20];
+            net::format_ip(job_.ip, ip, sizeof(ip));
+            kstd::strcpy_safe(l, "--- ", sizeof(l)); kstd::strcat_safe(l, job_.host, sizeof(l));
+            kstd::strcat_safe(l, ": estatisticas do ping ---", sizeof(l));
+            con_->line(l, Tone::DIM);
+            l[0] = 0;
+            kstd::cat_u64(l, static_cast<uint64_t>(job_.sent), sizeof(l)); kstd::strcat_safe(l, " enviados, ", sizeof(l));
+            kstd::cat_u64(l, static_cast<uint64_t>(job_.received), sizeof(l)); kstd::strcat_safe(l, " recebidos, ", sizeof(l));
+            uint64_t loss = job_.sent ? static_cast<uint64_t>(job_.sent - job_.received) * 100 / static_cast<uint64_t>(job_.sent) : 0;
+            kstd::cat_u64(l, loss, sizeof(l)); kstd::strcat_safe(l, "% de perda", sizeof(l));
+            if (cancelled) kstd::strcat_safe(l, " (cancelado)", sizeof(l));
+            con_->line(l, job_.received == job_.sent && job_.sent ? Tone::OK : Tone::WARN);
+            if (job_.received) {
+                char a[24], b[24], c[24];
+                fmt_ms(a, sizeof(a), job_.rtt_min);
+                fmt_ms(b, sizeof(b), job_.rtt_sum / static_cast<uint64_t>(job_.received));
+                fmt_ms(c, sizeof(c), job_.rtt_max);
+                kstd::strcpy_safe(l, "rtt min/med/max = ", sizeof(l));
+                kstd::strcat_safe(l, a, sizeof(l)); kstd::strcat_safe(l, " / ", sizeof(l));
+                kstd::strcat_safe(l, b, sizeof(l)); kstd::strcat_safe(l, " / ", sizeof(l));
+                kstd::strcat_safe(l, c, sizeof(l));
+                con_->line(l, Tone::DIM);
+            }
+        }
+        job_.kind = NetJob::NONE;
+    }
+
+    void job_step() {
+        net::Stack& s = netstack();
+        uint64_t now = s.now_us();
+        const char* who = job_.kind == NetJob::PING ? "ping: " : "dns: ";
+        char l[192];
+        if (!job_.resolved) {
+            const char* err = nullptr;
+            net::Resolve r = s.resolve(job_.host, job_.ip, &err);
+            if (r == net::Resolve::PENDING) {
+                if (now - job_.start_us > 12 * net::Stack::SEC) { err = "tempo esgotado"; r = net::Resolve::FAILED; }
+                else return;
+            }
+            if (r == net::Resolve::FAILED) {
+                kstd::strcpy_safe(l, who, sizeof(l)); kstd::strcat_safe(l, job_.host, sizeof(l));
+                kstd::strcat_safe(l, ": ", sizeof(l)); kstd::strcat_safe(l, err ? err : "falha", sizeof(l));
+                con_->line(l, Tone::ERR);
+                job_.kind = NetJob::NONE;
+                return;
+            }
+            job_.resolved = true;
+            char ip[20];
+            net::format_ip(job_.ip, ip, sizeof(ip));
+            if (job_.kind == NetJob::DNS) {
+                kstd::strcpy_safe(l, job_.host, sizeof(l)); kstd::strcat_safe(l, " -> ", sizeof(l)); kstd::strcat_safe(l, ip, sizeof(l));
+                con_->line(l, Tone::OK);
+                job_.kind = NetJob::NONE;
+                return;
+            }
+            kstd::strcpy_safe(l, "PING ", sizeof(l)); kstd::strcat_safe(l, job_.host, sizeof(l));
+            kstd::strcat_safe(l, " (", sizeof(l)); kstd::strcat_safe(l, ip, sizeof(l));
+            kstd::strcat_safe(l, "): 56 bytes de dados", sizeof(l));
+            con_->line(l, Tone::ACCENT);
+            job_.next_send_us = now;
+        }
+        // respostas e tempos esgotados
+        for (int i = 0; i < job_.sent; ++i) {
+            if (job_.done[i]) continue;
+            uint32_t rtt = 0;
+            uint8_t ttl = 0;
+            net::PingState st = s.ping_state(static_cast<uint16_t>(job_.base_seq + i), &rtt, &ttl);
+            l[0] = 0;
+            if (st == net::PingState::REPLIED) {
+                char ip[20], ms[24];
+                net::format_ip(job_.ip, ip, sizeof(ip));
+                fmt_ms(ms, sizeof(ms), rtt);
+                kstd::strcpy_safe(l, "64 bytes de ", sizeof(l)); kstd::strcat_safe(l, ip, sizeof(l));
+                kstd::strcat_safe(l, ": seq=", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(i + 1), sizeof(l));
+                kstd::strcat_safe(l, " ttl=", sizeof(l)); kstd::cat_u64(l, ttl, sizeof(l));
+                kstd::strcat_safe(l, " tempo=", sizeof(l)); kstd::strcat_safe(l, ms, sizeof(l));
+                con_->line(l);
+                if (!job_.received || rtt < job_.rtt_min) job_.rtt_min = rtt;
+                if (rtt > job_.rtt_max) job_.rtt_max = rtt;
+                job_.rtt_sum += rtt;
+                ++job_.received;
+                job_.done[i] = 1;
+                continue;
+            }
+            const char* why = nullptr;
+            if (st == net::PingState::UNREACHABLE) { why = "destino inalcancavel"; ++job_.unreachable; }
+            else if (st == net::PingState::CORRUPT) { why = "resposta corrompida (dados nao conferem)"; ++job_.corrupt; }
+            else if (st == net::PingState::NONE || now - job_.sent_at[i] >= 2 * net::Stack::SEC) { why = "tempo esgotado"; ++job_.lost; }
+            if (!why) continue;
+            kstd::strcpy_safe(l, "seq=", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(i + 1), sizeof(l));
+            kstd::strcat_safe(l, ": ", sizeof(l)); kstd::strcat_safe(l, why, sizeof(l));
+            con_->line(l, Tone::WARN);
+            job_.done[i] = 1;
+        }
+        if (job_.sent < job_.count && now >= job_.next_send_us) {
+            int i = job_.sent++;
+            job_.sent_at[i] = now;
+            job_.next_send_us = now + net::Stack::SEC;
+            net::SendStatus r = s.ping_send(job_.ip, static_cast<uint16_t>(job_.base_seq + i));
+            if (static_cast<int8_t>(r) < 0) {
+                kstd::strcpy_safe(l, "seq=", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(i + 1), sizeof(l));
+                kstd::strcat_safe(l, ": ", sizeof(l)); kstd::strcat_safe(l, net::send_status_str(r), sizeof(l));
+                con_->line(l, Tone::ERR);
+                job_.done[i] = 1;
+                ++job_.errors;
+            }
+        }
+        if (job_.sent == job_.count) {
+            bool all = true;
+            for (int i = 0; i < job_.sent; ++i) if (!job_.done[i]) all = false;
+            if (all) finish_job(false);
+        }
     }
 
     ShellContext ctx_{};

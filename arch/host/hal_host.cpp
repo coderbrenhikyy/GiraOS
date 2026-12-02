@@ -84,3 +84,27 @@ const char* audio_status() { return g_mixer.name(); }
 }
 uint64_t host_audio_frames() { return g_mixer.total_written_; }
 uint32_t host_audio_peak() { return g_mixer.peak_; }
+
+// ---------------------------------------------------------------- rede do simulador
+// virtio-net simulada (PCI falsa + virtqueues) ligada ao roteador virtual de
+// arch/host/vrouter.hpp. O driver usado e o mesmo virtio_net::Driver do kernel.
+#include "vnet_sim.hpp"
+namespace {
+vnet::Bench g_vnet;
+bool g_vnet_ok = false;
+bool g_vnet_tried = false;
+uint64_t vnet_clock() { return g_now / 1000; }
+}
+namespace hal {
+void net_init(const BootInfo&) {
+    static constexpr uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    g_vnet_tried = true;
+    g_vnet_ok = g_vnet.init(&vnet_clock, mac);
+}
+net::Nic* net_nic() { return g_vnet_ok ? &g_vnet.nic : nullptr; }
+const char* net_status() {
+    if (!g_vnet_tried) return "rede nao iniciada";
+    return g_vnet_ok ? "virtio-net simulada (roteador virtual do simulador)" : "falha ao iniciar a virtio-net simulada";
+}
+}
+vnet::Bench& host_vnet() { return g_vnet; }

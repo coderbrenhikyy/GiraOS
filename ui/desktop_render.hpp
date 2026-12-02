@@ -274,11 +274,13 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     g.text(cr.x + px(8), ty, date, theme_.text2, bf);
     g.text(cr.x + px(8) + dw + sp, g.vcenter(cr, tf), hm, fg, tf);
     rx = cr.x - px(2);
-    auto status_icon = [&](uint16_t ic, Hit k) {
+    auto status_icon = [&](uint16_t ic, Hit k, bool on = true) {
         Rect r = {rx - px(30), px(3), px(30), MB() - px(6)};
         bool hv = ui_.hot(r, k);
         if (hv || (k == Hit::STATUS_CC && popup_ == Popup::CONTROL) || (k == Hit::STATUS_SEARCH && popup_ == Popup::SPOTLIGHT)) g.fill_round(r, px(5), theme_.hover);
-        g.icon_center(r, px(16), ic, fg);
+        Color c = fg;
+        if (!on) c.a = static_cast<uint8_t>(c.a * 2 / 5);   // apagado: sem endereco IP
+        g.icon_center(r, px(16), ic, c);
         rx = r.x;
         return r;
     };
@@ -298,7 +300,7 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     }
     status_icon(gfont::ICON_SEARCH, Hit::STATUS_SEARCH);
     status_icon(gfont::ICON_VOLUME, Hit::STATUS_VOL);
-    status_icon(gfont::ICON_WIFI, Hit::STATUS_NET);
+    status_icon(gfont::ICON_WIFI, Hit::STATUS_NET, net::stack().up());
     if (settings_->show_fps) {
         char m[48] = "";
         kstd::cat_u64(m, stats_->fps, sizeof(m)); kstd::strcat_safe(m, " FPS · CPU ", sizeof(m));

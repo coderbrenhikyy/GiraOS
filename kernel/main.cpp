@@ -1,6 +1,7 @@
 // GiraOS Elite 1.0 — ponto de entrada do kernel e laco principal.
 #include "kernel.hpp"
 #include "fat.hpp"
+#include "../net/net.hpp"
 
 namespace {
 constinit MemoryManager      g_mm{};
@@ -62,6 +63,11 @@ void kernel_init(BootInfo* bi) {
     hal::serial_write("[GiraOS Elite] Audio: ");
     hal::serial_write(hal::audio_status());
     hal::serial_write("\n");
+    hal::net_init(*bi);
+    net::stack().attach(hal::net_nic());           // inicia o DHCP se houver placa
+    hal::serial_write("[GiraOS Elite] Rede: ");
+    hal::serial_write(hal::net_status());
+    hal::serial_write("\n");
     g_sched.init();
     g_fs.init(*bi, hal::arch_name(), hal::hw_bus_info());
     g_player.init(&g_fs, hal::audio_sink());
@@ -95,6 +101,13 @@ void kernel_step() {
     }
     uint64_t t1 = hal::read_ticks();
     if (events) { L.busy += t1 - t0; g_sched.account(TaskScheduler::SVC_INPUT, t1 - t0); }
+
+    // 1b. Rede: quadros recebidos e temporizadores (ARP/DHCP/DNS) em microssegundos.
+    {
+        uint64_t el = t1 - L.start;
+        uint64_t now_us = el / L.freq * 1000000ULL + (el % L.freq) * 1000000ULL / L.freq;
+        if (net::stack().poll(now_us)) L.busy += hal::read_ticks() - t1;
+    }
 
     // 2. Quadro a 60 Hz: workers cooperativos + composicao sob demanda.
     if (t1 >= L.next_frame) {

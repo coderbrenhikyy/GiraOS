@@ -11,6 +11,7 @@
 #include "../efi_fw.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../net_native.hpp"
 
 namespace {
 constexpr uint32_t UART_DR = 0x00;
@@ -241,5 +242,9 @@ InputEvent poll_input() {
 void reboot(const BootInfo& info)   { efi_rt::reset(info, EfiResetCold); }
 void shutdown(const BootInfo& info) { efi_rt::reset(info, EfiResetShutdown); }
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+
+void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
+net::Nic* net_nic() { return net_native::g_ok ? &net_native::g_vnet : nullptr; }
+const char* net_status() { return net_native::g_status; }
 } // namespace hal
 #endif

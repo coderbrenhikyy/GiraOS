@@ -6,6 +6,7 @@
 // verifica invariantes e grava capturas de tela em PPM.
 #include "../kernel/kernel.hpp"
 #include "../arch/host/hal_host.hpp"
+#include "../arch/host/vnet_sim.hpp"
 #include "../arch/ps2_keyboard.hpp"
 #include "../arch/ps2_mouse.hpp"
 #include "../arch/serial_decoder.hpp"
@@ -1358,6 +1359,12 @@ int scenario(Sim& s) {
     key(Key::F4);
     run_ms(50);
     shot(s, "05_terminal");
+    // v1.2: rede pelo laco principal do kernel (virtio-net simulada + roteador virtual)
+    CHECK(net::stack().up() && net::stack().ip() == net::ipv4(10, 0, 2, 15) && net::stack().gateway() == net::ipv4(10, 0, 2, 2),
+          "kernel: DHCP concluido pelo laco principal (virtio-net simulada)");
+    cmd("ping 10.0.2.2 -c 1");
+    run_ms(1500);
+    CHECK(console_has("1 enviados, 1 recebidos, 0% de perda"), "terminal: ping no gateway pelo kernel");
 
     // Monitor de tarefas
     key(Key::F3);
@@ -1965,6 +1972,8 @@ int showcase(Sim& s) {
     CHECK(kheap().check(), "heap integro apos a vitrine");
     return 0;
 }
+
+#include "net_tests.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1994,6 +2003,7 @@ int main(int argc, char** argv) {
         test_markdown();
         test_ide();
         test_shell_apps();
+        test_net();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

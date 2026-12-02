@@ -11,8 +11,8 @@ nesta rodada (o da v1.1 não foi reconfirmado).
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 291 aprovados, 0 falhas (eram 271) |
-| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 48 aprovados (eram 4 × 46) |
+| Testes unitários (ASan + UBSan) | 405 aprovados, 0 falhas (eram 271 na v1.1; 114 novos de rede) |
+| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 50 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 | 45 aprovadas, 59 capturas (14 em `docs/capturas/`) |
 | Boot em QEMU / hardware físico | **não executado** |
@@ -51,13 +51,52 @@ O teste cruzado da imagem SD mostrou que `kernel/fat.hpp` só aceitava volumes s
 partições, então `montar` falhava em qualquer imagem de cartão/pendrive real. Corrigido: entra na
 primeira partição FAT do MBR, com checagem de limites (teste com tabela hostil incluído).
 
+### 2.5 Rede base: virtio-net, Ethernet, ARP, IPv4, ICMP, UDP, DHCP e DNS
+
+| Peça | Arquivo | O que faz |
+|---|---|---|
+| Interface de placa | `net/nic.hpp` | contrato entre driver e pilha |
+| Primitivas | `net/proto.hpp` | ordem de bytes, somas RFC 1071 (IPv4/ICMP/UDP com pseudo-cabeçalho), endereços |
+| Driver | `arch/virtio_net.hpp` | virtio 1.x por PCI (1AF4:1041 e 1AF4:1000 transicional), filas RX/TX, MAC e enlace pelo espaço do dispositivo; índices e tamanhos vindos do dispositivo são conferidos |
+| Descoberta | `arch/net_native.hpp` + HALs | só no modo nativo (no modo firmware o driver do UEFI é dono da placa) |
+| Pilha | `net/net.hpp` | Ethernet II; cache ARP (16 entradas, expiração, 3 tentativas, fila de 4 pacotes); IPv4 com soma, rota direta/gateway e entrega local (127/8 e o próprio IP); eco ICMP nos dois sentidos e erros "inalcançável"; UDP com multiplexação de portas; cliente DHCP (DISCOVER→OFFER→REQUEST→ACK, retransmissão 1–16 s, NAK, renovação em T1, religação em T2, expiração, queda de enlace); resolvedor DNS tipo A (3 tentativas, cache positivo e negativo, CNAME) |
+| Leitores hostis | `net/dns.hpp`, `net/dhcp.hpp` | ponteiros de compressão só para trás + limite de 16 saltos, rótulos reservados, nomes > 253 bytes, opções DHCP fora dos limites |
+| Terminal | `ui/shell.hpp` | `rede` (placa, MAC, IP/prefixo, gateway, DNS, estado do DHCP, contadores), `rede renovar`, `rede arp`, `ping <ip\|nome> [-c N]` e `dns <nome>`, sem bloquear (Ctrl+C cancela) |
+| Barra superior | `ui/desktop_render.hpp` | ícone de rede apagado sem endereço IP, aceso com IP válido |
+
+*Ajustes → Rede* (tela já existente, não alterada) passou a mostrar dados reais porque lê a mesma API,
+e o botão "Renovar DHCP" agora renova de verdade.
+
+**Como foi validado (somente simulação; nenhum hardware ou QEMU):**
+- o `virtio_net::Driver` real é inicializado pelo caminho PCI completo contra um espaço de configuração
+  falso cuja BAR é memória do hospedeiro (`arch/host/vnet_sim.hpp`). Limitação: memória comum em vez de
+  MMIO, então registradores como `queue_select` não reagem como num dispositivo real;
+- do outro lado das virtqueues há um roteador virtual (`arch/host/vrouter.hpp`) com rede no estilo do
+  QEMU "user" (10.0.2.2 gateway, 10.0.2.3 DNS, 10.0.2.15 concedido) e nomes no TLD reservado `.test`.
+  Ele tem soma de verificação e leitura de pacotes próprias, para conferir a pilha contra uma
+  implementação independente. Ao longo dos testes ele não encontrou nenhuma soma errada nem quadro curto;
+- testes: vetores do RFC 1071, 400 segmentos UDP comparados com a implementação independente, DNS
+  truncado em cada byte, 30 000 respostas DNS e 20 000 mensagens DHCP mutadas, 20 000 quadros
+  mutados no caminho de entrada inteiro, todos os estados do DHCP, ARP (cache, fila, expiração,
+  desistência), ping nos dois sentidos, broadcast ignorado, UDP, entradas inválidas do dispositivo,
+  anel de TX cheio e os comandos do terminal. Nos cenários de desktop, o kernel obtém IP pelo laço
+  principal e o `ping` do terminal recebe resposta.
+
+**Para testar no QEMU (não executado aqui):** `-netdev user,id=n0 -device virtio-net-pci,netdev=n0`.
+O ping para fora da rede "user" do QEMU depende de permissão de ICMP no hospedeiro.
+
+**Pendências da rede:** TCP, HTTP, TLS (o Navegador continua só com páginas locais); IPv6; Wi-Fi e
+outras placas Ethernet (e1000, RTL8139, USB); SNP do firmware no modo firmware; remontagem de
+fragmentos IPv4. O texto fixo no rodapé de *Ajustes → Rede* ainda cita TCP e SNP, que não existem:
+precisa ser corrigido quando a tela for revisada.
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
 a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:**
 
-- **Rede:** sem driver (virtio-net/Ethernet/Wi-Fi), TCP/IP, DHCP, DNS, HTTP ou TLS. O Navegador só abre
-  páginas locais e *Ajustes → Rede* é só interface. O ícone de Wi-Fi na barra superior é decorativo.
+- **Rede:** a base está pronta (seção 2.5). Faltam TCP, HTTP e TLS, então o Navegador ainda só abre
+  páginas locais. Também faltam Wi-Fi, IPv6 e outras placas.
 - **Navegador:** sem favoritos, histórico persistente, abas novas ou motor de busca configurável.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI, NVMe e TCP não integrados.
@@ -70,6 +109,6 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas, por dependência: (1) virtio-net + TCP/IP + DHCP/DNS + HTTP,
-testável no simulador; (2) TLS; (3) favoritos/busca no Navegador; (4) redesenho da IDE e da Música;
+Ordem sugerida para as próximas rodadas, por dependência: (1) TCP + HTTP sobre a pilha base,
+testável no mesmo roteador virtual; (2) TLS; (3) favoritos/busca no Navegador; (4) redesenho da IDE e da Música;
 (5) apps novos, um por rodada.
