@@ -610,6 +610,13 @@ void test_lume_showcase(Sim& s) {
     settle();
     CHECK(L.params().lens_a == kept.lens_a && L.params().film == kept.film && L.params().temp == kept.temp && L.params().mask[mi].on && L.params().auto_depth,
           "lume: reabrir a foto recupera a edicao do arquivo .lume");
+    // foto JPEG "de camera" gravada deitada com orientacao Exif 6: aparece em pe
+    int ji = -1;
+    for (int i = 0; i < L.photo_count(); ++i) if (kstd::streq(fs.node(L.photo_node(i)).name, "camera_vertical.jpg")) ji = i;
+    CHECK(ji >= 0 && L.select_photo(ji), "lume: abre JPEG de camera");
+    settle();
+    CHECK(L.preview_h() > L.preview_w(), "lume: orientacao Exif respeitada (foto em pe)");
+    shot(s, "v67_lume_jpeg_exif");
     CHECK(kheap().check(), "lume: heap integro");
     close_all();
 }

@@ -12,10 +12,11 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 550 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador e Lume) |
+| Testes unitários (ASan + UBSan) | 558 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume e JPEG) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46) |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 166 aprovadas, 74 capturas (28 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 168 aprovadas, 75 capturas (29 em `docs/capturas/`) |
+| Leitor JPEG contra o Pillow (libjpeg-turbo), 10 vetores | todos ≥ 51 dB de PSNR (praticamente idênticos) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
@@ -220,7 +221,7 @@ o Raspberry Pi continuam sem teste; ARMv7 não foi testado.
 Nova página **Conta** em Ajustes (também aberta pelo usuário no menu Iniciar e pelo cabeçalho da barra
 lateral de Ajustes):
 
-- **Escolher foto…** lista as imagens (PNG, BMP, PPM, QOI) de `/usuarios/admin` e `/disco`;
+- **Escolher foto…** lista as imagens (PNG, JPEG, BMP, PPM, QOI) de `/usuarios/admin` e `/disco`;
 - **editor de recorte**: a imagem inteira aparece numa caixa, com o quadrado do recorte e o círculo do
   avatar; fora do recorte fica escurecido. Para ajustar dá para **arrastar** a imagem com o mouse,
   usar as **setas** ou o **zoom** (100–400%, botões − / + ou controle deslizante). Há
@@ -351,7 +352,6 @@ Capturas: `v60_lume_biblioteca.png`, `v61_lume_filme_trix.png`, `v62_lume_helios
 `v63_lume_antes_depois.png`, `v64_lume_curva.png`, `v65_lume_mascara.png`.
 
 **Limites atuais:**
-- **não abre JPEG** de câmera, porque ainda não há decodificador JPEG, só o gravador; abre PNG, BMP, QOI e PPM;
 - sem RAW, recorte/rotação, painel HSL nem pincel;
 - a revelação roda inteira a cada ajuste e não é progressiva, então em máquinas lentas a interface espera;
 - a exportação usa cerca de 70 bytes por pixel e recusa, com aviso, tamanhos que não cabem na memória
@@ -362,6 +362,42 @@ Sobravam duas cópias do Explorador, e Forma 3D e Revela ficavam de fora. Com o 
 tarefas (F8) o mostrava em vários cartões, e ele era desenhado mais de uma vez por quadro. Agora a tabela é
 conferida na compilação (`static_assert`: cada janela uma vez). Um cenário novo nas 4 resoluções confere
 "cada janela em um cartão só"; com a tabela antiga ele falha (conferido por mutação).
+
+### 2.13 Leitor JPEG (todos os apps abrem .jpg)
+
+O sistema só gravava JPEG. Agora `kernel/jpeg_decode.hpp` lê JPEG, e o leitor está ligado a `img::decode`.
+Assim **Lume, Imagens, Ajustes (foto de perfil) e o Arquivos** abrem `.jpg` e `.jpeg`.
+
+O que é suportado:
+- Huffman baseline e estendido (SOF0/SOF1) e **progressivo** (SOF2, inclusive refinamento por aproximação
+  sucessiva);
+- 8 bits, cinza ou YCbCr, com qualquer subamostragem (1 a 4); RGB quando o marcador Adobe pede;
+- intervalos de reinício (DRI/RSTn) e tabelas de quantização de 8 e 16 bits;
+- **orientação Exif** de 1 a 8: a foto de celular "deitada" aparece em pé;
+- reamostragem do croma bilinear centrada, equivalente ao "fancy upsampling" do libjpeg.
+
+Não é suportado: codificação aritmética, sem perdas, hierárquico, 12 bits e CMYK. Esses casos são recusados
+com mensagem clara.
+
+**Segurança:**
+- toda leitura confere o tamanho do buffer;
+- dimensões (até 40 MP), fatores de amostragem e tabelas de Huffman (códigos impossíveis) são validados
+  **antes** de alocar;
+- o preditor de DC é limitado, para um arquivo hostil não estourar inteiro;
+- um fluxo corrompido termina com erro, ou com o que deu para ler no caso progressivo.
+
+**Testes:**
+- 10 vetores gravados pelo **Pillow** (libjpeg-turbo, implementação independente): 4:2:0, 4:4:4, 4:2:2,
+  qualidade 100, cinza, com reinício, tamanho ímpar 33×17, progressivo 4:2:0 e 4:4:4, Exif 6. Todos são
+  comparados com a decodificação do próprio Pillow, com PSNR de **51 a 71 dB**, ou seja, praticamente
+  idênticos.
+- 600+ arquivos truncados ou com bytes trocados, rodando sob ASan/UBSan: nada trava nem lê fora do buffer.
+- Cabeçalhos hostis são recusados: 65535×65535 sem alocar, altura zero, tabela de Huffman impossível e
+  arquivos mínimos inválidos.
+- Na vitrine, o Lume abre uma foto de câmera com orientação 6 e a mostra em pé
+  (`v67_lume_jpeg_exif.png`).
+
+O Navegador ainda não mostra imagens de páginas da web: o leitor existe, mas falta ligá-lo ao HTML.
 
 ## 3. O que NÃO foi feito
 
@@ -374,13 +410,13 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
   xHCI e NVMe não integrados.
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
 - **Apps novos não criados:** Câmera, estúdio musical/DAW, jogo de plataforma 2.5D, companheiro de desktop e
-  tempo de uso. (O editor de fotos Lume foi criado: seção 2.12; falta o decodificador JPEG.)
+  tempo de uso. (O editor de fotos Lume foi criado: seção 2.12; o leitor JPEG, seção 2.13.)
 - **Revela:** continua com uma trilha, sem áudio, sem corte, sem H.264/MP4, exportação 480×270.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
 - **Otimização (AVX2 etc.), fuzzing e auditoria de segurança ampla:** não feitas, além do caso FAT acima.
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) decodificador JPEG (o Lume e o Navegador passam a abrir JPEG);
-(2) apps novos, um por rodada (câmera, estúdio musical, jogo de plataforma, companheiro de desktop);
-(3) kernel (preemptivo, MMU, SMP).
+Ordem sugerida para as próximas rodadas: (1) apps novos, um por rodada (câmera, estúdio musical, jogo de
+plataforma, companheiro de desktop); (2) imagens nas páginas do Navegador (PNG/JPEG via HTTP); (3) kernel
+(preemptivo, MMU, SMP).

@@ -88,7 +88,7 @@ public:
         } else {
             int32_t is = ui.px(72);
             g.icon(view.x + (view.w - is) / 2, view.y + view.h / 2 - is, is, gfont::ICON_IMAGE, t.text3);
-            g.text_center({view.x, view.y + view.h / 2 + ui.px(10), view.w, ui.px(24)}, error_[0] ? error_ : "Abra uma imagem pelo app Arquivos (PNG, BMP, PPM, QOI)", error_[0] ? t.red : t.text2, ui.font(Type::body));
+            g.text_center({view.x, view.y + view.h / 2 + ui.px(10), view.w, ui.px(24)}, error_[0] ? error_ : "Abra uma imagem pelo app Arquivos (PNG, JPEG, BMP, PPM, QOI)", error_[0] ? t.red : t.text2, ui.font(Type::body));
         }
         // barra inferior
         g.fill_rect(bar, t.window_alt);

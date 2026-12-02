@@ -275,7 +275,7 @@ private:
         }
         // Escolher/recortar: o cabecalho leva o Cancelar, sempre visivel.
         cy_ += ui.px(8);
-        g.text(cx_, cy_ + ui.px(6), acct_ == AcctMode::PICK ? "Escolha uma imagem (PNG, BMP, PPM ou QOI)" : "Arraste a imagem, use as setas ou o zoom",
+        g.text(cx_, cy_ + ui.px(6), acct_ == AcctMode::PICK ? "Escolha uma imagem (PNG, JPEG, BMP, PPM ou QOI)" : "Arraste a imagem, use as setas ou o zoom",
                t.text, ui.font(Type::body_bold), cw_ - ui.px(140));
         ui.button({cx_ + cw_ - ui.px(120), cy_, ui.px(120), ui.px(32)}, "Cancelar", Hit::APP, app_ctrl(WIN_SETTINGS, 302));
         cy_ += ui.px(44);

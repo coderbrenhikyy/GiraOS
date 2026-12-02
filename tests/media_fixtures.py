@@ -188,6 +188,7 @@ def make(disk):
     W, H = 640, 400
     land = landscape(W, H)
     write_png(os.path.join(fotos, "entardecer.png"), W, H, land, 2)
+    make_jpeg_vectors(os.path.dirname(os.path.abspath(disk)), disk, land, W, H)
     # PNG entrelacado (Adam7) com o mesmo conteudo
     write_png(os.path.join(fotos, "entardecer_adam7.png"), W, H, land, 2, interlace=True)
     # PNG RGBA com transparencia (circulos coloridos)
@@ -276,6 +277,50 @@ def make(disk):
         f.write("""<html><head><title>Sobre</title></head><body><h1>Sobre este site</h1>
 <p>Página de teste de navegação por links relativos. <a href="index.html">&larr; Voltar</a></p></body></html>
 """)
+
+def make_jpeg_vectors(base, disk, land, W, H):
+    """Vetores de teste JPEG gravados pelo Pillow (libjpeg-turbo, implementacao independente).
+
+    Para cada arquivo, a decodificacao do proprio Pillow vira a referencia (.ppm) com que o
+    leitor do GiraOS e comparado. Tambem grava uma foto com orientacao Exif 6 no disco.
+    """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        print("  [aviso] Pillow ausente: vetores JPEG nao gerados")
+        return
+    out = os.path.join(base, "jpeg")
+    os.makedirs(out, exist_ok=True)
+    src = Image.frombytes("RGB", (W, H), b"".join(land))
+    small = src.resize((160, 100), Image.LANCZOS)
+    odd = src.resize((33, 17), Image.LANCZOS)
+    vectors = [
+        ("q90_420", small, dict(quality=90, subsampling=2)),
+        ("q95_444", small, dict(quality=95, subsampling=0)),
+        ("q75_422", small, dict(quality=75, subsampling=1)),
+        ("q100", small, dict(quality=100, subsampling=0)),
+        ("cinza", small.convert("L"), dict(quality=90)),
+        ("reinicio", small, dict(quality=90, subsampling=2, restart_marker_blocks=3)),
+        ("impar", odd, dict(quality=90, subsampling=2)),
+        ("progressivo", small, dict(quality=90, subsampling=2, progressive=True)),
+        ("progressivo_444", small, dict(quality=95, subsampling=0, progressive=True)),
+    ]
+    for name, im, kw in vectors:
+        path = os.path.join(out, name + ".jpg")
+        im.save(path, "JPEG", **kw)
+        ref = Image.open(path).convert("RGB")
+        ref.save(os.path.join(out, name + ".ppm"))
+    ex = Image.Exif()
+    ex[0x0112] = 6
+    small.save(os.path.join(out, "exif6.jpg"), "JPEG", quality=90, exif=ex.tobytes())
+    ImageOps.exif_transpose(Image.open(os.path.join(out, "exif6.jpg"))).convert("RGB").save(os.path.join(out, "exif6.ppm"))
+    # foto "de camera" segurada em pe: o sensor grava deitado (girado 90 graus anti-horario) e
+    # marca orientacao 6; o leitor gira 90 graus horario e a foto aparece em pe (320 x 400)
+    ex2 = Image.Exif()
+    ex2[0x0112] = 6
+    upright = src.crop((160, 0, 480, 400))
+    upright.transpose(Image.ROTATE_90).save(os.path.join(disk, "fotos", "camera_vertical.jpg"), "JPEG", quality=88, exif=ex2.tobytes())
+
 
 def write_list(out_dir):
     disk = os.path.join(out_dir, "disk")

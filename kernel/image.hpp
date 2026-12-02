@@ -267,13 +267,19 @@ inline bool decode_qoi(const uint8_t* d, size_t n, Image& im, const char** err) 
     return true;
 }
 
+} // namespace img
+#include "jpeg_decode.hpp"
+namespace img {
+
 inline bool is_image_name(const char* name) {
-    return archive::ends_with_ci(name, ".png") || archive::ends_with_ci(name, ".bmp") || archive::ends_with_ci(name, ".ppm") || archive::ends_with_ci(name, ".qoi");
+    return archive::ends_with_ci(name, ".png") || archive::ends_with_ci(name, ".bmp") || archive::ends_with_ci(name, ".ppm") || archive::ends_with_ci(name, ".qoi") ||
+           archive::ends_with_ci(name, ".jpg") || archive::ends_with_ci(name, ".jpeg");
 }
 
 inline bool sniff(const uint8_t* d, size_t n) {
     return (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') || (n >= 2 && d[0] == 'B' && d[1] == 'M') ||
-           (n >= 2 && d[0] == 'P' && (d[1] == '6' || d[1] == '3')) || (n >= 4 && memcmp(d, "qoif", 4) == 0);
+           (n >= 2 && d[0] == 'P' && (d[1] == '6' || d[1] == '3')) || (n >= 4 && memcmp(d, "qoif", 4) == 0) ||
+           (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF);
 }
 
 inline bool decode(const uint8_t* d, size_t n, Image& im, const char** err) {
@@ -282,7 +288,8 @@ inline bool decode(const uint8_t* d, size_t n, Image& im, const char** err) {
     if (n >= 2 && d[0] == 'B' && d[1] == 'M') return decode_bmp(d, n, im, err);
     if (n >= 2 && d[0] == 'P') return decode_ppm(d, n, im, err);
     if (n >= 4 && memcmp(d, "qoif", 4) == 0) return decode_qoi(d, n, im, err);
-    if (err) *err = "formato de imagem nao reconhecido (PNG, BMP, PPM, QOI)";
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return decode_jpeg(d, n, im, err);
+    if (err) *err = "formato de imagem nao reconhecido (PNG, JPEG, BMP, PPM, QOI)";
     return false;
 }
 

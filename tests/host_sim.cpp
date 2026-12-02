@@ -1713,6 +1713,7 @@ void test_profile_photo(Sim& s) {
 }
 
 #include "lume_tests.hpp"
+#include "jpeg_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2307,6 +2308,7 @@ int main(int argc, char** argv) {
         test_net();
         test_tls();
         test_lume();
+        test_jpeg_decode();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;
