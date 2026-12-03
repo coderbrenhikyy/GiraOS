@@ -190,6 +190,7 @@ def make(disk):
     write_png(os.path.join(fotos, "entardecer.png"), W, H, land, 2)
     make_jpeg_vectors(os.path.dirname(os.path.abspath(disk)), disk, land, W, H)
     make_h264_vectors(os.path.dirname(os.path.abspath(disk)), disk)
+    make_gif_vectors(os.path.dirname(os.path.abspath(disk)), disk, land, W, H)
     # PNG entrelacado (Adam7) com o mesmo conteudo
     write_png(os.path.join(fotos, "entardecer_adam7.png"), W, H, land, 2, interlace=True)
     # PNG RGBA com transparencia (circulos coloridos)
@@ -321,6 +322,210 @@ def make_jpeg_vectors(base, disk, land, W, H):
     ex2[0x0112] = 6
     upright = src.crop((160, 0, 480, 400))
     upright.transpose(Image.ROTATE_90).save(os.path.join(disk, "fotos", "camera_vertical.jpg"), "JPEG", quality=88, exif=ex2.tobytes())
+
+
+def gif_lzw(idx, min_code, clear_every=0, defer_full=False):
+    """Codificador LZW do GIF (codigos LSB primeiro), escrito do zero para os testes.
+
+    clear_every: emite CLEAR a cada N codigos (reinicios no meio do fluxo);
+    defer_full: com a tabela cheia (4096 codigos) segue sem CLEAR ("deferred clear")."""
+    clear = 1 << min_code
+    out = bytearray()
+    acc = nb = 0
+    def emit(code, size):
+        nonlocal acc, nb
+        acc |= code << nb
+        nb += size
+        while nb >= 8:
+            out.append(acc & 255)
+            acc >>= 8
+            nb -= 8
+    size, nxt, table, since = min_code + 1, clear + 2, {}, 0
+    emit(clear, size)
+    w = None
+    count = 0
+    for k in idx:
+        if w is None:
+            w = k
+            continue
+        key = (w, k)
+        if key in table:
+            w = table[key]
+            continue
+        emit(w, size)
+        count += 1
+        since += 1
+        if nxt < 4096:
+            table[key] = nxt
+            nxt += 1
+            if nxt > (1 << size) and size < 12:
+                size += 1
+        elif not defer_full:
+            emit(clear, size)
+            size, nxt, table, since = min_code + 1, clear + 2, {}, 0
+        if clear_every and count % clear_every == 0 and since:
+            emit(clear, size)
+            size, nxt, table, since = min_code + 1, clear + 2, {}, 0
+        w = k
+    if w is not None:
+        emit(w, size)
+        # o decodificador acrescenta uma entrada ao ler este ultimo codigo (se nao for o
+        # primeiro depois do CLEAR) e pode crescer o tamanho antes de ler o EOI
+        if since and nxt < 4096:
+            nxt += 1
+            if nxt > (1 << size) and size < 12:
+                size += 1
+    emit(clear + 1, size)
+    if nb:
+        out.append(acc & 255)
+    return bytes(out)
+
+
+def gif_file(w, h, gct, frames, loop=None, bg=0, version=b"GIF89a", extras=False):
+    """Monta um GIF com controle total da estrutura: quadros com retangulo, paleta local,
+    entrelacamento, transparencia, descarte e atraso; extensoes que o leitor deve pular."""
+    def table(pal):
+        bits = 1
+        while (1 << bits) < len(pal):
+            bits += 1
+        pal = list(pal) + [(0, 0, 0)] * ((1 << bits) - len(pal))
+        return bits, b"".join(bytes(c) for c in pal)
+    def blocks(data):
+        o = bytearray()
+        for i in range(0, len(data), 255):
+            o.append(len(data[i:i + 255]))
+            o += data[i:i + 255]
+        return bytes(o + b"\x00")
+    o = bytearray(version + struct.pack("<HH", w, h))
+    if gct:
+        bits, tb = table(gct)
+        o += bytes((0x80 | 0x70 | (bits - 1), bg, 0)) + tb
+    else:
+        o += bytes((0x70, 0, 0))
+    if loop is not None:
+        o += b"\x21\xff\x0bNETSCAPE2.0\x03\x01" + struct.pack("<H", loop) + b"\x00"
+    if extras:
+        o += b"\x21\xfe" + blocks(b"GiraOS: comentario que o leitor deve pular")
+        o += b"\x21\x01\x0c" + struct.pack("<HHHHBBBB", 0, 0, 40, 10, 8, 8, 1, 0) + blocks(b"texto simples")
+        o += b"\x21\xff\x0bGIRAOSXX1.0" + blocks(b"\x01\x02\x03 dados de aplicacao desconhecida")
+    for f in frames:
+        if version == b"GIF89a" and f.get("gce", True):
+            pk = (f.get("disposal", 0) << 2) | (1 if f.get("trans") is not None else 0)
+            o += b"\x21\xf9\x04" + bytes((pk,)) + struct.pack("<H", f.get("delay", 0)) + bytes((f.get("trans") or 0, 0))
+        fx, fy, fw, fh = f["rect"]
+        pk = 0x40 if f.get("interlace") else 0
+        lct = b""
+        pal_bits = table(gct)[0] if gct else 1
+        if f.get("lct"):
+            pal_bits, lct = table(f["lct"])
+            pk |= 0x80 | (pal_bits - 1)
+        o += b"\x2c" + struct.pack("<HHHH", fx, fy, fw, fh) + bytes((pk,)) + lct
+        rows = [f["idx"][y * fw:(y + 1) * fw] for y in range(fh)]
+        if f.get("interlace"):
+            order = list(range(0, fh, 8)) + list(range(4, fh, 8)) + list(range(2, fh, 4)) + list(range(1, fh, 2))
+            rows = [rows[y] for y in order]
+        min_code = max(2, pal_bits)
+        o += bytes((min_code,)) + blocks(gif_lzw(b"".join(bytes(r) for r in rows), min_code, f.get("clear_every", 0), f.get("defer_full", False)))
+    return bytes(o + b"\x3b")
+
+
+def gif_reference(Image, path, ref_base):
+    """Decodificacao do Pillow quadro a quadro (RGBA; pixel transparente vira 0) + atrasos
+    (como os navegadores: 0 ou 1 centesimo viram 100 ms) e repeticao NETSCAPE (-1 = ausente)."""
+    im = Image.open(path)
+    n = getattr(im, "n_frames", 1)
+    raw = bytearray()
+    delays = []
+    loop = im.info.get("loop", -1)
+    for i in range(n):
+        im.seek(i)
+        fr = bytearray(im.convert("RGBA").tobytes())
+        for p in range(3, len(fr), 4):
+            if fr[p] == 0:
+                fr[p - 3:p + 1] = b"\x00\x00\x00\x00"
+        raw += fr
+        d = im.info.get("duration", 0) or 0
+        delays.append(100 if d <= 10 else int(d))
+    with open(ref_base + ".rgba", "wb") as f:
+        f.write(raw)
+    with open(ref_base + ".txt", "w") as f:
+        f.write("%d %d %d %d\n%s\n" % (im.size[0], im.size[1], n, loop, " ".join(str(d) for d in delays)))
+    return n
+
+
+def make_gif_vectors(base, disk, land, W, H):
+    """Vetores GIF de tres origens: um codificador proprio (controle de cada detalhe: descartes
+    0..3, paletas locais, entrelacamento, CLEAR no meio, tabela cheia sem CLEAR, extensoes a
+    pular), o gravador do Pillow e o do ffmpeg. A referencia de cada quadro vem do Pillow."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        print("  [aviso] Pillow ausente: vetores GIF nao gerados")
+        return
+    import random, shutil, subprocess
+    out = os.path.join(base, "gif")
+    os.makedirs(out, exist_ok=True)
+    rnd = random.Random(1202)
+    # 1) descartes: 64x48, paleta global de 16 cores; indice 15 = transparente
+    gct = [(i * 17, 255 - i * 15, (i * 70) % 256) for i in range(15)] + [(255, 0, 255)]
+    def fill(fw, fh, fn):
+        return bytes(fn(x, y) for y in range(fh) for x in range(fw))
+    lct8 = [(250, 250, 250), (220, 40, 40), (40, 200, 60), (30, 60, 220), (240, 200, 0), (0, 200, 200), (160, 0, 160), (20, 20, 20)]
+    frames = [
+        dict(rect=(0, 0, 64, 48), idx=fill(64, 48, lambda x, y: 15 if x < 8 and y < 8 else (x // 4 + y // 4) % 15), trans=15, disposal=1, delay=5),
+        dict(rect=(8, 8, 24, 16), idx=fill(24, 16, lambda x, y: 0 if (x + y) % 3 == 0 else 1 + (x * y) % 7), lct=lct8, interlace=True, trans=0, disposal=2, delay=0),
+        dict(rect=(20, 10, 30, 20), idx=fill(30, 20, lambda x, y: 15 if (x - 15) ** 2 + (y - 10) ** 2 < 36 else (x * 3 + y) % 15), trans=15, disposal=3, delay=10, clear_every=7),
+        dict(rect=(0, 0, 64, 48), idx=fill(64, 48, lambda x, y: 4 if abs(x - y * 4 // 3) < 2 else 15), trans=15, disposal=1, delay=20),
+        dict(rect=(40, 30, 24, 18), idx=fill(24, 18, lambda x, y: (x // 3 + y // 3) % 2), lct=[(255, 255, 255), (0, 0, 0)], trans=1, disposal=2, delay=7),
+        dict(rect=(63, 47, 1, 1), idx=bytes((3,)), disposal=1, delay=1),
+        dict(rect=(0, 0, 64, 48), idx=fill(64, 48, lambda x, y: (x * 5 + y * 7) % 15), disposal=1, delay=30, interlace=True),
+    ]
+    vectors = {}
+    vectors["descartes"] = gif_file(64, 48, gct, frames, loop=3, bg=15, extras=True)
+    # 2) LZW com a tabela cheia: ruido de 256 cores (primeiro quadro sem CLEAR ao encher)
+    pal256 = [(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(256)]
+    noise1 = bytes(rnd.randrange(256) for _ in range(160 * 120))
+    noise2 = bytes((v + 7) % 256 if (i // 160 + i % 160) % 5 else v for i, v in enumerate(noise1))
+    vectors["lzw_cheio"] = gif_file(160, 120, pal256, [dict(rect=(0, 0, 160, 120), idx=noise1, defer_full=True, disposal=1, delay=4),
+                                                       dict(rect=(0, 0, 160, 120), idx=noise2, disposal=1, delay=4)])
+    # 3) GIF87a estatico, tamanho impar, entrelacado, paleta de 32 cores
+    pal32 = [(i * 8, 255 - i * 8, (i * 37) % 256) for i in range(32)]
+    vectors["gif87a"] = gif_file(33, 17, pal32, [dict(rect=(0, 0, 33, 17), idx=fill(33, 17, lambda x, y: (x + 2 * y) % 32), interlace=True)], version=b"GIF87a")
+    for name, data in vectors.items():
+        with open(os.path.join(out, name + ".gif"), "wb") as f:
+            f.write(data)
+    # 4) gravador do Pillow: foto estatica (entrelacada por padrao), transparencia e animacao
+    src = Image.frombytes("RGB", (W, H), b"".join(land))
+    src.resize((160, 100), Image.LANCZOS).quantize(256).save(os.path.join(out, "pillow_estatico.gif"))
+    t = Image.new("P", (96, 96), 0)
+    t.putpalette([0, 0, 0, 255, 80, 120, 80, 160, 255, 90, 220, 140] + [0] * (252 * 3))
+    dr = ImageDraw.Draw(t)
+    dr.ellipse((8, 8, 60, 60), fill=1)
+    dr.ellipse((36, 8, 88, 60), fill=2)
+    dr.ellipse((22, 36, 74, 88), fill=3)
+    t.save(os.path.join(out, "pillow_transparente.gif"), transparency=0, interlace=False)
+    anim = []
+    for k in range(8):
+        fr = src.resize((96, 64), Image.LANCZOS)
+        d2 = ImageDraw.Draw(fr)
+        d2.ellipse((6 + k * 10, 20 + (k % 3) * 6, 26 + k * 10, 40 + (k % 3) * 6), fill=(255, 220, 40))
+        anim.append(fr)
+    anim[0].save(os.path.join(out, "pillow_animado.gif"), save_all=True, append_images=anim[1:], duration=[80, 120, 40, 0, 60, 60, 200, 90], loop=0, disposal=1)
+    # 5) gravador do ffmpeg: retangulos parciais e transparencia nos pixels que nao mudaram
+    if shutil.which("ffmpeg"):
+        def ff(args):
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin"] + args, check=True)
+        # (palettegen le a entrada ate o fim: a fonte precisa de duracao finita)
+        ff(["-f", "lavfi", "-i", "testsrc2=size=120x80:rate=10:duration=1", "-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse", os.path.join(out, "ffmpeg_animado.gif")])
+        # animacao de exemplo para o app Imagens
+        ff(["-f", "lavfi", "-t", "1.3", "-i", "mandelbrot=size=200x150:rate=12:end_pts=1.3:end_scale=0.6", "-vf",
+            "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=diff_mode=rectangle", "-loop", "0", os.path.join(disk, "fotos", "fractal_animado.gif")])
+    shutil.copyfile(os.path.join(out, "pillow_transparente.gif"), os.path.join(disk, "fotos", "circulos.gif"))
+    total = 0
+    for fn in sorted(os.listdir(out)):
+        if fn.endswith(".gif"):
+            total += gif_reference(Image, os.path.join(out, fn), os.path.join(out, fn[:-4]))
+    print("  GIF: %d quadros de referencia (Pillow %s)" % (total, Image.__version__ if hasattr(Image, "__version__") else "?"))
 
 
 def make_h264_vectors(base, disk):

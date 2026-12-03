@@ -30,7 +30,7 @@ constexpr int32_t PROXY_W = 960, PROXY_H = 540;      // quadros de previa
 constexpr int32_t STILL_MAX_W = 1920, STILL_MAX_H = 1080;
 constexpr double MAX_AUDIO_SEC = 8.0 * 60.0;         // audio decodificado por fonte (~92 MB)
 
-enum class Kind : uint8_t { NONE, GVQ, MP4, IMAGE, AUDIO };
+enum class Kind : uint8_t { NONE, GVQ, MP4, IMAGE, AUDIO, GIF };
 
 inline bool ends_ci(const char* s, const char* suf) { return archive::ends_with_ci(s, suf); }
 inline bool is_video_name(const char* n) { return ends_ci(n, ".mp4") || ends_ci(n, ".mov") || ends_ci(n, ".m4v") || ends_ci(n, ".gvq"); }
@@ -229,7 +229,7 @@ public:
     bool audio_loaded = false;
 
     bool valid() const { return kind != Kind::NONE; }
-    bool is_visual() const { return kind == Kind::GVQ || kind == Kind::MP4 || kind == Kind::IMAGE; }
+    bool is_visual() const { return kind == Kind::GVQ || kind == Kind::MP4 || kind == Kind::IMAGE || kind == Kind::GIF; }
     double fps() const { return fps_milli / 1000.0; }
 
     bool open(OmniFS& fs, int nd, uint32_t uid) {
@@ -242,6 +242,7 @@ public:
         size_ = static_cast<size_t>(n.size_bytes);
         if (size_ >= 12 && memcmp(data_, "GVQ1", 4) == 0) return open_gvq();
         if (sniff_video(data_, size_)) return open_mp4();
+        if (img::is_gif(data_, size_) && open_gif()) return true;          // GIF animado vira clipe; estatico e foto
         if (img::sniff(data_, size_)) return open_image();
         archive::Kind k = archive::detect(name, data_, size_).kind;
         if (k == archive::Kind::WAV || k == archive::Kind::MP3 || k == archive::Kind::FLAC || k == archive::Kind::OGG || k == archive::Kind::AAC) {
@@ -257,6 +258,8 @@ public:
         if (dec_) { dec_->~Decoder(); kfree(dec_); dec_ = nullptr; }
         mp4_.release();
         still_.release();
+        if (gif_) { gif_->release(); kfree(gif_); gif_ = nullptr; }
+        gif_start_.release();
         pcm.release();
         kind = Kind::NONE; frames = 0; w = h = 0; duration = 0; has_audio = false; audio_loaded = false;
         note = nullptr; error = nullptr; dec_pos_ = -1;
@@ -278,6 +281,7 @@ public:
     const img::Image* proxy(int32_t f) {
         if (!is_visual() || !alive()) return nullptr;
         if (kind == Kind::IMAGE) f = 0;
+        if (kind == Kind::GIF) f = gif_start_[static_cast<size_t>(gif_frame_of(f))];   // um item de cache por quadro do GIF
         if (const img::Image* c = cache().get(id, f)) return c;
         img::Image full, small;
         if (!decode(f, full)) return nullptr;
@@ -307,7 +311,23 @@ public:
             return b > a && b <= size_ && img::decode_qoi(data_ + a, b - a, out, &err);
         }
         if (kind == Kind::MP4) return decode_mp4(f, out);
+        if (kind == Kind::GIF) {
+            if (!gif_->seek(gif_frame_of(f), &error) || !img::alloc(out, w, h, &error)) return false;
+            memcpy(out.px, gif_->pixels(), static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            out.has_alpha = gif_->transparent();
+            return true;
+        }
         return false;
+    }
+    // GIF: quadro do arquivo que esta na tela no quadro virtual f (centesimos)
+    int gif_frame_of(int32_t f) const {
+        if (kind != Kind::GIF || gif_start_.size < 2) return 0;
+        size_t lo = 0, hi = gif_start_.size - 2;               // ultimo i com start[i] <= f
+        while (lo < hi) {
+            size_t mid = (lo + hi + 1) / 2;
+            if (gif_start_[mid] <= f) lo = mid; else hi = mid - 1;
+        }
+        return static_cast<int>(lo);
     }
     // Decodifica o audio (uma vez) para PCM 48 kHz estereo.
     bool load_audio() {
@@ -322,6 +342,12 @@ public:
         o[0] = 0;
         if (kind == Kind::AUDIO) { kstd::strcat_safe(o, "Áudio · ", n); cat_time(o, n, duration); return; }
         if (kind == Kind::IMAGE) { kstd::strcat_safe(o, "Foto · ", n); kstd::cat_u64(o, static_cast<uint64_t>(w), n); kstd::strcat_safe(o, "×", n); kstd::cat_u64(o, static_cast<uint64_t>(h), n); return; }
+        if (kind == Kind::GIF) {
+            kstd::strcat_safe(o, "GIF animado · ", n); kstd::cat_u64(o, static_cast<uint64_t>(w), n); kstd::strcat_safe(o, "×", n); kstd::cat_u64(o, static_cast<uint64_t>(h), n);
+            kstd::strcat_safe(o, " · ", n); kstd::cat_u64(o, static_cast<uint64_t>(gif_ ? gif_->frame_count() : 0), n); kstd::strcat_safe(o, " quadros · ", n);
+            cat_time(o, n, duration);
+            return;
+        }
         kstd::cat_u64(o, static_cast<uint64_t>(w), n); kstd::strcat_safe(o, "×", n); kstd::cat_u64(o, static_cast<uint64_t>(h), n);
         kstd::strcat_safe(o, " · ", n);
         kstd::cat_u64(o, fps_milli / 1000, n);
@@ -336,6 +362,8 @@ private:
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
     img::Image still_{};
+    img::GifPlayer* gif_ = nullptr;
+    kvec<int32_t> gif_start_{};          // inicio de cada quadro do GIF em centesimos (+ fim)
     mp4::Demuxer mp4_{};
     int vtrack_ = -1, atrack_ = -1;
     h264::Decoder* dec_ = nullptr;
@@ -372,6 +400,29 @@ private:
         w = still_.w; h = still_.h;
         kind = Kind::IMAGE;
         frames = 1;
+        return true;
+    }
+    // GIF com mais de um quadro: clipe numa linha do tempo de centesimos (a unidade do
+    // formato), com o atraso de cada quadro; o cache guarda um item por quadro do GIF.
+    bool open_gif() {
+        void* m = kmalloc(sizeof(img::GifPlayer));
+        if (!m) return false;
+        gif_ = new (m) img::GifPlayer();
+        if (!gif_->open(data_, size_, nullptr) || gif_->frame_count() < 2) {
+            gif_->release(); kfree(gif_); gif_ = nullptr;
+            return false;
+        }
+        int32_t t = 0;
+        for (int i = 0; i < gif_->frame_count(); ++i) {
+            if (!gif_start_.push(t)) { release(); return fail("memoria insuficiente"); }
+            t += gif_->frame_delay_ms(i) / 10;
+        }
+        if (!gif_start_.push(t)) { release(); return fail("memoria insuficiente"); }
+        w = gif_->width(); h = gif_->height();
+        frames = t;
+        fps_milli = 100000;
+        duration = t / 100.0;
+        kind = Kind::GIF;
         return true;
     }
     bool open_mp4() {

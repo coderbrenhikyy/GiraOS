@@ -291,6 +291,42 @@ void test_media() {
         c.budget = old_budget;
         CHECK(within && hit && dropped, "cache de quadros: respeita o orcamento (LRU), acerta o recente e solta a fonte fechada");
         v.release(); g.release(); im.release(); a.release();
+        // GIF animado como clipe: linha do tempo em centesimos com o atraso de cada quadro
+        // (o ffmpeg alterna 8 e 9 cs a 12 qps); o quadro mostrado em cada instante e o do tocador
+        media::Source gs;
+        int ngif = fs.resolve("/disco/fotos/fractal_animado.gif", OmniFS::ROOT);
+        bool og2 = ngif >= 0 && gs.open(fs, ngif, 1006) && gs.kind == media::Kind::GIF && gs.w == 200 && gs.h == 150 && gs.fps_milli == 100000;
+        void* pm = kmalloc(sizeof(img::GifPlayer));
+        img::GifPlayer* pl = new (pm) img::GifPlayer();
+        bool popen = ngif >= 0 && pl->open(reinterpret_cast<const uint8_t*>(fs.node(ngif).content), static_cast<size_t>(fs.node(ngif).size_bytes), nullptr);
+        int32_t total = 0;
+        bool map_ok = og2 && popen && pl->frame_count() == 16;
+        for (int i = 0; map_ok && i < pl->frame_count(); ++i) {
+            int32_t d = pl->frame_delay_ms(i) / 10;
+            for (int32_t k = 0; k < d; ++k) if (gs.gif_frame_of(total + k) != i) map_ok = false;
+            total += d;
+        }
+        map_ok = map_ok && gs.frames == total && total >= 120 && total <= 140 && gs.duration > total / 100.0 - 0.001 && gs.duration < total / 100.0 + 0.001;
+        // conteudo: adiante e depois de volta no tempo, igual ao tocador no mesmo quadro
+        bool px_ok = map_ok;
+        static constexpr int32_t AT[] = {50, 132, 17, 0, 90};
+        for (int32_t f : AT) {
+            img::Image q;
+            if (!px_ok || !gs.decode(f, q) || !pl->seek(gs.gif_frame_of(f), nullptr) || q.w != 200 || memcmp(q.px, pl->pixels(), 200 * 150 * 4) != 0) px_ok = false;
+            q.release();
+        }
+        // previa: um item de cache por quadro do GIF (dois instantes do mesmo quadro = mesmo item)
+        int32_t s2 = gs.gif_frame_of(20) == gs.gif_frame_of(21) ? 20 : 30;
+        const img::Image* p1 = gs.proxy(s2);
+        const img::Image* p2 = gs.proxy(s2 + 1);
+        char desc[96];
+        gs.describe(desc, sizeof(desc));
+        printf("  GIF como clipe: %s (%d centesimos)\n", desc, total);
+        CHECK(map_ok && px_ok && p1 && p1 == p2 && has_c(desc, "GIF animado"),
+              "fontes: GIF animado vira clipe com o atraso de cada quadro (8/9 cs) e o quadro certo em cada instante, adiante e de volta");
+        c.drop_source(gs.id);
+        pl->release(); kfree(pm);
+        gs.release();
     }
     // ---------------------------------------------------------------- 6) arquivos corrompidos (ASan/UBSan)
     {

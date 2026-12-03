@@ -3,7 +3,8 @@
 //   PNG  — todos os tipos de cor (cinza, RGB, paleta, cinza+alfa, RGBA),
 //          profundidades 1/2/4/8/16, tRNS e entrelacamento Adam7;
 //   BMP  — 8 (paleta), 24 e 32 bits, ascendente/descendente;
-//   PPM  — P6 binario e P3 texto;  QOI — formato "Quite OK Image".
+//   PPM  — P6 binario e P3 texto;  QOI — formato "Quite OK Image";
+//   JPEG — baseline/progressivo (jpeg_decode.hpp);  GIF — 87a/89a, animado (gif.hpp).
 // Saida: pixels 0xAARRGGBB alocados no KHeap (liberar com Image::release).
 #include "archive.hpp"
 
@@ -269,17 +270,19 @@ inline bool decode_qoi(const uint8_t* d, size_t n, Image& im, const char** err) 
 
 } // namespace img
 #include "jpeg_decode.hpp"
+#include "gif.hpp"
 namespace img {
 
 inline bool is_image_name(const char* name) {
     return archive::ends_with_ci(name, ".png") || archive::ends_with_ci(name, ".bmp") || archive::ends_with_ci(name, ".ppm") || archive::ends_with_ci(name, ".qoi") ||
-           archive::ends_with_ci(name, ".jpg") || archive::ends_with_ci(name, ".jpeg");
+           archive::ends_with_ci(name, ".jpg") || archive::ends_with_ci(name, ".jpeg") || archive::ends_with_ci(name, ".gif");
 }
+inline bool is_gif(const uint8_t* d, size_t n) { return n >= 6 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0); }
 
 inline bool sniff(const uint8_t* d, size_t n) {
     return (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') || (n >= 2 && d[0] == 'B' && d[1] == 'M') ||
            (n >= 2 && d[0] == 'P' && (d[1] == '6' || d[1] == '3')) || (n >= 4 && memcmp(d, "qoif", 4) == 0) ||
-           (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF);
+           (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) || is_gif(d, n);
 }
 
 inline bool decode(const uint8_t* d, size_t n, Image& im, const char** err) {
@@ -289,7 +292,8 @@ inline bool decode(const uint8_t* d, size_t n, Image& im, const char** err) {
     if (n >= 2 && d[0] == 'P') return decode_ppm(d, n, im, err);
     if (n >= 4 && memcmp(d, "qoif", 4) == 0) return decode_qoi(d, n, im, err);
     if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return decode_jpeg(d, n, im, err);
-    if (err) *err = "formato de imagem nao reconhecido (PNG, JPEG, BMP, PPM, QOI)";
+    if (is_gif(d, n)) return decode_gif(d, n, im, err);
+    if (err) *err = "formato de imagem nao reconhecido (PNG, JPEG, GIF, BMP, PPM, QOI)";
     return false;
 }
 

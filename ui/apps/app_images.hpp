@@ -1,7 +1,8 @@
 #pragma once
-// Imagens — visualizador do GiraOS Elite 1.0: PNG/BMP/PPM/QOI, ajuste a
+// Imagens — visualizador do GiraOS Elite 1.0: PNG/JPEG/GIF/BMP/PPM/QOI, ajuste a
 // janela ou 100%, zoom, navegacao pela pasta (setas) e fundo xadrez para
-// transparencia.
+// transparencia. GIF animado toca com o atraso de cada quadro e respeita a contagem
+// de repeticoes do arquivo (como os navegadores); P ou o botao pausam/retomam.
 #include "../app_base.hpp"
 #include "../../kernel/image.hpp"
 
@@ -19,6 +20,14 @@ public:
         const OmniNode& n = fs.node(node);
         const char* err = nullptr;
         img::Image im;
+        stop_gif();
+        if (open_animation(reinterpret_cast<const uint8_t*>(n.content), static_cast<size_t>(n.size_bytes))) {
+            node_ = node;
+            error_[0] = 0;
+            fit_ = true;
+            zoom_ = 100;
+            return true;
+        }
         if (!img::decode(reinterpret_cast<const uint8_t*>(n.content), static_cast<size_t>(n.size_bytes), im, &err)) {
             kstd::strcpy_safe(error_, err ? err : "falha ao decodificar", sizeof(error_));
             image_.release();
@@ -35,11 +44,42 @@ public:
     }
     const img::Image& image() const { return image_; }
     int node() const { return node_; }
+    bool animated() const { return gif_ != nullptr; }
+    bool playing() const { return gif_ && playing_; }
+    int frame_index() const { return gif_ ? gif_->frame_index() : 0; }
+    int frame_count() const { return gif_ ? gif_->frame_count() : 1; }
+    void toggle_play() {
+        if (!gif_) return;
+        if (!playing_ && finished_) { plays_ = 0; finished_ = false; }   // terminou: toca de novo do inicio
+        playing_ = !playing_;
+        next_ms_ = 0;
+    }
+
+    // Animacao: troca de quadro quando vence o atraso (sem acumular atraso se a janela
+    // ficou ocupada); no fim de cada volta confere a contagem de repeticoes.
+    void tick(uint64_t now_ms) override {
+        if (!gif_ || !playing_) return;
+        if (!next_ms_) { next_ms_ = now_ms + static_cast<uint64_t>(gif_->delay_ms()); return; }
+        if (now_ms < next_ms_) return;
+        if (gif_->frame_index() + 1 >= gif_->frame_count()) {
+            ++plays_;
+            int loops = gif_->loops();
+            if (loops < 0 ? plays_ >= 1 : (loops > 0 && plays_ > loops)) { playing_ = false; finished_ = true; next_ms_ = 0; frame_dirty_ = true; return; }
+        }
+        const char* err = nullptr;
+        if (!gif_->next(&err)) { playing_ = false; return; }
+        memcpy(image_.px, gif_->pixels(), static_cast<size_t>(image_.w) * static_cast<size_t>(image_.h) * 4);
+        frame_dirty_ = true;
+        uint64_t d = static_cast<uint64_t>(gif_->delay_ms());
+        next_ms_ = now_ms - next_ms_ > 250 ? now_ms + d : next_ms_ + d;
+    }
+    bool animating() const override { return frame_dirty_; }
 
     bool key(const InputEvent& ev) override {
         if (ev.key == Key::RIGHT || (ev.key == Key::CHAR && ev.cp == ' ')) { step(+1); return true; }
         if (ev.key == Key::LEFT || ev.key == Key::BACKSPACE) { step(-1); return true; }
         if (ev.key == Key::CHAR) {
+            if ((ev.cp | 0x20) == 'p' && gif_) { toggle_play(); return true; }
             if (ev.cp == '+' || ev.cp == '=') { zoom(+1); return true; }
             if (ev.cp == '-') { zoom(-1); return true; }
             if (ev.cp == '0' || (ev.cp | 0x20) == 'f') { fit_ = !fit_; zoom_ = 100; return true; }
@@ -53,10 +93,12 @@ public:
         else if (ctrl == 3) zoom(-1);
         else if (ctrl == 4) zoom(+1);
         else if (ctrl == 5) { fit_ = !fit_; zoom_ = 100; }
+        else if (ctrl == 6) toggle_play();
     }
 
     void render(Ui& ui, Rect b, bool focused) override {
         (void)focused;
+        frame_dirty_ = false;
         Compositor& g = *ui.g;
         const Theme& t = *ui.t;
         g.fill_rect(b, t.dark ? rgba(18, 18, 22) : rgba(236, 236, 240));
@@ -88,7 +130,7 @@ public:
         } else {
             int32_t is = ui.px(72);
             g.icon(view.x + (view.w - is) / 2, view.y + view.h / 2 - is, is, gfont::ICON_IMAGE, t.text3);
-            g.text_center({view.x, view.y + view.h / 2 + ui.px(10), view.w, ui.px(24)}, error_[0] ? error_ : "Abra uma imagem pelo app Arquivos (PNG, JPEG, BMP, PPM, QOI)", error_[0] ? t.red : t.text2, ui.font(Type::body));
+            g.text_center({view.x, view.y + view.h / 2 + ui.px(10), view.w, ui.px(24)}, error_[0] ? error_ : "Abra uma imagem pelo app Arquivos (PNG, JPEG, GIF, BMP, PPM, QOI)", error_[0] ? t.red : t.text2, ui.font(Type::body));
         }
         // barra inferior
         g.fill_rect(bar, t.window_alt);
@@ -100,6 +142,7 @@ public:
         ui.icon_button({cx - ui.px(16), by, bs, bs}, gfont::ICON_FULLSCREEN, Hit::APP, app_ctrl(WIN_IMAGES, 5), fit_);
         ui.icon_button({cx + ui.px(38), by, bs, bs}, gfont::ICON_PLUS, Hit::APP, app_ctrl(WIN_IMAGES, 4));
         ui.icon_button({cx + ui.px(78), by, bs, bs}, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_IMAGES, 2));
+        if (gif_) ui.icon_button({cx + ui.px(126), by, bs, bs}, playing_ ? gfont::ICON_PAUSE : gfont::ICON_PLAY, Hit::APP, app_ctrl(WIN_IMAGES, 6), playing_);
         if (node_ >= 0 && env_.fs->is_valid(node_)) {
             char info[128];
             kstd::strcpy_safe(info, env_.fs->node(node_).name, sizeof(info));
@@ -109,6 +152,11 @@ public:
                 kstd::cat_u64(info, static_cast<uint64_t>(image_.w), sizeof(info)); kstd::strcat_safe(info, "×", sizeof(info));
                 kstd::cat_u64(info, static_cast<uint64_t>(image_.h), sizeof(info)); kstd::strcat_safe(info, " · ", sizeof(info));
                 kstd::strcat_safe(info, image_.format, sizeof(info));
+                if (gif_) {
+                    kstd::strcat_safe(info, " · quadro ", sizeof(info));
+                    kstd::cat_u64(info, static_cast<uint64_t>(gif_->frame_index() + 1), sizeof(info)); kstd::strcat_safe(info, "/", sizeof(info));
+                    kstd::cat_u64(info, static_cast<uint64_t>(gif_->frame_count()), sizeof(info));
+                }
             }
             g.text(bar.x + ui.px(14), bar.y + ui.px(27), info, t.text3, ui.font(Type::caption), cx - ui.px(140) - bar.x);
             char z[16] = "";
@@ -140,7 +188,38 @@ private:
         kids.release();
     }
 
+    // GIF com mais de um quadro vira animacao; estatico segue o caminho comum
+    bool open_animation(const uint8_t* d, size_t n) {
+        if (!img::is_gif(d, n)) return false;
+        void* m = kmalloc(sizeof(img::GifPlayer));
+        if (!m) return false;
+        gif_ = new (m) img::GifPlayer();
+        img::Image im;
+        if (!gif_->open(d, n, nullptr, true) || gif_->frame_count() < 2 || !img::alloc(im, gif_->width(), gif_->height(), nullptr)) { stop_gif(); return false; }
+        memcpy(im.px, gif_->pixels(), static_cast<size_t>(im.w) * static_cast<size_t>(im.h) * 4);
+        im.format = "GIF animado";
+        im.has_alpha = gif_->transparent();
+        image_.release();
+        image_ = im;
+        playing_ = true;
+        finished_ = false;
+        plays_ = 0;
+        next_ms_ = 0;
+        return true;
+    }
+    void stop_gif() {
+        if (!gif_) return;
+        gif_->release();
+        kfree(gif_);
+        gif_ = nullptr;
+        playing_ = false;
+    }
+
     img::Image image_{};
+    img::GifPlayer* gif_ = nullptr;
+    uint64_t next_ms_ = 0;
+    int     plays_ = 0;
+    bool    playing_ = false, finished_ = false, frame_dirty_ = false;
     int     node_ = -1;
     bool    fit_ = true;
     int32_t zoom_ = 100;

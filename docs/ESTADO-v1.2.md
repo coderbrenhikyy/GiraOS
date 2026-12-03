@@ -12,14 +12,17 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan) | 619 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, os apps da seção 2.14 e a mídia do Revela, 2.15) |
-| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46) |
+| Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 637 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, e o *fuzzing* da seção 2.16) |
+| Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46), inclusive GIF animado tocando e pausando em Imagens |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 227 aprovadas, 86 capturas (42 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 233 aprovadas, 86 capturas (42 em `docs/capturas/`) |
 | Decodificador H.264 contra a decodificação do ffmpeg, 9 fluxos do libx264 + Annex B | todos os quadros iguais **bit a bit** |
 | MP4 exportado pelo Revela (H.264 + FLAC) decodificado pelo ffmpeg | vídeo igual bit a bit ao do GiraOS; áudio igual à mistura em WAV |
 | WAV exportado pelo Estúdio lido pelo módulo `wave` do Python | 2 canais, 16 bits, 44,1 kHz, 10,6 s |
 | Leitor JPEG contra o Pillow (libjpeg-turbo), 10 vetores | todos ≥ 51 dB de PSNR (praticamente idênticos) |
+| Leitor GIF contra o Pillow, 7 arquivos de 3 gravadores (próprio, Pillow, ffmpeg) | 30 quadros idênticos pixel a pixel, com atrasos e repetição (2.18) |
+| Decodificador AAC-LC contra o ffmpeg (estéreo, 5.1, blocos curtos, TNS, PNS, intensidade, M/S, pulsos) | 99–117 dB de SNR, diferença máxima de 1 LSB (2.17) |
+| *Fuzzing* com sementes reais mutadas, sob ASan + UBSan | 4310 arquivos por execução (imagens, áudio, compactados, zlib, FAT, executáveis, HTML, MP4) sem erro de memória (2.16) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
@@ -628,7 +631,7 @@ Isso foi um roteiro com captura de tela, conferido a olho; não é um teste auto
 **Limites (honestos):**
 - **H.264 só no perfil Baseline.** Vídeos de celular e câmera quase sempre são High (CABAC, quadros B) e são
   recusados com a mensagem "CABAC (perfis Main/High) não suportado". Para editar, converta antes para Baseline.
-- **Áudio AAC não é decodificado.** O vídeo abre sem som, com aviso.
+- **Áudio AAC:** era recusado nesta seção; agora é decodificado (seção 2.17).
 - **O codificador é mais simples que o x264** (tamanhos acima) e usa QP constante, sem controle de taxa de bits.
 - **Prévia:**
   - o áudio é misturado à frente (até 2 min) e tocado pelo player do sistema;
@@ -638,6 +641,121 @@ Isso foi um roteiro com captura de tela, conferido a olho; não é um teste auto
 - **A exportação fica na memória** (o sistema de arquivos é em RAM): exportações longas em 1080p são limitadas
   pela memória. A estimativa aparece e é conferida antes de começar.
 - **Nada testado em hardware físico.**
+
+### 2.16 Robustez: heap visível ao ASan e *fuzzing* de todos os leitores
+
+**Heap visível ao AddressSanitizer** (`kernel/heap.hpp`, só no simulador):
+- o KHeap avisa o ASan de cada bloco entregue e devolvido, então ler memória já liberada ou além do
+  tamanho pedido acusa erro na hora, como num `malloc` comum;
+- blocos liberados passam por uma quarentena antes de serem reaproveitados (pega uso após liberação tardio);
+- marcas por bloco detectam liberação dupla e liberação de ponteiro inválido.
+
+O primeiro achado foi do próprio heap: `kvec::push(v[i])` e `kbuf::append` com dados do próprio buffer
+liam a área antiga depois de realocar. Os dois agora copiam antes de crescer.
+
+**Fuzzing determinístico** (`tests/fuzz_tests.hpp`), a cada `./build.sh test`. Cada leitor recebe arquivos
+reais mutados (bits e bytes trocados, trechos repetidos ou apagados, truncamento):
+
+| Leitor | Arquivos por execução |
+|---|---|
+| Imagens: PNG (todos os tipos, Adam7), BMP, PPM, QOI, JPEG baseline/progressivo/reinício, GIF animado (todos os quadros, duas voltas) | 1440 |
+| Áudio: WAV 8/16/float, FLAC 16/24, MP3 CBR/VBR, Ogg Vorbis, AAC (estéreo, 5.1, pulsos), M4A — decodificação inteira e busca | 480 |
+| Compactados: ZIP, TAR, TAR.GZ, GZIP, RAR 4 e 5 — listar e extrair | 840 |
+| Fluxos zlib/DEFLATE | 300 |
+| Volumes FAT16/FAT32 com metadados corrompidos — montar e importar | 120 |
+| Executáveis ELF, PE e Mach-O — inspecionar | 750 |
+| Páginas HTML no Navegador de verdade — interpretar, diagramar e desenhar | 80 |
+| MP4/H.264 (seção 2.15) | 300 |
+
+A semente e o tamanho da rodada mudam com `GIRAOS_FUZZ_SEED` e `GIRAOS_FUZZ_MULT` (até 100×), para rodadas
+longas fora do `./build.sh test`.
+
+Bugs que o *fuzzing* achou, todos corrigidos:
+- estouros de 32 bits em verificações de limite (ZIP, RAR5, BMP, WAV, FLAC, Vorbis): um tamanho enorme
+  "dava a volta" e passava na conferência;
+- comportamento indefinido de sinal no FLAC (deslocamento de número negativo);
+- laço infinito no WAV com um bloco de tamanho zero;
+- leituras além do buffer nos carregadores ELF, PE e Mach-O (tabelas apontando para fora do arquivo);
+- o Navegador lia atributos HTML além do fim da etiqueta. A leitura de atributos foi reescrita e agora aceita
+  aspas simples, valores sem aspas e espaços em volta do `=`, e não confunde nomes que só terminam igual
+  (`data-src` não é `src`).
+
+### 2.17 Áudio AAC-LC: arquivos `.aac`, `.m4a` e o som dos vídeos MP4
+
+`kernel/audio/aac.hpp` é um decodificador AAC-LC próprio (ISO/IEC 14496-3), sem bibliotecas:
+- **Sintaxe:** elementos SCE, CPE, LFE, CCE, PCE, FIL e DSE; Huffman em dois níveis para as 11 tabelas
+  espectrais e a de fatores de escala; códigos de escape até 8191.
+- **Ferramentas:** pulsos, TNS (filtro de forma de ruído), M/S, estéreo por intensidade, substituição
+  perceptual de ruído (PNS).
+- **Banco de filtros:** janelas seno e KBD, as quatro sequências (longa, início, oito curtas, fim) com
+  sobreposição, IMDCT por FFT.
+- **Taxas e canais:** 8 a 96 kHz; mono, estéreo, 5.1 e 7.1, misturados para estéreo (centro e surround a −3 dB;
+  o LFE fica de fora).
+- **Contêineres:**
+  - ADTS (`.aac`), com ID3v2 na frente (título, artista, álbum);
+  - MP4/M4A/M4B: a faixa vira quadros ADTS para o mesmo decodificador.
+  A lista de edição corta o atraso do codificador no início e o enchimento no fim, então a duração sai exata,
+  sem silêncio sobrando. Os metadados iTunes (`©nam`, `©ART`, `©alb`) também são lidos.
+- **Busca:** exata, pelo índice de quadros (salta ao quadro anterior ao alvo e decodifica só o necessário).
+
+**Onde aparece:** o Player toca `.aac`, `.m4a` e `.m4b`; o Explorador reconhece os tipos pelo conteúdo; o
+Revela agora tem o som dos vídeos MP4 com AAC (o caso comum de celulares e câmeras). O M4A também aceita MP3,
+FLAC e PCM dentro do MP4.
+
+**Verificação**, sempre contra a decodificação do ffmpeg:
+- 9 vetores do codificador AAC do ffmpeg (48, 11,025, 32, 96, 8 e 16 kHz; TNS; intensidade; 5.1) e um vetor
+  com pulsos montado bit a bit pelo gerador de testes, porque o codificador do ffmpeg nunca emite pulsos;
+- **SNR de 99 a 117 dB em todos, diferença máxima de 1 LSB** (arredondamento), sem atraso, mesmo tamanho;
+- contadores internos provam que cada ferramenta foi exercitada (janelas curtas, TNS, PNS, intensidade, M/S,
+  pulsos, KBD);
+- M4A: igual ao ffmpeg no trecho comum, duração pela lista de edição, metadados e busca (ida e volta);
+- o som de um MP4 com AAC chega ao Revela igual ao do ffmpeg.
+
+**Limites (honestos):**
+- **HE-AAC (SBR) e HE-AAC v2 (PS):** toca só a camada base AAC-LC, em metade da taxa (som abafado), e avisa.
+- **AAC Main, SSR, LTP, AAC-LD/ELD e quadros de 960 amostras:** recusados com o motivo.
+- **xHE-AAC (USAC) e AAC dentro de MPEG-TS:** não suportados.
+- **Mistura para estéreo:** coeficientes fixos; os coeficientes de matriz opcionais do PCE não são lidos. O 5.1 foi
+  conferido contra o ffmpeg; o 7.1 é misturado pela mesma regra, mas não tem vetor de referência.
+
+### 2.18 GIF: imagens estáticas e animadas
+
+`kernel/gif.hpp` lê GIF87a e GIF89a:
+- **Decodificação:** LZW de 2 a 12 bits, inclusive CLEAR no meio do fluxo e tabela cheia sem CLEAR
+  ("deferred clear"); paletas global e local; entrelaçamento em 4 passadas; transparência.
+- **Animação:** composição como nos navegadores:
+  - descartes 0/1 (mantém), 2 (limpa o retângulo para transparente) e 3 (volta ao quadro anterior);
+  - atraso por quadro (0 ou 1 centésimo viram 100 ms, como no Chrome e no Firefox);
+  - contagem de repetições NETSCAPE2.0 (sem a extensão, toca uma vez).
+- **Memória:** um quadro por vez sobre uma tela RGBA, então a memória não cresce com o número de quadros.
+  Quadros fora da tela ou maiores que o limite de pixels são pulados sem decodificar.
+
+**Onde aparece:**
+- **Imagens:** toca o GIF animado com o tempo de cada quadro, mostra "quadro 3/16" e pausa/retoma com P ou
+  com o botão. No fim, respeita a contagem de repetições do arquivo.
+- **Revela:** um GIF animado vira **clipe de vídeo**, numa linha do tempo de centésimos (a unidade do
+  formato), com o quadro certo em cada instante, adiante e de volta. O cache guarda um item por quadro do GIF.
+  Um GIF estático entra como foto.
+- **Os outros apps** que usam o leitor de imagens abrem `.gif` pelo primeiro quadro: Ajustes (papel de parede),
+  Lume e as imagens das páginas locais do Navegador. O Explorador abre o GIF no Imagens.
+
+**Verificação:** 7 arquivos de três gravadores diferentes:
+- um codificador próprio do gerador de testes, que controla cada detalhe: descartes 1/2/3, paletas locais de
+  2 e 8 cores, entrelaçamento, CLEAR a cada 7 códigos, tabela cheia sem CLEAR, GIF87a, extensões de comentário,
+  texto e aplicação que precisam ser puladas;
+- o gravador do Pillow (foto entrelaçada, transparência, animação com paletas locais e retângulos parciais);
+- o do ffmpeg (paleta otimizada, pixels transparentes onde nada mudou).
+
+**Os 30 quadros saem idênticos, pixel a pixel, à decodificação do Pillow**, com os mesmos atrasos e a mesma
+contagem de repetições; a animação volta ao primeiro quadro igual. Também: 53 cortes do arquivo (todos sob
+ASan), tela vazia, arquivo só com cabeçalho e quadro maior que a tela; e o *fuzzing* da seção 2.16 percorre
+todos os quadros de 270 GIFs corrompidos.
+
+**Limites (honestos):**
+- **Revela achata a transparência** sobre preto (igual ao PNG): não há composição por alfa entre faixas.
+- **Extensão de texto simples** (quase nunca usada) é pulada, não desenhada.
+- **Quadro que passa da tela:** é recortado nos limites da tela. O Pillow aumenta a tela nesse caso, e os
+  navegadores não fazem todos igual; não há vetor de teste para isso.
 
 ## 3. O que NÃO foi feito
 
@@ -651,13 +769,13 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **IDE e Música:** ambas no visual do sistema (seção 2.9).
 - **Apps novos:** todos criados (Lume 2.12, leitor JPEG 2.13, Câmera, Estúdio, Pipo, Tempo de uso e o
   companheiro 2.14). A câmera depende de um driver real (UVC/CSI) que ainda não existe.
-- **Revela:** editor multifaixa com H.264/MP4 pronto (2.15). Faltam H.264 Main/High (CABAC, quadros B), áudio
-  AAC, títulos e animação por quadros-chave.
+- **Revela:** editor multifaixa com H.264/MP4 pronto (2.15), com o som AAC dos vídeos (2.17) e GIF animado
+  como clipe (2.18). Faltam H.264 Main/High (CABAC, quadros B), títulos e animação por quadros-chave.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
-- **Otimização (AVX2 etc.) e auditoria de segurança ampla:** não feitas. *Fuzzing* só no caso FAT acima e no
-  H.264/MP4 (2.15, 300 arquivos corrompidos a cada execução dos testes).
+- **Otimização (AVX2 etc.):** não feita. **Segurança:** todos os leitores de arquivo passam por *fuzzing* a cada
+  execução dos testes (2.16), mas não houve auditoria externa nem *fuzzing* guiado por cobertura (libFuzzer/AFL).
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) imagens nas páginas do Navegador; (2) H.264 High (CABAC) e AAC,
-para abrir vídeos de celular no Revela; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).
+Ordem sugerida para as próximas rodadas: (1) H.264 Main/High (CABAC, quadros B), para abrir vídeos de celular
+no Revela; (2) imagens nas páginas do Navegador; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).

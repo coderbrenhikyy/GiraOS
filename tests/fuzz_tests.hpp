@@ -86,8 +86,9 @@ void test_fuzz() {
     {
         static const char* S[] = {"disk/fotos/entardecer.png", "disk/fotos/entardecer_adam7.png", "disk/fotos/paleta_4bits.png", "disk/fotos/cinza_16bits.png",
                                   "disk/fotos/circulos_transparentes.png", "disk/fotos/degrade.bmp", "disk/fotos/xadrez.ppm", "disk/fotos/teste.qoi",
-                                  "disk/fotos/camera_vertical.jpg", "jpeg/q90_420.jpg", "jpeg/progressivo.jpg", "jpeg/reinicio.jpg", "jpeg/q95_444.jpg"};
-        int iters = 0, decoded = 0;
+                                  "disk/fotos/camera_vertical.jpg", "jpeg/q90_420.jpg", "jpeg/progressivo.jpg", "jpeg/reinicio.jpg", "jpeg/q95_444.jpg",
+                                  "gif/descartes.gif", "gif/ffmpeg_animado.gif", "gif/pillow_animado.gif"};
+        int iters = 0, decoded = 0, gif_frames = 0;
         bool sane = true;
         for (const char* fn : S) {
             kbuf f;
@@ -104,13 +105,27 @@ void test_fuzz() {
                     else { volatile uint32_t sink = im.px[static_cast<size_t>(im.w) * static_cast<size_t>(im.h) - 1]; (void)sink; }
                 }
                 im.release();
+                // GIF: a animacao inteira (descartes, paletas locais, laco) duas voltas
+                if (img::is_gif(reinterpret_cast<const uint8_t*>(g.data), g.size)) {
+                    void* m = kmalloc(sizeof(img::GifPlayer));
+                    img::GifPlayer* pl = new (m) img::GifPlayer();
+                    if (pl->open(reinterpret_cast<const uint8_t*>(g.data), g.size, nullptr)) {
+                        for (int k = 0; k < 2 * pl->frame_count() && k < 64; ++k) {
+                            if (!pl->next(nullptr)) break;
+                            ++gif_frames;
+                            volatile uint32_t sink = pl->pixels()[static_cast<size_t>(pl->width()) * static_cast<size_t>(pl->height()) - 1]; (void)sink;
+                        }
+                    }
+                    pl->release();
+                    kfree(m);
+                }
                 g.release();
                 ++iters;
             }
             f.release();
         }
-        printf("  imagens: %d arquivos mutados (PNG, PNG Adam7, paleta, 16 bits, alfa, BMP, PPM, QOI, JPEG baseline/progressivo/reinicio), %d ainda decodificaram\n", iters, decoded);
-        CHECK(iters == 13 * 90 * M && sane, "fuzz: 1170 imagens corrompidas sem falha de memoria e sem dimensoes absurdas");
+        printf("  imagens: %d arquivos mutados (PNG, PNG Adam7, paleta, 16 bits, alfa, BMP, PPM, QOI, JPEG baseline/progressivo/reinicio, GIF animado), %d ainda decodificaram, %d quadros GIF percorridos\n", iters, decoded, gif_frames);
+        CHECK(iters == 16 * 90 * M && sane, "fuzz: 1440 imagens corrompidas (inclusive GIF animado quadro a quadro) sem falha de memoria e sem dimensoes absurdas");
     }
     // ---------------------------------------------------------------- audio
     {

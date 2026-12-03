@@ -1809,6 +1809,7 @@ void test_profile_photo(Sim& s) {
 
 #include "lume_tests.hpp"
 #include "jpeg_tests.hpp"
+#include "gif_tests.hpp"
 #include "apps_tests.hpp"
 #include "media_tests.hpp"
 #include "fuzz_tests.hpp"
@@ -1936,6 +1937,29 @@ int showcase(Sim& s) {
     settle();
     CHECK(d.images().image().has_alpha && (d.images().image().px[0] >> 24) == 0, "PNG RGBA: canto transparente");
     shot(s, "v16_imagens_transparencia");
+    // GIF animado (gravado pelo ffmpeg): troca de quadro no tempo de cada um, pausa e retoma
+    d.open_node(fs.resolve("/disco/fotos/fractal_animado.gif", 0));
+    settle();
+    CHECK(d.focused_window() == WIN_IMAGES && d.images().animated() && d.images().frame_count() == 16 && d.images().playing() && d.images().image().w == 200,
+          "Imagens toca GIF animado (16 quadros, 200x150)");
+    {
+        int f0 = d.images().frame_index();
+        for (int i = 0; i < 100 && d.images().frame_index() == f0; ++i) run_ms(20);
+        int f1 = d.images().frame_index();
+        CHECK(f1 != f0, "GIF animado avanca de quadro com o tempo (80 ms por quadro)");
+        shot(s, "v16b_imagens_gif_animado");
+        type("p");
+        int f2 = d.images().frame_index();
+        run_ms(300);
+        CHECK(!d.images().playing() && d.images().frame_index() == f2, "P pausa a animacao no quadro atual");
+        type("p");
+        for (int i = 0; i < 100 && d.images().frame_index() == f2; ++i) run_ms(20);
+        CHECK(d.images().playing() && d.images().frame_index() != f2, "P retoma a animacao");
+    }
+    d.open_node(fs.resolve("/disco/fotos/circulos.gif", 0));
+    settle();
+    CHECK(!d.images().animated() && d.images().image().w == 96 && d.images().image().has_alpha && (d.images().image().px[0] >> 24) == 0 && kstd::streq(d.images().image().format, "GIF"),
+          "GIF estatico com transparencia (fundo xadrez)");
     close_all();
 
     // Navegador: site local, link relativo e voltar
@@ -2524,33 +2548,37 @@ int main(int argc, char** argv) {
         if (argc >= 3) g_fixtures = argv[2];
     }
     if (argc >= 2 && kstd::streq(argv[1], "unit")) {
+        // ./giraos_sim unit FIX [nome]: roda so um grupo (ex.: gif, audio, media, fuzz)
+        const char* only = argc >= 4 ? argv[3] : nullptr;
+        auto want = [&](const char* nm) { return !only || kstd::streq(only, nm); };
         printf("== Testes unitarios ==\n");
-        test_heap();
-        test_strings();
-        test_clock();
-        test_serial_decoder();
-        test_keyboard();
-        test_hid();
-        test_soc();
-        test_vfs();
-        test_sched();
-        test_mm_exclusions();
-        test_compositor_primitives();
-        test_fat();
-        test_archive();
-        test_audio();
-        test_compat();
-        test_forge();
-        test_markdown();
-        test_ide();
-        test_shell_apps();
-        test_net();
-        test_tls();
-        test_lume();
-        test_jpeg_decode();
-        test_apps_unit();
-        test_media();
-        test_fuzz();
+        if (want("heap")) test_heap();
+        if (want("strings")) test_strings();
+        if (want("clock")) test_clock();
+        if (want("serial_decoder")) test_serial_decoder();
+        if (want("keyboard")) test_keyboard();
+        if (want("hid")) test_hid();
+        if (want("soc")) test_soc();
+        if (want("vfs")) test_vfs();
+        if (want("sched")) test_sched();
+        if (want("mm_exclusions")) test_mm_exclusions();
+        if (want("compositor_primitives")) test_compositor_primitives();
+        if (want("fat")) test_fat();
+        if (want("archive")) test_archive();
+        if (want("audio")) test_audio();
+        if (want("compat")) test_compat();
+        if (want("forge")) test_forge();
+        if (want("markdown")) test_markdown();
+        if (want("ide")) test_ide();
+        if (want("shell_apps")) test_shell_apps();
+        if (want("net")) test_net();
+        if (want("tls")) test_tls();
+        if (want("lume")) test_lume();
+        if (want("jpeg_decode")) test_jpeg_decode();
+        if (want("gif")) test_gif();
+        if (want("apps_unit")) test_apps_unit();
+        if (want("media")) test_media();
+        if (want("fuzz")) test_fuzz();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

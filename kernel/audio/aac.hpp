@@ -939,7 +939,8 @@ private:
             return;
         }
         constexpr float C = 0.70710678f;
-        float wsum = 1.0f + (cen >= 0 ? C : 0.0f) + (ncpe > 1 ? C : 0.0f) + (nsce > 1 ? 0.5f : 0.0f);
+        // soma dos pesos de todos os canais mixados (7.1 tem dois pares alem do frontal): sem estouro
+        float wsum = 1.0f + (cen >= 0 ? C : 0.0f) + (ncpe > 1 ? C * static_cast<float>(ncpe - 1) : 0.0f) + (nsce > 1 ? 0.5f * static_cast<float>(nsce - 1) : 0.0f);
         float norm = 1.0f / wsum;
         for (int n = 0; n < 1024; ++n) {
             float l = src[fl][n], r = src[fl + 1][n];
