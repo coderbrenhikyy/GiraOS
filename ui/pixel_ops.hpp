@@ -1,8 +1,10 @@
 #pragma once
 // Operacoes de pixel do compositor (formato interno 0xAARRGGBB / 0xFFRRGGBB).
 // Caminhos vetoriais por arquitetura:
-//   x86_64 : SSE2 (sempre presente no x86-64), AVX2 quando a CPU suporta
-//            (despacho em tempo de execucao via cpu::features()).
+//   x86_64 : SSE2 (sempre presente no x86-64) e, desde a v1.3, AVX2 de verdade
+//            quando a CPU tem e o sistema habilitou o estado YMM (XCR0):
+//            despacho em tempo de execucao por cpu::features().avx2. (Ate a
+//            v1.2 este comentario prometia AVX2, mas so havia SSE2.)
 //   ARM64  : NEON/ASIMD (obrigatorio no ARMv8-A e ARMv9-A).
 //   ARMv7  : NEON quando compilado com -mfpu=neon.
 // Toda rotina tem uma versao escalar equivalente (referencia e simulador).
@@ -22,6 +24,76 @@
 #endif
 
 namespace pix {
+
+// v1.3: AVX2 por extensoes vetoriais do compilador (gcc e clang) dentro de
+// funcoes com target("avx2"): o resto do binario continua SSE2 e roda em
+// qualquer x86-64; estas so sao chamadas se cpu::features().avx2.
+// O resultado e identico ao escalar bit a bit (mesma aritmetica de 16 bits).
+// Medido (tests/simd_tests.hpp, Xeon 2,3 GHz, tela 1920x1080): mistura com cor
+// constante ~1,36x mais rapida que o SSE2; comparacao de linhas ~1,1x (limitada
+// pela memoria). Preencher (fill) com AVX2 ficou MAIS LENTO que o SSE2 nessa
+// maquina, entao fill continua so SSE2.
+#if defined(__x86_64__) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12))
+#define GIRA_AVX2 1
+namespace avx2 {
+typedef uint8_t  u8x16  __attribute__((vector_size(16), aligned(1)));
+typedef uint8_t  u8x32  __attribute__((vector_size(32), aligned(1)));
+typedef uint16_t u16x16 __attribute__((vector_size(32)));
+typedef uint32_t u32x8  __attribute__((vector_size(32), aligned(1)));
+typedef uint64_t u64x4  __attribute__((vector_size(32)));
+
+// Modo de desligar para medir e testar (paralelo/bench): false = so SSE2.
+inline bool& enabled() { static bool on = true; return on; }
+inline bool use() { return enabled() && cpu::features().avx2; }
+
+// out[i] = mistura(in[i], c, a) para 16 pixels por volta; devolve quantos fez.
+__attribute__((target("avx2"))) inline size_t blend_const(uint32_t* out, const uint32_t* in, uint32_t c, uint32_t a, size_t n) {
+    const uint16_t ia = static_cast<uint16_t>(255 - a);
+    u16x16 ca;
+    for (int k = 0; k < 16; ++k) ca[k] = static_cast<uint16_t>(((c >> ((k & 3) * 8)) & 0xFF) * a + 128);
+    const u8x32 opaque = (u8x32)(u32x8){0xFF000000u, 0xFF000000u, 0xFF000000u, 0xFF000000u,
+                                         0xFF000000u, 0xFF000000u, 0xFF000000u, 0xFF000000u};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        u8x32 px = *reinterpret_cast<const u8x32*>(in + i);
+        u8x16 lo8 = __builtin_shufflevector(px, px, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        u8x16 hi8 = __builtin_shufflevector(px, px, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        u16x16 lo = __builtin_convertvector(lo8, u16x16) * ia + ca;
+        u16x16 hi = __builtin_convertvector(hi8, u16x16) * ia + ca;
+        lo = (lo + (lo >> 8)) >> 8;
+        hi = (hi + (hi >> 8)) >> 8;
+        u8x16 rlo = __builtin_convertvector(lo, u8x16), rhi = __builtin_convertvector(hi, u8x16);
+        u8x32 r = __builtin_shufflevector(rlo, rhi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        *reinterpret_cast<u8x32*>(out + i) = r | opaque;
+    }
+    return i;
+}
+
+// Blocos de 16 pixels iguais a partir do inicio / a partir do fim.
+__attribute__((target("avx2"))) inline size_t same_prefix(const uint32_t* a, const uint32_t* b, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        u32x8 x = *reinterpret_cast<const u32x8*>(a + i) ^ *reinterpret_cast<const u32x8*>(b + i);
+        u32x8 y = *reinterpret_cast<const u32x8*>(a + i + 8) ^ *reinterpret_cast<const u32x8*>(b + i + 8);
+        u64x4 z = (u64x4)(x | y);
+        if ((z[0] | z[1] | z[2] | z[3]) != 0) break;
+    }
+    return i;
+}
+__attribute__((target("avx2"))) inline size_t same_suffix(const uint32_t* a, const uint32_t* b, size_t first, size_t n) {
+    size_t last = n;
+    while (last >= first + 16) {
+        u32x8 x = *reinterpret_cast<const u32x8*>(a + last - 16) ^ *reinterpret_cast<const u32x8*>(b + last - 16);
+        u32x8 y = *reinterpret_cast<const u32x8*>(a + last - 8) ^ *reinterpret_cast<const u32x8*>(b + last - 8);
+        u64x4 z = (u64x4)(x | y);
+        if ((z[0] | z[1] | z[2] | z[3]) != 0) break;
+        last -= 16;
+    }
+    return last;
+}
+} // namespace avx2
+#endif
 
 inline uint32_t swap_rb(uint32_t p) { return (p & 0xFF00FF00u) | ((p >> 16) & 0xFFu) | ((p & 0xFFu) << 16); }
 
@@ -71,6 +143,9 @@ inline void blend_span(uint32_t* d, uint32_t src, uint32_t a, size_t n) {
     if (a >= 255) { fill(d, src | 0xFF000000u, n); return; }
     if (a == 0) return;
     size_t i = 0;
+#if defined(GIRA_AVX2)
+    if (n >= 16 && avx2::use()) i = avx2::blend_const(d, d, src, a, n);
+#endif
 #if defined(GIRA_SSE2)
     const __m128i zero = _mm_setzero_si128();
     const __m128i s16 = _mm_unpacklo_epi8(_mm_set1_epi32(static_cast<int>(src)), zero);
@@ -117,6 +192,9 @@ inline void blend_mask(uint32_t* d, const uint8_t* m, uint32_t src, uint32_t alp
 // d = mistura(s, cor constante, a): usado pelo material Mica (fundo pre-desfocado + tinta).
 inline void blend_over(uint32_t* d, const uint32_t* s, uint32_t tint, uint32_t a, size_t n) {
     size_t i = 0;
+#if defined(GIRA_AVX2)
+    if (n >= 16 && avx2::use()) i = avx2::blend_const(d, s, tint, a, n);
+#endif
 #if defined(GIRA_SSE2)
     const __m128i zero = _mm_setzero_si128();
     const __m128i t16 = _mm_unpacklo_epi8(_mm_set1_epi32(static_cast<int>(tint)), zero);
@@ -149,6 +227,9 @@ inline void blend_over(uint32_t* d, const uint32_t* s, uint32_t tint, uint32_t a
 // Primeiro indice em que a != b (ou n).
 inline size_t first_diff(const uint32_t* a, const uint32_t* b, size_t n) {
     size_t i = 0;
+#if defined(GIRA_AVX2)
+    if (n >= 32 && avx2::use()) i = avx2::same_prefix(a, b, n);
+#endif
 #if defined(GIRA_SSE2)
     for (; i + 8 <= n; i += 8) {
         __m128i x0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
@@ -168,6 +249,9 @@ inline size_t first_diff(const uint32_t* a, const uint32_t* b, size_t n) {
 // Fim (exclusivo) do trecho alterado, procurando de tras para frente ate 'first'.
 inline size_t last_diff(const uint32_t* a, const uint32_t* b, size_t first, size_t n) {
     size_t last = n;
+#if defined(GIRA_AVX2)
+    if (n >= first + 32 && avx2::use()) last = avx2::same_suffix(a, b, first, n);
+#endif
 #if defined(GIRA_SSE2)
     while (last >= first + 8) {
         __m128i x0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + last - 8)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + last - 8)));

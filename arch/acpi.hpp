@@ -98,6 +98,59 @@ inline uint32_t madt_ioapics(uint64_t rsdp_addr, uint64_t* addrs, uint32_t max) 
     return n;
 }
 
+// v1.3 (ARM64): controlador de interrupcoes GIC pela MADT (tipos 0x0B GICC,
+// 0x0C GICD e 0x0E GICR). version: 2 ou 3 (0 = sem GICD na tabela).
+struct GicInfo {
+    uint32_t version = 0;
+    uint64_t gicd = 0;          // distribuidor
+    uint64_t gicc = 0;          // interface de CPU (GICv2, MMIO)
+    uint64_t gicr = 0;          // faixa dos redistribuidores (GICv3)
+    uint32_t gicr_len = 0;
+    uint32_t ncpu = 0;
+    uint64_t mpidr[16] = {};    // MPIDR de cada GICC habilitada, na ordem da tabela
+};
+inline GicInfo madt_gic(uint64_t rsdp_addr) {
+    GicInfo g;
+    const uint8_t* madt = find_table(rsdp_addr, "APIC");
+    if (!madt) return g;
+    uint32_t len = rd32(madt + 4);
+    for (uint32_t off = 44; off + 2 <= len;) {
+        uint8_t type = madt[off], elen = madt[off + 1];
+        if (elen < 2 || off + elen > len) break;
+        const uint8_t* e = madt + off;
+        if (type == 0x0B && elen >= 76 && (rd32(e + 12) & 1)) {
+            if (!g.gicc) g.gicc = rd64(e + 32);
+            if (!g.gicr && rd64(e + 60)) g.gicr = rd64(e + 60);     // GICR por CPU (sem entrada 0x0E)
+            if (g.ncpu < 16) g.mpidr[g.ncpu++] = rd64(e + 68);
+        } else if (type == 0x0C && elen >= 24) {
+            g.gicd = rd64(e + 8);
+            g.version = e[20];
+        } else if (type == 0x0E && elen >= 16) {
+            g.gicr = rd64(e + 4);
+            g.gicr_len = rd32(e + 12);
+        }
+        off += elen;
+    }
+    if (g.gicd && g.version == 0) g.version = g.gicr ? 3 : 2;      // "nao especificado" na tabela
+    if (g.version >= 3 && !g.gicr) g.version = 0;
+    return g;
+}
+
+// FADT: ARM_BOOT_ARCH (offset 129): bit 0 PSCI disponivel, bit 1 usa HVC (senao SMC).
+inline uint16_t fadt_arm_boot_flags(uint64_t rsdp_addr) {
+    const uint8_t* f = find_table(rsdp_addr, "FACP");
+    if (!f || rd32(f + 4) < 131) return 0;
+    return static_cast<uint16_t>(f[129] | (f[130] << 8));
+}
+
+// GTDT: interrupcao (GSIV) do timer virtual da EL1 (padrao 27).
+inline uint32_t gtdt_virtual_timer_gsiv(uint64_t rsdp_addr) {
+    const uint8_t* t = find_table(rsdp_addr, "GTDT");
+    if (!t || rd32(t + 4) < 72) return 27;
+    uint32_t v = rd32(t + 64);
+    return v ? v : 27;
+}
+
 struct SpcrInfo {
     uint64_t base = 0;
     uint8_t  interface_type = 0xFF; // 0x03 = PL011, 0x0D/0x0E = SBSA

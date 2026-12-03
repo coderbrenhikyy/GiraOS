@@ -218,12 +218,8 @@ bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
 bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
 const char* cpu_features()    { return cpu::features().summary; }
 
-// v1.3: multitarefa preemptiva ainda nao existe aqui (laco cooperativo).
-bool        threads_start(const BootInfo&) { return false; }
-uint32_t    thread_create(const char*, void (*)(void*), void*, bool) { return 0; }
-void        thread_reap() {}
-void        idle() { cpu_relax(); }
-const char* kernel_status() { return "multitarefa cooperativa (preempcao no ARM64: etapa K2)"; }
+// v1.3: threads_start/thread_create/thread_reap/idle/kernel_status ficam em
+// arch/arm64/kernel_arm64.cpp (GIC, timer virtual, troca de contexto e PSCI).
 
 const char* arch_name()    { return "ARM64 (AArch64)"; }
 const char* hw_bus_info()  { return g_bus_desc; }

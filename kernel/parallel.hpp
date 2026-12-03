@@ -2,10 +2,10 @@
 // v1.3: paralelismo de dados nas CPUs do SMP.
 //
 // par::rows(n, f) divide [0, n) em fatias e chama f(a, b) para cada fatia
-// [a, b). Com o nucleo preemptivo (x86_64 no modo nativo) e mais de uma CPU
+// [a, b). Com o nucleo preemptivo (modo nativo, x86_64 ou ARM64) e mais de uma CPU
 // online, threads "Paralelo k" (uma por CPU extra, criadas na primeira chamada
 // e depois reaproveitadas) pegam fatias ao mesmo tempo que a thread que chamou.
-// Sem isso (modo firmware, ARM64, simulador, 1 CPU, chamada aninhada ou feita
+// Sem isso (modo firmware, simulador, 1 CPU, chamada aninhada ou feita
 // por outra thread que nao a da interface) tudo roda em serie, na propria thread.
 //
 // Regras para f, que o chamador tem de cumprir:

@@ -80,8 +80,9 @@ const char*  audio_status();
 } // namespace hal
 
 // v1.3: interrupcoes reais, multitarefa preemptiva e SMP (kernel/kthread.hpp).
-// Por enquanto so o x86_64 no modo nativo; nas outras plataformas
-// threads_start() devolve false e o laco cooperativo continua como antes.
+// No modo nativo do x86_64 (kernel_x86.cpp) e do ARM64 em EL1 (kernel_arm64.cpp);
+// no modo firmware, no ARMv7 e no simulador threads_start() devolve false e o
+// laco cooperativo continua como antes.
 namespace hal {
 bool        threads_start(const BootInfo& info); // fim do kernel_init: IDT, timer, paginacao, CPUs
 // Cria uma thread de kernel em prioridade normal (qualquer CPU). 0 = indisponivel/cheio.

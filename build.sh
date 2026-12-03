@@ -23,7 +23,7 @@ $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
 
 echo "=== [2/2] GiraOS Elite v$VER — ARM64 (AArch64) ==="
 $CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
-    $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/audio_arm64.cpp \
+    $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/kernel_arm64.cpp arch/arm64/audio_arm64.cpp \
     -o build/arm64/EFI/BOOT/BOOTAA64.EFI
 
 ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI

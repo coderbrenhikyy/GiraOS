@@ -1,0 +1,721 @@
+#if defined(__aarch64__)
+// GiraOS Elite v1.3 (etapa K2) — nucleo ARM64 do modo nativo:
+//   * tabela de vetores propria (VBAR_EL1): excecoes sincronas, IRQ, FIQ e
+//     SError capturadas; o quadro salva x0-x30, SP, ELR, SPSR, ESR e o estado
+//     SIMD/FP inteiro (q0-q31, FPCR, FPSR) na pilha da thread interrompida;
+//   * GIC v2 (MMIO) ou v3 (registradores ICC_* + redistribuidor por CPU),
+//     achado pela MADT; tudo que o firmware deixou ligado e desligado;
+//   * timer virtual da EL1 (CNTV) a 1000 Hz em cada CPU (PPI da GTDT, 27);
+//   * threads preemptivas (kernel/kthread.hpp), as mesmas do x86_64: a troca
+//     acontece dentro do tratador de IRQ, trocando o SP do quadro;
+//   * SMP: os outros nucleos ligam pelo PSCI CPU_ON (HVC ou SMC, conforme a
+//     FADT), entram com a MMU desligada e copiam TTBR0/TCR/MAIR/SCTLR do
+//     nucleo de boot antes de chegar ao C;
+//   * falha numa thread de trabalho isola so aquela thread; falha na thread da
+//     interface, na ociosa ou dentro do tratador = panico (tela + serial).
+// Limites: so EL1 (firmware em EL2 fica no laco cooperativo); paginacao e a
+// do firmware (mapa identidade do UEFI), entao nao ha paginas de guarda nas
+// pilhas e estouro de pilha nao e isolavel; divisao inteira por zero nao gera
+// excecao no ARM64 (a arquitetura devolve 0).
+#include "../hal.hpp"
+#include "../acpi.hpp"
+#include "../../kernel/kthread.hpp"
+#include "../../kernel/heap.hpp"
+
+void kernel_panic_screen(const char* text);   // kernel/main.cpp
+
+namespace a64k {
+
+struct Frame {
+    uint64_t x[30];          // x0..x29         @0
+    uint64_t lr, sp;         // x30, SP antes   @240
+    uint64_t elr, spsr;      //                 @256
+    uint64_t kind, esr;      // tipo do vetor   @272
+    uint8_t  q[512];         // q0..q31         @288
+    uint64_t fpcr, fpsr;     //                 @800
+};
+static_assert(sizeof(Frame) == 816, "quadro de 816 bytes (multiplo de 16)");
+static_assert(__builtin_offsetof(Frame, elr) == 256 && __builtin_offsetof(Frame, q) == 288 && __builtin_offsetof(Frame, fpcr) == 800, "offsets do assembly");
+
+// Estrutura por CPU, apontada por TPIDR_EL1 (o stub le [tpidr + 8]).
+struct alignas(64) PerCpu {
+    PerCpu*           self;      // +0
+    volatile int32_t* release;   // +8  on_cpu da thread que acabou de sair (o stub grava -1)
+    uint32_t          index;     // +16
+    uint32_t          depth;
+    uint64_t          mpidr;
+    uint64_t          gicr;      // GICv3: redistribuidor desta CPU
+};
+static_assert(__builtin_offsetof(PerCpu, release) == 8, "tpidr+8");
+
+// Dados de partida de um nucleo secundario (lidos com a MMU desligada).
+struct alignas(64) ApBoot {
+    uint64_t ttbr0, tcr, mair, sctlr, cpacr, sp, tpidr, vbar, index;
+};
+
+} // namespace a64k
+
+using namespace a64k;
+
+extern "C" {
+extern uint8_t gira_arm_vectors[];
+void gira_arm_ap_entry();
+uint64_t gira_arm_dispatch(Frame* f);
+[[noreturn]] void gira_arm_ap_main(uint64_t idx);
+[[noreturn]] void gira_arm_thread_start(kt::Thread* t);
+}
+
+// Vetores: 16 entradas de 0x80 bytes (SP0/SPx da EL atual, EL inferior 64/32).
+// Cada uma reserva o quadro, guarda x0/x1, poe o tipo em x0 e vai ao comum.
+// O comum salva o resto, chama gira_arm_dispatch(quadro) e troca para a pilha
+// que ele devolver: e assim que a troca de thread acontece.
+asm(R"(
+    .text
+    .balign 2048
+    .globl gira_arm_vectors
+gira_arm_vectors:
+    .set gira_k, 0
+    .rept 16
+    .balign 128
+    sub sp, sp, #816
+    stp x0, x1, [sp, #0]
+    mov x0, #gira_k
+    b gira_arm_common
+    .set gira_k, gira_k + 1
+    .endr
+
+    .balign 16
+gira_arm_common:
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    add x1, sp, #816
+    stp x30, x1, [sp, #240]
+    mrs x1, elr_el1
+    mrs x2, spsr_el1
+    stp x1, x2, [sp, #256]
+    mrs x1, esr_el1
+    stp x0, x1, [sp, #272]
+    add x2, sp, #288
+    stp q0, q1, [x2, #0]
+    stp q2, q3, [x2, #32]
+    stp q4, q5, [x2, #64]
+    stp q6, q7, [x2, #96]
+    stp q8, q9, [x2, #128]
+    stp q10, q11, [x2, #160]
+    stp q12, q13, [x2, #192]
+    stp q14, q15, [x2, #224]
+    stp q16, q17, [x2, #256]
+    stp q18, q19, [x2, #288]
+    stp q20, q21, [x2, #320]
+    stp q22, q23, [x2, #352]
+    stp q24, q25, [x2, #384]
+    stp q26, q27, [x2, #416]
+    stp q28, q29, [x2, #448]
+    stp q30, q31, [x2, #480]
+    mrs x3, fpcr
+    mrs x4, fpsr
+    str x3, [sp, #800]
+    str x4, [sp, #808]
+    mov x0, sp
+    bl gira_arm_dispatch
+    mov sp, x0
+    mrs x1, tpidr_el1
+    ldr x2, [x1, #8]
+    cbz x2, 1f
+    mov w3, #-1
+    str w3, [x2]
+    str xzr, [x1, #8]
+1:
+    ldr x3, [sp, #800]
+    ldr x4, [sp, #808]
+    msr fpcr, x3
+    msr fpsr, x4
+    add x2, sp, #288
+    ldp q0, q1, [x2, #0]
+    ldp q2, q3, [x2, #32]
+    ldp q4, q5, [x2, #64]
+    ldp q6, q7, [x2, #96]
+    ldp q8, q9, [x2, #128]
+    ldp q10, q11, [x2, #160]
+    ldp q12, q13, [x2, #192]
+    ldp q14, q15, [x2, #224]
+    ldp q16, q17, [x2, #256]
+    ldp q18, q19, [x2, #288]
+    ldp q20, q21, [x2, #320]
+    ldp q22, q23, [x2, #352]
+    ldp q24, q25, [x2, #384]
+    ldp q26, q27, [x2, #416]
+    ldp q28, q29, [x2, #448]
+    ldp q30, q31, [x2, #480]
+    ldp x1, x2, [sp, #256]
+    msr elr_el1, x1
+    msr spsr_el1, x2
+    ldr x30, [sp, #240]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #816
+    eret
+
+// Nucleo secundario: chega do PSCI CPU_ON com a MMU desligada e x0 = &ApBoot.
+// Com a MMU desligada os acessos sao "Device": so leituras alinhadas aqui.
+    .balign 16
+    .globl gira_arm_ap_entry
+gira_arm_ap_entry:
+    msr daifset, #0xf
+    ldr x1, [x0, #32]
+    msr cpacr_el1, x1
+    ldr x1, [x0, #16]
+    msr mair_el1, x1
+    ldr x1, [x0, #8]
+    msr tcr_el1, x1
+    ldr x1, [x0, #0]
+    msr ttbr0_el1, x1
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    ldr x1, [x0, #24]
+    msr sctlr_el1, x1
+    isb
+    msr spsel, #1
+    ldr x1, [x0, #40]
+    mov sp, x1
+    ldr x1, [x0, #48]
+    msr tpidr_el1, x1
+    ldr x1, [x0, #56]
+    msr vbar_el1, x1
+    isb
+    ldr x0, [x0, #64]
+    b gira_arm_ap_main
+)");
+
+namespace {
+
+// ------------------------------------------------------------------ estado
+constexpr int      NUM_SLOTS  = 48;
+constexpr uint64_t SLOT_BYTES = 64 * 1024;
+constexpr uint32_t SGI_STOP   = 1;
+
+constinit PerCpu   g_pc[kt::MAX_CPUS]{};
+constinit ApBoot   g_ap[kt::MAX_CPUS]{};
+constinit uint8_t* g_slots = nullptr;
+constinit uint64_t g_slot_used = 0;
+constinit uint32_t g_gic_ver = 0;
+constinit uint64_t g_gicd = 0, g_gicc = 0, g_gicr = 0;
+constinit uint32_t g_gicr_len = 0;
+constinit uint32_t g_timer_irq = 27;
+constinit uint64_t g_timer_step = 0;      // contagens do CNTV por tick (1 ms)
+constinit bool     g_psci_hvc = false;
+constinit uint32_t g_ap_failed = 0;
+constinit uint64_t g_img_base = 0, g_img_size = 0;
+constinit volatile uint32_t g_panicking = 0;
+constinit char     g_status[256] = "multitarefa cooperativa (preempcao nao iniciada)";
+
+// ------------------------------------------------------------------ baixo nivel
+inline uint32_t rd32(uint64_t a) { return *reinterpret_cast<volatile uint32_t*>(a); }
+inline void wr32(uint64_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = v; }
+inline uint64_t rd64(uint64_t a) { return *reinterpret_cast<volatile uint64_t*>(a); }
+#define SYSREG_RD(name) ([] { uint64_t v; asm volatile("mrs %0, " #name : "=r"(v)); return v; }())
+#define SYSREG_WR(name, v) asm volatile("msr " #name ", %0" :: "r"(static_cast<uint64_t>(v)) : "memory")
+
+PerCpu& this_pc() { return *reinterpret_cast<PerCpu*>(SYSREG_RD(tpidr_el1)); }
+uint64_t my_mpidr() { return SYSREG_RD(mpidr_el1) & 0xFF00FFFFFFULL; }
+
+// ------------------------------------------------------------------ GIC
+// GICv2: distribuidor e interface de CPU por MMIO. GICv3: distribuidor por
+// MMIO, redistribuidor por CPU e interface pelos registradores ICC_* (grupo 1).
+uint64_t gicr_for(uint64_t mpidr) {
+    uint64_t aff = (mpidr & 0xFFFFFF) | (((mpidr >> 32) & 0xFF) << 24);
+    uint64_t end = g_gicr_len ? g_gicr + g_gicr_len : g_gicr + 0x20000ULL * kt::MAX_CPUS * 2;
+    for (uint64_t rd = g_gicr; rd < end;) {
+        uint64_t typer = rd64(rd + 0x08);
+        if ((typer >> 32) == aff) return rd;
+        if (typer & (1u << 4)) break;                              // Last
+        rd += (typer & (1u << 1)) ? 0x40000 : 0x20000;             // VLPIS: 4 quadros
+    }
+    return 0;
+}
+
+void gic_dist_init() {
+    if (g_gic_ver == 2) {
+        wr32(g_gicd + 0x000, 0);                                   // desliga para mexer
+        uint32_t lines = ((rd32(g_gicd + 0x004) & 0x1F) + 1) * 32;
+        for (uint32_t i = 32; i < lines; i += 32) wr32(g_gicd + 0x180 + i / 8, 0xFFFFFFFFu);   // SPIs desligadas
+        wr32(g_gicd + 0x000, 1);
+    } else {
+        uint32_t lines = ((rd32(g_gicd + 0x004) & 0x1F) + 1) * 32;
+        for (uint32_t i = 32; i < lines; i += 32) wr32(g_gicd + 0x180 + i / 8, 0xFFFFFFFFu);
+        wr32(g_gicd + 0x000, rd32(g_gicd + 0x000) | (1u << 4) | (1u << 1));   // ARE + grupo 1
+    }
+}
+
+// Interface desta CPU: tudo desligado, menos o timer e o SGI de parada.
+bool gic_cpu_init(PerCpu& pc) {
+    uint32_t prio_word_timer = 0xA0u << ((g_timer_irq & 3) * 8);
+    if (g_gic_ver == 2) {
+        wr32(g_gicd + 0x180, 0xFFFFFFFFu);                         // SGI/PPI desta CPU (registro banked)
+        wr32(g_gicd + 0x400 + (g_timer_irq & ~3u), (rd32(g_gicd + 0x400 + (g_timer_irq & ~3u)) & ~(0xFFu << ((g_timer_irq & 3) * 8))) | prio_word_timer);
+        wr32(g_gicd + 0x400 + (SGI_STOP & ~3u), (rd32(g_gicd + 0x400 + (SGI_STOP & ~3u)) & ~(0xFFu << ((SGI_STOP & 3) * 8))) | (0x80u << ((SGI_STOP & 3) * 8)));
+        wr32(g_gicd + 0x100, (1u << g_timer_irq) | (1u << SGI_STOP));
+        wr32(g_gicc + 0x004, 0xF0);                                // PMR
+        wr32(g_gicc + 0x008, 0);                                   // BPR
+        wr32(g_gicc + 0x000, 1);                                   // liga a interface
+        return true;
+    }
+    uint64_t rd = gicr_for(pc.mpidr);
+    if (!rd) return false;
+    pc.gicr = rd;
+    wr32(rd + 0x14, rd32(rd + 0x14) & ~(1u << 1));                 // WAKER.ProcessorSleep = 0
+    for (int i = 0; i < 100000 && (rd32(rd + 0x14) & (1u << 2)); ++i) asm volatile("yield");
+    uint64_t sgi = rd + 0x10000;
+    wr32(sgi + 0x180, 0xFFFFFFFFu);                                // desliga SGI/PPI
+    wr32(sgi + 0x080, 0xFFFFFFFFu);                                // grupo 1
+    wr32(sgi + 0x400 + (g_timer_irq & ~3u), (rd32(sgi + 0x400 + (g_timer_irq & ~3u)) & ~(0xFFu << ((g_timer_irq & 3) * 8))) | prio_word_timer);
+    wr32(sgi + 0x400 + (SGI_STOP & ~3u), (rd32(sgi + 0x400 + (SGI_STOP & ~3u)) & ~(0xFFu << ((SGI_STOP & 3) * 8))) | (0x80u << ((SGI_STOP & 3) * 8)));
+    wr32(sgi + 0x100, (1u << g_timer_irq) | (1u << SGI_STOP));
+    uint64_t sre;
+    asm volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));            // ICC_SRE_EL1
+    asm volatile("msr S3_0_C12_C12_5, %0; isb" :: "r"(sre | 7));
+    asm volatile("msr S3_0_C4_C6_0, %0" :: "r"(0xF0ULL));          // ICC_PMR_EL1
+    asm volatile("msr S3_0_C12_C12_3, %0" :: "r"(0ULL));           // ICC_BPR1_EL1
+    asm volatile("msr S3_0_C12_C12_7, %0; isb" :: "r"(1ULL));      // ICC_IGRPEN1_EL1
+    return true;
+}
+
+uint32_t gic_ack() {
+    if (g_gic_ver == 2) return rd32(g_gicc + 0x00C);
+    uint64_t v;
+    asm volatile("mrs %0, S3_0_C12_C12_0" : "=r"(v));              // ICC_IAR1_EL1
+    return static_cast<uint32_t>(v);
+}
+void gic_eoi(uint32_t iar) {
+    if (g_gic_ver == 2) { wr32(g_gicc + 0x010, iar); return; }
+    asm volatile("msr S3_0_C12_C12_1, %0" :: "r"(static_cast<uint64_t>(iar)));   // ICC_EOIR1_EL1
+}
+void stop_others() {
+    if (g_gic_ver == 2) { wr32(g_gicd + 0xF00, (1u << 24) | SGI_STOP); return; }   // todas menos esta
+    uint64_t v = (1ULL << 40) | (static_cast<uint64_t>(SGI_STOP) << 24);          // IRM = todas menos esta
+    asm volatile("msr S3_0_C12_C11_5, %0; isb" :: "r"(v));                          // ICC_SGI1R_EL1
+}
+
+// ------------------------------------------------------------------ timer virtual
+void timer_start() {
+    SYSREG_WR(cntp_ctl_el0, 0);                                    // o timer fisico era do firmware
+    SYSREG_WR(cntv_tval_el0, g_timer_step);
+    SYSREG_WR(cntv_ctl_el0, 1);
+    asm volatile("isb");
+}
+void timer_rearm() {
+    SYSREG_WR(cntv_tval_el0, g_timer_step);
+    asm volatile("isb");
+}
+
+// ------------------------------------------------------------------ pilhas
+int slot_alloc() {
+    for (int i = 0; i < NUM_SLOTS; ++i) if (!(g_slot_used & (1ULL << i))) { g_slot_used |= 1ULL << i; return i; }
+    return -1;
+}
+void slot_free(int i) { if (i >= 0 && i < NUM_SLOTS) g_slot_used &= ~(1ULL << i); }
+
+// O primeiro "retorno de excecao" da thread cai em gira_arm_thread_start(t),
+// em EL1h com IRQ ligada (D, A e F mascarados).
+void build_initial_frame(kt::Thread& t) {
+    uint64_t top = t.stack_hi & ~15ULL;
+    Frame* f = reinterpret_cast<Frame*>(top - sizeof(Frame));
+    memset(f, 0, sizeof(Frame));
+    f->x[0] = reinterpret_cast<uint64_t>(&t);
+    f->elr = reinterpret_cast<uint64_t>(&gira_arm_thread_start);
+    f->spsr = 0x5 | (1u << 9) | (1u << 8) | (1u << 6);
+    f->sp = top;
+    t.ctx = reinterpret_cast<uint64_t>(f);
+}
+
+kt::Thread* new_thread(const char* name, uint8_t prio, int8_t pin, void (*entry)(void*), void* arg) {
+    int slot = slot_alloc();
+    if (slot < 0) return nullptr;
+    kt::Thread* t;
+    { kt::Guard g; t = kt::alloc_locked(name, prio, pin); }
+    if (!t) { slot_free(slot); return nullptr; }
+    t->slot = slot;
+    t->stack_lo = reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(slot) * SLOT_BYTES;
+    t->stack_hi = t->stack_lo + SLOT_BYTES;
+    t->entry = entry;
+    t->arg = arg;
+    t->resources = 1;
+    return t;
+}
+
+// ------------------------------------------------------------------ panico
+void hex(char* out, size_t n, const char* label, uint64_t v) {
+    char h[24];
+    kstd::u64_to_hex(v, h, 16);
+    kstd::strcat_safe(out, label, n);
+    kstd::strcat_safe(out, h, n);
+}
+
+[[noreturn]] void halt_forever() { for (;;) asm volatile("msr daifset, #0xf; wfi"); }
+
+uint32_t ec_vector(uint64_t esr) { return 0x100 + static_cast<uint32_t>((esr >> 26) & 0x3F); }
+
+[[noreturn]] void panic(Frame* f, const char* why, PerCpu& pc) {
+    asm volatile("msr daifset, #0xf");
+    if (__atomic_exchange_n(&g_panicking, 1u, __ATOMIC_ACQ_REL)) halt_forever();
+    if (kt::online_cpus() > 1) stop_others();
+    static char text[2048];
+    text[0] = '\0';
+    const size_t N = sizeof(text);
+    uint64_t far = SYSREG_RD(far_el1);
+    kstd::strcat_safe(text, "PANICO DO NUCLEO - GiraOS Elite\n", N);
+    kstd::strcat_safe(text, why, N);
+    kstd::strcat_safe(text, ": ", N);
+    kstd::strcat_safe(text, (f->kind & 3) == 3 ? "SError (ARM64)" : kt::vector_name(ec_vector(f->esr)), N);
+    hex(text, N, " (ESR ", f->esr);
+    kstd::strcat_safe(text, ")\nCPU ", N); kstd::cat_u64(text, pc.index, N);
+    hex(text, N, " (MPIDR ", pc.mpidr); kstd::strcat_safe(text, ")", N);
+    const kt::Cpu& kc = kt::sys().cpu[pc.index];
+    if (kc.cur) {
+        kstd::strcat_safe(text, ", thread \"", N); kstd::strcat_safe(text, kc.cur->name, N);
+        kstd::strcat_safe(text, "\" (id ", N); kstd::cat_u64(text, kc.cur->id, N); kstd::strcat_safe(text, ")", N);
+    }
+    hex(text, N, "\nPC ", f->elr);
+    if (f->elr >= g_img_base && f->elr < g_img_base + g_img_size) {
+        hex(text, N, " (imagem+", f->elr - g_img_base);
+        kstd::strcat_safe(text, ")", N);
+    }
+    hex(text, N, "  SPSR ", f->spsr);
+    hex(text, N, "\nSP ", f->sp);
+    hex(text, N, "  FAR ", far);
+    hex(text, N, "  LR ", f->lr);
+    for (int i = 0; i < 30; ++i) {
+        char lbl[8] = "\nX";
+        if (i % 3) kstd::strcpy_safe(lbl, " X", sizeof(lbl));
+        kstd::cat_u64(lbl, static_cast<uint64_t>(i), sizeof(lbl));
+        kstd::strcat_safe(lbl, i < 10 ? "  " : " ", sizeof(lbl));
+        hex(text, N, lbl, f->x[i]);
+    }
+    hex(text, N, "\nImagem do kernel em ", g_img_base);
+    kstd::strcat_safe(text, "\nO sistema parou para nao corromper dados. Reinicie o computador.\n", N);
+    hal::serial_write("\n[GiraOS Elite] ");
+    hal::serial_write(text);
+    kernel_panic_screen(text);
+    halt_forever();
+}
+
+// ------------------------------------------------------------------ despacho
+uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
+    kt::Thread* prev = kt::sys().cpu[pc.index].cur;
+    kt::Thread* next = kt::schedule(pc.index, reinterpret_cast<uint64_t>(f), why);
+    if (next != prev) pc.release = prev ? &prev->on_cpu : nullptr;
+    return next->ctx;
+}
+
+uint64_t on_sync(PerCpu& pc, Frame* f) {
+    uint32_t ec = static_cast<uint32_t>((f->esr >> 26) & 0x3F);
+    if (ec == 0x15 && (f->esr & 0xFFFF) == 0x22 && kt::available())     // svc #0x22: cede a CPU
+        return resched(pc, f, kt::Why::YIELD);
+    if (pc.depth > 1) panic(f, "excecao dentro do tratador de interrupcao", pc);
+    uint32_t v = ec_vector(f->esr);
+    uint64_t addr = (ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25 || ec == 0x22) ? SYSREG_RD(far_el1) : 0;
+    if (!kt::available() || !kt::isolate_fault(pc.index, v == 0x120 ? 0x121 : (v == 0x124 ? 0x125 : v), f->elr, addr, f->esr))
+        panic(f, "excecao numa thread do sistema", pc);
+    return resched(pc, f, kt::Why::FAULT);
+}
+
+void idle_loop(void*) { for (;;) asm volatile("msr daifclr, #2; wfi"); }
+
+uint64_t arch_now() { return hal::read_ticks(); }
+uint64_t arch_irq_save() { uint64_t d; asm volatile("mrs %0, daif; msr daifset, #2" : "=r"(d) :: "memory"); return d; }
+void arch_irq_restore(uint64_t d) { asm volatile("msr daif, %0" :: "r"(d) : "memory"); }
+void arch_yield() { asm volatile("svc #0x22" ::: "memory"); }
+uint32_t arch_this_cpu() { return this_pc().index; }
+
+// PSCI (SMC Calling Convention): x0 = funcao, x1..x3 = argumentos; x0 = resultado.
+int64_t psci_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 asm("x0") = fn;
+    register uint64_t x1 asm("x1") = a1;
+    register uint64_t x2 asm("x2") = a2;
+    register uint64_t x3 asm("x3") = a3;
+    if (g_psci_hvc) asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
+    else asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void clean_to_poc(const void* p, size_t n) {
+    uint64_t a = reinterpret_cast<uint64_t>(p) & ~63ULL, end = reinterpret_cast<uint64_t>(p) + n;
+    for (; a < end; a += 64) asm volatile("dc cvac, %0" :: "r"(a) : "memory");
+    asm volatile("dsb sy" ::: "memory");
+}
+
+void start_aps(const acpi::GicInfo& gi) {
+    kt::System& s = kt::sys();
+    uint64_t me = my_mpidr();
+    uint32_t idx = 1;
+    for (uint32_t i = 0; i < gi.ncpu && idx < kt::MAX_CPUS; ++i) {
+        uint64_t target = gi.mpidr[i] & 0xFF00FFFFFFULL;
+        if (target == me) continue;
+        kt::Thread* t = new_thread("Ocioso", kt::P_IDLE, static_cast<int8_t>(idx), idle_loop, nullptr);
+        if (!t) break;
+        char nm[24] = "Ocioso CPU";
+        kstd::cat_u64(nm, idx, sizeof(nm));
+        kstd::strcpy_safe(t->name, nm, sizeof(t->name));
+        PerCpu& pc = g_pc[idx];
+        pc.self = &pc;
+        pc.index = idx;
+        pc.mpidr = target;
+        {
+            kt::Guard g;
+            t->st = kt::St::RUNNING;
+            t->on_cpu = static_cast<int32_t>(idx);
+            t->last_cpu = static_cast<int32_t>(idx);
+            t->run_start = hal::read_ticks();
+            kt::Cpu& kc = s.cpu[idx];
+            kc.index = idx;
+            kc.apic_id = static_cast<uint32_t>(target & 0xFFFFFF);
+            kc.online = 0;
+            kc.cur = kc.idle = t;
+            s.ncpu = idx + 1;
+        }
+        ApBoot& b = g_ap[idx];
+        b.ttbr0 = SYSREG_RD(ttbr0_el1);
+        b.tcr = SYSREG_RD(tcr_el1);
+        b.mair = SYSREG_RD(mair_el1);
+        b.sctlr = SYSREG_RD(sctlr_el1);
+        b.cpacr = SYSREG_RD(cpacr_el1) | (3ULL << 20);              // SIMD/FP liberado
+        b.sp = t->stack_hi & ~15ULL;
+        b.tpidr = reinterpret_cast<uint64_t>(&pc);
+        b.vbar = reinterpret_cast<uint64_t>(gira_arm_vectors);
+        b.index = idx;
+        clean_to_poc(&b, sizeof(b));
+        clean_to_poc(&pc, sizeof(pc));
+        clean_to_poc(reinterpret_cast<const void*>(&gira_arm_ap_entry), 256);   // codigo lido com a MMU desligada
+        int64_t r = psci_call(0xC4000003ULL, target, reinterpret_cast<uint64_t>(&gira_arm_ap_entry), reinterpret_cast<uint64_t>(&b));
+        uint64_t until = hal::read_ticks() + hal::ticks_per_second() / 5;
+        while (r == 0 && !__atomic_load_n(&s.cpu[idx].online, __ATOMIC_ACQUIRE) && hal::read_ticks() < until) asm volatile("yield");
+        if (r != 0 || !__atomic_load_n(&s.cpu[idx].online, __ATOMIC_ACQUIRE)) {
+            ++g_ap_failed;
+            { kt::Guard g; s.ncpu = idx; t->st = kt::St::DEAD; t->on_cpu = -1; }
+            slot_free(t->slot);
+            t->resources = 0;
+            break;
+        }
+        ++idx;
+    }
+}
+
+} // namespace
+
+extern "C" uint64_t gira_arm_dispatch(Frame* f) {
+    PerCpu& pc = this_pc();
+    ++pc.depth;
+    uint64_t r = reinterpret_cast<uint64_t>(f);
+    switch (f->kind & 3) {
+        case 0: r = on_sync(pc, f); break;
+        case 1: {
+            uint32_t iar = gic_ack(), id = iar & 0x3FF;
+            if (id >= 1020) break;                                     // espuria
+            if (id == g_timer_irq) {
+                timer_rearm();
+                gic_eoi(iar);
+                if (kt::available()) r = resched(pc, f, kt::Why::TICK);
+            } else if (id == SGI_STOP) {
+                gic_eoi(iar);
+                halt_forever();
+            } else {
+                gic_eoi(iar);
+                ++kt::sys().cpu[pc.index].other_irqs;
+            }
+            break;
+        }
+        case 2: break;                                                 // FIQ: nao usamos
+        default: panic(f, "SError (erro assincrono do sistema)", pc);
+    }
+    --pc.depth;
+    return r;
+}
+
+extern "C" [[noreturn]] void gira_arm_thread_start(kt::Thread* t) {
+    t->entry(t->arg);
+    { kt::Guard g; t->st = kt::St::DEAD; }
+    kt::yield();
+    halt_forever();
+}
+
+extern "C" [[noreturn]] void gira_arm_ap_main(uint64_t idx) {
+    PerCpu& pc = g_pc[idx];
+    if (!gic_cpu_init(pc)) halt_forever();
+    timer_start();
+    __atomic_store_n(&kt::sys().cpu[idx].online, 1u, __ATOMIC_RELEASE);
+    idle_loop(nullptr);
+    halt_forever();
+}
+
+namespace hal {
+bool threads_start(const BootInfo& bi) {
+    if (bi.boot_mode == BootMode::FIRMWARE && bi.efi_system_table) {
+        kstd::strcpy_safe(g_status, "modo firmware: o timer e as interrupcoes sao dos Boot Services do UEFI", sizeof(g_status));
+        return false;
+    }
+    if (!kheap().ready()) return false;
+    uint64_t el = (SYSREG_RD(CurrentEL) >> 2) & 3;
+    if (el != 1) {
+        kstd::strcpy_safe(g_status, "firmware em EL2: multitarefa cooperativa (preempcao so em EL1)", sizeof(g_status));
+        return false;
+    }
+    acpi::GicInfo gi = acpi::madt_gic(bi.acpi_rsdp);
+    if (gi.version != 2 && gi.version != 3) {
+        kstd::strcpy_safe(g_status, "sem GIC v2/v3 na MADT: multitarefa cooperativa", sizeof(g_status));
+        return false;
+    }
+    if (gi.version == 2 && !gi.gicc) {
+        kstd::strcpy_safe(g_status, "GICv2 sem interface de CPU na MADT: multitarefa cooperativa", sizeof(g_status));
+        return false;
+    }
+    if (reinterpret_cast<uint64_t>(gira_arm_vectors) & 0x7FF) {
+        kstd::strcpy_safe(g_status, "tabela de vetores fora do alinhamento de 2 KiB: multitarefa cooperativa", sizeof(g_status));
+        return false;
+    }
+    asm volatile("msr daifset, #0xf");
+    g_gic_ver = gi.version;
+    g_gicd = gi.gicd;
+    g_gicc = gi.gicc;
+    g_gicr = gi.gicr;
+    g_gicr_len = gi.gicr_len;
+    g_timer_irq = acpi::gtdt_virtual_timer_gsiv(bi.acpi_rsdp);
+    if (g_timer_irq < 16 || g_timer_irq > 31) g_timer_irq = 27;
+    g_timer_step = hal::ticks_per_second() / 1000;
+    uint16_t boot = acpi::fadt_arm_boot_flags(bi.acpi_rsdp);
+    g_psci_hvc = (boot & 2) != 0;
+    g_img_base = bi.kernel_image_base;
+    g_img_size = bi.kernel_image_size;
+
+    void* raw = kheap().alloc(static_cast<size_t>(NUM_SLOTS) * SLOT_BYTES + 4096, false);
+    if (!raw) return false;
+    g_slots = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(raw) + 4095) & ~4095ULL);
+
+    // CPU 0: SP_EL1 (EL1h), TPIDR, vetores, GIC e timer
+    asm volatile("mov x9, sp; msr spsel, #1; mov sp, x9" ::: "x9", "memory");
+    PerCpu& pc = g_pc[0];
+    pc.self = &pc;
+    pc.index = 0;
+    pc.mpidr = my_mpidr();
+    SYSREG_WR(tpidr_el1, reinterpret_cast<uint64_t>(&pc));
+    SYSREG_WR(vbar_el1, reinterpret_cast<uint64_t>(gira_arm_vectors));
+    asm volatile("isb");
+    gic_dist_init();
+    if (!gic_cpu_init(pc)) {
+        kstd::strcpy_safe(g_status, "redistribuidor GICv3 desta CPU nao encontrado: multitarefa cooperativa", sizeof(g_status));
+        return false;
+    }
+
+    kt::System& s = kt::sys();
+    s.arch.now = arch_now;
+    s.arch.irq_save = arch_irq_save;
+    s.arch.irq_restore = arch_irq_restore;
+    s.arch.yield = arch_yield;
+    s.arch.this_cpu = arch_this_cpu;
+    kt::Thread* t0;
+    { kt::Guard g; t0 = kt::alloc_locked("Interface", kt::P_HIGH, 0); }
+    if (!t0) return false;
+    t0->slot = -1;
+    t0->stack_hi = bi.boot_stack_ptr;
+    kt::Thread* idle0 = new_thread("Ocioso CPU0", kt::P_IDLE, 0, idle_loop, nullptr);
+    if (!idle0) return false;
+    build_initial_frame(*idle0);
+    uint64_t now = hal::read_ticks();
+    {
+        kt::Guard g;
+        t0->st = kt::St::RUNNING;
+        t0->on_cpu = 0;
+        t0->last_cpu = 0;
+        t0->run_start = now;
+        idle0->st = kt::St::READY;
+        kt::Cpu& kc = s.cpu[0];
+        kc.index = 0;
+        kc.apic_id = static_cast<uint32_t>(pc.mpidr & 0xFFFFFF);
+        kc.online = 1;
+        kc.cur = t0;
+        kc.idle = idle0;
+        s.ncpu = 1;
+        s.window_start = now;
+    }
+    s.running = true;
+    timer_start();
+    asm volatile("msr daifclr, #2" ::: "memory");
+
+    if (boot & 1) start_aps(gi);
+
+    char* st = g_status;
+    const size_t N = sizeof(g_status);
+    st[0] = '\0';
+    kstd::strcat_safe(st, "preemptiva, GICv", N);
+    kstd::cat_u64(st, g_gic_ver, N);
+    kstd::strcat_safe(st, ", timer virtual 1000 Hz (PPI ", N);
+    kstd::cat_u64(st, g_timer_irq, N);
+    kstd::strcat_safe(st, "), ", N);
+    kstd::cat_u64(st, kt::online_cpus(), N);
+    kstd::strcat_safe(st, kt::online_cpus() == 1 ? " CPU online" : " CPUs online", N);
+    if (boot & 1) kstd::strcat_safe(st, g_psci_hvc ? " (PSCI HVC)" : " (PSCI SMC)", N);
+    else kstd::strcat_safe(st, " (sem PSCI na FADT)", N);
+    if (g_ap_failed) kstd::strcat_safe(st, " (um nucleo nao respondeu)", N);
+    kstd::strcat_safe(st, ", SIMD q0-q31 por troca; tabelas de pagina do firmware (sem guardas de pilha)", N);
+    return true;
+}
+
+uint32_t thread_create(const char* name, void (*entry)(void*), void* arg, bool start_paused) {
+    if (!kt::available()) return 0;
+    kt::Thread* t = new_thread(name, kt::P_NORMAL, -1, entry, arg);
+    if (!t) return 0;
+    build_initial_frame(*t);
+    uint32_t id = t->id;
+    kt::make_ready(t, start_paused);
+    return id;
+}
+
+void thread_reap() {
+    if (!kt::available()) return;
+    for (auto& t : kt::sys().th) {
+        int slot = -1;
+        {
+            kt::Guard g;
+            if (!t.resources || !kt::gone(t)) continue;
+            slot = t.slot;
+            t.resources = 0;
+            if (t.st == kt::St::DEAD) t.st = kt::St::FREE;
+        }
+        slot_free(slot);
+    }
+}
+
+void idle() {
+    if (kt::available()) kt::sleep_until(0);
+    else asm volatile("yield");
+}
+
+const char* kernel_status() { return g_status; }
+} // namespace hal
+#endif

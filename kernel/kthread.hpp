@@ -21,7 +21,7 @@
 // pode ser escolhida por outra CPU quando on_cpu == -1; quem zera on_cpu e o
 // codigo da troca, DEPOIS de sair da pilha dela (ver release_slot()).
 //
-// Onde nao ha preempcao (modo firmware, ARM64 ate a etapa K2, simulador) nada
+// Onde nao ha preempcao (modo firmware, ARM64 fora da EL1, simulador) nada
 // daqui e iniciado: available() fica falso e o escalonador cooperativo de
 // sched.hpp continua como antes.
 
@@ -413,7 +413,19 @@ inline const char* vector_name(uint32_t v) {
         "#MF x87", "#AC alinhamento", "#MC verificacao de maquina", "#XM SIMD", "#VE virtualizacao",
         "#CP controle de fluxo", "reservado", "reservado", "reservado", "reservado", "reservado",
         "reservado", "#HV", "#VC", "#SX seguranca", "reservado"};
-    return v < 32 ? N[v] : "interrupcao";
+    if (v < 32) return N[v];
+    // ARM64: 0x100 + classe da excecao (ESR_EL1.EC)
+    switch (v) {
+        case 0x100: return "instrucao indefinida (ARM64)";
+        case 0x115: return "SVC inesperado (ARM64)";
+        case 0x121: return "aborto de instrucao (ARM64)";
+        case 0x122: return "PC desalinhado (ARM64)";
+        case 0x125: return "aborto de dados (ARM64)";
+        case 0x126: return "SP desalinhado (ARM64)";
+        case 0x12F: return "SError (ARM64)";
+        case 0x13C: return "BRK, armadilha do compilador (ARM64)";
+        default: return v >= 0x100 ? "excecao sincrona (ARM64)" : "interrupcao";
+    }
 }
 
 } // namespace kt

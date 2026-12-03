@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Teste do nucleo v1.3 no QEMU x86_64 (OVMF): interrupcoes, preempcao, SMP,
-isolamento de falhas, paginacao propria e panico.
+"""Teste do nucleo v1.3 no QEMU x86_64 (OVMF) e ARM64 (AAVMF): interrupcoes,
+preempcao, SMP, isolamento de falhas, paginacao propria (x86_64) e panico.
 
 Quatro rodadas, cada uma com a imagem UEFI real (build/x86_64/EFI/BOOT/BOOTX64.EFI):
 
@@ -22,8 +22,11 @@ Nas rodadas 1, 2 e 4 tambem o paralelismo de dados (kernel/parallel.hpp):
 "paralelo teste" revela a mesma imagem no motor do Lume em serie e dividida
 entre as CPUs; a saida tem de ser identica bit a bit e, com 4 CPUs, mais rapida.
 
+Rodadas 5 a 7 (ARM64, modo nativo): uma CPU com GICv2; quatro CPUs com GICv3
+(PSCI CPU_ON) e o paralelo do Lume; falhas isoladas e panico com duas CPUs.
+
 Uso: tests/qemu_kernel_test.py [pasta_saida]
-Requer: qemu-system-x86_64 e OVMF. Saida: N verificacoes, M falhas.
+Requer: qemu-system-x86_64/aarch64, OVMF e AAVMF. Saida: N verificacoes, M falhas.
 """
 import os, re, subprocess, sys, tempfile
 
@@ -38,19 +41,19 @@ def check(name, ok, detail=""):
     print("  [%s] %s%s" % ("OK" if ok else "FALHA", name, (": " + detail) if detail else ""))
 
 
-def run(name, script, smp, extra=None, timeout=150):
+def run(name, script, smp, extra=None, timeout=150, arch="x86_64"):
     d = os.path.join(out, name)
     os.makedirs(d, exist_ok=True)
     fd, path = tempfile.mkstemp(prefix="roteiro_", suffix=".txt")
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(["serial Nucleo:", "wait 3", "key ret", "wait 2", "key f4", "wait 2"] + script + ["quit"]) + "\n")
-    cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), "x86_64", d, "--script", path,
+    cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, d, "--script", path,
            "--timeout", str(timeout), "--smp", str(smp), "--res", "1280x800"] + (extra or [])
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * 6)
     os.remove(path)
-    log = open(os.path.join(d, "x86_64_serial.log"), errors="replace").read().replace("\r", "")
+    log = open(os.path.join(d, arch + "_serial.log"), errors="replace").read().replace("\r", "")
     log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log)
-    print("== %s (-smp %s): QEMU codigo %d" % (name, smp, r.returncode))
+    print("== %s (%s -smp %s): QEMU codigo %d" % (name, arch, smp, r.returncode))
     return r, log
 
 
@@ -173,8 +176,97 @@ r, log = run("firmware", ["send spawn laco", "wait 2", "send cpus", "wait 2", "s
              extra=["--cfg", "modo=firmware;teclado=us"])
 check("modo firmware fica no laco cooperativo", re.search(r"Nucleo: .*\(laco cooperativo\)", log) is not None)
 check("modo firmware recusa o laco que travaria o sistema", "spawn laco: exige multitarefa preemptiva" in log)
-check("modo firmware: paralelo fica em serie", "sem nucleo preemptivo (modo firmware/ARM64): tudo roda em serie" in log)
+check("modo firmware: paralelo fica em serie", "sem nucleo preemptivo (modo firmware): tudo roda em serie" in log)
 check("QEMU chegou ao fim do roteiro (firmware)", r.returncode == 0)
+
+# ================================================================ ARM64 (etapa K2)
+# Mesma imagem do build (BOOTAA64.EFI) no QEMU virt com AAVMF, modo nativo forcado
+# (giraos.cfg), GICv2 (padrao da virt) e GICv3 (gic-version=3).
+ARM_CFG = ["--cfg", "modo=nativo;teclado=us"]
+
+# ---------------------------------------------------------------- 5. ARM64, uma CPU (GICv2)
+r, log = run("arm64_smp1", [
+    "send cpus", "wait 2",
+    "send spawn laco", "wait 1", "send spawn laco", "wait 4",
+    "send mem", "wait 3",
+    "send cpus", "wait 3",
+    "shot arm64_uma_cpu_dois_lacos",
+    "send paralelo", "wait 2",
+], smp=1, arch="arm64", extra=ARM_CFG)
+check("ARM64: boot com preempcao (GICv2, timer virtual 1000 Hz, 1 CPU)",
+      re.search(r"Nucleo: preemptiva, GICv2, timer virtual 1000 Hz \(PPI 27\), 1 CPU online", log) is not None)
+check("ARM64: a interface responde com dois lacos que nunca cedem na mesma CPU (mem)",
+      re.search(r"tarefa criada: CAP \d+[\s\S]*tarefa criada: CAP \d+[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
+lacos = re.findall(r"^\d+\s+Laco\s+normal\s+(?:EXECUTANDO|PRONTA)\s+0\s+([\d.]+)%\s+(\d+)", log, re.M)
+check("ARM64: os dois lacos dividem a CPU 0 (preemptados pelo timer virtual)",
+      len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
+      "uso/trocas " + ", ".join("%s%%/%s" % x for x in lacos[-2:]))
+check("ARM64: com 1 CPU o paralelo fica em serie", "1 CPU online: tudo roda em serie" in log)
+check("QEMU chegou ao fim do roteiro (ARM64, 1 CPU)", r.returncode == 0)
+
+# ---------------------------------------------------------------- 6. ARM64, quatro CPUs (GICv3, PSCI)
+r, log = run("arm64_smp4_gicv3", [
+    "send cpus", "wait 2",
+    "send spawn hash", "wait 1", "send spawn hash", "wait 1", "send spawn hash", "wait 6",
+    "send ps", "wait 2",
+    "send cpus", "wait 3",
+    "shot arm64_quatro_cpus",
+    "send mem", "wait 3",
+    "send kill 106", "send kill 107", "send kill 108", "wait 2",
+    "send paralelo teste", "wait 60",
+    "send paralelo", "wait 2",
+    "shot arm64_paralelo_lume",
+], smp=4, arch="arm64", extra=ARM_CFG + ["--machine", "virt,gic-version=3"], timeout=300)
+check("ARM64: os 4 nucleos sobem pelo PSCI CPU_ON (GICv3 com redistribuidores)",
+      re.search(r"Nucleo: preemptiva, GICv3, timer virtual 1000 Hz \(PPI 27\), 4 CPUs online \(PSCI (HVC|SMC)\)", log) is not None)
+end = log.find("paralelo teste")
+end = end if end >= 0 else len(log)
+i = log.rfind("CPU  AFIN", 0, end)
+busy = {m.group(1): float(m.group(2)) for m in re.finditer(r"^([0-3])\s+\d+\s+online\s+([\d.]+)%", log[i:end] if i >= 0 else "", re.M)}
+check("ARM64: tres hashes rodam ao mesmo tempo em tres CPUs (>= 90% cada)",
+      len([c for c in ("1", "2", "3") if busy.get(c, 0) >= 90]) == 3, "ocupacao " + str(busy))
+check("ARM64: a interface segue respondendo com 4 CPUs ocupadas (mem)", log.rfind("Heap kernel") > log.rfind("spawn hash"))
+m = re.search(r"serie (\d+) ms, paralelo (\d+) ms em 4 CPU\(s\)\s+ganho (\d+)\.(\d+)x; estagios em paralelo: (\d+); saida identica a serial \(FNV (0x[0-9A-F]+)\)", log)
+check("ARM64: Lume revelado em paralelo nas 4 CPUs da saida identica a serial (bit a bit)",
+      m is not None and int(m.group(5)) >= 10, m.group(0) if m else "sem resultado")
+gain = float(m.group(3) + "." + m.group(4)) if m else 0
+check("ARM64: revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= 1.5, "ganho %.2fx" % gain)
+check("QEMU chegou ao fim do roteiro (ARM64, 4 CPUs)", r.returncode == 0)
+
+# ---------------------------------------------------------------- 7. ARM64, falhas isoladas e panico (GICv2, 2 CPUs)
+arm_kinds = [("ud", r"instrucao indefinida \(ARM64\) em PC 0x[0-9A-F]+, codigo 0x2000000"),
+             ("gp", r"aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x8000000000000000"),
+             ("nulo", r"aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x0,"),
+             ("nx", r"aborto de instrucao \(ARM64\) em PC (0x[0-9A-F]+), endereco \1,")]
+script = []
+for k in ("div0", "ud", "gp", "nulo", "nx", "ro", "pilha"):
+    script += ["send falha " + k, "wait 2"]
+script += ["send ps", "wait 2", "shot arm64_falhas_isoladas",
+           "send mem", "wait 2",
+           "send stress", "wait 15", "key esc", "wait 1", "key f4", "wait 1",
+           "send salvar", "wait 3",
+           "send cpus", "wait 2",
+           "send falha nucleo", "wait 5",
+           "shot arm64_panico"]
+r, log = run("arm64_falhas", script, smp=2, arch="arm64", extra=ARM_CFG, timeout=200)
+check("ARM64: 2 CPUs online no GICv2", re.search(r"Nucleo: preemptiva, GICv2, .*2 CPUs online", log) is not None)
+for k, pat in arm_kinds:
+    m = re.search(r"Falha isolada: thread '%s' \(id \d+, CPU \d\): (.*)" % k, log)
+    check("ARM64: falha %s isolada so na thread" % k, m is not None and re.search(pat, m.group(0)) is not None,
+          m.group(1)[:100] if m else "sem registro")
+# Sem excecao no ARM64 com as tabelas do firmware: a tarefa segue e o ps diz isso.
+check("ARM64: div0 e ro nao geram excecao (relatado como protecao ausente, sem fingir)",
+      len(re.findall(r"^\d+\s+(?:div0|ro)\s+EXECUTANDO\s+[\d.]+\s+\d+\s+sem falha \(protecao", log, re.M)) == 2)
+check("ARM64: falha pilha recusada (sem pagina de guarda)", "falha pilha: no ARM64 as pilhas nao tem pagina de guarda" in log)
+check("ARM64: o sistema segue depois das falhas (mem)", re.search(r"FALHOU[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
+check("ARM64: suite de estresse passa com threads reais",
+      re.search(r"\[OK\] escalonador: \d+ operacoes", log) is not None and "[FALHA]" not in log)
+check("ARM64: NVRAM grava pelo SetVariable do firmware com o nucleo preemptivo", "configuracoes gravadas na NVRAM UEFI" in log)
+check("ARM64: cpus conta 4 falhas isoladas", re.search(r"Falhas isoladas\s+4 ", log) is not None)
+check("ARM64: falha na thread da interface: panico com registradores (sem reiniciar)",
+      re.search(r"PANICO DO NUCLEO[\s\S]*BRK, armadilha do compilador \(ARM64\)[\s\S]*thread \"Interface\"[\s\S]*PC 0x[0-9A-F]+ \(imagem\+[\s\S]*X28 0x", log) is not None
+      and log.count("Arquitetura: ARM64") == 1)
+check("QEMU chegou ao fim do roteiro (ARM64, falhas)", r.returncode == 0)
 
 fails = results.count(False)
 print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))

@@ -3,10 +3,10 @@
 #include "../arch/hal.hpp"
 #include "kthread.hpp"
 
-// Escalonador v1.3. Com multitarefa preemptiva (x86_64 nativo, kthread.hpp)
+// Escalonador v1.3. Com multitarefa preemptiva (modo nativo x86_64/ARM64, kthread.hpp)
 // cada worker e uma thread de kernel de verdade: roda em qualquer CPU, e
 // interrompido pelo timer a cada 1 ms e nao precisa ceder. Sem preempcao
-// (modo firmware, ARM64, simulador) vale o modelo cooperativo abaixo.
+// (modo firmware, simulador) vale o modelo cooperativo abaixo.
 //
 // Escalonador cooperativo v0.4.
 // A v0.3 era apenas uma tabela com ciclos inventados. Agora:
@@ -122,6 +122,34 @@ inline void fault(SovereignTask& t, uint64_t) {
             break;
         }
         case FaultKind::STACK: t.st[2] = deep_recursion(0); break;
+        default: break;
+    }
+#elif defined(__aarch64__)
+    // ARM64 (etapa K2): as tabelas de pagina sao as do firmware. Divisao inteira
+    // por zero nao gera excecao (a arquitetura devolve 0) e o endereco 0 pode
+    // estar mapeado (na virt do QEMU e a flash): nesses casos a tarefa segue e
+    // o shell mostra "sem falha (protecao ausente)". A pilha nao tem pagina de
+    // guarda, entao "pilha" e recusado antes de chegar aqui.
+    switch (static_cast<FaultKind>(t.st[3])) {
+        case FaultKind::DIV0: {
+            uint64_t q, z = 0;
+            asm volatile("udiv %0, %1, %2" : "=r"(q) : "r"(t.st[3]), "r"(z) : "memory");
+            t.st[2] = q;
+            break;
+        }
+        case FaultKind::UD: asm volatile("udf #0" ::: "memory"); break;
+        case FaultKind::GP: asm volatile("ldr x9, [%0]" :: "r"(0x8000000000000000ULL) : "x9", "memory"); break;
+        case FaultKind::NULLPTR: asm volatile("ldr x9, [%0]" :: "r"(0ULL) : "x9", "memory"); break;
+        case FaultKind::NX: {
+            static uint32_t code[4] = {0xD65F03C0u};        // "ret" num dado gravavel
+            asm volatile("dsb ish; ic ivau, %0; dsb ish; isb; blr %0" :: "r"(code) : "x30", "memory");
+            break;
+        }
+        case FaultKind::RODATA: {
+            static const char ro[] = "dado somente leitura";
+            asm volatile("mov w9, #1; strb w9, [%0]" :: "r"(ro) : "x9", "memory");
+            break;
+        }
         default: break;
     }
 #endif

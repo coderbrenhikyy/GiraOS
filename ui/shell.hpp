@@ -624,8 +624,9 @@ public:
             size_t k = 0;
             while (v[k] && v[k] != ' ' && k + 1 < n) { out[k] = v[k]; ++k; }
             out[k] = '\0';
-            kstd::u64_to_hex(t.fault_vec == 14 ? t.fault_addr : t.fault_rip, h, 1);
-            kstd::strcat_safe(out, t.fault_vec == 14 ? " end. " : " RIP ", n);
+            bool addr = t.fault_vec == 14 || t.fault_vec == 0x125;      // #PF / aborto de dados: o endereco
+            kstd::u64_to_hex(addr ? t.fault_addr : t.fault_rip, h, 1);
+            kstd::strcat_safe(out, addr ? " end. " : (t.fault_vec >= 0x100 ? " PC " : " RIP "), n);
             kstd::strcat_safe(out, h, n);
             return;
         }
@@ -653,7 +654,7 @@ private:
         else if (is(kind, "laco", "loop")) j = JobType::LOOP;
         else if (!is(kind, "primos", "primes")) { con_->line("tipos: primos, collatz, hash, laco", Tone::WARN); return; }
         if (TaskScheduler::needs_preemption(j) && !TaskScheduler::preemptive()) {
-            con_->line("spawn laco: exige multitarefa preemptiva (x86_64 no modo nativo); aqui ele travaria o sistema", Tone::ERR);
+            con_->line("spawn laco: exige multitarefa preemptiva (modo nativo); aqui ele travaria o sistema", Tone::ERR);
             return;
         }
         uint32_t id = ctx_.sched->spawn_job(j);
@@ -675,7 +676,11 @@ private:
             return;
         }
         const kt::System& s = kt::sys();
+#if defined(__aarch64__)
+        con_->line("CPU  AFIN  ESTADO   OCUPADA  TICKS      TROCAS     ATUAL", Tone::ACCENT);   // afinidade do MPIDR
+#else
         con_->line("CPU  APIC  ESTADO   OCUPADA  TICKS      TROCAS     ATUAL", Tone::ACCENT);
+#endif
         for (uint32_t c = 0; c < s.ncpu; ++c) {
             const kt::Cpu& k = s.cpu[c];
             char line[160];
@@ -717,6 +722,17 @@ private:
     // excecao na propria thread da interface: tela de panico (o sistema para).
     void cmd_fault(const char* kind) {
         struct K { const char* name; FaultKind k; const char* what; };
+#if defined(__aarch64__)
+        static constexpr K KINDS[] = {
+            {"div0", FaultKind::DIV0, "divisao inteira por zero (no ARM64 nao gera excecao: resultado 0)"},
+            {"ud", FaultKind::UD, "instrucao indefinida (UDF)"},
+            {"gp", FaultKind::GP, "endereco fora do espaco virtual (aborto de dados)"},
+            {"nulo", FaultKind::NULLPTR, "leitura no endereco 0 (aborto de dados, se a pagina 0 nao estiver mapeada)"},
+            {"nx", FaultKind::NX, "execucao de dado gravavel (aborto de instrucao, se o firmware marcou XN)"},
+            {"ro", FaultKind::RODATA, "escrita em dado somente leitura (aborto, se o firmware protegeu a imagem)"},
+            {"pilha", FaultKind::STACK, "recursao sem fim (recusado: sem pagina de guarda no ARM64)"},
+        };
+#else
         static constexpr K KINDS[] = {
             {"div0", FaultKind::DIV0, "divisao por zero (#DE)"},
             {"ud", FaultKind::UD, "instrucao invalida (#UD)"},
@@ -726,12 +742,23 @@ private:
             {"ro", FaultKind::RODATA, "escrita em dado somente leitura (#PF, W^X)"},
             {"pilha", FaultKind::STACK, "recursao sem fim (pagina de guarda, #PF/#DF)"},
         };
+#endif
         if (!kt::available()) {
-            con_->line("falha: exige multitarefa preemptiva (x86_64 no modo nativo)", Tone::ERR);
+            con_->line("falha: exige multitarefa preemptiva (modo nativo)", Tone::ERR);
             return;
         }
+#if defined(__aarch64__)
+        if (kind && is(kind, "pilha")) {
+            con_->line("falha pilha: no ARM64 as pilhas nao tem pagina de guarda (tabelas de pagina do firmware); o estouro invadiria a pilha vizinha, entao o teste e recusado", Tone::ERR);
+            return;
+        }
+#endif
         if (kind && is(kind, "nucleo")) {
+#if defined(__aarch64__)
+            con_->line("provocando BRK na thread da interface: o sistema vai parar com a tela de panico", Tone::WARN);
+#else
             con_->line("provocando #UD na thread da interface: o sistema vai parar com a tela de panico", Tone::WARN);
+#endif
             __builtin_trap();
             return;
         }
@@ -758,7 +785,7 @@ private:
         if (!arg) {
             char v[128] = "";
             if (!par::parallel_available()) {
-                kv("Paralelo", kt::available() ? "1 CPU online: tudo roda em serie" : "sem nucleo preemptivo (modo firmware/ARM64): tudo roda em serie");
+                kv("Paralelo", kt::available() ? "1 CPU online: tudo roda em serie" : "sem nucleo preemptivo (modo firmware): tudo roda em serie");
             } else {
                 int alive = 0;
                 for (int w = 0; w < P.helpers; ++w) if (P.id[w]) ++alive;
@@ -929,6 +956,11 @@ private:
         }
         else kstd::strcpy_safe(v, "desconhecido", sizeof(v));
         kv("Processadores", v);
+#if defined(GIRA_AVX2)
+        kv("SIMD compositor", pix::avx2::use() ? "AVX2 (misturas e comparacao de linhas) + SSE2" : "SSE2 (CPU sem AVX2 ou estado YMM desligado)");
+#elif defined(GIRA_NEON)
+        kv("SIMD compositor", "NEON/ASIMD");
+#endif
         v[0] = '\0';
         kstd::cat_u64(v, hal::ticks_per_second() / 1000000, sizeof(v));
         kstd::strcat_safe(v, " MHz — ", sizeof(v));

@@ -153,8 +153,8 @@ void report_isolated_faults() {
         kstd::strcat_safe(m, "' (id ", sizeof(m)); kstd::cat_u64(m, s.id, sizeof(m));
         kstd::strcat_safe(m, ", CPU ", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(s.last_cpu < 0 ? 0 : s.last_cpu), sizeof(m));
         kstd::strcat_safe(m, "): ", sizeof(m)); kstd::strcat_safe(m, kt::vector_name(s.fault_vec), sizeof(m));
-        kstd::u64_to_hex(s.fault_rip, h, 1); kstd::strcat_safe(m, " em RIP ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
-        if (s.fault_vec == 14 || s.fault_vec == 8) {
+        kstd::u64_to_hex(s.fault_rip, h, 1); kstd::strcat_safe(m, s.fault_vec >= 0x100 ? " em PC " : " em RIP ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
+        if (s.fault_vec == 14 || s.fault_vec == 8 || s.fault_vec == 0x121 || s.fault_vec == 0x125) {
             kstd::u64_to_hex(s.fault_addr, h, 1); kstd::strcat_safe(m, ", endereco ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
             if (s.fault_addr >= s.stack_lo - 4096 && s.fault_addr < s.stack_lo) kstd::strcat_safe(m, " (pagina de guarda: estouro de pilha)", sizeof(m));
         }
