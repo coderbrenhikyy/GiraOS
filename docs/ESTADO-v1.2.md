@@ -15,7 +15,7 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 640 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, o H.264 Main/High, 2.19, e o *fuzzing* da seção 2.16) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46), inclusive GIF animado tocando e pausando em Imagens |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
-| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 233 aprovadas, 86 capturas (42 em `docs/capturas/`) |
+| Vitrine 1280×720 (agora dentro do `./build.sh test`) | 233 aprovadas, 87 capturas (42 em `docs/capturas/`) |
 | Decodificador H.264 contra a decodificação do ffmpeg: 9 fluxos Baseline + 13 Main/High (CABAC, quadros B, ponderada, 8×8, matrizes) + Annex B | todos os quadros iguais **bit a bit**, em ordem de exibição (2.19) |
 | MP4 exportado pelo Revela (H.264 + FLAC) decodificado pelo ffmpeg | vídeo igual bit a bit ao do GiraOS; áudio igual à mistura em WAV |
 | WAV exportado pelo Estúdio lido pelo módulo `wave` do Python | 2 canais, 16 bits, 44,1 kHz, 10,6 s |
@@ -26,6 +26,7 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
+| Revela abrindo MP4 H.264 High com quadros B na imagem UEFI real (QEMU x86_64 e ARM64) | quadros 0, 1 e 2 em ordem, cada um casa com o do ffmpeg; roteiro com captura de tela, não automático (2.19) |
 | Hardware físico | **não testado** |
 
 Reproduzir: `./build.sh test`.
@@ -836,6 +837,18 @@ também saíram idênticos.
 - **GOP aberto:** um quadro exibido antes do próprio quadro-chave começa a decodificar do GOP anterior.
 - **Teste:** 50 pedidos de quadro (adiante, de trás para frente e salteados) num MP4 High com 4 quadros B saem
   iguais ao ffmpeg.
+
+**Na imagem UEFI real (QEMU, x86_64 em 1920×1080 e ARM64 em 1024×768):**
+- `abrir /disco/videos/mar_high.mp4` abre no Revela um MP4 High 640×360 com 2 quadros B seguidos
+  (`has_b_frames=2`) e áudio AAC-LC.
+- O roteiro avança dois quadros com →. Os quadros 0 (I), 1 e 2 (os dois B) aparecem em ordem: o contador
+  mostra 00, 01 e 02.
+- Cada captura foi comparada com os três primeiros quadros do ffmpeg, reduzidos ao tamanho do visor. Cada uma casa
+  melhor com o próprio quadro: 26,8 a 27,0 dB, contra no máximo 23,9 dB com os vizinhos.
+- O valor absoluto é baixo porque a prévia aplica a película padrão do projeto (Cinema 250D com vinheta) e a
+  redução do visor é outra. A igualdade bit a bit do decodificador é conferida na suíte, não aqui.
+- Capturas: `docs/capturas/qemu/x86_64_revela_high.png` e `arm64_revela_high_quadro_b.png`.
+- Foi um roteiro com captura de tela, como o da seção 2.15, e não um teste automático do `./build.sh qemu`.
 
 **Velocidade:** a compensação de movimento foi reescrita.
 - **Antes:** testava os limites da imagem em cada toque do filtro de 6 taps.
