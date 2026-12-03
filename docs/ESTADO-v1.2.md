@@ -12,17 +12,17 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 637 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, e o *fuzzing* da seção 2.16) |
+| Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 640 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, o H.264 Main/High, 2.19, e o *fuzzing* da seção 2.16) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46), inclusive GIF animado tocando e pausando em Imagens |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 (agora dentro do `./build.sh test`) | 233 aprovadas, 86 capturas (42 em `docs/capturas/`) |
-| Decodificador H.264 contra a decodificação do ffmpeg, 9 fluxos do libx264 + Annex B | todos os quadros iguais **bit a bit** |
+| Decodificador H.264 contra a decodificação do ffmpeg: 9 fluxos Baseline + 13 Main/High (CABAC, quadros B, ponderada, 8×8, matrizes) + Annex B | todos os quadros iguais **bit a bit**, em ordem de exibição (2.19) |
 | MP4 exportado pelo Revela (H.264 + FLAC) decodificado pelo ffmpeg | vídeo igual bit a bit ao do GiraOS; áudio igual à mistura em WAV |
 | WAV exportado pelo Estúdio lido pelo módulo `wave` do Python | 2 canais, 16 bits, 44,1 kHz, 10,6 s |
 | Leitor JPEG contra o Pillow (libjpeg-turbo), 10 vetores | todos ≥ 51 dB de PSNR (praticamente idênticos) |
 | Leitor GIF contra o Pillow, 7 arquivos de 3 gravadores (próprio, Pillow, ffmpeg) | 30 quadros idênticos pixel a pixel, com atrasos e repetição (2.18) |
 | Decodificador AAC-LC contra o ffmpeg (estéreo, 5.1, blocos curtos, TNS, PNS, intensidade, M/S, pulsos) | 99–117 dB de SNR, diferença máxima de 1 LSB (2.17) |
-| *Fuzzing* com sementes reais mutadas, sob ASan + UBSan | 4310 arquivos por execução (imagens, áudio, compactados, zlib, FAT, executáveis, HTML, MP4) sem erro de memória (2.16) |
+| *Fuzzing* com sementes reais mutadas, sob ASan + UBSan | 4610 arquivos por execução (imagens, áudio, compactados, zlib, FAT, executáveis, HTML, MP4/H.264) sem erro de memória (2.16, 2.19) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
 | QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
@@ -629,8 +629,8 @@ arquiteturas:
 Isso foi um roteiro com captura de tela, conferido a olho; não é um teste automático do `./build.sh qemu`.
 
 **Limites (honestos):**
-- **H.264 só no perfil Baseline.** Vídeos de celular e câmera quase sempre são High (CABAC, quadros B) e são
-  recusados com a mensagem "CABAC (perfis Main/High) não suportado". Para editar, converta antes para Baseline.
+- **H.264 só no perfil Baseline:** era assim nesta seção; agora Main e High também abrem (seção 2.19). O
+  entrelaçado continua recusado.
 - **Áudio AAC:** era recusado nesta seção; agora é decodificado (seção 2.17).
 - **O codificador é mais simples que o x264** (tamanhos acima) e usa QP constante, sem controle de taxa de bits.
 - **Prévia:**
@@ -665,7 +665,7 @@ reais mutados (bits e bytes trocados, trechos repetidos ou apagados, truncamento
 | Volumes FAT16/FAT32 com metadados corrompidos — montar e importar | 120 |
 | Executáveis ELF, PE e Mach-O — inspecionar | 750 |
 | Páginas HTML no Navegador de verdade — interpretar, diagramar e desenhar | 80 |
-| MP4/H.264 (seção 2.15) | 300 |
+| MP4/H.264 (seções 2.15 e 2.19; eram 300 antes do Main/High) | 600 |
 
 A semente e o tamanho da rodada mudam com `GIRAOS_FUZZ_SEED` e `GIRAOS_FUZZ_MULT` (até 100×), para rodadas
 longas fora do `./build.sh test`.
@@ -757,6 +757,134 @@ todos os quadros de 270 GIFs corrompidos.
 - **Quadro que passa da tela:** é recortado nos limites da tela. O Pillow aumenta a tela nesse caso, e os
   navegadores não fazem todos igual; não há vetor de teste para isso.
 
+### 2.19 H.264 Main e High: CABAC, quadros B e transformada 8×8
+
+O decodificador `kernel/media/h264.hpp` foi reescrito para ler, além do Baseline, os perfis **Main e
+High**: os perfis dos vídeos de celular, câmera e web. Vale para quadros progressivos 4:2:0 de 8 bits.
+Antes esses vídeos eram recusados com "CABAC não suportado".
+
+**Ferramentas novas:**
+- **CABAC** (seção 9.3 da norma), completo para quadros:
+  - motor aritmético e 460 contextos, inicializados por QP e por `cabac_init_idc`;
+  - todos os elementos de sintaxe: `mb_type` I/P/B, `sub_mb_type`, `ref_idx`, `mvd` (sufixo UEG3),
+    `coded_block_pattern`, `mb_qp_delta`, modos intra, `transform_size_8x8_flag`, `coded_block_flag`, mapas de
+    significância e níveis (sufixo UEG0).
+  - As tabelas normativas (rangeTabLPS, transIdxLPS, os pares m,n de inicialização e os incrementos dos blocos
+    8×8) são extraídas do libavcodec do sistema por `tools/gen_h264_cabac.py`, não digitadas à mão.
+  - O gerador refaz a máquina de estados pela regra da norma e confere com a tabela extraída.
+  - Ele também identifica cada tabela de inicialização por valores conhecidos da norma. Foi assim que se
+    descobriu que, no binário, a tabela das fatias I fica por último, e não primeiro.
+- **Quadros B:**
+  - todas as partições e subpartições (16×16 até 4×4), com L0, L1 e bipredição;
+  - B_Skip e B_Direct com predição direta **espacial** e **temporal** (escala pela distância de POC), com e sem
+    `direct_8x8_inference`;
+  - o movimento de cada imagem de referência fica guardado para servir de bloco co-localizado.
+- **Predição ponderada:**
+  - explícita em P e B, inclusive a mesma referência duas vezes com pesos diferentes (o x264 faz isso com
+    `weightp=2`);
+  - implícita em B, com os pesos pela distância de POC.
+- **High:**
+  - transformada 8×8, tanto em CAVLC (4 blocos intercalados) quanto em CABAC;
+  - predição intra 8×8 com a filtragem das amostras de referência;
+  - matrizes de escala no SPS e no PPS, com as regras de recuo A e B;
+  - segundo deslocamento de QP de croma.
+- **Ordem de exibição:**
+  - POC dos tipos 0, 1 e 2, inclusive a MMCO 5;
+  - listas L0/L1 por POC, com a troca dos dois primeiros quando as listas saem iguais;
+  - reordenação e marcação de longo prazo.
+  - O decodificador entrega cada quadro na ordem de decodificação, com `poc()` e `idr()`. Quem exibe reordena: o
+    leitor de MP4 usa o pts da tabela ctts.
+- **Desbloqueio de quadros B:** o bS compara as imagens e os vetores das duas listas, inclusive em par cruzado.
+  Com transformada 8×8, as bordas internas de 4 em 4 são puladas. O Cr usa o QP dele.
+
+**Recusados com mensagem clara, sem travar:**
+- entrelaçado (campos ou MBAFF);
+- sem perdas (*transform bypass*);
+- 4:2:2, 4:4:4 e 4:0:0;
+- mais de 8 bits;
+- fatias SP/SI, particionamento de dados e FMO.
+
+**Verificação: bit a bit contra o ffmpeg, a cada `./build.sh test`.** São 13 fluxos novos do libx264,
+comparados quadro a quadro em ordem de exibição com a decodificação do próprio ffmpeg:
+
+| Fluxo | O que exercita |
+|---|---|
+| `cabac_ip` | CABAC em I/P, 3 referências, todas as partições |
+| `cabac_wp` | ponderada explícita com referências duplicadas (fade do mandelbrot) |
+| `cabac_b` | B em pirâmide, direta espacial, ponderada implícita |
+| `cabac_b_temporal`, `temporal_piramide` | direta temporal, inclusive co-localizado que é quadro B de referência |
+| `main_cavlc_b` | quadros B em CAVLC (Main sem CABAC) |
+| `high_completo` | 4 quadros B adaptativos, 4 referências, trellis, `subme=9`, intra 8×8 |
+| `high_cavlc` | transformada 8×8 em CAVLC |
+| `high_cqm`, `cqm_arquivo` | matrizes JVT (regra A no PPS) e matrizes próprias de arquivo |
+| `cabac_fatias` | 3 fatias CABAC por quadro, desbloqueio com deslocamentos |
+| `qp_baixo_high` | QP 3 com ruído forte (níveis grandes, sufixo UEG0) |
+| `gop_aberto` | GOP aberto: quadros B antes do I usam o GOP anterior |
+
+Também na suíte:
+- os 9 fluxos Baseline continuam idênticos;
+- Annex B com quadros B, ordenado pelo POC;
+- os 4 arquivos que precisam ser recusados.
+
+Fora da suíte, porque os arquivos são grandes: 720p (30 quadros) e 1080p High com quadros B (30 quadros)
+também saíram idênticos.
+
+**No Revela** (`kernel/media/source.hpp`):
+- **Ordem certa:** o quadro *f* de um MP4 é o *f*-ésimo em ordem de exibição (pts), não a *f*-ésima amostra.
+- **Cache:** quadros que precisam ser decodificados antes da vez (as referências dos quadros B) ficam guardados
+  em 4:2:0, até 6, e saem quando chega a vez deles. Assim, tocar e exportar continua linear.
+- **GOP aberto:** um quadro exibido antes do próprio quadro-chave começa a decodificar do GOP anterior.
+- **Teste:** 50 pedidos de quadro (adiante, de trás para frente e salteados) num MP4 High com 4 quadros B saem
+  iguais ao ffmpeg.
+
+**Velocidade:** a compensação de movimento foi reescrita.
+- **Antes:** testava os limites da imagem em cada toque do filtro de 6 taps.
+- **Agora:** lê uma janela com as bordas já repetidas, uma vez por bloco, e calcula os filtros separados, com a
+  mesma aritmética da norma.
+
+Números no hospedeiro (Xeon 2,1 GHz, um núcleo, sem SIMD):
+
+| Fluxo | Velocidade |
+|---|---|
+| 720p Baseline | 99 qps; o decodificador anterior fazia 75 qps no mesmo arquivo |
+| 720p High com quadros B | 94 qps |
+| 1080p High com quadros B | 45 qps |
+
+O codificador usa a mesma rotina, então a busca de movimento dele também ficou mais rápida.
+
+**Robustez:**
+- Na suíte, o *fuzzing* de MP4/H.264 passou de 300 para 600 arquivos. São 10 sementes, inclusive CABAC,
+  quadros B, ponderada e matrizes.
+- Fora da suíte, 5.100 arquivos com amostras e SPS/PPS corrompidos, busca fora de ordem e amostras truncadas.
+- Tudo sob ASan e UBSan, sem erro de memória e com o heap íntegro.
+
+**Bugs achados pelos vetores, corrigidos:**
+- **Peso padrão rejeitado.** O peso padrão de uma referência sem peso sinalizado é 2^denominador, que vale 128
+  com denominador 7. Ele era rejeitado como fora da faixa; só os pesos sinalizados ficam em −128..127.
+- **Matriz errada com `cqm=jvt`.** Um PPS com matriz, mas sem nenhuma lista, sobre um SPS sem matriz cai na
+  regra A (as matrizes padrão), não nas listas planas do SPS. É assim que o x264 sinaliza `cqm=jvt`.
+
+**Limites (honestos):**
+- **Sem vetor de teste**, porque o x264 não gera:
+  - POC tipo 1;
+  - ponderada explícita em B (`weighted_bipred_idc` 1);
+  - `direct_8x8_inference` = 0;
+  - I_PCM em CABAC;
+  - longo prazo e MMCO 2 a 6;
+  - segundo deslocamento de croma diferente do primeiro;
+  - `disable_deblocking_filter_idc` = 2.
+
+  Estão implementados conforme a norma, mas nunca foram comparados com outra implementação.
+- **Lacunas em `frame_num`** (quadros perdidos de propósito, `gaps_in_frame_num_value_allowed_flag`): os quadros
+  "inexistentes" que a norma manda criar para a janela deslizante não são criados. Um fluxo assim decodifica,
+  mas as referências podem sair erradas. Nenhum vetor testa isso.
+- **Entrelaçado** (TV, câmeras antigas) continua recusado.
+- **A exportação continua em Baseline:** o codificador não ganhou CABAC nem quadros B.
+- **Um núcleo, sem SIMD.** 1080p a 45 qps no hospedeiro deve ficar bem abaixo disso num QEMU sem KVM ou num
+  Raspberry Pi; não foi medido.
+- **Muitos quadros B seguidos:** um vídeo com mais de 6 quadros esperando a vez ainda toca certo, mas volta a
+  decodificar desde o quadro-chave quando o cache não basta (mais lento).
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
@@ -770,12 +898,14 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 - **Apps novos:** todos criados (Lume 2.12, leitor JPEG 2.13, Câmera, Estúdio, Pipo, Tempo de uso e o
   companheiro 2.14). A câmera depende de um driver real (UVC/CSI) que ainda não existe.
 - **Revela:** editor multifaixa com H.264/MP4 pronto (2.15), com o som AAC dos vídeos (2.17) e GIF animado
-  como clipe (2.18). Faltam H.264 Main/High (CABAC, quadros B), títulos e animação por quadros-chave.
+  como clipe (2.18) e H.264 Main/High, com CABAC, quadros B e 8×8 (2.19). Faltam títulos, animação por
+  quadros-chave e vídeo entrelaçado.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
 - **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
 - **Otimização (AVX2 etc.):** não feita. **Segurança:** todos os leitores de arquivo passam por *fuzzing* a cada
   execução dos testes (2.16), mas não houve auditoria externa nem *fuzzing* guiado por cobertura (libFuzzer/AFL).
 - **Vídeos de demonstração:** não gravados.
 
-Ordem sugerida para as próximas rodadas: (1) H.264 Main/High (CABAC, quadros B), para abrir vídeos de celular
-no Revela; (2) imagens nas páginas do Navegador; (3) kernel (preemptivo, MMU, SMP) e drivers (xHCI → câmera UVC).
+Ordem sugerida para as próximas rodadas: (1) imagens nas páginas do Navegador; (2) kernel (preemptivo, MMU,
+SMP) e drivers (xHCI → câmera UVC); (3) SIMD na compensação de movimento e no desbloqueio, para 1080p em
+máquinas fracas.

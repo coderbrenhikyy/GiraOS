@@ -3,7 +3,7 @@
 //
 //  * Linha do tempo com 4 faixas: V1 (principal, edição "magnética"), V2 (imagem
 //    sobre imagem, com opacidade, tamanho e posição), A1 e A2 (áudio).
-//  * Mídia: MP4/MOV com H.264 (perfil Baseline) e áudio MP3/FLAC/PCM, vídeo GVQ,
+//  * Mídia: MP4/MOV com H.264 (Baseline, Main e High) e áudio MP3/FLAC/PCM/AAC, vídeo GVQ,
 //    fotos PNG/JPEG/BMP/QOI/PPM e áudio WAV/MP3/FLAC/Ogg (kernel/media/source.hpp).
 //  * Edição: arrastar para mover, bordas para aparar, dividir no cursor (S),
 //    excluir fechando o buraco, duplicar, reorganizar, velocidade 0,25×–4×,

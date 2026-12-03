@@ -528,10 +528,64 @@ def make_gif_vectors(base, disk, land, W, H):
     print("  GIF: %d quadros de referencia (Pillow %s)" % (total, Image.__version__ if hasattr(Image, "__version__") else "?"))
 
 
+# matrizes de quantizacao de arquivo (formato cqmfile do x264): todas diferentes das padrao,
+# para o leitor percorrer as listas explicitas (deltas) do PPS
+CQM_TEXT = """INTRA4X4_LUMA =
+6,12,19,26
+12,19,26,31
+19,26,31,35
+26,31,35,40
+INTRA4X4_CHROMAU =
+8,14,21,28
+14,21,28,33
+21,28,33,37
+28,33,37,42
+INTRA4X4_CHROMAV =
+8,14,21,28
+14,21,28,33
+21,28,33,37
+28,33,37,42
+INTER4X4_LUMA =
+10,15,20,24
+15,20,24,28
+20,24,28,31
+24,28,31,34
+INTER4X4_CHROMAU =
+12,17,22,26
+17,22,26,30
+22,26,30,33
+26,30,33,36
+INTER4X4_CHROMAV =
+13,18,22,27
+18,22,27,30
+22,27,30,34
+27,30,34,37
+INTRA8X8_LUMA =
+6,9,12,15,18,21,24,27
+9,12,15,18,21,24,27,30
+12,15,18,21,24,27,30,33
+15,18,21,24,27,30,33,36
+18,21,24,27,30,33,36,39
+21,24,27,30,33,36,39,42
+24,27,30,33,36,39,42,45
+27,30,33,36,39,42,45,48
+INTER8X8_LUMA =
+9,11,13,16,18,20,22,24
+11,13,16,18,20,22,24,26
+13,16,18,20,22,24,26,28
+16,18,20,22,24,26,28,30
+18,20,22,24,26,28,30,32
+20,22,24,26,28,30,32,34
+22,24,26,28,30,32,34,36
+24,26,28,30,32,34,36,38
+"""
+
+
 def make_h264_vectors(base, disk):
-    """Vetores H.264/MP4 gravados pelo ffmpeg (libx264, perfil Baseline) e a decodificacao do
-    proprio ffmpeg (.yuv, 4:2:0 planar, ja recortado) como referencia bit a bit para o leitor
-    do GiraOS. Tambem grava os videos MP4 de exemplo usados pelo Revela."""
+    """Vetores H.264/MP4 gravados pelo ffmpeg (libx264: perfis Baseline, Main e High) e a
+    decodificacao do proprio ffmpeg (.yuv, 4:2:0 planar, ja recortado, em ordem de exibicao)
+    como referencia bit a bit para o leitor do GiraOS; arquivos que o leitor precisa recusar
+    (entrelacado, sem perdas, 10 bits, 4:2:2). Tambem grava os videos de exemplo do Revela."""
     import shutil, subprocess
     if not shutil.which("ffmpeg"):
         print("  [aviso] ffmpeg ausente: vetores H.264 nao gerados")
@@ -570,9 +624,46 @@ def make_h264_vectors(base, disk):
     for name in ("com_mp3.mp4", "com_flac.mp4", "com_pcm.mov", "com_aac.mp4"):
         ff(["-i", os.path.join(out, name), "-map", "0:a", "-f", "s16le", "-ac", "2", "-ar", "44100", os.path.join(out, name + ".s16")])
     ff(["-i", os.path.join(out, "com_mp3.mp4"), "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, "com_mp3.yuv")])
-    # perfil High (CABAC, quadros B): o leitor precisa recusar com mensagem clara
-    ff(["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24", "-frames:v", "8", "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", os.path.join(out, "high.mp4")])
+    # perfis Main e High: CABAC, quadros B (direta espacial e temporal, piramide), predicao
+    # ponderada explicita (com referencias duplicadas) e implicita, transformada 8x8, matrizes
+    # de escala (padrao JVT e de arquivo), varias fatias, QP 3 e GOP aberto
+    with open(os.path.join(out, "cqm.txt"), "w") as cq:
+        cq.write(CQM_TEXT)
+    t160 = "testsrc2=size=160x96:rate=24"
+    hp = [
+        # nome, fonte, quadros, perfil, parametros
+        ("cabac_ip", t160 + ",noise=alls=10:allf=t", 20, "main", ["-bf", "0", "-crf", "22", "-x264-params", "ref=3:weightp=0:partitions=all"]),
+        ("cabac_wp", "mandelbrot=size=160x96:rate=24,fade=t=in:st=0:d=0.6,fade=t=out:st=0.5:d=0.5", 24, "main", ["-bf", "0", "-crf", "22", "-x264-params", "weightp=2:ref=3"]),
+        ("cabac_b", t160 + ",noise=alls=8:allf=t", 30, "main", ["-bf", "3", "-crf", "22", "-x264-params", "ref=3:b-pyramid=normal:direct=spatial:weightb=1:weightp=0:partitions=all"]),
+        ("cabac_b_temporal", t160, 30, "main", ["-bf", "2", "-crf", "24", "-x264-params", "ref=2:b-pyramid=none:direct=temporal:weightb=1:weightp=0"]),
+        ("temporal_piramide", t160 + ",noise=alls=6:allf=t", 30, "high", ["-crf", "23", "-x264-params", "bframes=3:b-pyramid=normal:direct=temporal:weightb=1:ref=3:partitions=all"]),
+        ("main_cavlc_b", t160 + ",noise=alls=8:allf=t", 30, "main", ["-crf", "22", "-x264-params", "cabac=0:bframes=3:b-pyramid=normal:weightb=1:direct=auto:ref=3:partitions=all"]),
+        ("high_completo", "mandelbrot=size=192x112:rate=24,fade=t=in:st=0:d=0.5,noise=alls=6:allf=t", 36, "high",
+         ["-crf", "21", "-x264-params", "bframes=4:b-adapt=2:ref=4:partitions=all:trellis=2:subme=9:me=umh"]),
+        ("high_cavlc", t160 + ",noise=alls=8:allf=t", 24, "high", ["-crf", "22", "-x264-params", "cabac=0:bframes=2:ref=3:partitions=all:8x8dct=1"]),
+        ("high_cqm", t160 + ",noise=alls=12:allf=t", 20, "high", ["-crf", "20", "-x264-params", "cqm=jvt:bframes=2:ref=2:partitions=all"]),
+        ("cqm_arquivo", t160 + ",noise=alls=10:allf=t", 20, "high", ["-crf", "22", "-x264-params", "cqmfile=" + os.path.join(out, "cqm.txt") + ":bframes=2:ref=2:partitions=all"]),
+        ("cabac_fatias", "testsrc2=size=176x144:rate=24", 24, "main", ["-crf", "24", "-x264-params", "slices=3:deblock=-2,1:bframes=2:ref=2"]),
+        ("qp_baixo_high", "testsrc2=size=96x64:rate=24,noise=alls=60:allf=t", 6, "high", ["-qp", "3", "-x264-params", "bframes=1"]),
+        ("gop_aberto", "testsrc2=size=128x80:rate=24", 40, "high", ["-crf", "26", "-x264-params", "open-gop=1:keyint=12:min-keyint=12:bframes=3:scenecut=0"]),
+    ]
+    for name, src, n, prof, args in hp:
+        mp4 = os.path.join(out, name + ".mp4")
+        ff(["-f", "lavfi", "-i", src, "-frames:v", str(n), "-c:v", "libx264", "-profile:v", prof, "-pix_fmt", "yuv420p"] + args + ["-an", mp4])
+        ff(["-i", mp4, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", os.path.join(out, name + ".yuv")])
+    # Annex B com quadros B (o POC ordena a exibicao)
+    ff(["-i", os.path.join(out, "cabac_b.mp4"), "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", os.path.join(out, "cabac_b.264")])
+    # o que o leitor precisa recusar com mensagem clara (sem travar)
+    small = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24", "-frames:v", "4", "-c:v", "libx264"]
+    ff(small + ["-pix_fmt", "yuv420p", "-flags", "+ildct+ilme", "-x264-params", "tff=1", "-an", os.path.join(out, "recusa_entrelacado.mp4")])
+    ff(small + ["-pix_fmt", "yuv420p", "-qp", "0", "-an", os.path.join(out, "recusa_sem_perdas.mp4")])
+    ff(small + ["-pix_fmt", "yuv422p", "-an", os.path.join(out, "recusa_croma422.mp4")])
+    try:   # libx264 sem suporte a 10 bits: o teste pula este caso
+        ff(small + ["-pix_fmt", "yuv420p10le", "-an", os.path.join(out, "recusa_10bits.mp4")])
+    except subprocess.CalledProcessError:
+        print("  [aviso] libx264 sem 10 bits: recusa_10bits.mp4 nao gerado")
     # videos de exemplo do Revela: H.264 Baseline + MP3, gerados a partir das cenas sinteticas
+    # (Baseline de proposito: tocam em qualquer aparelho; o leitor tambem abre Main/High)
     try:
         import numpy as np
     except ImportError:

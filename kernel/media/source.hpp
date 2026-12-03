@@ -2,8 +2,10 @@
 // Camada de midia do GiraOS (usada pelo Revela): um unico jeito de abrir video,
 // foto e audio, com acesso aleatorio a quadros e amostras.
 //
-//  * Video: GVQ (quadros QOI, acesso direto) e MP4/MOV/M4V com H.264 Baseline
-//    (decodifica a partir do quadro-chave anterior; sequencial e barato).
+//  * Video: GVQ (quadros QOI, acesso direto) e MP4/MOV/M4V com H.264 Baseline, Main ou
+//    High (decodifica a partir do quadro-chave anterior; sequencial e barato). Com quadros B
+//    a ordem de exibicao (pts, tabela ctts) difere da de decodificacao: o quadro f e o f-esimo
+//    em pts, e os quadros decodificados antes da hora ficam guardados ate a vez deles.
 //  * Foto: PNG, JPEG, BMP, QOI, PPM (reduzida para no maximo 1920x1080 ao abrir).
 //  * Audio: WAV, MP3, FLAC, Ogg Vorbis e o audio de MP4/MOV (MP3, FLAC, PCM),
 //    decodificado uma vez para PCM estereo de 48 kHz (edicao precisa de acesso
@@ -256,6 +258,8 @@ public:
     void release() {
         cache().drop_source(id);
         if (dec_) { dec_->~Decoder(); kfree(dec_); dec_ = nullptr; }
+        for (auto& a : ahead_) { a.pic.release(); a.sample = -1; }
+        pres_.release();
         mp4_.release();
         still_.release();
         if (gif_) { gif_->release(); kfree(gif_); gif_ = nullptr; }
@@ -367,7 +371,13 @@ private:
     mp4::Demuxer mp4_{};
     int vtrack_ = -1, atrack_ = -1;
     h264::Decoder* dec_ = nullptr;
-    int32_t dec_pos_ = -1;
+    int32_t dec_pos_ = -1;               // ultima amostra decodificada (ordem de decodificacao)
+    kvec<int32_t> pres_{};               // quadro (ordem de exibicao) -> amostra; vazio = mesma ordem
+    // quadros decodificados antes de serem exibidos (quadros B): copia 4:2:0 recortada
+    struct Ahead { int32_t sample = -1; uint64_t stamp = 0; h264::Picture pic{}; int32_t w = 0, h = 0, cx = 0, cy = 0; };
+    static constexpr int AHEAD = 6;
+    Ahead ahead_[AHEAD]{};
+    uint64_t ahead_clock_ = 0;
 
     bool fail(const char* e) { error = e; return false; }
     size_t le32_at(size_t at) const { return at + 4 <= size_ ? img::le32(data_ + at) : 0; }
@@ -447,11 +457,23 @@ private:
         new (dec_) h264::Decoder();
         if (!dec_->set_avcc(t.cfg, t.cfg_len)) return fail(dec_->error ? dec_->error : "H.264 invalido");
         frames = static_cast<int32_t>(t.n);
+        if (t.cto) {                                       // ordem de exibicao: amostras por pts (estavel)
+            if (!pres_.resize(t.n)) return fail("memoria insuficiente");
+            for (uint32_t i = 0; i < t.n; ++i) pres_[i] = static_cast<int32_t>(i);
+            // insercao: os pts ja vem quase ordenados (so os quadros B trocam de lugar)
+            for (uint32_t i = 1; i < t.n; ++i) {
+                int32_t v = pres_[i];
+                int64_t pv = t.pts(static_cast<uint32_t>(v));
+                uint32_t j = i;
+                while (j > 0 && t.pts(static_cast<uint32_t>(pres_[j - 1])) > pv) { pres_[j] = pres_[j - 1]; --j; }
+                pres_[j] = v;
+            }
+        }
         fps_milli = t.fps_milli();
         if (!fps_milli) fps_milli = 24000;
         duration = t.timescale ? static_cast<double>(t.duration ? t.duration : static_cast<uint64_t>(t.dts[t.n - 1])) / t.timescale : frames / 24.0;
         if (duration <= 0) duration = frames * 1000.0 / fps_milli;
-        // o primeiro quadro diz o tamanho (e valida o perfil: CABAC/High e recusado aqui)
+        // o primeiro quadro diz o tamanho (e valida o fluxo: entrelacado, 4:2:2 etc. sao recusados aqui)
         kind = Kind::MP4;
         img::Image first;
         if (!decode_mp4(0, first)) { kind = Kind::NONE; return fail(dec_->error ? dec_->error : "o primeiro quadro nao decodificou"); }
@@ -467,17 +489,28 @@ private:
     bool decode_mp4(int32_t f, img::Image& out) {
         mp4::Track& t = mp4_.tracks[vtrack_];
         if (f < 0 || static_cast<uint32_t>(f) >= t.n) return false;
-        if (dec_pos_ != f) {
-            // continua se o quadro pedido esta adiante no mesmo GOP; senao volta ao quadro-chave
-            int32_t k = static_cast<int32_t>(t.key_before(static_cast<uint32_t>(f)));
-            int32_t from = (dec_pos_ >= k && dec_pos_ < f) ? dec_pos_ + 1 : k;
-            for (int32_t i = from; i <= f; ++i) {
+        const int32_t s = pres_.size ? pres_[static_cast<size_t>(f)] : f;          // amostra exibida no quadro f
+        if (dec_pos_ != s) {
+            for (auto& a : ahead_)
+                if (a.sample == s) {                       // ja decodificado antes da hora
+                    if (!img::alloc(out, a.w, a.h, &error)) return false;
+                    h264::yuv_to_rgb(a.pic, a.cx, a.cy, a.w, a.h, out.px);
+                    return true;
+                }
+            // continua se a amostra esta adiante no mesmo GOP; senao volta ao quadro-chave. Uma
+            // imagem exibida antes do proprio quadro-chave (GOP aberto) usa o GOP anterior.
+            int32_t k = static_cast<int32_t>(t.key_before(static_cast<uint32_t>(s)));
+            if (k > 0 && t.pts(static_cast<uint32_t>(s)) < t.pts(static_cast<uint32_t>(k))) k = static_cast<int32_t>(t.key_before(static_cast<uint32_t>(k - 1)));
+            int32_t from = (dec_pos_ >= k && dec_pos_ < s) ? dec_pos_ + 1 : k;
+            const int64_t ps = t.pts(static_cast<uint32_t>(s));
+            for (int32_t i = from; i <= s; ++i) {
                 uint32_t len;
-                const uint8_t* s = mp4_.sample(t, static_cast<uint32_t>(i), len);
+                const uint8_t* smp = mp4_.sample(t, static_cast<uint32_t>(i), len);
                 dec_pos_ = i;
-                if (!s) continue;
+                if (!smp) continue;
                 dec_->corrupt = false;
-                dec_->decode_sample(s, len);
+                bool got = dec_->decode_sample(smp, len);
+                if (got && i != s && t.pts(static_cast<uint32_t>(i)) > ps) keep_ahead(i);   // exibido depois de f
             }
         }
         if (dec_->width() <= 0 || dec_->height() <= 0 || !dec_->output().buf) return false;
@@ -486,6 +519,21 @@ private:
         out.w = dec_->width(); out.h = dec_->height();
         dec_->to_rgb(out.px);
         return true;
+    }
+    // guarda a saida atual do decodificador (amostra 'sample') no lugar mais antigo
+    void keep_ahead(int32_t sample) {
+        const h264::Picture& p = dec_->output();
+        if (!p.buf) return;
+        Ahead* slot = nullptr;
+        for (auto& a : ahead_) if (a.sample == sample) slot = &a;
+        if (!slot) for (auto& a : ahead_) if (a.sample < 0) { slot = &a; break; }
+        if (!slot) { slot = &ahead_[0]; for (auto& a : ahead_) if (a.stamp < slot->stamp) slot = &a; }
+        slot->sample = -1;
+        if (!slot->pic.alloc(p.w, p.h)) return;
+        size_t n = static_cast<size_t>(p.w) * static_cast<size_t>(p.h);
+        memcpy(slot->pic.buf, p.buf, n + n / 2);
+        slot->sample = sample; slot->stamp = ++ahead_clock_;
+        slot->w = dec_->width(); slot->h = dec_->height(); slot->cx = dec_->crop_x(); slot->cy = dec_->crop_y();
     }
     bool decode_audio_file(const uint8_t* d, size_t n) {
         archive::Kind k = archive::detect(name, d, n).kind;

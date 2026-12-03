@@ -1,4 +1,4 @@
-// Testes de midia: decodificador H.264 (bit a bit contra a decodificacao do ffmpeg),
+// Testes de midia: decodificador H.264 Baseline/Main/High (bit a bit contra a decodificacao do ffmpeg),
 // leitor MP4 (video e audio MP3/FLAC/PCM/AAC-LC), codificador H.264 e FLAC
 // (ida e volta), fontes do Revela com cache de quadros, e arquivos corrompidos sob ASan.
 
@@ -23,6 +23,58 @@ static long diff_frame(const h264::Decoder& d, const kbuf& ref, int frame) {
 }
 static h264::Decoder* new_decoder() { void* m = kmalloc(sizeof(h264::Decoder)); return m ? new (m) h264::Decoder() : nullptr; }
 static void free_decoder(h264::Decoder* d) { if (d) { d->~Decoder(); kfree(d); } }
+// Copia o quadro atual do decodificador (recortado, 4:2:0 planar) para dst
+static void copy_frame(const h264::Decoder& d, uint8_t* dst) {
+    const h264::Picture& p = d.output();
+    int W = d.width(), H = d.height(), cx = d.crop_x(), cy = d.crop_y();
+    for (int pl = 0; pl < 3; ++pl) {
+        int w = pl ? W / 2 : W, h = pl ? H / 2 : H, ox = pl ? cx / 2 : cx, oy = pl ? cy / 2 : cy, S = pl ? p.w / 2 : p.w;
+        const uint8_t* src = pl == 0 ? p.y : pl == 1 ? p.u : p.v;
+        uint8_t* o = dst + (pl == 0 ? 0 : pl == 1 ? static_cast<size_t>(W) * H : static_cast<size_t>(W) * H * 5 / 4);
+        for (int y = 0; y < h; ++y) memcpy(o + static_cast<size_t>(y) * static_cast<size_t>(w), src + static_cast<size_t>(y + oy) * static_cast<size_t>(S) + static_cast<size_t>(ox), static_cast<size_t>(w));
+    }
+}
+// Decodifica um MP4 inteiro e compara em ORDEM DE EXIBICAO (pts do MP4) com o .yuv do ffmpeg.
+// good: quadros identicos; n: quadros produzidos; want: quadros da referencia.
+static void decode_display_order(const kbuf& f, const kbuf& ref, int& good, int& n, int& want, const char*& err) {
+    good = n = 0; want = -1; err = nullptr;
+    mp4::Demuxer m;
+    h264::Decoder* d = new_decoder();
+    if (d && m.open(reinterpret_cast<const uint8_t*>(f.data), f.size) && m.video() >= 0) {
+        mp4::Track& t = m.tracks[m.video()];
+        uint8_t* store = nullptr;
+        int64_t* pts = nullptr;
+        size_t fs = 0;
+        if (d->set_avcc(t.cfg, t.cfg_len))
+            for (uint32_t k = 0; k < t.n; ++k) {
+                uint32_t len;
+                const uint8_t* s = m.sample(t, k, len);
+                if (!s || !d->decode_sample(s, len)) continue;
+                if (!store) {
+                    fs = static_cast<size_t>(d->width()) * static_cast<size_t>(d->height()) * 3 / 2;
+                    store = static_cast<uint8_t*>(kmalloc(fs * t.n));
+                    pts = static_cast<int64_t*>(kmalloc(sizeof(int64_t) * t.n));
+                    if (!store || !pts) break;
+                    want = static_cast<int>(ref.size / fs);
+                }
+                copy_frame(*d, store + fs * static_cast<size_t>(n));
+                pts[n++] = t.pts(k);
+            }
+        // ordena por pts (insercao: so os quadros B trocam de lugar) e compara
+        int* ord = n ? static_cast<int*>(kmalloc(sizeof(int) * static_cast<size_t>(n))) : nullptr;
+        if (ord) {
+            for (int i = 0; i < n; ++i) ord[i] = i;
+            for (int i = 1; i < n; ++i) { int v = ord[i], j = i - 1; while (j >= 0 && pts[ord[j]] > pts[v]) { ord[j + 1] = ord[j]; --j; } ord[j + 1] = v; }
+            for (int i = 0; i < n && i < want; ++i) good += memcmp(store + fs * static_cast<size_t>(ord[i]), ref.data + fs * static_cast<size_t>(i), fs) == 0;
+            kfree(ord);
+        }
+        if (store) kfree(store);
+        if (pts) kfree(pts);
+    }
+    err = d ? d->error : "memoria";
+    free_decoder(d);
+    m.release();
+}
 static double psnr_y(const uint8_t* a, const uint8_t* b, int w, int h, int sa, int sb) {
     double se = 0;
     for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { int d = a[y * sa + x] - b[y * sb + x]; se += d * d; }
@@ -32,7 +84,7 @@ static double psnr_y(const uint8_t* a, const uint8_t* b, int w, int h, int sa, i
 } // namespace media_t
 
 void test_media() {
-    printf("-- Midia: H.264 Baseline x ffmpeg, MP4, codificadores H.264/FLAC e fontes do Revela\n");
+    printf("-- Midia: H.264 Baseline/Main/High x ffmpeg, MP4, codificadores H.264/FLAC e fontes do Revela\n");
     // ---------------------------------------------------------------- 1) decodificador x ffmpeg
     static const char* V[] = {"basico", "refs_fatias", "qp_baixo", "qp_alto", "desbloqueio", "sem_desbloqueio", "intra_restrito", "particoes", "mandelbrot"};
     bool all = true, any = false;
@@ -81,24 +133,86 @@ void test_media() {
         CHECK(n == 24 && good == 24, "h264: fluxo Annex B (.264) decodifica os 24 quadros iguais ao ffmpeg");
         f.release(); ref.release();
     }
-    {   // perfil High: recusado com mensagem clara (sem travar)
-        kbuf f;
-        bool refused = false;
-        if (host_read("h264/high.mp4", f)) {
+    {   // perfis Main e High, em ordem de exibicao (pts), bit a bit contra o ffmpeg
+        static const char* HP[] = {"cabac_ip", "cabac_wp", "cabac_b", "cabac_b_temporal", "temporal_piramide", "main_cavlc_b", "high_completo",
+                                   "high_cavlc", "high_cqm", "cqm_arquivo", "cabac_fatias", "qp_baixo_high", "gop_aberto"};
+        bool hall = true;
+        int hframes = 0, hgood = 0, nvec = 0;
+        char hline[640] = "  Main/High identicos ao ffmpeg:";
+        for (const char* nm : HP) {
+            char p1[64] = "h264/", p2[64] = "h264/";
+            kstd::strcat_safe(p1, nm, sizeof(p1)); kstd::strcat_safe(p1, ".mp4", sizeof(p1));
+            kstd::strcat_safe(p2, nm, sizeof(p2)); kstd::strcat_safe(p2, ".yuv", sizeof(p2));
+            kbuf f, ref;
+            if (!host_read(p1, f) || !host_read(p2, ref)) { hall = false; continue; }
+            int good = 0, n = 0, want = 0;
+            const char* err = nullptr;
+            media_t::decode_display_order(f, ref, good, n, want, err);
+            if (n == 0 || good != n || n != want) { hall = false; printf("  [h264] %s: %d/%d quadros iguais (ref %d) %s\n", nm, good, n, want, err ? err : ""); }
+            hframes += n; hgood += good; ++nvec;
+            char t[48] = " ";
+            kstd::strcat_safe(t, nm, sizeof(t)); kstd::strcat_safe(t, "=", sizeof(t)); kstd::cat_u64(t, static_cast<uint64_t>(good), sizeof(t));
+            kstd::strcat_safe(hline, t, sizeof(hline));
+            f.release(); ref.release();
+        }
+        printf("%s\n", hline);
+        printf("  Main/High: %d de %d quadros identicos em %d fluxos\n", hgood, hframes, nvec);
+        CHECK(nvec == 13 && hall,
+              "h264: 13 fluxos Main/High (CABAC, quadros B espaciais/temporais/piramide, ponderada explicita e implicita, 8x8, matrizes JVT e de arquivo, fatias, QP 3, GOP aberto) iguais bit a bit ao ffmpeg");
+    }
+    {   // Annex B com quadros B: a saida vem em ordem de decodificacao; o POC (e o IDR) ordena a exibicao
+        kbuf f, ref;
+        int n = 0, good = 0;
+        if (host_read("h264/cabac_b.264", f) && host_read("h264/cabac_b.yuv", ref)) {
+            h264::Decoder* d = media_t::new_decoder();
+            const size_t fs = 160 * 96 * 3 / 2;
+            uint8_t* store = static_cast<uint8_t*>(kmalloc(fs * 64));
+            int64_t key[64];
+            int idr = 0;
+            d->decode_annexb(reinterpret_cast<const uint8_t*>(f.data), f.size, [&](h264::Decoder& dd) {
+                if (n >= 64 || dd.width() != 160 || dd.height() != 96) return;
+                if (dd.idr()) ++idr;
+                key[n] = (static_cast<int64_t>(idr) << 32) + dd.poc();
+                media_t::copy_frame(dd, store + fs * static_cast<size_t>(n));
+                ++n;
+            });
+            int ord[64];
+            for (int i = 0; i < n; ++i) ord[i] = i;
+            for (int i = 1; i < n; ++i) { int v = ord[i], j = i - 1; while (j >= 0 && key[ord[j]] > key[v]) { ord[j + 1] = ord[j]; --j; } ord[j + 1] = v; }
+            for (int i = 0; i < n && static_cast<size_t>(i + 1) * fs <= ref.size; ++i) good += memcmp(store + fs * static_cast<size_t>(ord[i]), ref.data + fs * static_cast<size_t>(i), fs) == 0;
+            kfree(store);
+            media_t::free_decoder(d);
+        }
+        CHECK(n == 30 && good == 30, "h264: Annex B com quadros B (CABAC) decodifica os 30 quadros; ordenados pelo POC ficam iguais ao ffmpeg");
+        f.release(); ref.release();
+    }
+    {   // o que nao e suportado e recusado com mensagem clara, sem travar
+        struct R { const char* file; const char* msg; bool optional; };
+        static const R RJ[] = {{"h264/recusa_entrelacado.mp4", "entrelacado", false}, {"h264/recusa_sem_perdas.mp4", "sem perdas", false},
+                               {"h264/recusa_croma422.mp4", "4:2:0", false}, {"h264/recusa_10bits.mp4", "8 bits", true}};
+        int refused = 0, need = 0;
+        for (const R& r : RJ) {
+            kbuf f;
+            if (!host_read(r.file, f)) { if (!r.optional) ++need; continue; }
+            ++need;
             mp4::Demuxer m;
             h264::Decoder* d = media_t::new_decoder();
+            bool ok = false;
             if (m.open(reinterpret_cast<const uint8_t*>(f.data), f.size) && m.video() >= 0) {
                 mp4::Track& t = m.tracks[m.video()];
-                d->set_avcc(t.cfg, t.cfg_len);
+                bool opened = d->set_avcc(t.cfg, t.cfg_len);
                 uint32_t len;
                 const uint8_t* s = m.sample(t, 0, len);
-                refused = s && !d->decode_sample(s, len) && d->error && kstd::contains(d->error, "CABAC");
+                bool decoded = opened && s && d->decode_sample(s, len);
+                ok = !decoded && d->error && kstd::contains(d->error, r.msg);
+                if (!ok) printf("  [h264] %s: %s\n", r.file, d->error ? d->error : "(aceito)");
             }
+            refused += ok;
             media_t::free_decoder(d);
             m.release();
+            f.release();
         }
-        CHECK(refused, "h264: perfil High (CABAC) recusado com mensagem clara");
-        f.release();
+        CHECK(need >= 3 && refused == need, "h264: entrelacado, sem perdas, 4:2:2 e 10 bits recusados com mensagem clara (sem travar)");
     }
     // ---------------------------------------------------------------- 2) audio dentro do MP4/MOV
     {
@@ -327,10 +441,45 @@ void test_media() {
         c.drop_source(gs.id);
         pl->release(); kfree(pm);
         gs.release();
+        // MP4 High com quadros B (piramide, 4 B seguidos): o quadro f da fonte e o f-esimo em
+        // ordem de exibicao, adiante, de tras para frente e salteado, igual ao ffmpeg
+        kbuf hf, href;
+        bool bh = host_read("h264/high_completo.mp4", hf) && host_read("h264/high_completo.yuv", href);
+        int dir = fs.mkdirs(OmniFS::ROOT, "/teste_midia");
+        int nh = bh ? fs.create_bin(dir, "high_completo.mp4", false, hf.data, hf.size) : -1;
+        media::Source hs;
+        bool oh = nh >= 0 && hs.open(fs, nh, 1007) && hs.kind == media::Kind::MP4 && hs.w == 192 && hs.h == 112 && hs.frames == 36;
+        int okf = 0, tried = 0;
+        if (oh) {
+            const size_t fs1 = 192 * 112 * 3 / 2;
+            h264::Picture rp;
+            uint32_t* want = static_cast<uint32_t*>(kmalloc(192 * 112 * 4));
+            bool alloc_ok = rp.alloc(192, 112) && want;
+            auto check = [&](int32_t f) {
+                ++tried;
+                img::Image q;
+                if (!alloc_ok || static_cast<size_t>(f + 1) * fs1 > href.size || !hs.decode(f, q) || q.w != 192 || q.h != 112) { q.release(); return; }
+                memcpy(rp.buf, href.data + fs1 * static_cast<size_t>(f), fs1);
+                h264::yuv_to_rgb(rp, 0, 0, 192, 112, want);
+                okf += memcmp(q.px, want, 192 * 112 * 4) == 0;
+                q.release();
+            };
+            for (int32_t f = 0; f < 36; ++f) check(f);                       // adiante (exportacao)
+            for (int32_t f = 35; f >= 30; --f) check(f);                     // de tras para frente
+            static constexpr int32_t J[] = {17, 3, 29, 0, 22, 9, 34, 1};     // salteado (busca)
+            for (int32_t f : J) check(f);
+            rp.release();
+            if (want) kfree(want);
+        }
+        printf("  fonte MP4 High com quadros B: %d de %d quadros iguais ao ffmpeg (adiante, de volta e salteado)\n", okf, tried);
+        CHECK(oh && tried == 50 && okf == tried, "fontes: MP4 High com quadros B entrega cada quadro na ordem de exibicao, adiante, de volta e salteado, igual ao ffmpeg");
+        hs.release();
+        hf.release(); href.release();
     }
     // ---------------------------------------------------------------- 6) arquivos corrompidos (ASan/UBSan)
     {
-        static const char* F[] = {"h264/basico.mp4", "h264/particoes.mp4", "h264/intra_restrito.mp4", "h264/com_mp3.mp4", "h264/refs_fatias.mp4"};
+        static const char* F[] = {"h264/basico.mp4", "h264/particoes.mp4", "h264/intra_restrito.mp4", "h264/com_mp3.mp4", "h264/refs_fatias.mp4",
+                                  "h264/cabac_b.mp4", "h264/high_completo.mp4", "h264/main_cavlc_b.mp4", "h264/cabac_wp.mp4", "h264/cqm_arquivo.mp4"};
         uint32_t seed = 77;
         auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
         int iters = 0, frames = 0;
@@ -370,7 +519,7 @@ void test_media() {
             f.release();
         }
         printf("  %d arquivos MP4/H.264 corrompidos, %d quadros produzidos sem falha de memoria\n", iters, frames);
-        CHECK(iters == 300, "h264/mp4: 300 arquivos com bits trocados, bytes aleatorios e truncados sem travar (ASan/UBSan)");
+        CHECK(iters == 600, "h264/mp4: 600 arquivos (Baseline, Main e High: CAVLC, CABAC, quadros B, ponderada, matrizes) com bits trocados, bytes aleatorios e truncados sem travar (ASan/UBSan)");
     }
     (void)frames_total;
 }
