@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Teste do USB nativo v1.3 (arch/xhci.hpp) no QEMU com firmware UEFI real.
+
+Quatro rodadas:
+
+  1. x86_64 q35, so USB (qemu-xhci + usb-kbd + usb-tablet), sem giraos.cfg:
+     a escolha automatica vai para o modo nativo (maquina virtual, HID USB em
+     porta raiz de xHCI); o teclado USB digita um comando (com Shift e
+     simbolos) e o tablet entrega a posicao absoluta exata.
+  2. x86_64 pc (i440FX) com UHCI (-usb): nao e xHCI, entao a entrada fica
+     com o firmware (modo firmware, motivo 9).
+  3. x86_64 q35 com o teclado atras de um hub USB: o driver nativo nao cobre
+     hubs, entao a escolha automatica fica no modo firmware.
+  4. ARM64 virt, modo nativo forcado e sem virtio-input: teclado e mouse
+     relativo so pelo xHCI nativo.
+
+Uso: tests/qemu_usb_test.py [pasta_saida]
+Saida: N verificacoes, M falhas.
+"""
+import os, re, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "build", "qemu", "usb")
+os.makedirs(out, exist_ok=True)
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(ok)
+    print("  [%s] %s%s" % ("OK" if ok else "FALHA", name, (": " + detail) if detail else ""))
+
+
+def run(name, arch, script, devices=None, cfg=None, extra=None, timeout=120, wait_for="Nucleo:"):
+    d = os.path.join(out, name)
+    os.makedirs(d, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix="roteiro_", suffix=".txt")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(["serial " + wait_for, "wait 3", "key ret", "wait 2", "key f4", "wait 2"] + script + ["quit"]) + "\n")
+    cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, d, "--script", path, "--timeout", str(timeout)]
+    if devices is not None:
+        cmd += ["--dispositivos", devices]
+    if cfg:
+        cmd += ["--cfg", cfg]
+    cmd += extra or []
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * 6)
+    os.remove(path)
+    log = open(os.path.join(d, arch + "_serial.log"), errors="replace").read().replace("\r", "")
+    log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log)
+    print("== %s (%s): QEMU codigo %d" % (name, arch, r.returncode))
+    return r, log
+
+
+VGA = "-vga none -device bochs-display,xres=1280,yres=800"
+
+# ------------------------------------------------------------------ 1. so USB, escolha automatica
+r, log = run("x86_usb_auto", "x86_64", [
+    "type echo", "key spc", "key shift-t", "type este-1/2_ok", "key ret", "wait 2",
+    "toque 0.25 0.75", "wait 1",
+    "type usb", "key ret", "wait 2",
+    "shot usb_auto",
+], devices=VGA + " -device qemu-xhci -device usb-kbd -device usb-tablet", cfg="teclado=us")
+check("modo automatico nativo em VM com HID USB so em xHCI",
+      "Modo: nativo (maquina virtual com HID USB em xHCI: driver xHCI nativo)" in log)
+check("xHCI nativo enumera teclado e tablet", "xHCI nativo: 8 portas, 2 dispositivos, 1 teclado, 1 tablet" in log)
+check("nucleo preemptivo ativo (o modo nativo trouxe SMP)", re.search(r"Nucleo: preemptiva, x2?APIC", log) is not None)
+check("teclado USB digita com Shift e simbolos (relatorio boot -> scancode -> layout US)",
+      re.search(r"^Teste-1/2_ok\s*$", log, re.M) is not None)
+m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+), outros \d+, ultima posicao absoluta (\d+),(\d+)", log)
+check("tablet USB entrega a posicao absoluta (0,25; 0,75 -> 16384, 49150)",
+      m is not None and abs(int(m.group(3)) - 16384) <= 2 and abs(int(m.group(4)) - 49150) <= 2,
+      m.group(0) if m else "sem relatorio")
+check("QEMU chegou ao fim do roteiro (x86 so USB)", r.returncode == 0)
+
+# ------------------------------------------------------------------ 2. UHCI: fica com o firmware
+r, log = run("x86_uhci", "x86_64", ["send usb", "wait 2"],
+             devices=VGA + " -usb -device usb-kbd -device usb-tablet", extra=["--machine", "pc"], wait_for="Entrada:")
+check("UHCI (nao xHCI): entrada pelo firmware",
+      "Modo: firmware UEFI (teclado/mouse/toque USB sem virtio: entrada pelo firmware)" in log)
+check("QEMU chegou ao fim do roteiro (UHCI)", r.returncode == 0)
+
+# ------------------------------------------------------------------ 3. teclado atras de hub: firmware
+r, log = run("x86_hub", "x86_64", ["send usb", "wait 2"],
+             devices=VGA + " -device qemu-xhci,id=xh -device usb-hub,bus=xh.0,port=1"
+                           " -device usb-kbd,bus=xh.0,port=1.1 -device usb-tablet,bus=xh.0,port=2", wait_for="Entrada:")
+check("HID atras de hub USB: entrada pelo firmware",
+      "Modo: firmware UEFI (teclado/mouse/toque USB sem virtio: entrada pelo firmware)" in log)
+check("QEMU chegou ao fim do roteiro (hub)", r.returncode == 0)
+
+# ------------------------------------------------------------------ 4. ARM64 nativo so USB
+r, log = run("arm64_usb", "arm64", [
+    "type echo", "key spc", "type arm", "key shift-u", "type sb", "key ret", "wait 2",
+    "mouse 40 30", "wait 1", "mouse -20 10", "wait 1",
+    "send usb", "wait 3",
+    "shot usb_arm64",
+], cfg="modo=nativo;teclado=us", extra=["--no-virtio"], timeout=150, wait_for="Entrada:")
+check("ARM64: xHCI nativo enumera teclado e mouse", "xHCI nativo: 8 portas, 2 dispositivos, 1 teclado, 1 mouse" in log)
+check("ARM64: teclado USB digita (com Shift)", re.search(r"^armUsb\s*$", log, re.M) is not None)
+m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+)", log)
+check("ARM64: mouse USB relativo entrega relatorios", m is not None and int(m.group(2)) >= 2, m.group(0) if m else "sem relatorio")
+check("QEMU chegou ao fim do roteiro (ARM64)", r.returncode == 0)
+
+fails = results.count(False)
+print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))
+sys.exit(1 if fails else 0)

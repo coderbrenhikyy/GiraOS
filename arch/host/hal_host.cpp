@@ -56,6 +56,7 @@ uint32_t    thread_create(const char*, void (*)(void*), void*, bool) { return 0;
 void        thread_reap() {}
 void        idle() { cpu_relax(); }
 const char* kernel_status() { return "simulador hospedeiro: multitarefa cooperativa"; }
+const char* usb_status() { return "simulador hospedeiro: sem USB"; }
 const char* arch_name()    { return "Simulador (host)"; }
 const char* hw_bus_info()  { return "Entrada roteirizada"; }
 const char* timer_source() { return "relogio virtual 1 GHz"; }

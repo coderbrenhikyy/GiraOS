@@ -12,6 +12,7 @@
 #include "../ps2_mouse.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../xhci.hpp"
 #include "../net_native.hpp"
 
 namespace {
@@ -39,6 +40,7 @@ constinit bool               g_has_serial   = false;
 constinit uint32_t           g_cpu_count    = 0;
 constinit EventQueue         g_events{};
 constinit Ps2KeyboardDecoder g_kbd{};
+constinit xhci::Bus           g_usb{};
 constinit Ps2MouseDecoder    g_mouse{};
 constinit SerialDecoder      g_serial{};
 constinit char               g_bus_desc[96] = "";
@@ -175,6 +177,7 @@ void drain_hardware() {
         return;
     }
     if (g_vin.count) g_vin.poll(g_kbd, g_events);
+    if (g_usb.n) g_usb.poll(g_events, g_kbd, g_tsc_freq ? now / (g_tsc_freq / 1000 ? g_tsc_freq / 1000 : 1) : 0);
     // UART COM1
     if (g_has_serial) {
         for (int i = 0; i < 32; ++i) {
@@ -218,7 +221,13 @@ void init(const BootInfo& info) {
         return;
     }
     init_ps2_controller();
-    if (pci::ConfigAccess* pa = pci::system_access(info)) g_vin.init(*pa);
+    if (pci::ConfigAccess* pa = pci::system_access(info)) {
+        g_vin.init(*pa);
+        g_usb.init(*pa);        // v1.3: xHCI nativo (teclado/mouse/tablet/toque/controle USB)
+        serial_write("[GiraOS] xHCI nativo: ");
+        serial_write(g_usb.desc);
+        serial_write("\n");
+    }
     kstd::strcpy_safe(g_bus_desc, g_has_i8042 ? "PS/2 8042" : "Sem 8042", sizeof(g_bus_desc));
     if (g_has_i8042) kstd::strcat_safe(g_bus_desc, g_has_mouse ? " (tecl.+mouse)" : " (teclado)", sizeof(g_bus_desc));
     if (g_vin.count) {
@@ -228,10 +237,21 @@ void init(const BootInfo& info) {
         kstd::strcat_safe(g_bus_desc, v, sizeof(g_bus_desc));
         g_has_mouse = true;
     }
+    if (g_usb.n) {
+        kstd::strcat_safe(g_bus_desc, " + USB xHCI", sizeof(g_bus_desc));
+        if (g_usb.count(&xhci::Controller::mice) + g_usb.count(&xhci::Controller::tablets) + g_usb.count(&xhci::Controller::touches) +
+            g_usb.count(&xhci::Controller::pads)) g_has_mouse = true;
+    }
     kstd::strcat_safe(g_bus_desc, g_has_serial ? " + COM1 115200" : " + sem UART", sizeof(g_bus_desc));
 }
 
 const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+const char* usb_status() {
+    static char buf[320];
+    if (g_fw_mode) return "modo firmware: o USB e do driver do UEFI";
+    g_usb.status(buf, sizeof(buf));
+    return buf;
+}
 bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
 bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
 const char* cpu_features()    { return cpu::features().summary; }
@@ -243,7 +263,7 @@ uint64_t    read_ticks()   { return rdtsc_ordered(); }
 uint64_t    ticks_per_second() { return g_tsc_freq; }
 void        cpu_relax()    { asm volatile("pause"); }
 bool        has_mouse()    { return g_has_mouse; }
-bool        has_keyboard() { return g_fw_mode || g_has_i8042 || g_has_serial || g_vin.has_kbd || g_vin.count; }
+bool        has_keyboard() { return g_fw_mode || g_has_i8042 || g_has_serial || g_vin.has_kbd || g_vin.count || g_usb.count(&xhci::Controller::keyboards); }
 uint32_t    cpu_count()    { return g_cpu_count; }
 void        set_keyboard_layout(KbLayout l) { g_kbd.set_layout(l); }
 KbLayout    keyboard_layout() { return g_kbd.layout(); }

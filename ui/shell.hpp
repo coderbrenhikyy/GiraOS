@@ -146,6 +146,7 @@ public:
         else if (is(c, "cpus", "nucleos")) cmd_cpus();
         else if (is(c, "falha", "fault")) cmd_fault(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
+        else if (is(c, "usb")) kv("USB", hal::usb_status());
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
         else if (is(c, "retomar", "resume")) { if (need(argc, 2, "retomar <cap_id>")) cmd_pause(argv[1], false); }
@@ -374,7 +375,7 @@ private:
     void cmd_help() {
         con_->line("Arquivos : ls cd pwd cat mkdir touch rm mv tree echo txt > arq (>> anexa)", Tone::NORMAL);
         con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
-        con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us]", Tone::NORMAL);
+        con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   Energia: bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);

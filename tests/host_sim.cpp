@@ -11,6 +11,7 @@
 #include "../arch/ps2_mouse.hpp"
 #include "../arch/serial_decoder.hpp"
 #include "../arch/input_map.hpp"
+#include "../arch/xhci.hpp"
 #include "../arch/soc.hpp"
 #include "../kernel/archive.hpp"
 #include "../kernel/fat.hpp"
@@ -1864,6 +1865,7 @@ void test_profile_photo(Sim& s) {
 #include "media_tests.hpp"
 #include "fuzz_tests.hpp"
 #include "kthread_tests.hpp"
+#include "xhci_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2609,6 +2611,7 @@ int main(int argc, char** argv) {
         if (want("serial_decoder")) test_serial_decoder();
         if (want("keyboard")) test_keyboard();
         if (want("hid")) test_hid();
+        if (want("xhci")) test_xhci();
         if (want("soc")) test_soc();
         if (want("vfs")) test_vfs();
         if (want("sched")) test_sched();

@@ -91,6 +91,12 @@ void        idle();                               // fim do kernel_step: dorme a
 const char* kernel_status();                      // descricao (APIC, timer, paginacao) para cpus/sys
 } // namespace hal
 
+// v1.3: USB nativo (xHCI). Descricao dos controladores e dispositivos HID e
+// contadores de relatorios recebidos; no modo firmware o USB e do UEFI.
+namespace hal {
+const char* usb_status();
+} // namespace hal
+
 // Fila circular pequena de eventos usada pelos decodificadores de entrada.
 struct EventQueue {
     static constexpr uint32_t CAP = 128;

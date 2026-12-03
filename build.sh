@@ -42,6 +42,9 @@ if [[ "${1:-}" == "qemu" ]]; then
     # v1.3: interrupcoes, preempcao, SMP (-smp 1/2/4), falhas isoladas, paginacao propria e panico
     echo "=== QEMU x86_64: nucleo preemptivo (IDT, LAPIC, threads, SMP, falhas isoladas, panico) ==="
     python3 tests/qemu_kernel_test.py
+    # v1.3: USB nativo (xHCI): escolha automatica do modo, teclado/tablet/mouse USB, UHCI e hub ficam no firmware
+    echo "=== QEMU: USB nativo (xHCI) em x86_64 e ARM64 ==="
+    python3 tests/qemu_usb_test.py
     exit 0
 fi
 

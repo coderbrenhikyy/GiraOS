@@ -178,6 +178,7 @@ inline const char* boot_mode_reason_str(uint32_t r) {
         case 7:  return "ExitBootServices recusado: modo firmware";
         case 8:  return "video so por Blt (ex.: virtio-gpu): modo firmware";
         case 9:  return "teclado/mouse/toque USB sem virtio: entrada pelo firmware";
+        case 10: return "maquina virtual com HID USB em xHCI: driver xHCI nativo";
         default: return "padrao";
     }
 }

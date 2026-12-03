@@ -11,6 +11,7 @@
 #include "../efi_fw.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../xhci.hpp"
 #include "../net_native.hpp"
 
 namespace {
@@ -24,6 +25,7 @@ constinit char          g_bus_desc[128] = "Sem UART detectada";
 constinit bool          g_fw_mode     = false;
 constinit Ps2KeyboardDecoder   g_kbd{};
 constinit virtio_input::Driver g_vin{};
+constinit xhci::Bus           g_usb{};
 constinit uint32_t      g_cpu_count   = 0;
 constinit uint64_t      g_freq        = 0;
 constinit EventQueue    g_events{};
@@ -125,6 +127,7 @@ void drain_uart() {
     uint64_t now = hal::read_ticks();
     if (g_fw_mode) { fw::poll(g_events, g_kbd, now, g_freq); return; }
     if (g_vin.count) g_vin.poll(g_kbd, g_events);
+    if (g_usb.n) g_usb.poll(g_events, g_kbd, g_freq ? now / (g_freq / 1000 ? g_freq / 1000 : 1) : 0);
     if (g_pl011_base == 0) return;
     for (int i = 0; i < 32 && (mmio32(g_pl011_base + UART_FR) & FR_RXFE) == 0; ++i) {
         g_serial.feed(static_cast<uint8_t>(mmio32(g_pl011_base + UART_DR) & 0xFF), now, g_events);
@@ -196,10 +199,21 @@ void init(const BootInfo& info) {
             kstd::strcat_safe(tmp, g_bus_desc, sizeof(tmp));
             kstd::strcpy_safe(g_bus_desc, tmp, sizeof(g_bus_desc));
         }
+        g_usb.init(*pa);        // v1.3: xHCI nativo (teclado/mouse/tablet/toque/controle USB)
+        serial_write("[GiraOS] xHCI nativo: ");
+        serial_write(g_usb.desc);
+        serial_write("\n");
+        if (g_usb.n) kstd::strcat_safe(g_bus_desc, " + USB xHCI", sizeof(g_bus_desc));
     }
 }
 
 const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+const char* usb_status() {
+    static char buf[320];
+    if (g_fw_mode) return "modo firmware: o USB e do driver do UEFI";
+    g_usb.status(buf, sizeof(buf));
+    return buf;
+}
 bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
 bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
 const char* cpu_features()    { return cpu::features().summary; }
@@ -223,8 +237,8 @@ uint64_t read_ticks() {
 
 uint64_t ticks_per_second() { return g_freq; }
 void     cpu_relax()        { asm volatile("yield"); }
-bool     has_mouse()        { return g_fw_mode ? fw::has_pointer() : g_vin.count > 0; }
-bool     has_keyboard()     { return g_fw_mode || g_pl011_base != 0 || g_vin.count > 0; }
+bool     has_mouse()        { return g_fw_mode ? fw::has_pointer() : (g_vin.count > 0 || g_usb.count(&xhci::Controller::mice) + g_usb.count(&xhci::Controller::tablets) + g_usb.count(&xhci::Controller::touches) + g_usb.count(&xhci::Controller::pads) > 0); }
+bool     has_keyboard()     { return g_fw_mode || g_pl011_base != 0 || g_vin.count > 0 || g_usb.count(&xhci::Controller::keyboards) > 0; }
 uint32_t cpu_count()        { return g_cpu_count; }
 void     set_keyboard_layout(KbLayout l) { g_layout = l; g_kbd.set_layout(l); } // serial envia UTF-8 pronto
 KbLayout keyboard_layout()  { return g_layout; }

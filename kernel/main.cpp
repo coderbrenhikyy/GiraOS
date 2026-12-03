@@ -42,6 +42,11 @@ void serial_banner(const BootInfo& bi) {
     hal::serial_write(hal::timer_source());
     hal::serial_write("\n[" GIRAOS_NOME "] Entrada: ");
     hal::serial_write(hal::hw_bus_info());
+    hal::serial_write("\n[" GIRAOS_NOME "] Modo: ");
+    hal::serial_write(hal::boot_mode_name());
+    hal::serial_write(" (");
+    hal::serial_write(boot_mode_reason_str(bi.boot_mode_reason));
+    hal::serial_write(")");
     hal::serial_write("\n[" GIRAOS_NOME "] Terminal serial ativo: setas, F1-F4 e UTF-8 suportados.\n");
 }
 } // namespace
