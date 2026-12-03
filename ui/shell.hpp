@@ -709,7 +709,7 @@ private:
     void cmd_sys() {
         const BootInfo& bi = *ctx_.info;
         char v[96];
-        kv("Sistema", "GiraOS Elite 1.0 (bare-metal, UEFI)");
+        kv("Sistema", GIRAOS_NOME " (bare-metal, UEFI)");
         kv("Arquitetura", hal::arch_name());
         kv("CPU", bi.cpu_vendor);
         v[0] = '\0';
@@ -845,7 +845,7 @@ private:
     }
 
     void cmd_about() {
-        con_->line("GiraOS Elite 1.0 — sistema operacional bare-metal escrito do zero", Tone::ACCENT);
+        con_->line(GIRAOS_NOME " — sistema operacional bare-metal escrito do zero", Tone::ACCENT);
         con_->line("C++20 freestanding + Assembly inline, sem libc, POSIX ou kernel de terceiros.");
         con_->line("Boot UEFI nativo em x86_64 e ARM64, compositor proprio, OmniFS em RAM.");
     }

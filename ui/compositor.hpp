@@ -607,7 +607,8 @@ public:
     // Copia para a VRAM somente o intervalo alterado de cada linha em [y0, y1).
     void present(int32_t y0 = 0, int32_t y1 = 0x7FFFFFFF) {
         present_rows_ = 0;
-        if (!back_ || fb_.base_addr == 0) return;
+        if (!back_) return;
+        if (fb_.base_addr == 0) { if (blt_) present_blt(y0, y1); return; }
         y0 = kstd::max_i32(0, y0);
         y1 = kstd::min_i32(static_cast<int32_t>(fb_.height), y1);
         auto* vram = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(fb_.base_addr));
@@ -626,6 +627,13 @@ public:
             ++present_rows_;
         }
     }
+
+    // Video sem framebuffer linear (GOP so com Blt, ex.: virtio-gpu): a tela
+    // so recebe pixels por uma funcao de copia de retangulos.
+    using BltFn = bool (*)(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void set_blt(BltFn f) { blt_ = f; invalidate_shadow(); }
+    bool uses_blt() const { return blt_ != nullptr && fb_.base_addr == 0; }
+    uint32_t last_present_blits() const { return present_blits_; }
 
     // Invalida o shadow (ex.: apos escrever direto na VRAM).
     void invalidate_shadow() {
@@ -789,6 +797,47 @@ private:
 
     void build_cursors();
 
+    // Agrupa as linhas alteradas em faixas (uniao dos intervalos em x) e
+    // copia cada faixa com uma chamada: cada Blt do virtio-gpu custa dois
+    // comandos ao host (transferencia + flush), entao poucas faixas grandes
+    // saem mais baratas que uma chamada por linha. Ate 8 linhas iguais entre
+    // duas alteradas continuam na mesma faixa; uma faixa tem no maximo 128.
+    void present_blt(int32_t y0, int32_t y1) {
+        present_blits_ = 0;
+        y0 = kstd::max_i32(0, y0);
+        y1 = kstd::min_i32(static_cast<int32_t>(fb_.height), y1);
+        const uint32_t w = fb_.width;
+        int32_t by0 = -1, by1 = 0, gap = 0;
+        size_t bx0 = w, bx1 = 0;
+        auto flush = [&] {
+            if (by0 >= 0 && bx1 > bx0) {
+                blt_(back_, w, static_cast<uint32_t>(bx0), static_cast<uint32_t>(by0),
+                     static_cast<uint32_t>(bx1 - bx0), static_cast<uint32_t>(by1 - by0));
+                ++present_blits_;
+            }
+            by0 = -1; bx0 = w; bx1 = 0; gap = 0;
+        };
+        for (int32_t y = y0; y < y1; ++y) {
+            uint32_t* src = back_ + static_cast<size_t>(y) * w;
+            size_t first = 0, last = w;
+            if (shadow_) {
+                uint32_t* shd = shadow_ + static_cast<size_t>(y) * w;
+                first = pix::first_diff(src, shd, w);
+                if (first >= w) { if (by0 >= 0 && ++gap > 8) flush(); continue; }
+                last = pix::last_diff(src, shd, first, w);
+                memcpy(shd + first, src + first, (last - first) * 4);
+            }
+            ++present_rows_;
+            if (by0 < 0) by0 = y;
+            gap = 0;
+            by1 = y + 1;
+            if (first < bx0) bx0 = first;
+            if (last > bx1) bx1 = last;
+            if (by1 - by0 >= 128) flush();
+        }
+        flush();
+    }
+
     FramebufferInfo fb_{};
     uint32_t* back_   = nullptr;
     uint32_t* shadow_ = nullptr;
@@ -803,6 +852,8 @@ private:
     int32_t   scale_  = 1;
     Rect      clip_{0, 0, 0, 0};
     uint32_t  present_rows_ = 0;
+    uint32_t  present_blits_ = 0;
+    BltFn     blt_ = nullptr;
     bool      cur_saved_ = false;
     int32_t   cur_x_ = 0, cur_y_ = 0, cur_w_ = 0, cur_h_ = 0;
     CursorKind cur_kind_ = CursorKind::ARROW;

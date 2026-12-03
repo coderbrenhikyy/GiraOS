@@ -171,31 +171,46 @@ void setup_graphics(EFI_BOOT_SERVICES* bs, BootInfo& info) {
     }
     info.gop_mode_count = gop->Mode->MaxMode;
 
-    // Escolhe o maior modo linear (RGBX/BGRX) dentro do limite (1920x1080 ou giraos.cfg).
-    uint32_t best_mode = gop->Mode->Mode;
-    uint64_t best_area = 0;
+    // Escolhe o maior modo dentro do limite (1920x1080 ou giraos.cfg), de preferencia linear
+    // (RGBX/BGRX). Sem nenhum modo linear (virtio-gpu so oferece PixelBltOnly), fica com o
+    // maior modo so por Blt: a imagem vai por GOP.Blt, no modo firmware.
+    uint32_t best_lin = gop->Mode->Mode, best_blt = gop->Mode->Mode;
+    uint64_t area_lin = 0, area_blt = 0;
     for (uint32_t m = 0; m < gop->Mode->MaxMode; ++m) {
         EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mi = nullptr;
         uintptr_t sz = 0;
         if (gop->QueryMode(gop, m, &sz, &mi) != EFI_SUCCESS || !mi) continue;
-        if (mi->PixelFormat > 1) continue;
         if (mi->HorizontalResolution > g_max_w || mi->VerticalResolution > g_max_h) continue;
         if (mi->HorizontalResolution < 640 || mi->VerticalResolution < 480) continue;
         uint64_t area = static_cast<uint64_t>(mi->HorizontalResolution) * mi->VerticalResolution;
-        if (area > best_area) { best_area = area; best_mode = m; }
+        if (mi->PixelFormat <= 1) {
+            if (area > area_lin) { area_lin = area; best_lin = m; }
+        } else if (area > area_blt) {
+            area_blt = area; best_blt = m;
+        }
     }
-    if (best_area != 0 && best_mode != gop->Mode->Mode) {
-        (void)gop->SetMode(gop, best_mode); // mantem o modo atual se o firmware recusar
+    uint32_t best = area_lin ? best_lin : best_blt;
+    if ((area_lin || area_blt) && best != gop->Mode->Mode) {
+        (void)gop->SetMode(gop, best); // mantem o modo atual se o firmware recusar
     }
 
     auto* mi = gop->Mode->Info;
-    if (mi && gop->Mode->FrameBufferBase != 0 && mi->PixelFormat <= 1) {
+    if (!mi) return;
+    if (gop->Mode->FrameBufferBase != 0 && mi->PixelFormat <= 1) {
         info.fb.base_addr           = gop->Mode->FrameBufferBase;
         info.fb.size_bytes          = gop->Mode->FrameBufferSize;
         info.fb.width               = mi->HorizontalResolution;
         info.fb.height              = mi->VerticalResolution;
         info.fb.pixels_per_scanline = mi->PixelsPerScanLine;
         info.fb.pixel_order         = (mi->PixelFormat == 0) ? PixelOrder::RGBX : PixelOrder::BGRX;
+    } else if (gop->Blt && mi->HorizontalResolution >= 640 && mi->VerticalResolution >= 480) {
+        info.fb.base_addr           = 0;
+        info.fb.size_bytes          = 0;
+        info.fb.width               = mi->HorizontalResolution;
+        info.fb.height              = mi->VerticalResolution;
+        info.fb.pixels_per_scanline = mi->HorizontalResolution;
+        info.fb.pixel_order         = PixelOrder::BGRX;
+        info.fb.blt_gop             = reinterpret_cast<uintptr_t>(gop);
     }
 }
 
@@ -233,8 +248,9 @@ void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
 // ---------------------------------------------------------------------------
 // giraos.cfg (raiz do volume de boot), texto "chave=valor":
 //   modo=auto|nativo|firmware   resolucao=2560x1440   escala=100|125|150|200
+//   teclado=abnt2|us   (layout inicial, se nada foi salvo na NVRAM)
 enum class CfgMode { AUTO, NATIVE, FIRMWARE };
-struct BootCfg { CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0; };
+struct BootCfg { CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0, flags = 0; };
 
 uint32_t parse_u32(const char*& p) {
     uint32_t v = 0;
@@ -262,6 +278,9 @@ void parse_cfg(const char* txt, BootCfg& c) {
             if (*p == 'x' || *p == 'X') { ++p; c.h = parse_u32(p); }
         } else if (kstd::streq(key, "escala")) {
             c.scale = parse_u32(p);
+        } else if (kstd::streq(key, "teclado")) {
+            if (memcmp(p, "us", 2) == 0 || memcmp(p, "US", 2) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_US;
+            else if (memcmp(p, "abnt", 4) == 0 || memcmp(p, "ABNT", 4) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_ABNT2;
         }
         while (*p && *p != '\n') ++p;
     }
@@ -283,7 +302,7 @@ void read_cfg(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootCfg& cfg) {
 }
 
 // Ha algum virtio-input (1AF4:1052) no barramento PCI? (EFI_PCI_IO_PROTOCOL)
-[[maybe_unused]] bool has_virtio_input(EFI_BOOT_SERVICES* bs) {
+bool has_virtio_input(EFI_BOOT_SERVICES* bs) {
     uintptr_t n = 0;
     EFI_HANDLE* handles = nullptr;
     if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::PCI_IO, nullptr, &n, &handles) != EFI_SUCCESS || !handles) return false;
@@ -298,18 +317,54 @@ void read_cfg(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootCfg& cfg) {
     return found;
 }
 
+// Ha teclado, mouse ou toque USB (classe HID)? Antes, conecta os controladores USB do PCI
+// (classe 0x0C03) para o firmware enumerar os dispositivos.
+bool usb_hid_present(EFI_BOOT_SERVICES* bs) {
+    uintptr_t n = 0;
+    EFI_HANDLE* hs = nullptr;
+    if (bs->ConnectController && bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::PCI_IO, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
+        for (uintptr_t i = 0; i < n; ++i) {
+            EFI_PCI_IO_PROTOCOL* io = nullptr;
+            if (bs->HandleProtocol(hs[i], &EfiGuid::PCI_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io) continue;
+            uint32_t cls = 0;
+            if (io->Pci.Read(io, 2 /* Uint32 */, 8, 1, &cls) == EFI_SUCCESS && (cls >> 16) == 0x0C03u) bs->ConnectController(hs[i], nullptr, nullptr, true);
+        }
+        bs->FreePool(hs);
+    }
+    n = 0;
+    hs = nullptr;
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::USB_IO, nullptr, &n, &hs) != EFI_SUCCESS || !hs) return false;
+    bool found = false;
+    for (uintptr_t i = 0; i < n && !found; ++i) {
+        EFI_USB_IO_PROTOCOL* io = nullptr;
+        EFI_USB_INTERFACE_DESCRIPTOR ifd{};
+        if (bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, reinterpret_cast<void**>(&io)) == EFI_SUCCESS && io &&
+            io->UsbGetInterfaceDescriptor(io, &ifd) == EFI_SUCCESS && ifd.InterfaceClass == 3) found = true;
+    }
+    bs->FreePool(hs);
+    return found;
+}
+
 // Modo de operacao: nativo (ExitBootServices) ou firmware (Boot Services ativos).
-BootMode choose_mode(EFI_BOOT_SERVICES* bs, const BootCfg& cfg, uint32_t& reason) {
+// O modo nativo le PS/2 e virtio-input direto do hardware; USB (xHCI) ainda nao tem driver
+// proprio, so o do firmware. Por isso emuladores que entregam toque e teclado por USB
+// (usb-tablet/usb-kbd: Zelicra, UTM, Vectras) e video so por Blt (virtio-gpu) pedem o
+// modo firmware.
+BootMode choose_mode(EFI_BOOT_SERVICES* bs, const BootCfg& cfg, bool blt_only, uint32_t& reason) {
+    // Sem framebuffer linear a imagem so chega a tela pelo GOP.Blt, que exige
+    // os Boot Services: vale ate sobre "modo=nativo" (seria tela preta).
+    if (blt_only) { reason = 8; return BootMode::FIRMWARE; }
     if (cfg.mode == CfgMode::NATIVE)   { reason = 1; return BootMode::NATIVE; }
     if (cfg.mode == CfgMode::FIRMWARE) { reason = 2; return BootMode::FIRMWARE; }
+    bool vin = has_virtio_input(bs);
+    if (!vin && usb_hid_present(bs)) { reason = 9; return BootMode::FIRMWARE; }
 #if defined(__x86_64__)
-    (void)bs;
     // Barramento flutuante (0xFF) = sem controlador 8042: notebook/desktop so-USB.
     if (port_inb(0x64) != 0xFF) { reason = 3; return BootMode::NATIVE; }
     reason = 4;
     return BootMode::FIRMWARE;
 #else
-    if (has_virtio_input(bs)) { reason = 5; return BootMode::NATIVE; }
+    if (vin) { reason = 5; return BootMode::NATIVE; }
     reason = 6;
     return BootMode::FIRMWARE;
 #endif
@@ -528,7 +583,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     bs->SetWatchdogTimer(0, 0, 0, nullptr);
 
     if (SystemTable->ConOut) SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
-    con_print(SystemTable, u"[GiraOS Elite 1.0] Sondagem de hardware...\r\n");
+    con_print(SystemTable, u"[" GIRAOS_NOME "] Sondagem de hardware...\r\n");
 
     memset(&g_boot_info, 0, sizeof(BootInfo));
     g_boot_info.magic          = 0x474952414F53454CULL;
@@ -550,6 +605,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     read_cfg(bs, boot_dev, cfg);
     if (cfg.w >= 640 && cfg.h >= 480) { g_max_w = cfg.w; g_max_h = cfg.h; }
     g_boot_info.cfg_ui_scale = cfg.scale;
+    g_boot_info.cfg_flags = cfg.flags;
     detect_cpu_identity(g_boot_info);
     g_boot_info.firmware_revision = SystemTable->FirmwareRevision;
     if (SystemTable->FirmwareVendor) {
@@ -596,7 +652,9 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
     // 5. Video GOP.
     setup_graphics(bs, g_boot_info);
-    if (g_boot_info.fb.base_addr == 0) {
+    if (g_boot_info.fb.base_addr == 0 && g_boot_info.fb.blt_gop) {
+        con_print(SystemTable, u"[GiraOS Elite] Video sem framebuffer linear (ex.: virtio-gpu): imagem por GOP.Blt no modo firmware.\r\n");
+    } else if (g_boot_info.fb.base_addr == 0) {
         con_print(SystemTable, u"[GiraOS Elite] AVISO: GOP linear indisponivel; somente serial.\r\n");
     }
 
@@ -606,7 +664,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
     // 7. Modo de operacao.
     uint32_t reason = 0;
-    BootMode mode = choose_mode(bs, cfg, reason);
+    BootMode mode = choose_mode(bs, cfg, g_boot_info.fb.base_addr == 0 && g_boot_info.fb.blt_gop != 0, reason);
     g_boot_info.boot_mode = mode;
     g_boot_info.boot_mode_reason = reason;
 

@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     // semaforo
     Color tl[3] = {rgba(255, 95, 87), rgba(254, 188, 46), rgba(40, 200, 64)};
     for (int i = 0; i < 3; ++i) g.fill_circle(p1.x + 22 + i * 20, p1.y + 22, 6, tl[i]);
-    g.text_center({p1.x, p1.y, p1.w, 44}, "GiraOS Elite 1.0 — Tipografia", t.text, Type::body_bold);
+    g.text_center({p1.x, p1.y, p1.w, 44}, GIRAOS_NOME " — Tipografia", t.text, Type::body_bold);
     int32_t y = p1.y + 60, x = p1.x + 24;
     g.text(x, y, "Título grande GiraSans", t.text, Type::title_lg); y += 44;
     g.text(x, y, "Subtítulo semibold — Área de Trabalho", t.text, Type::title); y += 34;

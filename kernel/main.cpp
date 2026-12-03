@@ -34,15 +34,15 @@ struct LoopState {
 constinit LoopState g_loop{};
 
 void serial_banner(const BootInfo& bi) {
-    hal::serial_write("\n[GiraOS Elite 1.0] Arquitetura: ");
+    hal::serial_write("\n[" GIRAOS_NOME "] Arquitetura: ");
     hal::serial_write(hal::arch_name());
-    hal::serial_write("\n[GiraOS Elite 1.0] CPU: ");
+    hal::serial_write("\n[" GIRAOS_NOME "] CPU: ");
     hal::serial_write(bi.cpu_vendor);
-    hal::serial_write("\n[GiraOS Elite 1.0] Contador: ");
+    hal::serial_write("\n[" GIRAOS_NOME "] Contador: ");
     hal::serial_write(hal::timer_source());
-    hal::serial_write("\n[GiraOS Elite 1.0] Entrada: ");
+    hal::serial_write("\n[" GIRAOS_NOME "] Entrada: ");
     hal::serial_write(hal::hw_bus_info());
-    hal::serial_write("\n[GiraOS Elite 1.0] Terminal serial ativo: setas, F1-F4 e UTF-8 suportados.\n");
+    hal::serial_write("\n[" GIRAOS_NOME "] Terminal serial ativo: setas, F1-F4 e UTF-8 suportados.\n");
 }
 } // namespace
 
@@ -51,10 +51,16 @@ void kernel_init(BootInfo* bi) {
     serial_banner(*bi);
 
     if (bi->settings_loaded) g_settings.load(bi->saved_settings);
+    else if ((bi->cfg_flags & CFG_KB_MASK) == CFG_KB_US) g_settings.kb_layout = 1;      // giraos.cfg: teclado=us
+    else if ((bi->cfg_flags & CFG_KB_MASK) == CFG_KB_ABNT2) g_settings.kb_layout = 0;
     hal::set_keyboard_layout(g_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
 
     g_mm.init(*bi);
     g_gfx.init(bi->fb, g_mm);
+    if (bi->fb.base_addr == 0 && bi->fb.blt_gop) {
+        g_gfx.set_blt(&hal::fb_blt);   // virtio-gpu e afins: imagem por GOP.Blt (modo firmware)
+        hal::serial_write("[GiraOS Elite] Video: GOP.Blt (sem framebuffer linear)\n");
+    }
     // KHeap recebe a arena restante (16 MiB ficam para rascunho dos testes de estresse).
     {
         uint64_t avail = g_mm.heap_cap() - g_mm.heap_used();

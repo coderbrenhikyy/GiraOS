@@ -14,6 +14,29 @@ uint64_t   g_boot_writes = 0;
 }
 uint64_t host_boot_writes() { return g_boot_writes; }
 
+namespace {
+uint32_t* g_blt_dst = nullptr;
+uint32_t  g_blt_stride = 0, g_blt_w = 0, g_blt_h = 0, g_blt_calls = 0;
+uint64_t  g_blt_px = 0;
+}
+void     host_set_blt_target(uint32_t* buf, uint32_t stride_px, uint32_t w, uint32_t h) {
+    g_blt_dst = buf; g_blt_stride = stride_px; g_blt_w = w; g_blt_h = h; g_blt_calls = 0; g_blt_px = 0;
+}
+uint32_t host_blt_calls()  { return g_blt_calls; }
+uint64_t host_blt_pixels() { return g_blt_px; }
+namespace hal {
+bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    // Mesmas regras do GOP.Blt: retangulo fora da tela e erro.
+    if (!g_blt_dst || !buf || !w || !h || x + w > g_blt_w || y + h > g_blt_h) return false;
+    for (uint32_t r = 0; r < h; ++r)
+        for (uint32_t c = 0; c < w; ++c)
+            g_blt_dst[static_cast<size_t>(y + r) * g_blt_stride + x + c] = buf[static_cast<size_t>(y + r) * stride_px + x + c];
+    ++g_blt_calls;
+    g_blt_px += static_cast<uint64_t>(w) * h;
+    return true;
+}
+} // namespace hal
+
 void host_push(const InputEvent& e) { while (!g_q.push(e)) {} }
 void host_advance_us(uint64_t us) { g_now += us * 1000; }
 uint64_t host_now_us() { return g_now / 1000; }

@@ -1,5 +1,11 @@
 #pragma once
+#include "versao.hpp"
+
 #include "types.hpp"
+
+// BootInfo::cfg_flags (giraos.cfg). teclado=abnt2|us define o layout inicial
+// quando nao ha configuracao salva na NVRAM (a escolha salva sempre vence).
+constexpr uint32_t CFG_KB_MASK = 3, CFG_KB_ABNT2 = 1, CFG_KB_US = 2;
 
 // Contrato entre o bootloader UEFI e o kernel (v1.0).
 
@@ -29,6 +35,9 @@ struct FramebufferInfo {
     uint32_t   height;
     uint32_t   pixels_per_scanline;
     PixelOrder pixel_order;
+    // GOP sem framebuffer linear (ex.: virtio-gpu, PixelBltOnly): base_addr = 0 e a imagem
+    // vai por EFI_GRAPHICS_OUTPUT_PROTOCOL.Blt, que so existe no modo firmware.
+    uint64_t   blt_gop;    // EFI_GRAPHICS_OUTPUT_PROTOCOL*, ou 0 se o framebuffer e linear
 };
 
 // Tipos EFI relevantes (UEFI 2.10, Tabela 7-6).
@@ -146,7 +155,7 @@ struct BootInfo {
     uint64_t          efi_image_handle;
     uint64_t          efi_boot_device;     // handle do volume de boot (gravacao em modo firmware)
     uint32_t          cfg_ui_scale;        // giraos.cfg: escala=100|125|150|200 (0 = auto)
-    uint32_t          cfg_flags;
+    uint32_t          cfg_flags;           // CFG_* abaixo (giraos.cfg)
     // ---- v1.1: identificacao da plataforma (SMBIOS do firmware + MIDR)
     char              smbios_cpu[64];      // tipo 4: versao do processador ("Snapdragon(R) X Elite ...")
     char              smbios_maker[48];    // tipo 1: fabricante
@@ -167,6 +176,8 @@ inline const char* boot_mode_reason_str(uint32_t r) {
         case 5:  return "virtio-input detectado";
         case 6:  return "placa ARM sem virtio: entrada USB pelo firmware";
         case 7:  return "ExitBootServices recusado: modo firmware";
+        case 8:  return "video so por Blt (ex.: virtio-gpu): modo firmware";
+        case 9:  return "teclado/mouse/toque USB sem virtio: entrada pelo firmware";
         default: return "padrao";
     }
 }

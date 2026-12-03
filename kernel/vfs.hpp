@@ -70,17 +70,22 @@ public:
         hw.append(info.fb.pixel_order == PixelOrder::RGBX ? " RGBX" : " BGRX");
         add_node(nuc, "hardware.inf", false, true, hw.c_str());
         hw.release();
-        add_node(nuc, "giraos.bin", false, true, "Imagem PE32+ bare-metal GiraOS Elite 1.0 (x86_64 / ARM64)");
+        add_node(nuc, "giraos.bin", false, true, "Imagem PE32+ bare-metal " GIRAOS_NOME " (x86_64 / ARM64)");
         add_node(sys, "boot.log", false, true,
-                 "[OK] UEFI ExitBootServices\n[OK] Volume de boot importado em /disco\n[OK] KHeap dinamico\n"
-                 "[OK] Compositor com present por linhas alteradas\n[OK] OmniFS dinamico montado\n[OK] GiraShell pronto");
-        add_node(dev, "framebuffer0", false, true, "Framebuffer linear GOP (32 bits por pixel)");
+                 info.boot_mode == BootMode::FIRMWARE
+                     ? "[OK] Modo firmware: Boot Services do UEFI mantidos\n[OK] Volume de boot importado em /disco\n[OK] KHeap dinamico\n"
+                       "[OK] Compositor com present por linhas alteradas\n[OK] OmniFS dinamico montado\n[OK] GiraShell pronto"
+                     : "[OK] UEFI ExitBootServices\n[OK] Volume de boot importado em /disco\n[OK] KHeap dinamico\n"
+                       "[OK] Compositor com present por linhas alteradas\n[OK] OmniFS dinamico montado\n[OK] GiraShell pronto");
+        add_node(dev, "framebuffer0", false, true, info.fb.base_addr == 0 && info.fb.blt_gop
+                     ? "GOP so com Blt (sem framebuffer linear, ex.: virtio-gpu): imagem copiada por GOP.Blt"
+                     : "Framebuffer linear GOP (32 bits por pixel)");
         add_node(dev, "uart0", false, true, bus_str);
         add_node(adm, "boas_vindas.txt", false, false,
-                 "Bem-vindo ao GiraOS Elite 1.0!\nSistema operacional construído do zero.\n"
+                 "Bem-vindo ao " GIRAOS_NOME "!\nSistema operacional construído do zero.\n"
                  "F1 ajuda, F4 terminal, F6 GiraStudio, F7 GiraAudio. Arquivos do pendrive ficam em /disco.");
         add_node(adm, "LEIA-ME.md", false, false,
-                 "# GiraOS Elite 1.0\n\n## Novidades\n- **GiraStudio IDE** com perfis de fluxo\n- **GiraForge**: Python, JavaScript, shell e C nativo\n"
+                 "# " GIRAOS_NOME "\n\n## Novidades\n- **GiraStudio IDE** com perfis de fluxo\n- **GiraForge**: Python, JavaScript, shell e C nativo\n"
                  "- **GiraAudio**: WAV, FLAC, MP3 e Ogg Vorbis\n- **GiraCompat**: ELF, PE, Mach-O e DEX\n\n## Atalhos\n1. `F6` abre a IDE\n2. `F7` abre o player\n\n```\ngira run projeto/\n```\n");
     }
 

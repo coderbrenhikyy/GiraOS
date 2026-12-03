@@ -214,6 +214,7 @@ void init(const BootInfo& info) {
         fw::init(info);
         g_has_mouse = fw::has_pointer();
         kstd::strcpy_safe(g_bus_desc, fw::describe(), sizeof(g_bus_desc));
+        if (fw::diagnostic()[0]) { serial_write("[GiraOS] HID USB: "); serial_write(fw::diagnostic()); serial_write("\n"); }
         return;
     }
     init_ps2_controller();
@@ -246,6 +247,10 @@ bool        has_keyboard() { return g_fw_mode || g_has_i8042 || g_has_serial || 
 uint32_t    cpu_count()    { return g_cpu_count; }
 void        set_keyboard_layout(KbLayout l) { g_kbd.set_layout(l); }
 KbLayout    keyboard_layout() { return g_kbd.layout(); }
+
+bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
+}
 
 void serial_write(const char* str) {
     if (!g_has_serial) return;
@@ -284,7 +289,7 @@ void shutdown(const BootInfo& info) {
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
 
 void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
-net::Nic* net_nic() { return net_native::g_ok ? &net_native::g_vnet : nullptr; }
+net::Nic* net_nic() { return net_native::g_nic; }
 const char* net_status() { return net_native::g_status; }
 size_t entropy(uint8_t* out, size_t n) {
     const cpu::Features& f = cpu::features();

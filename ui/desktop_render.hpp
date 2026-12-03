@@ -134,7 +134,7 @@ inline void DesktopEnvironment::render_lock(Compositor& g) {
     // topo: identificacao e status
     char top[128];
     kstd::strcpy_safe(top, hal::arch_name(), sizeof(top));
-    kstd::strcat_safe(top, "  ·  GiraOS Elite 1.0  ·  modo ", sizeof(top));
+    kstd::strcat_safe(top, "  ·  " GIRAOS_NOME "  ·  modo ", sizeof(top));
     kstd::strcat_safe(top, hal::boot_mode_name(), sizeof(top));
     g.text(px(20), px(14), top, rgba(255, 255, 255, 200), F(Type::body_med), sw() / 2);
     int32_t ix = sw() - px(36);
@@ -773,7 +773,7 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         ui_.card(area);
         struct KV { const char* k; char v[120]; };
         KV kv[11];
-        kv[0].k = "Sistema"; kstd::strcpy_safe(kv[0].v, "GiraOS Elite 1.0 (bare-metal, UEFI)", 120);
+        kv[0].k = "Sistema"; kstd::strcpy_safe(kv[0].v, GIRAOS_NOME " (bare-metal, UEFI)", 120);
         kv[1].k = "Arquitetura"; kstd::strcpy_safe(kv[1].v, hal::arch_name(), 120);
         kv[2].k = "Processador"; kstd::strcpy_safe(kv[2].v, info_->cpu_vendor, 120);
         kv[3].k = "Recursos"; kstd::strcpy_safe(kv[3].v, hal::cpu_features(), 120);

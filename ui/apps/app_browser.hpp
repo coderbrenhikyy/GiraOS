@@ -521,7 +521,7 @@ private:
     void start_page() {
         kbuf h;
         h.append("<title>Início</title><h1>Navegador Gira</h1>"
-                 "<p>Renderizador HTML próprio do <b>GiraOS Elite 1.0</b>, escrito do zero: títulos, parágrafos, listas, tabelas, "
+                 "<p>Renderizador HTML próprio do <b>" GIRAOS_NOME "</b>, escrito do zero: títulos, parágrafos, listas, tabelas, "
                  "<code>código</code>, citações, imagens PNG/BMP/PPM/QOI e links.</p>"
                  "<h2>Páginas neste computador</h2><ul>");
         OmniFS& fs = *env_.fs;
@@ -550,7 +550,7 @@ private:
             h.append("</li>");
         }
         h.append("</ul>"
-                 "<hr><p><small>GiraOS Elite 1.0 · Navegador Gira</small></p>");
+                 "<hr><p><small>" GIRAOS_NOME " · Navegador Gira</small></p>");
         parse(h.data, h.size);
         h.release();
     }

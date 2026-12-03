@@ -29,6 +29,8 @@ struct State {
     uint8_t                            abs_buttons = 0;
     uint64_t                           last_poll = 0;
     char                               desc[112] = "";
+    char                               diag[160] = "";   // um codigo por interface USB HID (serial)
+    EFI_GRAPHICS_OUTPUT_PROTOCOL*      blt_gop = nullptr; // video so por Blt (virtio-gpu)
 };
 
 // Relatorios de mouse HID (boot protocol) entregues pela transferencia de
@@ -98,6 +100,7 @@ inline void init(const BootInfo& info) {
     s.st = reinterpret_cast<EFI_SYSTEM_TABLE*>(static_cast<uintptr_t>(info.efi_system_table));
     s.bs = s.st->BootServices;
     s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_boot_device));
+    s.blt_gop = reinterpret_cast<EFI_GRAPHICS_OUTPUT_PROTOCOL*>(static_cast<uintptr_t>(info.fb.blt_gop));
     EFI_HANDLE in = s.st->ConsoleInHandle;
     s.kin = s.st->ConIn;
     if (in) s.bs->HandleProtocol(in, &EfiGuid::TEXT_INPUT_EX, reinterpret_cast<void**>(&s.kex));
@@ -166,42 +169,100 @@ inline void init(const BootInfo& info) {
     // HID genericos: controles (com fio ou receptor sem fio), toque, tablets
     n = 0; hs = nullptr;
     HidDevs& hd = hid_devs();
-    int pads = 0, touches = 0;
+    int pads = 0, touches = 0, tablets = 0, mice = 0;
     if (s.bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, &EfiGuid::USB_IO, nullptr, &n, &hs) == EFI_SUCCESS && hs) {
         for (uintptr_t i = 0; i < n && hd.n < HidDevs::MAX; ++i) {
-            void* already = nullptr;
-            if (s.bs->HandleProtocol(hs[i], &EfiGuid::SIMPLE_POINTER, &already) == EFI_SUCCESS && already) continue;
-            if (s.bs->HandleProtocol(hs[i], &EfiGuid::ABS_POINTER, &already) == EFI_SUCCESS && already) continue;
-            if (s.bs->HandleProtocol(hs[i], &EfiGuid::TEXT_INPUT_EX, &already) == EFI_SUCCESS && already) continue;
             EFI_USB_IO_PROTOCOL* io = nullptr;
             if (s.bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io) continue;
             EFI_USB_INTERFACE_DESCRIPTOR ifd{};
             if (io->UsbGetInterfaceDescriptor(io, &ifd) != EFI_SUCCESS || ifd.InterfaceClass != 3) continue;
-            if (ifd.InterfaceSubClass == 1 && (ifd.InterfaceProtocol == 1 || ifd.InterfaceProtocol == 2)) continue;   // boot: ja tratados
+            // Diagnostico: "s<sub>p<proto>:<resultado>" por interface HID.
+            char tag[24];
+            {
+                char* t = tag;
+                *t++ = 's'; *t++ = static_cast<char>('0' + (ifd.InterfaceSubClass % 10));
+                *t++ = 'p'; *t++ = static_cast<char>('0' + (ifd.InterfaceProtocol % 10));
+                *t++ = ':'; *t = 0;
+            }
+            auto note = [&](const char* r) {
+                if (s.diag[0]) kstd::strcat_safe(s.diag, " ", sizeof(s.diag));
+                kstd::strcat_safe(s.diag, tag, sizeof(s.diag));
+                kstd::strcat_safe(s.diag, r, sizeof(s.diag));
+            };
+            void* already = nullptr;
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::SIMPLE_POINTER, &already) == EFI_SUCCESS && already) { note("fw-rel"); continue; }
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::ABS_POINTER, &already) == EFI_SUCCESS && already) { note("fw-abs"); continue; }
+            if (s.bs->HandleProtocol(hs[i], &EfiGuid::TEXT_INPUT_EX, &already) == EFI_SUCCESS && already) { note("fw-tecl"); continue; }
+            if (ifd.InterfaceSubClass == 1 && (ifd.InterfaceProtocol == 1 || ifd.InterfaceProtocol == 2)) { note("boot"); continue; }   // boot: ja tratados
             static uint8_t rd[1024];
+            for (auto& b : rd) b = 0;
             uint32_t ust = 0;
-            EFI_USB_DEVICE_REQUEST gd{0x81, 0x06, 0x2200, ifd.InterfaceNumber, sizeof(rd)};   // GET_DESCRIPTOR(Report)
-            if (io->UsbControlTransfer(io, &gd, 0 /* entrada */, 200, rd, sizeof(rd), &ust) != EFI_SUCCESS) continue;
-            size_t rl = sizeof(rd);
-            while (rl > 0 && rd[rl - 1] == 0) --rl;   // o firmware nao informa o tamanho lido
+            // GET_DESCRIPTOR(Report). O UsbBus do EDK2 devolve EFI_DEVICE_ERROR
+            // quando o dispositivo entrega menos bytes que o pedido (pacote
+            // curto), entao todo pedido usa o tamanho exato: primeiro os 9
+            // bytes da configuracao (wTotalLength), depois a configuracao
+            // inteira, onde o descritor HID (0x21) da interface informa o
+            // tamanho do descritor de relatorio.
+            uint16_t want = 0;
+            {
+                static uint8_t cfg[1024];
+                EFI_USB_DEVICE_REQUEST gh{0x80, 0x06, 0x0200, 0, 9};
+                uint16_t tot = 0;
+                if (io->UsbControlTransfer(io, &gh, 0, 200, cfg, 9, &ust) == EFI_SUCCESS && cfg[1] == 2)
+                    tot = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
+                if (tot > sizeof(cfg)) tot = 0;   // configuracao grande demais: desiste do tamanho exato
+                EFI_USB_DEVICE_REQUEST gc{0x80, 0x06, 0x0200, 0, tot};
+                if (tot >= 9 && io->UsbControlTransfer(io, &gc, 0, 200, cfg, tot, &ust) == EFI_SUCCESS) {
+                    bool in_if = false;
+                    for (uint16_t o = 0; o + 2 <= tot && cfg[o] >= 2; o = static_cast<uint16_t>(o + cfg[o])) {
+                        if (cfg[o + 1] == 4 && o + 3 < tot) in_if = cfg[o + 2] == ifd.InterfaceNumber;
+                        if (in_if && cfg[o + 1] == 0x21 && cfg[o] >= 9 && o + 8 < tot && cfg[o + 6] == 0x22) {
+                            uint16_t l = static_cast<uint16_t>(cfg[o + 7] | (cfg[o + 8] << 8));
+                            if (l > 0 && l <= sizeof(rd)) want = l;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!want) want = sizeof(rd);   // ultimo recurso: firmwares que aceitam pacote curto
+            EFI_USB_DEVICE_REQUEST gd{0x81, 0x06, 0x2200, ifd.InterfaceNumber, want};
+            EFI_STATUS gst = io->UsbControlTransfer(io, &gd, 0 /* entrada */, 200, rd, want, &ust);
+            if (gst != EFI_SUCCESS) {
+                char e[40] = "desc!";
+                char h[20];
+                kstd::u64_to_hex(static_cast<uint64_t>(gst) & 0xFF, h); kstd::strcat_safe(e, h, sizeof(e));
+                kstd::strcat_safe(e, "/", sizeof(e));
+                kstd::u64_to_hex(ust, h); kstd::strcat_safe(e, h, sizeof(e));
+                kstd::strcat_safe(e, "/", sizeof(e));
+                kstd::u64_to_hex(want, h); kstd::strcat_safe(e, h, sizeof(e));
+                note(e);
+                continue;
+            }
+            size_t rl = want;
+            if (want == sizeof(rd)) while (rl > 0 && rd[rl - 1] == 0) --rl;   // pedido sem tamanho exato: o firmware nao informa o lido
             HidDev& dv = hd.d[hd.n];
-            if (!hid::parse(rd, rl, dv.desc) || dv.desc.kind == hid::Kind::KEYBOARD) continue;
+            if (!hid::parse(rd, rl, dv.desc)) { note("parse!"); dv = HidDev{}; continue; }
+            if (dv.desc.kind == hid::Kind::KEYBOARD) { note("tecl"); dv = HidDev{}; continue; }
             uint8_t ep = 0, interval = 8; uint16_t mps = 8;
             for (uint8_t e = 0; e < ifd.NumEndpoints; ++e) {
                 EFI_USB_ENDPOINT_DESCRIPTOR epd{};
                 if (io->UsbGetEndpointDescriptor(io, e, &epd) != EFI_SUCCESS) continue;
                 if ((epd.EndpointAddress & 0x80) && (epd.Attributes & 3) == 3) { ep = epd.EndpointAddress; interval = epd.Interval ? epd.Interval : 8; mps = epd.MaxPacketSize; break; }
             }
-            if (!ep) continue;
+            if (!ep) { note("ep!"); dv = HidDev{}; continue; }
             EFI_USB_DEVICE_DESCRIPTOR dd{};
             if (io->UsbGetDeviceDescriptor && io->UsbGetDeviceDescriptor(io, &dd) == EFI_SUCCESS && dd.IdVendor == 0x054C) dv.map.set_layout(inmap::PadMapper::SONY);
             EFI_USB_DEVICE_REQUEST idle{0x21, 0x0A, 0, ifd.InterfaceNumber, 0};
             io->UsbControlTransfer(io, &idle, 2, 100, nullptr, 0, &ust);
             dv.io = io;
             uintptr_t len = mps < 1 ? 8 : (mps > HidDev::RL ? HidDev::RL : mps);
-            if (io->UsbAsyncInterruptTransfer(io, ep, true, interval, len, hid_generic_cb, &dv) != EFI_SUCCESS) { dv = HidDev{}; continue; }
-            if (dv.desc.kind == hid::Kind::GAMEPAD) ++pads;
-            if (dv.desc.kind == hid::Kind::TOUCH) ++touches;
+            if (io->UsbAsyncInterruptTransfer(io, ep, true, interval, len, hid_generic_cb, &dv) != EFI_SUCCESS) { note("int!"); dv = HidDev{}; continue; }
+            switch (dv.desc.kind) {
+                case hid::Kind::GAMEPAD: ++pads; note("controle"); break;
+                case hid::Kind::TOUCH: ++touches; note("toque"); break;
+                case hid::Kind::TABLET: ++tablets; note("tablet"); break;
+                default: ++mice; note("mouse"); break;
+            }
             ++hd.n;
         }
         s.bs->FreePool(hs);
@@ -209,6 +270,8 @@ inline void init(const BootInfo& info) {
     kstd::strcpy_safe(s.desc, "UEFI: teclado", sizeof(s.desc));
     if (pads) kstd::strcat_safe(s.desc, " + controle", sizeof(s.desc));
     if (touches) kstd::strcat_safe(s.desc, " + tela de toque", sizeof(s.desc));
+    if (tablets) kstd::strcat_safe(s.desc, " + tablet USB", sizeof(s.desc));
+    if (mice) kstd::strcat_safe(s.desc, " + mouse USB", sizeof(s.desc));
     // O ConSplitter sempre expoe 1 ponteiro virtual de cada tipo; so conta os reais.
     if (s.nhid) kstd::strcat_safe(s.desc, " + mouse USB HID", sizeof(s.desc));
     if (s.nptr > 1) kstd::strcat_safe(s.desc, " + mouse", sizeof(s.desc));
@@ -216,7 +279,17 @@ inline void init(const BootInfo& info) {
     kstd::strcat_safe(s.desc, " (USB do firmware)", sizeof(s.desc));
 }
 
+// Copia um retangulo para a tela por GOP.Blt (EfiBltBufferToVideo = 2).
+// O pixel do Blt e {B, G, R, reservado}: o mesmo 0xFFRRGGBB do compositor.
+inline bool blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    State& s = state();
+    if (!s.bs || !s.blt_gop || !s.blt_gop->Blt || !buf || !w || !h) return false;
+    return s.blt_gop->Blt(s.blt_gop, const_cast<uint32_t*>(buf), 2, x, y, x, y, w, h,
+                          static_cast<uintptr_t>(stride_px) * 4) == EFI_SUCCESS;
+}
+
 inline const char* describe() { return state().desc; }
+inline const char* diagnostic() { return state().diag; }
 inline bool has_pointer() { return state().nptr > 0 || state().nabs > 0 || state().nhid > 0; }
 
 // Caractere ASCII do layout US -> (scancode set 1, exige Shift).

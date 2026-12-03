@@ -11,14 +11,21 @@ virtio-net na rede "user", e confere pela porta serial:
   * e tenta a Internet de verdade (dns e https em example.com), so
     registrando o resultado: depende da rede do ambiente.
 
-Uso: tests/qemu_net_test.py <x86_64|arm64> [pasta_saida]
+Com --firmware, o GiraOS e forcado ao modo firmware (giraos.cfg: modo=firmware)
+e a mesma bateria passa pela placa de rede do PROPRIO UEFI (protocolo SNP), o
+caminho usado quando o teclado/mouse/toque so funcionam pelo firmware (USB sem
+virtio, video so por Blt) e em placas reais com driver UEFI.
+
+Uso: tests/qemu_net_test.py <x86_64|arm64> [pasta_saida] [--firmware]
 Requer: qemu-system-*, OVMF/AAVMF, fixtures geradas (./build.sh test).
 """
 import os, re, shutil, subprocess, sys, tempfile, time
 
-arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+firmware = "--firmware" in sys.argv[1:]
+args = [a for a in sys.argv[1:] if a != "--firmware"]
+arch = args[0] if len(args) > 0 else "x86_64"
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, "build", "qemu", arch)
+out = args[1] if len(args) > 1 else os.path.join(root, "build", "qemu", arch + ("_firmware" if firmware else ""))
 fix = os.path.join(root, "build", "fixtures")
 os.makedirs(out, exist_ok=True)
 
@@ -52,14 +59,19 @@ try:
             "shot navegador_internet",
             "quit"]) + "\n")
     res = "1280x800"
-    r = subprocess.run([sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, out, "--net", "--disk", disk,
-                        "--script", script, "--timeout", "120", "--res", res], capture_output=True, text=True, timeout=900)
+    cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, out, "--net", "--disk", disk,
+           "--script", script, "--timeout", "120", "--res", res]
+    # No modo firmware o texto da serial chega pelo ConIn do UEFI como teclas
+    # do layout US; teclado=us faz o GiraOS le-las no mesmo layout.
+    if firmware: cmd += ["--cfg", "modo=firmware;teclado=us"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
     print(r.stdout[-1500:])
     log = open(os.path.join(out, arch + "_serial.log"), errors="replace").read().replace("\r", "")
 finally:
     srv.terminate()
 
 checks = [
+    ("placa de rede do firmware (SNP) iniciada", r"Rede: rede do firmware UEFI \(SNP") if firmware else
     ("driver virtio-net encontra a placa", r"Rede: virtio-net \(PCI"),
     ("DHCP do QEMU: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3", r"Rede: IPv4 10\.0\.2\.15/24 gateway 10\.0\.2\.2 DNS 10\.0\.2\.3 \(DHCP\)"),
     ("comando rede mostra o endereco", r"IPv4\s+10\.0\.2\.15/24"),

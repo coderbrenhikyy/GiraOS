@@ -183,6 +183,7 @@ void init(const BootInfo& info) {
         kstd::strcpy_safe(tmp, fw::describe(), sizeof(tmp));
         if (g_pl011_base) { kstd::strcat_safe(tmp, " + ", sizeof(tmp)); kstd::strcat_safe(tmp, g_bus_desc, sizeof(tmp)); }
         kstd::strcpy_safe(g_bus_desc, tmp, sizeof(g_bus_desc));
+        if (fw::diagnostic()[0]) { serial_write("[GiraOS] HID USB: "); serial_write(fw::diagnostic()); serial_write("\n"); }
         return;
     }
     if (pci::ConfigAccess* pa = pci::system_access(info)) {
@@ -221,6 +222,10 @@ uint32_t cpu_count()        { return g_cpu_count; }
 void     set_keyboard_layout(KbLayout l) { g_layout = l; g_kbd.set_layout(l); } // serial envia UTF-8 pronto
 KbLayout keyboard_layout()  { return g_layout; }
 
+bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
+}
+
 void serial_write(const char* str) {
     if (g_pl011_base == 0) return;
     while (str && *str) {
@@ -244,7 +249,7 @@ void shutdown(const BootInfo& info) { efi_rt::reset(info, EfiResetShutdown); }
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
 
 void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
-net::Nic* net_nic() { return net_native::g_ok ? &net_native::g_vnet : nullptr; }
+net::Nic* net_nic() { return net_native::g_nic; }
 const char* net_status() { return net_native::g_status; }
 size_t entropy(uint8_t* out, size_t n) {
     if (!cpu::features().rndr) return 0;

@@ -1304,7 +1304,7 @@ private:
     void unlock() {
         screen_ = SystemScreen::DESKTOP;
         scene_dirty_ = true;
-        notify("Bem-vindo ao GiraOS Elite 1.0", "Win/F10: Iniciar · Ctrl+Espaço: busca · F1: atalhos");
+        notify("Bem-vindo ao " GIRAOS_NOME, "Win/F10: Iniciar · Ctrl+Espaço: busca · F1: atalhos");
     }
     void lock() { screen_ = SystemScreen::LOCK_SCREEN; overlay_ = Overlay::NONE; popup_ = Popup::NONE; drag_win_ = -1; scene_dirty_ = true; }
 
@@ -1597,7 +1597,7 @@ private:
             if (!dir) kstd::strcat_safe(name, ".txt", sizeof(name));
             if (fs_->find_child(exp_dir_, name) < 0) break;
         }
-        int r = fs_->create(exp_dir_, name, dir, dir ? "" : "Arquivo criado no OmniFS (GiraOS Elite 1.0). Abra no app Notas para editar.");
+        int r = fs_->create(exp_dir_, name, dir, dir ? "" : "Arquivo criado no OmniFS (" GIRAOS_NOME "). Abra no app Notas para editar.");
         if (r < 0) { toast(fs_error_str(static_cast<FsError>(r)), Tone::ERR); return; }
         exp_sel_ = r;
         char msg[96];

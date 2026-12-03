@@ -108,3 +108,11 @@ inline InputEvent make_key(Key k, uint8_t mods = 0, uint32_t cp = 0) {
     e.cp = cp;
     return e;
 }
+
+// v1.2: video sem framebuffer linear (ex.: virtio-gpu, cujo GOP so oferece
+// Blt). Copia um retangulo de buf (stride em pixels, 0xFFRRGGBB) para a tela
+// pelo EFI_GRAPHICS_OUTPUT_PROTOCOL.Blt. So funciona no modo firmware (Boot
+// Services ativos); retorna false se nao ha GOP de Blt.
+namespace hal {
+bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+} // namespace hal

@@ -8,6 +8,13 @@ teclas e movimentos de mouse pelo monitor HMP e grava capturas de tela PNG.
 Uso:
   tools/qemu_run.py <arch> <saida_dir> [--disk DIR] [--script ARQ] [--res WxH]
                     [--timeout S] [--extra "args qemu"]
+  tools/qemu_run.py <arch> <saida_dir> --iso giraos.iso [--cd-bus ide|scsi|usb]
+                    [--dispositivos "args de video e entrada"] [--mem 512] [--smp 1]
+  tools/qemu_run.py <arch> <saida_dir> --hd disco.img|disco.qcow2 [--hd-bus virtio|nvme|usb|ide]
+
+--iso/--hd dao boot por uma imagem pronta (tools/make_iso.py) em vez do volume FAT
+virtual; --dispositivos troca o video e a entrada padrao (ex.: "-vga std -device
+qemu-xhci -device usb-tablet"), para reproduzir emuladores como o Zelicra ou o UTM.
 
 O roteiro (--script) tem um comando por linha:
   wait <segundos>        aguarda
@@ -15,6 +22,9 @@ O roteiro (--script) tem um comando por linha:
   type <texto>           digita ASCII (letras, numeros, espaco e . / - _)
   mouse <dx> <dy>        movimento relativo
   click [left|right]     clique
+  toque <fx> <fy>        toque/clique numa posicao absoluta (fracoes 0..1 da tela),
+                         como um tablet USB ou o "toque direto" de um emulador (QMP)
+  aponta <fx> <fy>       so move o ponteiro absoluto (QMP)
   shot <nome>            captura <saida_dir>/<nome>.png
   serial <texto>         espera <texto> aparecer na serial (ate o timeout)
   send <texto>           digita <texto> + Enter pela porta serial (COM1/PL011):
@@ -68,6 +78,46 @@ class Hmp:
         return self._read_prompt()
 
 
+class Qmp:
+    """Cliente QMP minimo, so para eventos de entrada absolutos (input-send-event)."""
+    def __init__(self, path):
+        import json
+        self.json = json
+        self.s = None
+        for _ in range(200):
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(path)
+                self.s = s
+                break
+            except OSError:
+                time.sleep(0.05)
+        if not self.s:
+            raise RuntimeError("QMP indisponivel")
+        self.s.settimeout(5)
+        self.f = self.s.makefile("rb")
+        self.f.readline()                       # saudacao
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, execute, arguments=None):
+        msg = {"execute": execute}
+        if arguments is not None:
+            msg["arguments"] = arguments
+        self.s.sendall((self.json.dumps(msg) + "\n").encode())
+        while True:
+            r = self.json.loads(self.f.readline() or b"{}")
+            if "return" in r or "error" in r or not r:
+                return r
+
+    def abs(self, fx, fy):
+        ev = [{"type": "abs", "data": {"axis": "x", "value": int(round(max(0.0, min(1.0, fx)) * 0x7FFF))}},
+              {"type": "abs", "data": {"axis": "y", "value": int(round(max(0.0, min(1.0, fy)) * 0x7FFF))}}]
+        return self.cmd("input-send-event", {"events": ev})
+
+    def botao(self, down):
+        return self.cmd("input-send-event", {"events": [{"type": "btn", "data": {"down": down, "button": "left"}}]})
+
+
 def ppm_to_png(ppm, png):
     try:
         from PIL import Image
@@ -91,18 +141,34 @@ def main():
     ap.add_argument("--cfg", help="conteudo de giraos.cfg (ex.: 'modo=firmware')")
     ap.add_argument("--no-virtio", action="store_true", help="sem virtio-input (so USB)")
     ap.add_argument("--net", action="store_true", help="virtio-net na rede 'user' do QEMU")
+    ap.add_argument("--iso", help="boot por uma ISO (CD-ROM) em vez do volume FAT virtual")
+    ap.add_argument("--cd-bus", choices=["ide", "scsi", "usb"], help="barramento do CD (padrao: ide no x86_64, scsi no ARM)")
+    ap.add_argument("--hd", help="boot por uma imagem de disco (raw ou .qcow2), sem alterar o arquivo")
+    ap.add_argument("--hd-bus", choices=["virtio", "nvme", "usb", "ide"], default="virtio")
+    ap.add_argument("--dispositivos", help="substitui os dispositivos padrao de video e entrada")
+    ap.add_argument("--smp", default="2")
+    ap.add_argument("--cpu", help="modelo de CPU (padrao: max; ex.: qemu64, cortex-a72)")
+    ap.add_argument("--machine", help="tipo de maquina (padrao: q35 no x86_64, virt no ARM)")
     a = ap.parse_args()
+    if a.iso and a.hd:
+        sys.exit("use --iso ou --hd, nao os dois")
+    if (a.iso or a.hd) and (a.disk or a.cfg or a.efi):
+        sys.exit("--disk, --cfg e --efi nao valem com --iso/--hd: a imagem ja traz os arquivos")
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code, vars_tpl, efi_name = FW[a.arch]
     efi = a.efi or os.path.join(root, "build", a.arch, "EFI", "BOOT", efi_name)
-    if not os.path.exists(efi):
+    imagem = a.iso or a.hd
+    if imagem and not os.path.isfile(imagem):
+        sys.exit("imagem ausente: " + imagem)
+    if not imagem and not os.path.exists(efi):
         sys.exit("EFI ausente: " + efi)
     os.makedirs(a.out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="giraqemu_")
     esp = os.path.join(work, "esp")
     os.makedirs(os.path.join(esp, "EFI", "BOOT"))
-    shutil.copy(efi, os.path.join(esp, "EFI", "BOOT", efi_name))
+    if not imagem:
+        shutil.copy(efi, os.path.join(esp, "EFI", "BOOT", efi_name))
     if a.disk:
         shutil.copytree(a.disk, os.path.join(esp, "giraos_disk"))
     if a.cfg:
@@ -115,18 +181,22 @@ def main():
     w, h = a.res.split("x")
 
     if a.arch == "x86_64":
-        cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-smp", "2",
-               "-vga", "none", "-device", "bochs-display,xres=%s,yres=%s" % (w, h)]
+        cmd = ["qemu-system-x86_64", "-machine", a.machine or "q35", "-cpu", a.cpu or "max", "-smp", a.smp]
+        dev = ["-vga", "none", "-device", "bochs-display,xres=%s,yres=%s" % (w, h)]
     elif a.arch == "arm64":
-        cmd = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "max", "-smp", "2", "-device", "ramfb"]
-        if not a.no_virtio:
-            cmd += ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
-        cmd += ["-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-mouse"]
+        cmd = ["qemu-system-aarch64", "-machine", a.machine or "virt", "-cpu", a.cpu or "max", "-smp", a.smp]
+        dev = ["-device", "ramfb"]
     else:
-        cmd = ["qemu-system-arm", "-machine", "virt", "-cpu", "cortex-a15", "-smp", "1", "-device", "ramfb"]
+        cmd = ["qemu-system-arm", "-machine", "virt", "-cpu", "cortex-a15", "-smp", "1"]
+        dev = ["-device", "ramfb"]
+    if a.arch != "x86_64":
         if not a.no_virtio:
-            cmd += ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
-        cmd += ["-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-mouse"]
+            dev += ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
+        dev += ["-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-mouse"]
+    if a.dispositivos is not None:
+        import shlex
+        dev = shlex.split(a.dispositivos)
+    cmd += dev
     pflash_code = os.path.join(work, "code.fd")
     shutil.copy(code, pflash_code)
     if a.arch != "x86_64":
@@ -138,9 +208,33 @@ def main():
                     f.truncate(64 << 20)
     cmd += ["-m", a.mem,
             "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + pflash_code,
-            "-drive", "if=pflash,format=raw,unit=1,file=" + vars_copy,
-            "-drive", "format=raw,file=fat:rw:" + esp,
-            "-display", "none", "-monitor", "unix:%s,server,nowait" % mon]
+            "-drive", "if=pflash,format=raw,unit=1,file=" + vars_copy]
+    if a.iso:
+        iso = os.path.abspath(a.iso)
+        bus = a.cd_bus or ("ide" if a.arch == "x86_64" else "scsi")
+        cd = "if=none,id=cd0,media=cdrom,readonly=on,format=raw,file=" + iso
+        if bus == "ide":
+            cmd += ["-drive", "media=cdrom,readonly=on,format=raw,if=ide,file=" + iso]
+        elif bus == "scsi":
+            cmd += ["-device", "virtio-scsi-pci,id=scsi0", "-drive", cd, "-device", "scsi-cd,bus=scsi0.0,drive=cd0"]
+        else:
+            cmd += ["-device", "qemu-xhci,id=xhcicd", "-drive", cd, "-device", "usb-storage,bus=xhcicd.0,drive=cd0,removable=on"]
+    elif a.hd:
+        hd = os.path.abspath(a.hd)
+        fmt = "qcow2" if hd.endswith(".qcow2") else "raw"
+        drv = "format=%s,snapshot=on,file=%s" % (fmt, hd)
+        if a.hd_bus == "virtio":
+            cmd += ["-drive", "if=virtio," + drv]
+        elif a.hd_bus == "ide":
+            cmd += ["-drive", "if=ide," + drv]
+        elif a.hd_bus == "nvme":
+            cmd += ["-drive", "if=none,id=hd0," + drv, "-device", "nvme,serial=giraos,drive=hd0"]
+        else:
+            cmd += ["-device", "qemu-xhci,id=xhcihd", "-drive", "if=none,id=hd0," + drv, "-device", "usb-storage,bus=xhcihd.0,drive=hd0"]
+    else:
+        cmd += ["-drive", "format=raw,file=fat:rw:" + esp]
+    qmp_sock = os.path.join(work, "qmp.sock")
+    cmd += ["-display", "none", "-monitor", "unix:%s,server,nowait" % mon, "-qmp", "unix:%s,server,nowait" % qmp_sock]
     ser_sock = os.path.join(work, "ser.sock")
     cmd += ["-chardev", "socket,id=ser0,path=%s,server=on,wait=off,logfile=%s" % (ser_sock, serial), "-serial", "chardev:ser0"]
     if a.net:
@@ -156,6 +250,7 @@ def main():
     rc = 0
     try:
         hmp = Hmp(mon)
+        qmp = None
         ser = None
         for _ in range(100):
             try:
@@ -207,6 +302,17 @@ def main():
                 time.sleep(0.1)
                 hmp.cmd("mouse_button 0")
                 time.sleep(0.1)
+            elif op in ("toque", "aponta"):
+                if qmp is None:
+                    qmp = Qmp(qmp_sock)
+                fx, fy = (float(v) for v in arg.split())
+                qmp.abs(fx, fy)
+                time.sleep(0.15)
+                if op == "toque":
+                    qmp.botao(True)
+                    time.sleep(0.12)
+                    qmp.botao(False)
+                    time.sleep(0.15)
             elif op == "shot":
                 ppm = os.path.join(a.out, a.arch + "_" + arg + ".ppm")
                 hmp.cmd("screendump " + ppm)

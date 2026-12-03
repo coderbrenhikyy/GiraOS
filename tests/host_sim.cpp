@@ -834,6 +834,56 @@ void test_compositor_primitives() {
     free(ram);
 }
 
+// Video so por Blt (virtio-gpu): sem framebuffer linear, present() envia
+// faixas de linhas alteradas por hal::fb_blt (no simulador, para um buffer).
+void test_compositor_blt() {
+    MemoryManager mm;
+    void* ram = malloc(16 << 20);
+    mm.init_raw(ram, 16 << 20, 16 << 20, 16 << 20);
+    const uint32_t W = 320, H = 300;
+    FramebufferInfo fb{};
+    fb.base_addr = 0; fb.size_bytes = 0;
+    fb.width = W; fb.height = H; fb.pixels_per_scanline = W; fb.pixel_order = PixelOrder::BGRX;
+    fb.blt_gop = 1;
+    auto* tela = static_cast<uint32_t*>(malloc(W * H * 4));
+    memset(tela, 0, W * H * 4);
+    host_set_blt_target(tela, W, W, H);
+    Compositor g;
+    g.init(fb, mm);
+    g.present();
+    CHECK(host_blt_calls() == 0, "sem funcao de Blt, present() nao copia nada");
+    g.set_blt(&hal::fb_blt);
+    CHECK(g.uses_blt(), "Blt ativo sem framebuffer linear");
+    g.fill_rect(0, 0, W, H, Palette::OLED_BLACK);
+    g.fill_round({20, 20, 120, 80}, 10, Palette::ACCENT_CYAN);
+    g.present();
+    auto igual = [&] {
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) if (tela[y * W + x] != g.pixel(static_cast<int32_t>(x), static_cast<int32_t>(y))) return false;
+        return true;
+    };
+    CHECK(igual(), "Blt: tela igual ao backbuffer apos o 1o quadro");
+    CHECK(g.last_present_blits() == (H + 127) / 128, "Blt: quadro inteiro em faixas de ate 128 linhas");
+    // Duas alteracoes pequenas e distantes: duas faixas estreitas.
+    g.fill_rect(300, 10, 5, 3, Palette::ACCENT_GREEN);
+    g.fill_rect(7, 250, 4, 2, Palette::ACCENT_RED);
+    uint64_t px0 = host_blt_pixels();
+    g.present();
+    CHECK(g.last_present_blits() == 2 && host_blt_pixels() - px0 == 5 * 3 + 4 * 2, "Blt: so os retangulos alterados vao para a tela");
+    CHECK(igual(), "Blt: tela igual ao backbuffer apos alteracoes parciais");
+    // Linhas proximas (vao de ate 8 linhas) ficam na mesma faixa.
+    g.fill_rect(50, 100, 10, 1, Palette::TEXT_PRIMARY);
+    g.fill_rect(60, 106, 10, 1, Palette::TEXT_PRIMARY);
+    g.present();
+    CHECK(g.last_present_blits() == 1 && g.last_present_rows() == 2, "Blt: linhas proximas numa faixa so");
+    CHECK(igual(), "Blt: faixa com vao copia certo");
+    g.present();
+    CHECK(g.last_present_blits() == 0 && g.last_present_rows() == 0, "Blt: quadro identico nao chama o firmware");
+    host_set_blt_target(nullptr, 0, 0, 0);
+    free(tela);
+    free(ram);
+}
+
 // ------------------------------------------------------------------ cenario
 
 // ------------------------------------------------------------------ disco de fixtures -> OmniFS
@@ -1333,7 +1383,7 @@ void boot_sim(Sim& s) {
     bi.usable_ram_bytes = RAM;
     bi.boot_stack_ptr = base + (300ULL << 20);
     bi.fb = {reinterpret_cast<uint64_t>(s.vram), static_cast<uint64_t>(s.pitch) * s.h * 4, s.w, s.h, s.pitch,
-             s.bgrx ? PixelOrder::BGRX : PixelOrder::RGBX};
+             s.bgrx ? PixelOrder::BGRX : PixelOrder::RGBX, 0};
     bi.boot_time = {2026, 11, 29, 10, 18, 0, 1, 2047};
     bi.gop_mode_count = 30;
 
@@ -2563,6 +2613,7 @@ int main(int argc, char** argv) {
         if (want("sched")) test_sched();
         if (want("mm_exclusions")) test_mm_exclusions();
         if (want("compositor_primitives")) test_compositor_primitives();
+        if (want("compositor_blt")) test_compositor_blt();
         if (want("fat")) test_fat();
         if (want("archive")) test_archive();
         if (want("audio")) test_audio();

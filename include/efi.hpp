@@ -190,7 +190,10 @@ struct EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE {
 struct EFI_GRAPHICS_OUTPUT_PROTOCOL {
     EFI_STATUS (*QueryMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL*, uint32_t, uintptr_t*, EFI_GRAPHICS_OUTPUT_MODE_INFORMATION**);
     EFI_STATUS (*SetMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL*, uint32_t);
-    void* Blt;
+    // BltOperation: 0 VideoFill, 1 VideoToBltBuffer, 2 BufferToVideo, 3 VideoToVideo. O pixel
+    // da BltBuffer e Blue, Green, Red, Reserved: o mesmo 0xXXRRGGBB do compositor.
+    EFI_STATUS (*Blt)(EFI_GRAPHICS_OUTPUT_PROTOCOL*, void* BltBuffer, uint32_t BltOperation, uintptr_t SourceX, uintptr_t SourceY,
+                      uintptr_t DestinationX, uintptr_t DestinationY, uintptr_t Width, uintptr_t Height, uintptr_t Delta);
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE* Mode;
 };
 
@@ -331,8 +334,9 @@ struct EFI_BOOT_SERVICES {
     EFI_STATUS (*SetWatchdogTimer)(uintptr_t Timeout, uint64_t WatchdogCode, uintptr_t DataSize, uint16_t* WatchdogData);
     EFI_STATUS (*ConnectController)(EFI_HANDLE Controller, EFI_HANDLE* DriverImageHandle, void* RemainingDevicePath, bool Recursive);
     void* DisconnectController;
-    void* OpenProtocol;
-    void* CloseProtocol;
+    EFI_STATUS (*OpenProtocol)(EFI_HANDLE Handle, const EFI_GUID* Protocol, void** Interface, EFI_HANDLE AgentHandle,
+                               EFI_HANDLE ControllerHandle, uint32_t Attributes);
+    EFI_STATUS (*CloseProtocol)(EFI_HANDLE Handle, const EFI_GUID* Protocol, EFI_HANDLE AgentHandle, EFI_HANDLE ControllerHandle);
     void* OpenProtocolInformation;
     void* ProtocolsPerHandle;
     EFI_STATUS (*LocateHandleBuffer)(uint32_t SearchType, const EFI_GUID* Protocol, void* SearchKey,
@@ -361,6 +365,43 @@ struct EFI_RNG_PROTOCOL {
     EFI_STATUS (*GetRNG)(EFI_RNG_PROTOCOL* This, const EFI_GUID* Algorithm, uintptr_t Length, uint8_t* Value);
 };
 
+// EFI_SIMPLE_NETWORK_PROTOCOL (UEFI 2.10 §24.1): placa de rede do proprio
+// firmware, usada no modo firmware (o driver do UEFI continua dono dela).
+constexpr uint32_t EFI_OPEN_PROTOCOL_GET_PROTOCOL = 0x02;
+constexpr uint32_t EFI_OPEN_PROTOCOL_EXCLUSIVE    = 0x20;
+struct EFI_MAC_ADDRESS { uint8_t Addr[32]; };
+struct EFI_SIMPLE_NETWORK_MODE {
+    uint32_t State;                  // 0 parado, 1 iniciado, 2 inicializado
+    uint32_t HwAddressSize, MediaHeaderSize, MaxPacketSize, NvRamSize, NvRamAccessSize;
+    uint32_t ReceiveFilterMask, ReceiveFilterSetting, MaxMCastFilterCount, MCastFilterCount;
+    EFI_MAC_ADDRESS MCastFilter[16];
+    EFI_MAC_ADDRESS CurrentAddress, BroadcastAddress, PermanentAddress;
+    uint8_t IfType;
+    bool    MacAddressChangeable, MultipleTxSupported, MediaPresentSupported, MediaPresent;
+};
+struct EFI_SIMPLE_NETWORK_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (*Start)(EFI_SIMPLE_NETWORK_PROTOCOL*);
+    EFI_STATUS (*Stop)(EFI_SIMPLE_NETWORK_PROTOCOL*);
+    EFI_STATUS (*Initialize)(EFI_SIMPLE_NETWORK_PROTOCOL*, uintptr_t ExtraRxBufferSize, uintptr_t ExtraTxBufferSize);
+    void* Reset;
+    void* Shutdown;
+    EFI_STATUS (*ReceiveFilters)(EFI_SIMPLE_NETWORK_PROTOCOL*, uint32_t Enable, uint32_t Disable, bool ResetMCastFilter,
+                                 uintptr_t MCastFilterCnt, EFI_MAC_ADDRESS* MCastFilter);
+    void* StationAddress;
+    void* Statistics;
+    void* MCastIpToMac;
+    void* NvData;
+    EFI_STATUS (*GetStatus)(EFI_SIMPLE_NETWORK_PROTOCOL*, uint32_t* InterruptStatus, void** TxBuf);
+    EFI_STATUS (*Transmit)(EFI_SIMPLE_NETWORK_PROTOCOL*, uintptr_t HeaderSize, uintptr_t BufferSize, void* Buffer,
+                           EFI_MAC_ADDRESS* SrcAddr, EFI_MAC_ADDRESS* DestAddr, uint16_t* Protocol);
+    EFI_STATUS (*Receive)(EFI_SIMPLE_NETWORK_PROTOCOL*, uintptr_t* HeaderSize, uintptr_t* BufferSize, void* Buffer,
+                          EFI_MAC_ADDRESS* SrcAddr, EFI_MAC_ADDRESS* DestAddr, uint16_t* Protocol);
+    void* WaitForPacket;
+    EFI_SIMPLE_NETWORK_MODE* Mode;
+};
+constexpr uint32_t SNP_RX_UNICAST = 0x01, SNP_RX_MULTICAST = 0x02, SNP_RX_BROADCAST = 0x04;
+
 namespace EfiGuid {
 constexpr EFI_GUID RNG            = {0x3152bca5, 0xeade, 0x433d, {0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44}};
 constexpr EFI_GUID GOP            = {0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
@@ -370,6 +411,7 @@ constexpr EFI_GUID TEXT_INPUT_EX  = {0xdd9e7534, 0x7762, 0x4698, {0x8c, 0x14, 0x
 constexpr EFI_GUID SIMPLE_POINTER = {0x31878c87, 0x0b75, 0x11d5, {0x9a, 0x4f, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 constexpr EFI_GUID ABS_POINTER    = {0x8D59D32B, 0xC655, 0x4AE9, {0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43}};
 constexpr EFI_GUID USB_IO         = {0x2B2F68D6, 0x0CD2, 0x44cf, {0x8E, 0x8B, 0xBB, 0xA2, 0x0B, 0x1B, 0x5B, 0x75}};
+constexpr EFI_GUID SIMPLE_NETWORK = {0xA19832B9, 0xAC25, 0x11D3, {0x9A, 0x2D, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
 constexpr EFI_GUID PCI_IO         = {0x4cf5b200, 0x68b8, 0x4ca5, {0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a}};
 constexpr EFI_GUID ACPI2          = {0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
 constexpr EFI_GUID ACPI1          = {0xeb9d2d30, 0x2d88, 0x11d3, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};

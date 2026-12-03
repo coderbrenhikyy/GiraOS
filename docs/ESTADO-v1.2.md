@@ -12,7 +12,7 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 640 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, o H.264 Main/High, 2.19, e o *fuzzing* da seção 2.16) |
+| Testes unitários (ASan + UBSan, heap do kernel visível ao ASan) | 649 aprovados, 0 falhas (eram 271 na v1.1; os novos cobrem rede, criptografia, TLS, Navegador, Lume, JPEG, GIF, AAC, os apps da seção 2.14, a mídia do Revela, 2.15, o H.264 Main/High, 2.19, o *fuzzing* da seção 2.16 e a apresentação por GOP.Blt, 2.20) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados (eram 4 × 46), inclusive GIF animado tocando e pausando em Imagens |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 (agora dentro do `./build.sh test`) | 233 aprovadas, 87 capturas (42 em `docs/capturas/`) |
@@ -25,7 +25,8 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | *Fuzzing* com sementes reais mutadas, sob ASan + UBSan | 4610 arquivos por execução (imagens, áudio, compactados, zlib, FAT, executáveis, HTML, MP4/H.264) sem erro de memória (2.16, 2.19) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
-| QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas (seção 2.10), inclusive acesso real à Internet |
+| QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas no modo nativo (seção 2.10) e 2 × 7 no modo firmware, pela placa do UEFI (SNP, 2.20), inclusive acesso real à Internet |
+| ISO para emuladores (Zelicra e afins), 512 MB e 1 núcleo, 14 configurações de vídeo/entrada/disco | 14/14 com imagem, toque ou mouse e teclado; rede real nas 2 com placa (2.20). No aplicativo Zelicra em si: **não testado** |
 | Revela abrindo MP4 H.264 High com quadros B na imagem UEFI real (QEMU x86_64 e ARM64) | quadros 0, 1 e 2 em ordem, cada um casa com o do ffmpeg; roteiro com captura de tela, não automático (2.19) |
 | Hardware físico | **não testado** |
 
@@ -898,12 +899,118 @@ O codificador usa a mesma rotina, então a busca de movimento dele também ficou
 - **Muitos quadros B seguidos:** um vídeo com mais de 6 quadros esperando a vez ainda toca certo, mas volta a
   decodificar desde o quadro-chave quando o cache não basta (mais lento).
 
+### 2.20 ISO para emuladores (Zelicra e afins) e o modo firmware em hardware de emulador
+
+**Pedido:** um arquivo para testar o GiraOS no aplicativo Android *Zelicra PC Emulator* (QEMU por dentro,
+x86-64 e ARM64, escolhe BIOS ou UEFI olhando a ISO; versão gratuita com 512 MB, 1 núcleo e sem Internet).
+
+**`tools/make_iso.py` (novo):** gera uma ISO UEFI híbrida, no mesmo layout das ISOs do Ubuntu:
+- a imagem FAT (partição EFI) traz `EFI/BOOT/BOOTX64.EFI` ou `BOOTAA64.EFI`, `giraos.cfg` e `giraos_disk/`
+  (que vira `/disco`);
+- o El Torito tem uma entrada só, UEFI (0xEF), que aponta para essa imagem, anexada no fim da ISO como
+  partição 2 de uma GPT. O firmware acha o sistema como CD-ROM (El Torito) ou como disco (GPT);
+- não há entrada de BIOS, então quem escolhe olhando a ISO só encontra a opção UEFI;
+- depois de gerar, confere a ISO: uma partição EFI na GPT, só entradas UEFI no catálogo, o setor do catálogo
+  igual ao da GPT e cada arquivo da FAT, lido de volta, igual ao original.
+```
+python3 tools/make_iso.py --arch x86_64 --out giraos-x86_64.iso --disk PASTA --cfg "resolucao=1280x720;teclado=us"
+```
+
+**`tools/qemu_run.py`:** ganhou `--iso`, `--cd-bus ide|scsi|usb`, `--hd` (imagem como disco, em modo
+*snapshot*), `--hd-bus`, `--dispositivos` (troca vídeo e entrada, para imitar outros emuladores), `--smp`,
+`--cpu`, `--machine`, e toque/apontador absoluto pelo QMP nos roteiros (`toque fx fy`, `aponta fx fy`).
+
+**Matriz de configurações de emulador.** A ISO foi iniciada no QEMU com 512 MB e 1 núcleo (o limite da versão
+gratuita do Zelicra) em configurações que um emulador Android costuma usar: vídeo `std`, `virtio-vga`,
+`virtio-gpu-pci` e `ramfb`; entrada PS/2, USB (`usb-kbd`, `usb-tablet`, `usb-mouse`) e virtio; CD em IDE, SCSI e
+USB, e a ISO como disco. O roteiro desbloqueia a tela, toca em dois pontos, toca no ícone de Arquivos e digita
+no terminal; um script compara as capturas.
+
+A primeira rodada achou **três falhas reais**:
+
+1. **Tablet/toque USB ignorado no modo nativo (x86).** Com PS/2 presente, o GiraOS escolhia o modo nativo;
+   o QEMU entrega o toque ao `usb-tablet`, e o GiraOS nativo não tem driver USB. Correção: a escolha
+   automática vai para o modo firmware quando há dispositivo USB HID (teclado, mouse, tablet) e nenhum
+   virtio-input (motivo 9 em `boot_mode_reason_str`).
+2. **Tablet USB parado também no modo firmware.** O descritor de relatório HID era pedido com 1024 bytes.
+   O UsbBus do EDK2 devolve `EFI_DEVICE_ERROR` quando o dispositivo manda menos bytes que o pedido. Por
+   isso **nenhum** HID genérico (tablet, tela de toque, controle de jogo) funcionava em firmware EDK2,
+   e não só no Zelicra. Correção: todo pedido usa o tamanho exato (9 bytes da configuração → `wTotalLength` →
+   tamanho do descritor de relatório no descritor HID da interface). A serial agora registra o que foi
+   achado em cada interface HID (`[GiraOS] HID USB: s1p1:fw-tecl s0p0:tablet`).
+3. **Tela preta com `virtio-gpu-pci`.** O GOP do virtio-gpu só oferece Blt (sem framebuffer linear). O boot
+   agora aceita esse modo, força o modo firmware (o Blt exige os Boot Services, vale até sobre
+   `modo=nativo`) e o compositor apresenta por `GOP.Blt`: as linhas alteradas viram faixas (união em x, até
+   8 linhas iguais de vão, no máximo 128 linhas por faixa), porque cada Blt do virtio-gpu custa dois
+   comandos ao host. Teste novo no simulador (`compositor_blt`): tela igual ao backbuffer, só os retângulos
+   alterados copiados e quadro idêntico sem chamada nenhuma.
+
+**Rede no modo firmware (SNP), novo.** Quando o toque só funciona pelo firmware, a rede também precisa
+funcionar nele (o Zelicra pago tem Internet). `arch/efi_snp.hpp` usa a placa do próprio UEFI pelo
+`EFI_SIMPLE_NETWORK_PROTOCOL`:
+- abre o SNP de forma exclusiva, o que desliga a pilha de rede do firmware (MNP), que senão consumiria os
+  quadros recebidos;
+- os buffers de envio só voltam a ser usados quando o firmware os devolve (`GetStatus`), como manda a norma;
+- quadro maior que o buffer é descartado sem estourar nada.
+
+Isso também deve dar rede a PCs reais cujo firmware tem driver de rede (UNDI), coisa que o modo nativo não
+tem; **não testado em hardware**. `./build.sh qemu` agora roda a bateria de rede duas vezes por arquitetura:
+modo nativo (virtio-net próprio) e modo firmware (`modo=firmware`, SNP). **Resultado: 7/7 nas quatro rodadas**,
+inclusive `https://example.com/` da Internet real pelo SNP.
+
+**Layout do teclado: `teclado=us|abnt2` no `giraos.cfg` (novo).** No modo firmware o UEFI entrega
+caracteres do layout US; o GiraOS os converte em posições de tecla e aplica o layout escolhido (padrão ABNT2),
+o que acerta um teclado ABNT2 físico. Mas um emulador Android que converte o teclado virtual em teclas US
+faria `https://` virar `httpsÇ;;`. A chave nova define o layout inicial quando nada foi salvo na NVRAM. As
+ISOs para o Zelicra saem com `teclado=us`; a troca continua em Ajustes ou com `teclado abnt2` no terminal.
+
+**Também corrigido:**
+- `/sistema/boot.log` dizia "UEFI ExitBootServices" mesmo no modo firmware; e `/dev/framebuffer0`
+  sempre dizia "framebuffer linear". Agora os dois dizem o que aconteceu;
+- os textos visíveis diziam "GiraOS Elite 1.0". Agora vêm de `include/versao.hpp` (`GIRAOS_NOME`); o
+  `build.sh` lê a versão de lá;
+- o texto de *Ajustes → Rede* agora cita o SNP no modo firmware.
+
+**Resultado com as ISOs finais** (`GiraOS_v1.2_x86_64.iso` e `GiraOS_v1.2_arm64.iso`, com `teclado=us`), 512 MB e
+1 núcleo, QEMU 8.2 com OVMF/AAVMF. "Toque" quer dizer que o ponteiro foi para os dois pontos tocados, que o
+toque no ícone abriu Arquivos e que o texto digitado apareceu no terminal (capturas comparadas por script e olhadas).
+
+| # | Máquina | Vídeo | Entrada / extra | Modo escolhido | Resultado |
+|---|---|---|---|---|---|
+| x1 | x86_64 q35 | `std` | PS/2 (padrão do QEMU) | nativo | mouse relativo 1:1 e teclado OK |
+| x2 | x86_64 q35 | `std` | `usb-tablet` | firmware | toque OK |
+| x3 | x86_64 q35 | `std` | `usb-kbd` + `usb-tablet` | firmware | toque OK |
+| x4 | x86_64 q35 | `virtio-vga` | `usb-tablet` | firmware | toque OK |
+| x5 | x86_64 q35 | `virtio-gpu-pci` (só Blt) | `usb-tablet` | firmware, GOP.Blt | toque OK (antes: tela preta) |
+| x6 | x86_64 q35 | `std` | `usb-mouse` | firmware | mouse relativo 1:1 e teclado OK |
+| x7 | x86_64 `pc` (i440FX), CPU `qemu64` | `std` | `usb-tablet` | firmware | toque OK |
+| x8 | x86_64 q35 | `std` | `usb-tablet` + `virtio-net` | firmware, rede SNP | toque; DHCP, ping, DNS e `https://example.com/` real OK |
+| a1 | ARM64 virt, `cortex-a72` | `ramfb` (800×600) | `usb-kbd` + `usb-tablet` | firmware | toque OK (antes: ponteiro parado) |
+| a2 | ARM64 virt, `cortex-a72` | `virtio-gpu-pci` (só Blt) | `usb-kbd` + `usb-tablet` | firmware, GOP.Blt | toque OK (antes: tela preta) |
+| a3 | ARM64 virt, `cortex-a72` | `ramfb` | `virtio-keyboard` + `virtio-tablet` | nativo | toque OK |
+| a4 | ARM64 virt, `cortex-a72` | `ramfb` | USB, **CD no barramento USB** | firmware | toque OK |
+| a5 | ARM64 virt, `cortex-a72` | `ramfb` | USB, **ISO como disco** (virtio-blk) | firmware | toque OK |
+| a6 | ARM64 virt, `cortex-a72` | `ramfb` | USB + `virtio-net` | firmware, rede SNP | toque; DHCP, ping, DNS e `https://example.com/` real OK |
+
+Antes das correções, só x1 e a3 funcionavam por inteiro.
+
+**Observações:**
+- Com um `mouse_move` grande de uma vez (300 ou −2000), o mouse PS/2 parecia andar menos que o pedido. A causa
+  é a fila PS/2 do QEMU, que tem 16 bytes: o resto do movimento fica acumulado no QEMU. Em passos pequenos,
+  como faz um mouse de verdade, o movimento é exato (x1). Não é defeito do GiraOS;
+- no ARM64 com `cortex-a72`, a CPU não tem RNDR e a máquina não tem virtio-rng, então nem a CPU nem o firmware
+  dão entropia. O GiraOS informa "Aleatoriedade: fraca" (o TLS funciona, mas as chaves dependem só do *jitter*
+  e dos eventos). Com CPU `max`, ou em x86_64 (RDRAND), fica "forte";
+- **nada disso foi feito no aplicativo Zelicra.** Não se sabe quais dispositivos ele liga; a matriz cobre os
+  mais comuns.
+
 ## 3. O que NÃO foi feito
 
 O pedido cobre 24 frentes; esta rodada entregou a base funcionando, os três bugs,
 a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:**
 
-- **Rede:** base, TCP, HTTP e HTTPS/TLS 1.3 prontos (seções 2.5 a 2.7). Faltam Wi-Fi, IPv6 e outras placas.
+- **Rede:** base, TCP, HTTP e HTTPS/TLS 1.3 prontos (seções 2.5 a 2.7), nos dois modos (virtio-net próprio no
+  nativo, SNP do firmware no modo firmware, 2.20). Faltam Wi-Fi, IPv6 e drivers nativos de outras placas.
 - **Navegador:** HTTPS, busca, abas, favoritos, histórico e cadeado prontos; imagens de páginas da web ainda não aparecem.
 - **Kernel:** sem multitarefa preemptiva, MMU/ring 3, SMP, IPC. ARMv7 e RISC-V não iniciados.
   xHCI e NVMe não integrados.
@@ -914,7 +1021,13 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
   como clipe (2.18) e H.264 Main/High, com CABAC, quadros B e 8×8 (2.19). Faltam títulos, animação por
   quadros-chave e vídeo entrelaçado.
 - **Ajustes:** foto de perfil pronta (2.11); um usuário só. **Forma 3D:** só primitivas.
-- **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** não ampliadas.
+- **Detecção de hardware / adaptação por tipo de dispositivo / rotação:** a escolha do modo agora considera
+  USB HID e vídeo só por Blt (2.20); rotação e adaptação por tipo de dispositivo não foram feitas.
+- **USB no modo nativo:** não há driver xHCI próprio. Por isso, com teclado/toque USB e sem virtio-input, o
+  GiraOS fica no modo firmware (2.20), inclusive em PCs reais com teclado USB (antes iam para o nativo pelo
+  8042 emulado). `modo=nativo` no `giraos.cfg` força o anterior.
+- **Zelicra:** a ISO foi testada só no QEMU deste ambiente, imitando configurações de emuladores Android (2.20);
+  o aplicativo em si não foi usado.
 - **Otimização (AVX2 etc.):** não feita. **Segurança:** todos os leitores de arquivo passam por *fuzzing* a cada
   execução dos testes (2.16), mas não houve auditoria externa nem *fuzzing* guiado por cobertura (libFuzzer/AFL).
 - **Vídeos de demonstração:** não gravados.

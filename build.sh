@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GiraOS Elite v0.4.1 — compilacao cruzada (-Werror) para x86_64 e ARM64 + simulador.
+# GiraOS Elite — compilacao cruzada (-Werror) para x86_64 e ARM64 + simulador.
 #   ./build.sh          -> BOOTX64.EFI e BOOTAA64.EFI
 #   ./build.sh test     -> tambem compila e roda o simulador/testes no hospedeiro
 #   ./build.sh qemu     -> boot real no QEMU (x86_64 e ARM64) com teste de rede de ponta a ponta
@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CXX="${CXX:-clang++}"
+VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
 mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
 
 # v0.3 nao linkava: faltava -nostdlib (o lld-link procurava libcmt.lib).
@@ -15,12 +16,12 @@ COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threa
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
 SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 
-echo "=== [1/2] GiraOS Elite v0.4.1 — x86_64 ==="
+echo "=== [1/2] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp \
     -o build/x86_64/EFI/BOOT/BOOTX64.EFI
 
-echo "=== [2/2] GiraOS Elite v0.4.1 — ARM64 (AArch64) ==="
+echo "=== [2/2] GiraOS Elite v$VER — ARM64 (AArch64) ==="
 $CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/audio_arm64.cpp \
     -o build/arm64/EFI/BOOT/BOOTAA64.EFI
@@ -33,8 +34,10 @@ if [[ "${1:-}" == "qemu" ]]; then
     # HTTPS (TLS 1.3) e tentativa de Internet. Requer qemu-system-x86/arm e
     # OVMF/AAVMF, e as fixtures de ./build.sh test.
     for arch in x86_64 arm64; do
-        echo "=== QEMU $arch: rede de ponta a ponta ==="
+        echo "=== QEMU $arch: rede de ponta a ponta (modo nativo, driver virtio-net proprio) ==="
         python3 tests/qemu_net_test.py $arch
+        echo "=== QEMU $arch: rede de ponta a ponta (modo firmware, SNP do UEFI) ==="
+        python3 tests/qemu_net_test.py $arch --firmware
     done
     exit 0
 fi
