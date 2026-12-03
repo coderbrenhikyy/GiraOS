@@ -25,7 +25,7 @@ Três níveis de validação aparecem abaixo, sempre identificados:
 | *Fuzzing* com sementes reais mutadas, sob ASan + UBSan | 4610 arquivos por execução (imagens, áudio, compactados, zlib, FAT, executáveis, HTML, MP4/H.264) sem erro de memória (2.16, 2.19) |
 | Arquivos exportados pelo Lume conferidos pelo Pillow (decodificador independente) | JPEG e PNG 900×600 abrem; PSNR JPEG × PNG = 40,4 dB |
 | TLS 1.3 contra OpenSSL 3.5 real (Python `ssl`) | 20 verificações aprovadas (ver 2.7) |
-| QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 7 aprovadas no modo nativo (seção 2.10) e 2 × 7 no modo firmware, pela placa do UEFI (SNP, 2.20), inclusive acesso real à Internet |
+| QEMU x86_64 (OVMF) e ARM64 (AAVMF), imagem UEFI real com virtio-net | 2 × 10 aprovadas no modo nativo (seção 2.10) e 2 × 11 no modo firmware, pela placa do UEFI (SNP, 2.20), inclusive acesso real à Internet, o Navegador, a FAT do disco de boot íntegra e o QEMU vivo até o fim do roteiro (2.21) |
 | ISO para emuladores (Zelicra e afins), 512 MB e 1 núcleo, 14 configurações de vídeo/entrada/disco | 14/14 com imagem, toque ou mouse e teclado; rede real nas 2 com placa (2.20). No aplicativo Zelicra em si: **não testado** |
 | Revela abrindo MP4 H.264 High com quadros B na imagem UEFI real (QEMU x86_64 e ARM64) | quadros 0, 1 e 2 em ordem, cada um casa com o do ffmpeg; roteiro com captura de tela, não automático (2.19) |
 | Hardware físico | **não testado** |
@@ -956,7 +956,8 @@ funcionar nele (o Zelicra pago tem Internet). `arch/efi_snp.hpp` usa a placa do 
 Isso também deve dar rede a PCs reais cujo firmware tem driver de rede (UNDI), coisa que o modo nativo não
 tem; **não testado em hardware**. `./build.sh qemu` agora roda a bateria de rede duas vezes por arquitetura:
 modo nativo (virtio-net próprio) e modo firmware (`modo=firmware`, SNP). **Resultado: 7/7 nas quatro rodadas**,
-inclusive `https://example.com/` da Internet real pelo SNP.
+inclusive `https://example.com/` da Internet real pelo SNP. (Esse resultado escondia uma queda do QEMU no ARM64; com o
+teste corrigido, são 10/10 no modo nativo e 11/11 no firmware: seção 2.21.)
 
 **Layout do teclado: `teclado=us|abnt2` no `giraos.cfg` (novo).** No modo firmware o UEFI entrega
 caracteres do layout US; o GiraOS os converte em posições de tecla e aplica o layout escolhido (padrão ABNT2),
@@ -1003,6 +1004,45 @@ Antes das correções, só x1 e a3 funcionavam por inteiro.
   e dos eventos). Com CPU `max`, ou em x86_64 (RDRAND), fica "forte";
 - **nada disso foi feito no aplicativo Zelicra.** Não se sabe quais dispositivos ele liga; a matriz cobre os
   mais comuns.
+
+### 2.21 O teste de rede escondia uma queda do QEMU (corrigido no teste; o sistema não mudou)
+
+Ao fechar este pacote, a conferência das capturas mostrou que faltava `arm64_navegador_internet.png` na rodada ARM64 do modo firmware. O registro dizia `processo terminou cedo, rc= -11`: o **processo do QEMU** morreu com SIGSEGV logo depois de `navegador https://example.com/`. As 7 verificações já tinham passado antes disso, e o teste não olhava o código de saída do `qemu_run.py`. Por isso a rodada tinha saído como "7 de 7".
+
+**Diagnóstico:**
+1. **Reprodução:** a queda se repetiu nas duas vezes, sempre no mesmo ponto. Só acontece no ARM64 em modo firmware; não acontece no x86_64 em modo firmware nem nos dois modos nativos.
+2. **Hipótese testada e descartada: a pilha.** No modo firmware, o kernel roda na pilha do UEFI. No EDK2, a pilha da fase DXE é alocada com 128 KiB (`STACK_SIZE 0x20000` em `MdeModulePkg/Core/DxeIplPeim/DxeIpl.h`). O experimento foi um build em que o kernel ganhou pilha própria de 1 MiB, pintada com um padrão, e o comando `mem` mostrava o pico de uso. O resultado:
+   - a queda continuou igual;
+   - o pico medido depois do Navegador foi **25 KiB**.
+
+   O experimento foi desfeito.
+3. **O QEMU sob o gdb** mostrou que a queda é dentro do próprio QEMU:
+   - a pilha de chamadas era `malloc` ← `thread_pool_submit_aio` ← `bdrv_co_preadv_part`;
+   - uma mesma função da camada de blocos aparecia em recursão;
+   - o `rsp` estava exatamente no início de uma página, a página de guarda da pilha de uma corrotina do QEMU.
+4. **A causa:** o disco do teste era o **vvfat** do QEMU (`-drive file=fat:rw:pasta`), que finge um disco FAT a partir de uma pasta do hospedeiro. No modo firmware, o Navegador grava o histórico em `/disco/navegador/historico.txt`, e o GiraOS o grava no volume de boot pelo driver FAT do próprio UEFI. A leitura seguinte desse volume derruba o vvfat do QEMU 8.2. A documentação do QEMU apresenta esse modo de gravação como "disponível para testes (estágio beta)".
+5. **Contraprova:** mesmo roteiro e mesmo binário, mas num disco FAT de verdade (a ISO híbrida usada como disco virtio). Não houve queda: o Navegador abriu a página e o sistema continuou respondendo.
+
+**Correção (só no ambiente de teste):**
+- **ESP em imagem FAT de verdade:** `tools/qemu_run.py` monta o ESP com mtools, pelo mesmo código do `make_iso.py` e com 32 MiB livres, em vez de usar o vvfat. Sem mtools, volta ao vvfat e avisa.
+- **Conferência ao final:** o `qemu_run.py` confere a imagem com `fsck.fat -n` e lista o que o GiraOS gravou nela.
+- **`tests/qemu_net_test.py` mais exigente.** Agora:
+  - o QEMU tem de chegar vivo ao fim do roteiro;
+  - depois do Navegador, F4 devolve o foco ao Terminal e `mem` tem de responder (a serial digita na janela em foco);
+  - a FAT tem de estar íntegra;
+  - no modo firmware, o histórico do Navegador tem de estar gravado no volume de boot.
+
+  São **10 verificações no modo nativo e 11 no modo firmware**.
+
+**Resultado:** nas quatro rodadas do `./build.sh qemu`, **todas as verificações passaram**: 10 de 10 no modo nativo e 11 de 11 no modo firmware, nas duas arquiteturas. O ARM64 em modo firmware, que caía, agora abre o Navegador em `https://example.com/` e continua respondendo. O `fsck.fat` não acha erro na FAT, e o histórico do Navegador (47 bytes) ficou gravado no volume de boot.
+
+**O sistema não mudou.** Os dois `.EFI` recompilados depois da correção são iguais aos deste pacote byte a byte, exceto o `TimeDateStamp` do cabeçalho PE. As ISOs entregues continuam valendo. A matriz de emuladores (2.20) não usou vvfat: deu boot pela ISO, como CD ou como disco. Por isso não foi afetada.
+
+**Observações:**
+- a queda é um defeito do QEMU (vvfat): um convidado não deveria conseguir derrubar o emulador;
+- o que o GiraOS grava numa FAT de verdade ficou íntegro segundo o `fsck.fat`;
+- a gravação no volume de boot só foi conferida no QEMU, com os drivers FAT do OVMF e do AAVMF;
+- quando a ISO é usada como CD, o volume é só de leitura. Não foi conferido o que acontece com a gravação do histórico nesse caso. Pelo código, a gravação falha e o histórico só vale até desligar.
 
 ## 3. O que NÃO foi feito
 
