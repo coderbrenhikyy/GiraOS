@@ -23,7 +23,7 @@ repetido aqui; esta rodada mexeu no **núcleo**, nos **drivers nativos**, no **c
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 + arquivos exportados conferidos por Pillow, `wave` e ffmpeg | 233 aprovadas |
 | QEMU: rede de ponta a ponta (x86_64 e ARM64, modos nativo e firmware) | mesmas 2 × 10 + 2 × 11 verificações da v1.2 (`tests/qemu_net_test.py`), agora com o núcleo preemptivo ativo no modo nativo |
-| QEMU: núcleo preemptivo, SMP, falhas isoladas e pânico (`tests/qemu_kernel_test.py`) | **56/56 antes da thread de entrada (rodada final em andamento)** — x86_64 com `-smp 1`, `-smp 4`, falhas (`-smp 2`) e modo firmware; ARM64 com 1 CPU (GICv2), 4 CPUs (GICv3) e falhas; inclui a frase digitada com a interface presa (2.8) |
+| QEMU: núcleo preemptivo, SMP, falhas isoladas e pânico (`tests/qemu_kernel_test.py`) | **60/60** — x86_64 com `-smp 1`, `-smp 4`, falhas (`-smp 2`) e modo firmware; ARM64 com 1 CPU (GICv2), 4 CPUs (GICv3) e falhas; inclui a frase digitada com a interface presa (2.8) |
 | QEMU: USB nativo xHCI (`tests/qemu_usb_test.py`) | **14/14** — teclado, mouse, tablet, escolha automática do modo, UHCI e hub ficam no firmware |
 | QEMU: NVMe nativo (`tests/qemu_nvme_test.py`) | **20/20** — leitura, FAT16 de 32 MiB importado, SHA-256 igual ao do hospedeiro, teste de escrita com o disco intacto depois, modo firmware sem tocar o NVMe |
 | QEMU: rotação da tela | x86_64 nativo (VRAM linear, `rotacao=90` no `giraos.cfg`) e ARM64 firmware (virtio-gpu, só GOP.Blt) giram e voltam; conferido nas capturas |
@@ -191,14 +191,21 @@ hardware real os valores absolutos serão outros.
 
 | Medida | x86_64 | ARM64 |
 |---|---|---|
-| Lume revelado em série × paralelo, 4 CPUs (`paralelo teste`), saída idêntica bit a bit | 10 277 ms → 3 692 ms (**2,78×**; em outra rodada 10 755 → 4 134 ms, 2,60×) | 7 620 ms → 3 672 ms (**2,07×**) |
-| 3 threads de hash × 1 thread (trabalho por tempo) | 2,78× | três CPUs a 100 % |
-| Leitura NVMe sequencial (32 MiB, `nvme montar`) | ~200 MiB/s (245–250 em algumas rodadas) | 144–196 MiB/s |
-| Divisão da CPU com 1 núcleo, dois laços que não cedem | 39,1 % / 38,9 % (o resto é a interface e o ocioso) | 40,8 % / 40,7 % |
+| Lume revelado em série × paralelo, 4 CPUs (`paralelo teste`), saída idêntica bit a bit | 9 895 ms → 4 062 ms (**2,43×**; em rodadas anteriores 2,18× a 2,78×) | 6 274 ms → 2 600 ms (**2,41×**; antes 2,07×) |
+| 3 threads de hash × 1 thread (trabalho por tempo) | 2,70× (antes 2,78×) | três CPUs entre 95,7 % e 99,2 % |
+| Leitura NVMe sequencial (32 MiB, `nvme montar`) | 183–283 MiB/s conforme a rodada (283 na final) | 144–200 MiB/s (159 na final) |
+| Divisão da CPU com 1 núcleo, dois laços que não cedem | 34,2 % / 34,3 % (sem a thread de entrada eram 39,1 % / 38,9 %) | 37,5 % / 37,1 % (antes 40,8 % / 40,7 %) |
+
+A queda de ~5 pontos na divisão com 1 núcleo é o custo da thread de entrada: ela lê o 8042, a serial,
+o virtio-input e o xHCI a cada 2 ms, e cada acesso de E/S é caro no TCG. É o preço de não perder
+teclas sem interrupções de dispositivo; com MSI/IRQ por dispositivo (não feito) ele sumiria.
 
 AVX2 × SSE2 no simulador (CPU do hospedeiro, 1920×1080 × 40, ciclos por pixel medidos por RDTSC):
-mistura com cor constante **1,36× a 1,43×**, comparação de linhas **1,1× a 1,49×** (a variação é entre
-execuções, com a máquina dividindo a CPU com outras tarefas). O `fill` AVX2 foi mais lento e não é usado.
+15 execuções seguidas com a máquina livre: mistura com cor constante **mediana 1,34×** (1,02× a 2,34×),
+comparação de linhas **mediana 1,42×** (0,95× a 1,94×). A variação entre execuções é grande: a CPU é uma
+máquina virtual compartilhada, e a comparação lê duas telas de 8 MB, maiores que o cache, então depende da
+banda de memória. Em algumas execuções isoladas o AVX2 empatou ou perdeu por pouco (0,95×). Durante a suíte
+QEMU, com o hospedeiro carregado, uma rodada deu 1,01× e 0,96×. O `fill` AVX2 foi mais lento e não é usado.
 
 ## 5. Relatório de compatibilidade
 
