@@ -91,7 +91,7 @@ def montar(narrativa, saida):
     for n, tam, nota in gerados:
         out.append('> - `%s` (%s KB): %s;\n' % (n, format(round(tam / 1024), ',').replace(',', '.'), nota))
     tam_bin = sum(t for _, t, _ in binarios)
-    out.append('> - %d imagens PNG de `docs/capturas/` (%.1f MB);\n' % (len(binarios), tam_bin / 1e6))
+    out.append('> - %d imagens PNG de `docs/capturas/` (%s MB);\n' % (len(binarios), ('%.1f' % (tam_bin / 1e6)).replace('.', ',')))
     out.append('> - os binários UEFI compilados, as fixtures de teste e as capturas da vitrine (gerados pelo `./build.sh test`).\n\n')
     for n, _ in incluidos:
         out.append('- `%s`\n' % n)
