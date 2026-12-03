@@ -66,6 +66,29 @@ def hash_rows(seg):
     return rows
 
 
+# Regressao (achada no video de demonstracao da v1.3): com a interface presa num
+# quadro longo, o teclado so era lido no proximo quadro e a fila do controlador
+# (16 bytes no 8042 do QEMU; buffers contados no virtio-input e no HID USB)
+# transbordava, sumindo teclas. Agora a thread "Entrada" le a cada 2 ms. O
+# roteiro digita uma frase longa pelo teclado emulado enquanto "paralelo teste"
+# prende a interface (1 CPU: ~20 s em serie) e confere a frase inteira depois.
+FRASE = "teclado-sem-perdas-abcdefghijklmnopqrstuvwxyz-0123456789"
+TECLAS_DURANTE_BLOQUEIO = [
+    "send paralelo teste", "wait 2",
+    "type echo " + FRASE, "key ret",
+    "wait 40",
+    "send paralelo", "wait 2",
+]
+
+
+def check_teclas(log, pre):
+    check(pre + "thread de entrada ativa", "Entrada: thread propria a cada 2 ms" in log)
+    ok = re.search(r"^" + re.escape(FRASE) + r"$", log, re.M) is not None
+    got = re.findall(r"^(teclado\S*)$", log, re.M)
+    check(pre + "frase digitada com a interface presa chega inteira (%d teclas)" % (len(FRASE) + 6), ok,
+          "" if ok else "recebido: " + (got[-1] if got else "nada"))
+
+
 # ---------------------------------------------------------------- 1. uma CPU
 r, log = run("smp1", [
     "send cpus", "wait 2",
@@ -74,7 +97,7 @@ r, log = run("smp1", [
     "send cpus", "wait 3",
     "shot uma_cpu_dois_lacos",
     "send paralelo", "wait 2",
-], smp=1)
+] + TECLAS_DURANTE_BLOQUEIO, smp=1, timeout=200)
 check("boot com preempcao e paginacao propria (1 CPU)",
       re.search(r"Nucleo: preemptiva, x2?APIC, timer 1000 Hz, 1 CPU online, (XSAVE|FXSAVE) \d+ B; paginacao propria", log) is not None)
 check("a interface responde com dois lacos que nunca cedem na mesma CPU (mem)",
@@ -84,6 +107,7 @@ check("os dois lacos dividem a CPU 0 (preemptados pelo timer)",
       len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
       "uso/trocas " + ", ".join("%s%%/%s" % x for x in lacos[-2:]))
 check("com 1 CPU o paralelo fica em serie", "1 CPU online: tudo roda em serie" in log)
+check_teclas(log, "")
 check("QEMU chegou ao fim do roteiro (1 CPU)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 2. quatro CPUs
@@ -192,7 +216,7 @@ r, log = run("arm64_smp1", [
     "send cpus", "wait 3",
     "shot arm64_uma_cpu_dois_lacos",
     "send paralelo", "wait 2",
-], smp=1, arch="arm64", extra=ARM_CFG)
+] + TECLAS_DURANTE_BLOQUEIO, smp=1, arch="arm64", extra=ARM_CFG, timeout=240)
 check("ARM64: boot com preempcao (GICv2, timer virtual 1000 Hz, 1 CPU)",
       re.search(r"Nucleo: preemptiva, GICv2, timer virtual 1000 Hz \(PPI 27\), 1 CPU online", log) is not None)
 check("ARM64: a interface responde com dois lacos que nunca cedem na mesma CPU (mem)",
@@ -202,6 +226,7 @@ check("ARM64: os dois lacos dividem a CPU 0 (preemptados pelo timer virtual)",
       len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
       "uso/trocas " + ", ".join("%s%%/%s" % x for x in lacos[-2:]))
 check("ARM64: com 1 CPU o paralelo fica em serie", "1 CPU online: tudo roda em serie" in log)
+check_teclas(log, "ARM64: ")
 check("QEMU chegou ao fim do roteiro (ARM64, 1 CPU)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 6. ARM64, quatro CPUs (GICv3, PSCI)

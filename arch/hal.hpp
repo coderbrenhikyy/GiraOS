@@ -87,6 +87,13 @@ namespace hal {
 bool        threads_start(const BootInfo& info); // fim do kernel_init: IDT, timer, paginacao, CPUs
 // Cria uma thread de kernel em prioridade normal (qualquer CPU). 0 = indisponivel/cheio.
 uint32_t    thread_create(const char* name, void (*entry)(void*), void* arg, bool start_paused);
+// Thread de sistema: prioridade alta (como a interface), qualquer CPU, nao pode
+// ser pausada nem encerrada pelo usuario; falha nela = panico. 0 = indisponivel.
+uint32_t    thread_create_system(const char* name, void (*entry)(void*), void* arg);
+// Leitura da entrada (8042, serial, virtio-input, xHCI) numa thread propria a
+// cada 2 ms, para nao perder teclas quando um quadro da interface demora.
+// So no modo nativo com o nucleo preemptivo; false = segue lida pelo laco.
+bool        input_thread_start();
 void        thread_reap();                        // devolve pilhas de threads encerradas (so a thread 0)
 void        idle();                               // fim do kernel_step: dorme ate o proximo tick (ou "pause")
 const char* kernel_status();                      // descricao (APIC, timer, paginacao) para cpus/sys
@@ -106,25 +113,31 @@ nvme::Bus*  nvme_bus();
 const char* nvme_status();
 } // namespace hal
 
-// Fila circular pequena de eventos usada pelos decodificadores de entrada.
+// Fila circular de eventos usada pelos decodificadores de entrada.
+// v1.3: com o nucleo preemptivo uma thread produz (a de entrada, que le os
+// dispositivos a cada 2 ms) e outra consome (a interface). Um produtor e um
+// consumidor: os indices usam acquire/release e o evento e copiado antes de o
+// indice ser publicado. 512 eventos = ~5 s de mouse a 100 Hz com a interface parada.
 struct EventQueue {
-    static constexpr uint32_t CAP = 128;
+    static constexpr uint32_t CAP = 512;
     InputEvent q[CAP]{};
     uint32_t head = 0, tail = 0;
     bool push(const InputEvent& e) {
-        uint32_t n = (tail + 1) % CAP;
-        if (n == head) return false;
-        q[tail] = e;
-        tail = n;
+        uint32_t t = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+        uint32_t n = (t + 1) % CAP;
+        if (n == __atomic_load_n(&head, __ATOMIC_ACQUIRE)) return false;
+        q[t] = e;
+        __atomic_store_n(&tail, n, __ATOMIC_RELEASE);
         return true;
     }
     bool pop(InputEvent& e) {
-        if (head == tail) return false;
-        e = q[head];
-        head = (head + 1) % CAP;
+        uint32_t h = __atomic_load_n(&head, __ATOMIC_RELAXED);
+        if (h == __atomic_load_n(&tail, __ATOMIC_ACQUIRE)) return false;
+        e = q[h];
+        __atomic_store_n(&head, (h + 1) % CAP, __ATOMIC_RELEASE);
         return true;
     }
-    bool empty() const { return head == tail; }
+    bool empty() const { return __atomic_load_n(&head, __ATOMIC_ACQUIRE) == __atomic_load_n(&tail, __ATOMIC_ACQUIRE); }
 };
 
 inline InputEvent make_key(Key k, uint8_t mods = 0, uint32_t cp = 0) {

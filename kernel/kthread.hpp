@@ -111,6 +111,7 @@ struct System {
     uint32_t rr[3] = {0, 0, 0};   // ponto de partida do round-robin, um por prioridade
     uint64_t window_start = 0;
     uint64_t faults = 0;          // falhas isoladas desde o boot
+    uint32_t main_id = 0;         // thread da interface (0 = ainda nao definida: vale a prioridade)
     Thread   th[MAX_THREADS]{};
     Cpu      cpu[MAX_CPUS]{};
 };
@@ -285,13 +286,15 @@ inline uint32_t current_id() {
     return cur ? cur->id : 0;
 }
 
-// A thread atual e a da interface (thread 0, prioridade alta)? Sem o nucleo
-// preemptivo so existe ela.
+// A thread atual e a da interface (thread 0)? Sem o nucleo preemptivo so
+// existe ela. Ha outras threads de prioridade alta (a de entrada), entao vale o
+// id registrado pela arquitetura; sem ele, a prioridade.
 inline bool current_is_main() {
     if (!available()) return true;
     Guard g;
     Thread* cur = sys().cpu[sys().arch.this_cpu()].cur;
-    return cur && cur->prio == P_HIGH;
+    if (!cur) return false;
+    return sys().main_id ? cur->id == sys().main_id : cur->prio == P_HIGH;
 }
 
 // Pede o fim da thread; quem roda em outra CPU sai no proximo tick dela.

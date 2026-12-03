@@ -639,7 +639,7 @@ bool threads_start(const BootInfo& bi) {
     s.arch.yield = arch_yield;
     s.arch.this_cpu = arch_this_cpu;
     kt::Thread* t0;
-    { kt::Guard g; t0 = kt::alloc_locked("Interface", kt::P_HIGH, 0); }
+    { kt::Guard g; t0 = kt::alloc_locked("Interface", kt::P_HIGH, 0); if (t0) s.main_id = t0->id; }
     if (!t0) return false;
     t0->slot = -1;
     t0->stack_hi = bi.boot_stack_ptr;
@@ -693,6 +693,16 @@ uint32_t thread_create(const char* name, void (*entry)(void*), void* arg, bool s
     build_initial_frame(*t);
     uint32_t id = t->id;
     kt::make_ready(t, start_paused);
+    return id;
+}
+
+uint32_t thread_create_system(const char* name, void (*entry)(void*), void* arg) {
+    if (!kt::available()) return 0;
+    kt::Thread* t = new_thread(name, kt::P_HIGH, -1, entry, arg);
+    if (!t) return 0;
+    build_initial_frame(*t);
+    uint32_t id = t->id;
+    kt::make_ready(t, false);
     return id;
 }
 

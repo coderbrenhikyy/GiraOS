@@ -15,6 +15,7 @@
 #include "../xhci.hpp"
 #include "../nvme.hpp"
 #include "../net_native.hpp"
+#include "../../kernel/kthread.hpp"
 
 namespace {
 constexpr uint16_t COM1 = 0x3F8;
@@ -48,6 +49,14 @@ constinit SerialDecoder      g_serial{};
 constinit char               g_bus_desc[96] = "";
 constinit bool               g_fw_mode      = false;
 constinit virtio_input::Driver g_vin{};
+// v1.3: com o nucleo preemptivo a entrada e lida pela thread "Entrada" (a cada
+// 2 ms) e nao mais pelo laco da interface. Achado no video de demonstracao: com
+// um quadro longo (Pipo + menu Iniciar desfocado no QEMU sem KVM) o 8042 so era
+// lido a cada quadro, a fila do controlador transbordava e teclas sumiam
+// ("navegador" chegou como "navegadr" e a busca nao achou nada).
+constinit bool               g_input_thread = false;
+// Layout pedido pela interface; quem le a entrada aplica (o decodificador e da thread de entrada).
+constinit uint8_t            g_layout_want  = static_cast<uint8_t>(KbLayout::ABNT2);
 
 bool wait_i8042_write() {
     for (int i = 0; i < 100000; ++i) {
@@ -173,6 +182,8 @@ void calibrate_tsc_frequency() {
 }
 
 void drain_hardware() {
+    KbLayout want = static_cast<KbLayout>(__atomic_load_n(&g_layout_want, __ATOMIC_ACQUIRE));
+    if (g_kbd.layout() != want) g_kbd.set_layout(want);
     uint64_t now = rdtsc_ordered();
     if (g_fw_mode) {
         fw::poll(g_events, g_kbd, now, g_tsc_freq);
@@ -200,6 +211,14 @@ void drain_hardware() {
         }
     }
 }
+
+void input_thread_main(void*) {
+    const uint64_t step = g_tsc_freq / 500 ? g_tsc_freq / 500 : 1;   // 2 ms
+    for (;;) {
+        drain_hardware();
+        kt::sleep_until(rdtsc_ordered() + step);
+    }
+}
 } // namespace
 
 namespace hal {
@@ -213,7 +232,11 @@ void init(const BootInfo& info) {
     cpu::detect(true);
     soc::configure(soc::CoreClass::BIG, cpu::features().erms, cpu::features().fsrm, 0);
     g_cpu_count = acpi::madt_cpu_count(info.acpi_rsdp);
-    if (info.settings_loaded) g_kbd.set_layout(info.saved_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
+    if (info.settings_loaded) {
+        KbLayout l = info.saved_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2;
+        g_kbd.set_layout(l);
+        g_layout_want = static_cast<uint8_t>(l);
+    }
 
     if (g_fw_mode) {
         fw::init(info);
@@ -273,8 +296,20 @@ void        cpu_relax()    { asm volatile("pause"); }
 bool        has_mouse()    { return g_has_mouse; }
 bool        has_keyboard() { return g_fw_mode || g_has_i8042 || g_has_serial || g_vin.has_kbd || g_vin.count || g_usb.count(&xhci::Controller::keyboards); }
 uint32_t    cpu_count()    { return g_cpu_count; }
-void        set_keyboard_layout(KbLayout l) { g_kbd.set_layout(l); }
-KbLayout    keyboard_layout() { return g_kbd.layout(); }
+void        set_keyboard_layout(KbLayout l) {
+    __atomic_store_n(&g_layout_want, static_cast<uint8_t>(l), __ATOMIC_RELEASE);
+    if (!g_input_thread) g_kbd.set_layout(l);          // sem a thread de entrada a interface e dona do decodificador
+}
+KbLayout    keyboard_layout() { return static_cast<KbLayout>(__atomic_load_n(&g_layout_want, __ATOMIC_ACQUIRE)); }
+
+// Chamado pela interface depois de threads_start(). Daqui em diante so a
+// thread "Entrada" toca nos decodificadores e nos dispositivos de entrada.
+bool input_thread_start() {
+    if (g_fw_mode || !kt::available() || g_input_thread) return g_input_thread;
+    g_input_thread = true;                             // a interface para de ler antes de a thread existir
+    if (!thread_create_system("Entrada", input_thread_main, nullptr)) { g_input_thread = false; return false; }
+    return true;
+}
 
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
@@ -293,6 +328,7 @@ void serial_write(const char* str) {
 InputEvent poll_input() {
     InputEvent e;
     if (g_events.pop(e)) return e;
+    if (g_input_thread) return {};
     drain_hardware();
     if (g_events.pop(e)) return e;
     return {};

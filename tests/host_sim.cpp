@@ -2676,6 +2676,7 @@ int main(int argc, char** argv) {
         if (want("sched")) test_sched();
         if (want("kthread")) test_kthread();
         if (want("parallel")) test_parallel();
+        if (want("entrada")) test_input_thread();
         if (want("mm_exclusions")) test_mm_exclusions();
         if (want("simd")) test_simd();
         if (want("compositor_primitives")) test_compositor_primitives();

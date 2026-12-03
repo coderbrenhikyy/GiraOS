@@ -341,3 +341,78 @@ void test_parallel() {
     }
     CHECK(!kt::available(), "par: simulador volta ao modo cooperativo");
 }
+
+// ------------------------------------------------------------------ thread de entrada
+// v1.3: a entrada passou a ser lida por uma thread propria ("Entrada", prioridade
+// alta) e entregue a interface pela EventQueue. Aqui: a fila com um produtor e um
+// consumidor em threads POSIX reais (nada perdido, repetido ou fora de ordem) e a
+// regra de que so a thread registrada como interface conta como "principal".
+namespace inq_t {
+struct Spsc { EventQueue* q; uint32_t n; int32_t role; uint32_t bad, got, full_spins; };
+void spsc_worker(void* p) {
+    Spsc* s = static_cast<Spsc*>(p);
+    int me = __atomic_fetch_add(&s->role, 1, __ATOMIC_SEQ_CST);
+    if (me == 0) {                                   // produtor
+        for (uint32_t i = 0; i < s->n; ++i) {
+            InputEvent e = make_key(Key::CHAR, 0, i);
+            e.dx = static_cast<int32_t>(i * 7u);
+            while (!s->q->push(e)) __atomic_add_fetch(&s->full_spins, 1u, __ATOMIC_RELAXED);
+        }
+    } else {                                         // consumidor
+        uint32_t want = 0;
+        while (want < s->n) {
+            InputEvent e;
+            if (!s->q->pop(e)) continue;
+            if (e.cp != want || e.dx != static_cast<int32_t>(want * 7u) || e.key != Key::CHAR) ++s->bad;
+            ++want;
+        }
+        s->got = want;
+    }
+}
+} // namespace inq_t
+
+void test_input_thread() {
+    using namespace inq_t;
+    printf("-- Thread de entrada: EventQueue entre threads reais, prioridade e protecao\n");
+    static EventQueue q;                             // 10 KB: fora da pilha
+    q = EventQueue{};
+    Spsc s{&q, 300000, 0, 0, 0, 0};
+    int made = bridge_run_threads(2, spsc_worker, &s);
+    CHECK(made == 2, "entrada: produtor e consumidor em 2 threads POSIX reais");
+    CHECK(s.got == s.n && s.bad == 0 && q.empty(),
+          "entrada: 300000 eventos pela EventQueue entre threads, nenhum perdido, repetido ou fora de ordem");
+    // Fila cheia recusa (o produtor decide o que fazer) e volta a aceitar depois de um pop.
+    q = EventQueue{};
+    uint32_t pushed = 0;
+    while (q.push(make_key(Key::CHAR, 0, pushed))) ++pushed;
+    InputEvent e;
+    CHECK(pushed == EventQueue::CAP - 1 && q.pop(e) && e.cp == 0 && q.push(make_key(Key::ENTER)),
+          "entrada: capacidade de 511 eventos; cheia recusa e um pop libera lugar");
+
+    // Thread de sistema de prioridade alta nao e a "principal" (par::rows so divide
+    // trabalho quando quem chama e a interface).
+    kthread_t::reset();
+    kt::System& ks = kt::sys();
+    ks.arch.now = kthread_t::fake_now;
+    ks.arch.this_cpu = kthread_t::fake_cpu;
+    kt::Thread* ui = kthread_t::make("Interface", kt::P_HIGH, 0);
+    kt::Thread* in = kthread_t::make("Entrada", kt::P_HIGH, -1);
+    ks.main_id = ui->id;
+    ks.running = true;
+    ks.cpu[0].cur = in;
+    bool entrada_main = kt::current_is_main();
+    ks.cpu[0].cur = ui;
+    bool ui_main = kt::current_is_main();
+    CHECK(!entrada_main && ui_main, "entrada: so a thread registrada como interface e a principal");
+    CHECK(!kt::kill(in->id) && !kt::set_paused(in->id, true), "entrada: thread de sistema nao pode ser encerrada nem pausada");
+    // Com a interface ocupada (READY o tempo todo), a entrada acordada ainda ganha a CPU no tick.
+    ui->st = kt::St::RUNNING; ui->on_cpu = 0;
+    in->st = kt::St::SLEEPING; in->wake_at = kthread_t::g_now + 1500;
+    kt::Thread* i0 = kthread_t::make("Ocioso0", kt::P_IDLE, 0);
+    ks.cpu[0].idle = i0;
+    kt::Thread* a = kthread_t::tick(0);                 // ainda dormindo
+    kt::Thread* b = kthread_t::tick(0);                 // prazo vencido: mesma prioridade, round-robin
+    CHECK(a == ui && b == in, "entrada: acorda no prazo e reveza com a interface ocupada");
+    kthread_t::reset();
+    CHECK(!kt::available(), "entrada: simulador volta ao modo cooperativo");
+}

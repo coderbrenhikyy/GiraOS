@@ -225,7 +225,8 @@ def main():
                  'Inicia so por UEFI (sem BIOS). Use como CD-ROM ou disco num emulador, ou grave num pendrive.\r\n'
                  'Os arquivos do sistema estao na particao EFI (El Torito e GPT): EFI/BOOT/%s, giraos.cfg e giraos_disk/.\r\n'
                  'giraos.cfg (uma chave por linha): modo=auto|nativo|firmware  resolucao=LxA  escala=100|125|150|200\r\n'
-                 '  teclado=abnt2|us (layout inicial; muda depois em Ajustes ou com "teclado" no terminal).\r\n'
+                 '  teclado=abnt2|us (layout inicial; muda depois em Ajustes ou com "teclado" no terminal)\r\n'
+                 '  rotacao=0|90|180|270 (tela girada; muda depois em Ajustes ou com "tela girar" no terminal).\r\n'
                  % (versao(), a.arch, nome_efi))
         if a.leia_me:
             texto += a.leia_me.replace('\n', '\r\n') + '\r\n'

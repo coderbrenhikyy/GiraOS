@@ -40,11 +40,12 @@ if [[ "${1:-}" == "qemu" ]]; then
         python3 tests/qemu_net_test.py $arch --firmware
     done
     # v1.3: interrupcoes, preempcao, SMP (-smp 1/2/4), falhas isoladas, paginacao propria e panico
-    echo "=== QEMU x86_64: nucleo preemptivo (IDT, LAPIC, threads, SMP, falhas isoladas, panico) ==="
+    echo "=== QEMU x86_64 e ARM64: nucleo preemptivo (interrupcoes, threads, SMP, falhas isoladas, panico) ==="
     python3 tests/qemu_kernel_test.py
     # v1.3: USB nativo (xHCI): escolha automatica do modo, teclado/tablet/mouse USB, UHCI e hub ficam no firmware
     echo "=== QEMU: USB nativo (xHCI) em x86_64 e ARM64 ==="
     python3 tests/qemu_usb_test.py
+    echo "=== QEMU: NVMe nativo em x86_64 e ARM64 (leitura, FAT, escrita com restauracao) ==="
     python3 tests/qemu_nvme_test.py
     exit 0
 fi

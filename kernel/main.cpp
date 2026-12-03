@@ -135,6 +135,7 @@ void kernel_init(BootInfo* bi) {
     hal::serial_write("[GiraOS Elite] Nucleo: ");
     hal::serial_write(hal::kernel_status());
     hal::serial_write(pre ? "\n" : " (laco cooperativo)\n");
+    if (pre && hal::input_thread_start()) hal::serial_write("[GiraOS Elite] Entrada: thread propria a cada 2 ms\n");
     g_loop.window_start = hal::read_ticks();
 }
 

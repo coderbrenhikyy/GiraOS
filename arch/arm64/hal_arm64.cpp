@@ -14,6 +14,7 @@
 #include "../xhci.hpp"
 #include "../nvme.hpp"
 #include "../net_native.hpp"
+#include "../../kernel/kthread.hpp"
 
 namespace {
 constexpr uint32_t UART_DR = 0x00;
@@ -32,7 +33,10 @@ constinit uint32_t      g_cpu_count   = 0;
 constinit uint64_t      g_freq        = 0;
 constinit EventQueue    g_events{};
 constinit SerialDecoder g_serial{};
-constinit KbLayout      g_layout      = KbLayout::ABNT2;
+constinit KbLayout      g_layout      = KbLayout::ABNT2;   // pedido da interface; quem le a entrada aplica
+// v1.3: com o nucleo preemptivo a entrada e lida pela thread "Entrada" a cada
+// 2 ms (ver hal_x86.cpp: teclas se perdiam quando um quadro da interface demorava).
+constinit bool          g_input_thread = false;
 
 inline volatile uint32_t& mmio32(uintptr_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
 
@@ -126,6 +130,9 @@ uintptr_t detect_pl011_from_dtb(uint64_t dtb_addr) {
 }
 
 void drain_uart() {
+    KbLayout want;
+    __atomic_load(&g_layout, &want, __ATOMIC_ACQUIRE);
+    if (g_kbd.layout() != want) g_kbd.set_layout(want);
     uint64_t now = hal::read_ticks();
     if (g_fw_mode) { fw::poll(g_events, g_kbd, now, g_freq); return; }
     if (g_vin.count) g_vin.poll(g_kbd, g_events);
@@ -135,6 +142,14 @@ void drain_uart() {
         g_serial.feed(static_cast<uint8_t>(mmio32(g_pl011_base + UART_DR) & 0xFF), now, g_events);
     }
     g_serial.flush(now, g_freq, g_events);
+}
+
+void input_thread_main(void*) {
+    const uint64_t step = g_freq / 500 ? g_freq / 500 : 1;   // 2 ms
+    for (;;) {
+        drain_uart();
+        kt::sleep_until(hal::read_ticks() + step);
+    }
 }
 } // namespace
 
@@ -244,8 +259,18 @@ void     cpu_relax()        { asm volatile("yield"); }
 bool     has_mouse()        { return g_fw_mode ? fw::has_pointer() : (g_vin.count > 0 || g_usb.count(&xhci::Controller::mice) + g_usb.count(&xhci::Controller::tablets) + g_usb.count(&xhci::Controller::touches) + g_usb.count(&xhci::Controller::pads) > 0); }
 bool     has_keyboard()     { return g_fw_mode || g_pl011_base != 0 || g_vin.count > 0 || g_usb.count(&xhci::Controller::keyboards) > 0; }
 uint32_t cpu_count()        { return g_cpu_count; }
-void     set_keyboard_layout(KbLayout l) { g_layout = l; g_kbd.set_layout(l); } // serial envia UTF-8 pronto
-KbLayout keyboard_layout()  { return g_layout; }
+void     set_keyboard_layout(KbLayout l) {                  // serial envia UTF-8 pronto
+    __atomic_store(&g_layout, &l, __ATOMIC_RELEASE);
+    if (!g_input_thread) g_kbd.set_layout(l);
+}
+KbLayout keyboard_layout()  { KbLayout l; __atomic_load(&g_layout, &l, __ATOMIC_ACQUIRE); return l; }
+
+bool input_thread_start() {
+    if (g_fw_mode || !kt::available() || g_input_thread) return g_input_thread;
+    g_input_thread = true;
+    if (!thread_create_system("Entrada", input_thread_main, nullptr)) { g_input_thread = false; return false; }
+    return true;
+}
 
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
@@ -264,6 +289,7 @@ void serial_write(const char* str) {
 InputEvent poll_input() {
     InputEvent e;
     if (g_events.pop(e)) return e;
+    if (g_input_thread) return {};
     drain_uart();
     if (g_events.pop(e)) return e;
     return {};
