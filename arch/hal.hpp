@@ -98,6 +98,14 @@ namespace hal {
 const char* usb_status();
 } // namespace hal
 
+// v1.3: NVMe nativo (arch/nvme.hpp). nullptr no modo firmware (o disco e do
+// driver do UEFI) e no simulador.
+namespace nvme { struct Bus; }
+namespace hal {
+nvme::Bus*  nvme_bus();
+const char* nvme_status();
+} // namespace hal
+
 // Fila circular pequena de eventos usada pelos decodificadores de entrada.
 struct EventQueue {
     static constexpr uint32_t CAP = 128;

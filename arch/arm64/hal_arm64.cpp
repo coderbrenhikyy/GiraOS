@@ -12,6 +12,7 @@
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
 #include "../xhci.hpp"
+#include "../nvme.hpp"
 #include "../net_native.hpp"
 
 namespace {
@@ -26,6 +27,7 @@ constinit bool          g_fw_mode     = false;
 constinit Ps2KeyboardDecoder   g_kbd{};
 constinit virtio_input::Driver g_vin{};
 constinit xhci::Bus           g_usb{};
+constinit nvme::Bus           g_nvme{};
 constinit uint32_t      g_cpu_count   = 0;
 constinit uint64_t      g_freq        = 0;
 constinit EventQueue    g_events{};
@@ -203,6 +205,10 @@ void init(const BootInfo& info) {
         serial_write("[GiraOS] xHCI nativo: ");
         serial_write(g_usb.desc);
         serial_write("\n");
+        g_nvme.init(*pa);       // v1.3: NVMe nativo (disco PCIe)
+        serial_write("[GiraOS] NVMe nativo: ");
+        serial_write(g_nvme.desc);
+        serial_write("\n");
         if (g_usb.n) kstd::strcat_safe(g_bus_desc, " + USB xHCI", sizeof(g_bus_desc));
     }
 }
@@ -214,6 +220,8 @@ const char* usb_status() {
     g_usb.status(buf, sizeof(buf));
     return buf;
 }
+nvme::Bus* nvme_bus() { return (!g_fw_mode && g_nvme.n) ? &g_nvme : nullptr; }
+const char* nvme_status() { return g_fw_mode ? "modo firmware: o disco NVMe e do driver do UEFI" : g_nvme.desc; }
 bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
 bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
 const char* cpu_features()    { return cpu::features().summary; }

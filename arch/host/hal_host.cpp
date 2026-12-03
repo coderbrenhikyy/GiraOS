@@ -57,6 +57,8 @@ void        thread_reap() {}
 void        idle() { cpu_relax(); }
 const char* kernel_status() { return "simulador hospedeiro: multitarefa cooperativa"; }
 const char* usb_status() { return "simulador hospedeiro: sem USB"; }
+nvme::Bus*  nvme_bus() { return nullptr; }
+const char* nvme_status() { return "simulador hospedeiro: sem NVMe"; }
 const char* arch_name()    { return "Simulador (host)"; }
 const char* hw_bus_info()  { return "Entrada roteirizada"; }
 const char* timer_source() { return "relogio virtual 1 GHz"; }

@@ -11,6 +11,8 @@
 #include "../net/http.hpp"
 #include "../kernel/photo/develop.hpp"
 #include "../kernel/parallel.hpp"
+#include "../arch/nvme.hpp"
+#include "../kernel/crypto/sha2.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
 enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE };
@@ -147,6 +149,7 @@ public:
         else if (is(c, "falha", "fault")) cmd_fault(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "usb")) kv("USB", hal::usb_status());
+        else if (is(c, "nvme")) cmd_nvme(argc, argv);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
         else if (is(c, "retomar", "resume")) { if (need(argc, 2, "retomar <cap_id>")) cmd_pause(argv[1], false); }
@@ -378,6 +381,7 @@ private:
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   Energia: bloquear reiniciar desligar", Tone::NORMAL);
+        con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   usb   sha256 <arquivo>", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -775,6 +779,147 @@ private:
             return;
         }
         con_->line("tipos: div0 ud gp nulo nx ro pilha (thread isolada) | nucleo (panico)", Tone::WARN);
+    }
+
+    // nvme [ler <lba> [blocos] | montar | teste-escrita confirmo]: disco NVMe pelo
+    // driver nativo (arch/nvme.hpp). "montar" le o inicio do disco (ate 64 MiB)
+    // e importa o volume FAT (direto ou na 1a particao MBR) em /discos/nvme0.
+    // "teste-escrita" grava um padrao nos 8 ultimos blocos, confere, e devolve
+    // o conteudo original (exige a palavra "confirmo").
+    void cmd_nvme(int argc, char** argv) {
+        nvme::Bus* bus = hal::nvme_bus();
+        if (!bus) { kv("NVMe", hal::nvme_status()); return; }
+        nvme::Controller& c = bus->c[0];
+        const char* sub = argc > 1 ? argv[1] : nullptr;
+        char l[200];
+        if (!sub) {
+            for (int i = 0; i < bus->n; ++i) {
+                const nvme::Controller& k = bus->c[i];
+                l[0] = '\0';
+                kstd::strcat_safe(l, k.model, sizeof(l));
+                kstd::strcat_safe(l, " (serie ", sizeof(l)); kstd::strcat_safe(l, k.serial, sizeof(l));
+                kstd::strcat_safe(l, ", firmware ", sizeof(l)); kstd::strcat_safe(l, k.firmware, sizeof(l)); kstd::strcat_safe(l, ")", sizeof(l));
+                kv(i ? "NVMe 2" : "NVMe", l);
+                l[0] = '\0';
+                kstd::cat_u64(l, k.blocks, sizeof(l)); kstd::strcat_safe(l, " blocos de ", sizeof(l));
+                kstd::cat_u64(l, k.lba_bytes, sizeof(l)); kstd::strcat_safe(l, " B = ", sizeof(l));
+                kstd::cat_u64(l, k.bytes_total() >> 20, sizeof(l)); kstd::strcat_safe(l, " MiB (namespace ", sizeof(l));
+                kstd::cat_u64(l, k.nsid, sizeof(l)); kstd::strcat_safe(l, " de ", sizeof(l)); kstd::cat_u64(l, k.nn, sizeof(l)); kstd::strcat_safe(l, ")", sizeof(l));
+                kv("Capacidade", l);
+                l[0] = '\0';
+                kstd::strcat_safe(l, "1 fila de E/S por consulta; ate ", sizeof(l)); kstd::cat_u64(l, k.max_xfer / 1024, sizeof(l));
+                kstd::strcat_safe(l, " KiB por comando; lidos ", sizeof(l)); kstd::cat_u64(l, k.rd_blocks, sizeof(l));
+                kstd::strcat_safe(l, " blocos, gravados ", sizeof(l)); kstd::cat_u64(l, k.wr_blocks, sizeof(l));
+                kstd::strcat_safe(l, ", erros ", sizeof(l)); kstd::cat_u64(l, k.errors, sizeof(l));
+                kv("Uso", l);
+            }
+            return;
+        }
+        if (is(sub, "ler", "read")) {
+            int64_t lba = 0, cnt = 1;
+            if (argc < 3 || !kstd::parse_i64(argv[2], lba) || lba < 0 || (argc > 3 && (!kstd::parse_i64(argv[3], cnt) || cnt < 1 || cnt > 128))) {
+                con_->line("uso: nvme ler <lba> [blocos 1..128]", Tone::WARN);
+                return;
+            }
+            size_t bytes = static_cast<size_t>(cnt) * c.lba_bytes;
+            auto* buf = static_cast<uint8_t*>(kmalloc(bytes));
+            if (!buf) { con_->line("nvme: sem memoria", Tone::ERR); return; }
+            uint64_t t0 = hal::read_ticks();
+            bool ok = c.read(static_cast<uint64_t>(lba), static_cast<uint64_t>(cnt), buf);
+            uint64_t us = (hal::read_ticks() - t0) * 1000000 / hal::ticks_per_second();
+            if (!ok) { kfree(buf); con_->line("nvme: leitura falhou (LBA fora do disco ou erro do controlador)", Tone::ERR); return; }
+            uint32_t h = 2166136261u;
+            for (size_t i = 0; i < bytes; ++i) { h ^= buf[i]; h *= 16777619u; }
+            static const char HX[] = "0123456789ABCDEF";
+            for (size_t row = 0; row < 4 && row * 16 < bytes; ++row) {
+                char line[96] = "";
+                kstd::cat_u64_pad(line, row * 16, 4, sizeof(line));
+                kstd::strcat_safe(line, ": ", sizeof(line));
+                char asc[17] = "";
+                for (size_t k = 0; k < 16; ++k) {
+                    uint8_t b = buf[row * 16 + k];
+                    char hx[4] = {HX[b >> 4], HX[b & 15], ' ', 0};
+                    kstd::strcat_safe(line, hx, sizeof(line));
+                    asc[k] = (b >= 32 && b < 127) ? static_cast<char>(b) : '.';
+                }
+                asc[16] = 0;
+                kstd::strcat_safe(line, asc, sizeof(line));
+                con_->line(line, Tone::NORMAL);
+            }
+            char hv[16];
+            kstd::u64_to_hex(h, hv, 8);
+            kstd::strcpy_safe(l, "nvme ler: ", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(cnt), sizeof(l));
+            kstd::strcat_safe(l, " bloco(s) a partir do LBA ", sizeof(l)); kstd::cat_u64(l, static_cast<uint64_t>(lba), sizeof(l));
+            kstd::strcat_safe(l, " em ", sizeof(l)); kstd::cat_u64(l, us, sizeof(l)); kstd::strcat_safe(l, " us; FNV-1a ", sizeof(l));
+            kstd::strcat_safe(l, hv, sizeof(l));
+            con_->line(l, Tone::OK);
+            kfree(buf);
+            return;
+        }
+        if (is(sub, "montar", "mount")) {
+            uint64_t want = c.bytes_total();
+            if (want > (64ull << 20)) want = 64ull << 20;
+            uint64_t nblk = want / c.lba_bytes;
+            auto* img = static_cast<uint8_t*>(kmalloc(static_cast<size_t>(nblk * c.lba_bytes)));
+            if (!img) { con_->line("nvme montar: sem memoria para ler o inicio do disco", Tone::ERR); return; }
+            uint64_t t0 = hal::read_ticks();
+            bool ok = c.read(0, nblk, img);
+            uint64_t us = (hal::read_ticks() - t0) * 1000000 / hal::ticks_per_second();
+            if (!ok) { kfree(img); con_->line("nvme montar: leitura falhou", Tone::ERR); return; }
+            OmniFS& fs = *ctx_.fs;
+            int base = apps::ensure_dir(fs, "/discos");
+            int old = fs.find_child(base, "nvme0");
+            if (old >= 0) fs.remove_tree(old);
+            int dest = fs.create(base, "nvme0", true);
+            fat::MountResult R = fat::mount_image(fs, img, nblk * c.lba_bytes, dest);
+            kfree(img);
+            kstd::strcpy_safe(l, "nvme: ", sizeof(l)); kstd::cat_u64(l, (nblk * c.lba_bytes) >> 20, sizeof(l));
+            kstd::strcat_safe(l, " MiB lidos em ", sizeof(l)); kstd::cat_u64(l, us / 1000, sizeof(l));
+            kstd::strcat_safe(l, " ms (", sizeof(l)); kstd::cat_u64(l, us ? (nblk * c.lba_bytes) * 1000000 / us >> 20 : 0, sizeof(l));
+            kstd::strcat_safe(l, " MiB/s)", sizeof(l));
+            con_->line(l, Tone::NORMAL);
+            if (!R.ok) { fs.remove_tree(dest); kstd::strcpy_safe(l, "nvme montar: ", sizeof(l)); kstd::strcat_safe(l, R.error ? R.error : "sem volume FAT", sizeof(l)); con_->line(l, Tone::ERR); return; }
+            kstd::strcpy_safe(l, "nvme montar: FAT", sizeof(l)); kstd::cat_u64(l, R.fat_bits, sizeof(l));
+            kstd::strcat_safe(l, " '", sizeof(l)); kstd::strcat_safe(l, R.label, sizeof(l));
+            kstd::strcat_safe(l, "' em /discos/nvme0: ", sizeof(l)); kstd::cat_u64(l, R.files, sizeof(l));
+            kstd::strcat_safe(l, " arquivos, ", sizeof(l)); kstd::cat_u64(l, R.dirs, sizeof(l)); kstd::strcat_safe(l, " pastas (copia em RAM, somente leitura no disco)", sizeof(l));
+            con_->line(l, Tone::OK);
+            return;
+        }
+        if (is(sub, "teste-escrita")) {
+            if (argc < 3 || !is(argv[2], "confirmo")) {
+                con_->line("nvme teste-escrita confirmo: grava um padrao nos 8 ultimos blocos do disco, confere e devolve o conteudo original", Tone::WARN);
+                return;
+            }
+            uint64_t n = 8, lba = c.blocks - n;
+            size_t bytes = static_cast<size_t>(n * c.lba_bytes);
+            auto* orig = static_cast<uint8_t*>(kmalloc(bytes));
+            auto* pat = static_cast<uint8_t*>(kmalloc(bytes));
+            auto* back = static_cast<uint8_t*>(kmalloc(bytes));
+            bool ok = orig && pat && back && c.read(lba, n, orig);
+            const char* step = ok ? nullptr : "ler o original";
+            if (ok) {
+                for (size_t i = 0; i < bytes; ++i) pat[i] = static_cast<uint8_t>((i * 131u + (i >> 9) * 7u) ^ 0xA5u);
+                ok = c.write(lba, n, pat) && c.flush();
+                if (!ok) step = "gravar o padrao";
+            }
+            bool same = false;
+            if (ok) {
+                ok = c.read(lba, n, back);
+                same = ok && memcmp(back, pat, bytes) == 0;
+                if (!ok) step = "reler o padrao";
+            }
+            bool restored = orig && c.write(lba, n, orig) && c.flush() && c.read(lba, n, back) && memcmp(back, orig, bytes) == 0;
+            kstd::strcpy_safe(l, "nvme teste-escrita (LBA ", sizeof(l)); kstd::cat_u64(l, lba, sizeof(l));
+            kstd::strcat_safe(l, "..", sizeof(l)); kstd::cat_u64(l, lba + n - 1, sizeof(l)); kstd::strcat_safe(l, "): ", sizeof(l));
+            if (step) { kstd::strcat_safe(l, "falhou ao ", sizeof(l)); kstd::strcat_safe(l, step, sizeof(l)); }
+            else kstd::strcat_safe(l, same ? "padrao gravado e relido igual" : "padrao relido DIFERENTE", sizeof(l));
+            kstd::strcat_safe(l, restored ? "; conteudo original devolvido e conferido" : "; ATENCAO: original nao conferido", sizeof(l));
+            con_->line(l, (ok && same && restored) ? Tone::OK : Tone::ERR);
+            kfree(orig); kfree(pat); kfree(back);
+            return;
+        }
+        con_->line("uso: nvme | nvme ler <lba> [blocos] | nvme montar | nvme teste-escrita confirmo", Tone::WARN);
     }
 
     // paralelo [teste]: trabalho de dados dividido entre as CPUs (kernel/parallel.hpp).
@@ -1442,6 +1587,24 @@ private:
             forge::RunResult R = c[0] == 'p' ? forge::run_script_node(fs, n, forge::Lang::PYTHON) : c[0] == 'n' ? forge::run_script_node(fs, n, forge::Lang::JS) : forge::run_shell_node(fs, n);
             apps::report_run(*con_, fs.node(n).name, R.engine, R.ok, R.exit_code, R.instructions, R.out, &R.err);
             R.release();
+            return true;
+        }
+        if (is(c, "sha256", "sha256sum")) {                // integridade de arquivos (ex.: copiados do NVMe)
+            if (!need(argc, 2, "sha256 <arquivo>")) return true;
+            int n = need_node(argv[1]);
+            if (n < 0) return true;
+            const OmniNode& nd = fs.node(n);
+            if (nd.is_dir) { con_->line("sha256: e uma pasta", Tone::ERR); return true; }
+            crypto::Sha256 h;
+            h.update(apps::bytes(nd), static_cast<size_t>(nd.size_bytes));
+            uint8_t d[32];
+            h.final(d);
+            static const char HX[] = "0123456789abcdef";
+            char l[128] = "";
+            for (int i = 0; i < 32; ++i) { char t[3] = {HX[d[i] >> 4], HX[d[i] & 15], 0}; kstd::strcat_safe(l, t, sizeof(l)); }
+            kstd::strcat_safe(l, "  ", sizeof(l));
+            kstd::strcat_safe(l, argv[1], sizeof(l));
+            con_->line(l, Tone::NORMAL);
             return true;
         }
         if (is(c, "inspecionar", "inspect")) { if (need(argc, 2, "inspecionar <arquivo>")) { int n = need_node(argv[1]); if (n >= 0) apps::inspect_node(fs, n, *con_); } return true; }

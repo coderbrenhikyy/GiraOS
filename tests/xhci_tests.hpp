@@ -89,3 +89,20 @@ void test_xhci() {
     kb.report(cc, 4, 9100, k, q);
     CHECK(q.empty(), "xhci: relatorio curto ignorado");
 }
+
+// v1.3: partes puras do driver NVMe (arch/nvme.hpp): PRP e textos do Identify.
+inline void test_nvme_unit() {
+    uint64_t list[512] = {};
+    uint64_t p1 = 0, p2 = 0;
+    const uint64_t base = 0x100000;
+    CHECK(nvme::build_prp(base, 512, list, p1, p2) && p1 == base && p2 == 0, "nvme PRP: 1 pagina so usa PRP1");
+    CHECK(nvme::build_prp(base, 8192, list, p1, p2) && p2 == base + 4096, "nvme PRP: 2 paginas = PRP2 aponta a 2a pagina");
+    CHECK(nvme::build_prp(base, 65536, list, p1, p2) && p2 == nvme::phys(list) && list[0] == base + 4096 && list[14] == base + 15 * 4096,
+          "nvme PRP: 16 paginas = PRP2 aponta a lista com as paginas 2..16");
+    CHECK(!nvme::build_prp(base, 0, list, p1, p2), "nvme PRP: transferencia vazia recusada");
+    CHECK(!nvme::build_prp(base, 4096u * 600, list, p1, p2), "nvme PRP: maior que uma lista recusada");
+    const uint8_t raw[8] = {'Q', 'E', 0x01, 'M', 'U', ' ', ' ', ' '};
+    char out[16];
+    nvme::id_string(raw, 8, out, sizeof(out));
+    CHECK(kstd::streq(out, "QE MU"), "nvme Identify: espacos finais cortados e byte de controle vira espaco");
+}

@@ -45,6 +45,7 @@ if [[ "${1:-}" == "qemu" ]]; then
     # v1.3: USB nativo (xHCI): escolha automatica do modo, teclado/tablet/mouse USB, UHCI e hub ficam no firmware
     echo "=== QEMU: USB nativo (xHCI) em x86_64 e ARM64 ==="
     python3 tests/qemu_usb_test.py
+    python3 tests/qemu_nvme_test.py
     exit 0
 fi
 

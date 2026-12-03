@@ -12,6 +12,7 @@
 #include "../arch/serial_decoder.hpp"
 #include "../arch/input_map.hpp"
 #include "../arch/xhci.hpp"
+#include "../arch/nvme.hpp"
 #include "../arch/soc.hpp"
 #include "../kernel/archive.hpp"
 #include "../kernel/fat.hpp"
@@ -2613,6 +2614,7 @@ int main(int argc, char** argv) {
         if (want("keyboard")) test_keyboard();
         if (want("hid")) test_hid();
         if (want("xhci")) test_xhci();
+        if (want("nvme")) test_nvme_unit();
         if (want("soc")) test_soc();
         if (want("vfs")) test_vfs();
         if (want("sched")) test_sched();
