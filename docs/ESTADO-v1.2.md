@@ -1036,7 +1036,7 @@ Ao fechar este pacote, a conferência das capturas mostrou que faltava `arm64_na
 
 **Resultado:** nas quatro rodadas do `./build.sh qemu`, **todas as verificações passaram**: 10 de 10 no modo nativo e 11 de 11 no modo firmware, nas duas arquiteturas. O ARM64 em modo firmware, que caía, agora abre o Navegador em `https://example.com/` e continua respondendo. O `fsck.fat` não acha erro na FAT, e o histórico do Navegador (47 bytes) ficou gravado no volume de boot.
 
-**O sistema não mudou.** Os dois `.EFI` recompilados depois da correção são iguais aos deste pacote byte a byte, exceto o `TimeDateStamp` do cabeçalho PE. As ISOs entregues continuam valendo. A matriz de emuladores (2.20) não usou vvfat: deu boot pela ISO, como CD ou como disco. Por isso não foi afetada.
+**O sistema não mudou.** Os dois `.EFI` recompilados depois da correção são iguais aos deste pacote byte a byte, exceto o `TimeDateStamp` do cabeçalho PE. As ISOs entregues continuam valendo. A matriz de emuladores (2.20) não usou vvfat: deu boot pela ISO, como CD ou como disco. Por isso não foi afetada. O `./build.sh test` (simulador, 649 testes) não foi repetido depois de `acc0ebe`, porque a correção não muda nada do que ele compila ou executa: `tools/qemu_run.py` e `tests/qemu_net_test.py` só rodam no `./build.sh qemu`, e a mudança no `tools/make_iso.py` é um parâmetro novo, desligado por padrão.
 
 **Observações:**
 - a queda é um defeito do QEMU (vvfat): um convidado não deveria conseguir derrubar o emulador;
