@@ -19,3 +19,8 @@ Esses arquivos têm licença própria e não são distribuídos com o GiraOS.
 `giraos.cfg` sai com `modo=firmware` (teclado, mouse, controles e toque pelo USB do firmware).
 No UEFI do Pi 4, o limite de 3 GiB de RAM vem ligado; desative em *Device Manager → Raspberry Pi
 Configuration → Advanced* se quiser usar toda a memória.
+
+**v1.3.** No `modo=firmware` o núcleo continua cooperativo (o UEFI é dono das interrupções e do USB), que
+é o caminho recomendado no Pi. `modo=nativo` liga o núcleo preemptivo do ARM64 (GIC pela MADT, timer pela
+GTDT, outros núcleos por PSCI) e os drivers próprios (xHCI, NVMe), mas **nada disso foi testado num Pi**:
+só no QEMU `virt`. O Pi 4 tem GIC-400 (GICv2) e o USB atrás do chip VL805 em PCIe, que o driver xHCI nunca viu.
