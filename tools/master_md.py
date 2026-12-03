@@ -90,8 +90,12 @@ def montar(narrativa, saida):
     out.append('> Ficam **só no .zip**:\n')
     for n, tam, nota in gerados:
         out.append('> - `%s` (%s KB): %s;\n' % (n, format(round(tam / 1024), ',').replace(',', '.'), nota))
-    tam_bin = sum(t for _, t, _ in binarios)
-    out.append('> - %d imagens PNG de `docs/capturas/` (%s MB);\n' % (len(binarios), ('%.1f' % (tam_bin / 1e6)).replace('.', ',')))
+    mb = lambda fs: ('%.1f' % (sum(t for _, t, _ in fs) / 1e6)).replace('.', ',')
+    png = [f for f in binarios if f[0].endswith('.png')]
+    outros = [f for f in binarios if not f[0].endswith('.png')]
+    out.append('> - %d imagens PNG de `docs/capturas/` (%s MB);\n' % (len(png), mb(png)))
+    for n, tam, _ in outros:
+        out.append('> - `%s` (%s MB, binário);\n' % (n, mb([(n, tam, '')])))
     out.append('> - os binários UEFI compilados, as fixtures de teste e as capturas da vitrine (gerados pelo `./build.sh test`).\n\n')
     for n, _ in incluidos:
         out.append('- `%s`\n' % n)
