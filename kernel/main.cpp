@@ -123,6 +123,65 @@ void kernel_init(BootInfo* bi) {
     g_loop.frame_interval = g_loop.freq >= 60 ? g_loop.freq / 60 : 1;
     g_loop.next_frame = g_loop.start;
     g_loop.window_start = g_loop.start;
+
+    // v1.3: interrupcoes, preempcao e SMP (x86_64 nativo). Daqui em diante este
+    // fluxo e a "thread 0" (interface) e os workers do ps viram threads reais.
+    bool pre = hal::threads_start(*bi);
+    hal::serial_write("[GiraOS Elite] Nucleo: ");
+    hal::serial_write(hal::kernel_status());
+    hal::serial_write(pre ? "\n" : " (laco cooperativo)\n");
+    g_loop.window_start = hal::read_ticks();
+}
+
+namespace {
+// Falhas isoladas pelo nucleo: registradas uma vez na serial (o tratador de
+// interrupcao nao escreve na serial; quem escreve e a thread da interface).
+void report_isolated_faults() {
+    for (auto& th : kt::sys().th) {
+        if (th.st != kt::St::FAULTED || th.reported) continue;
+        kt::Thread s;
+        if (!kt::snapshot(th.id, s)) continue;
+        th.reported = 1;
+        char m[256], h[24];
+        kstd::strcpy_safe(m, "[GiraOS Elite] Falha isolada: thread '", sizeof(m));
+        kstd::strcat_safe(m, s.name, sizeof(m));
+        kstd::strcat_safe(m, "' (id ", sizeof(m)); kstd::cat_u64(m, s.id, sizeof(m));
+        kstd::strcat_safe(m, ", CPU ", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(s.last_cpu < 0 ? 0 : s.last_cpu), sizeof(m));
+        kstd::strcat_safe(m, "): ", sizeof(m)); kstd::strcat_safe(m, kt::vector_name(s.fault_vec), sizeof(m));
+        kstd::u64_to_hex(s.fault_rip, h, 1); kstd::strcat_safe(m, " em RIP ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
+        if (s.fault_vec == 14 || s.fault_vec == 8) {
+            kstd::u64_to_hex(s.fault_addr, h, 1); kstd::strcat_safe(m, ", endereco ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
+            if (s.fault_addr >= s.stack_lo - 4096 && s.fault_addr < s.stack_lo) kstd::strcat_safe(m, " (pagina de guarda: estouro de pilha)", sizeof(m));
+        }
+        kstd::u64_to_hex(s.fault_err, h, 1); kstd::strcat_safe(m, ", codigo ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
+        kstd::strcat_safe(m, ". O resto do sistema segue.\n", sizeof(m));
+        hal::serial_write(m);
+    }
+}
+} // namespace
+
+// Tela de panico (chamada pela arquitetura com tudo parado). Usa so o
+// compositor ja iniciado; se falhar de novo, o texto ja saiu pela serial.
+void kernel_panic_screen(const char* text) {
+    static uint32_t once = 0;
+    if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
+    Compositor& g = g_gfx;
+    if (!g.width() || !g.height()) return;
+    g.reset_clip();
+    g.fill_rect(0, 0, static_cast<int32_t>(g.width()), static_cast<int32_t>(g.height()), Color{0x3A, 0x0A, 0x0E, 0xFF});
+    int32_t y = 32;
+    char line[160];
+    for (const char* p = text; *p;) {
+        size_t n = 0;
+        while (p[n] && p[n] != '\n' && n + 1 < sizeof(line)) { line[n] = p[n]; ++n; }
+        line[n] = '\0';
+        int32_t big = g.width() >= 1600 ? 2 : 1;   // telas grandes: texto maior
+        g.text(32, y, line, y == 32 ? Color{0xFF, 0xD0, 0xD0, 0xFF} : Color{0xF2, 0xF2, 0xF2, 0xFF}, y == 32 ? 2 * big : big);
+        y += y == 32 ? 40 * big : 20 * big;
+        p += n;
+        if (*p == '\n') ++p;
+    }
+    g.present();
 }
 
 void kernel_step() {
@@ -137,13 +196,14 @@ void kernel_step() {
         g_desktop.handle_input(ev);
     }
     uint64_t t1 = hal::read_ticks();
+    bool worked = events > 0;   // houve trabalho nesta volta? (senao a thread 0 dorme ate o proximo tick)
     if (events) { L.busy += t1 - t0; g_sched.account(TaskScheduler::SVC_INPUT, t1 - t0); }
 
     // 1b. Rede: quadros recebidos e temporizadores (ARP/DHCP/DNS) em microssegundos.
     {
         uint64_t el = t1 - L.start;
         uint64_t now_us = el / L.freq * 1000000ULL + (el % L.freq) * 1000000ULL / L.freq;
-        if (net::stack().poll(now_us)) L.busy += hal::read_ticks() - t1;
+        if (net::stack().poll(now_us)) { L.busy += hal::read_ticks() - t1; worked = true; }
     }
 
     // 2. Quadro a 60 Hz: workers cooperativos + composicao sob demanda.
@@ -158,9 +218,11 @@ void kernel_step() {
 
         uint64_t a0 = hal::read_ticks();
         if (g_player.pump()) { uint64_t a1 = hal::read_ticks(); L.busy += a1 - a0; }
-        uint64_t budget = L.freq / 500; // ate 2 ms por quadro para os workers
-        uint64_t used = g_sched.run_workers(budget);
-        L.busy += used;
+        if (!kt::available()) {
+            uint64_t budget = L.freq / 500; // ate 2 ms por quadro para os workers (modo cooperativo)
+            uint64_t used = g_sched.run_workers(budget);
+            L.busy += used;
+        }
 
         ++L.slots;
         if (g_desktop.wants_frame()) {
@@ -172,6 +234,7 @@ void kernel_step() {
             g_sched.account(TaskScheduler::SVC_COMPOSITOR, r1 - r0);
             ++L.frames;
             ++g_stats.frames_total;
+            worked = true;
         }
     }
 
@@ -199,11 +262,19 @@ void kernel_step() {
         }
         uint64_t busy = kstd::min_u64(L.busy, elapsed);
         g_stats.cpu_pct_x10 = static_cast<uint32_t>((busy * 1000) / elapsed);
+        uint64_t idle_ticks = elapsed - busy;
+        if (kt::available()) {
+            // preemptivo: CPU% = media das CPUs online (100% - tempo das threads ociosas)
+            kt::roll_window(now);
+            g_stats.cpu_pct_x10 = kt::system_busy_x10();
+            idle_ticks = elapsed * (1000 - kstd::min_u64(g_stats.cpu_pct_x10, 1000)) / 1000;
+            report_isolated_faults();
+        }
         // arredonda ao mais proximo: 60 oportunidades em 1,004 s sao 60 FPS, nao 59
         g_stats.fps = static_cast<uint32_t>((L.slots * L.freq + elapsed / 2) / elapsed);
         g_stats.redraw_fps = static_cast<uint32_t>((L.frames * L.freq + elapsed / 2) / elapsed);
         g_stats.frame_us = L.frames ? static_cast<uint32_t>((L.render_ticks * 1000000ULL / L.freq) / L.frames) : 0;
-        g_sched.account(TaskScheduler::SVC_IDLE, elapsed - busy);
+        g_sched.account(TaskScheduler::SVC_IDLE, idle_ticks);
         g_sched.roll_window(elapsed);
         g_desktop.on_second();
         L.window_start = now;
@@ -213,7 +284,10 @@ void kernel_step() {
         L.render_ticks = 0;
     }
 
-    hal::cpu_relax();
+    // Preemptivo: sem trabalho, a thread 0 dorme ate o proximo tick (<= 1 ms) e as
+    // outras threads usam a CPU 0; com trabalho (rajada de rede, entrada) segue direto.
+    if (worked && kt::available()) hal::cpu_relax();
+    else hal::idle();
 }
 
 Compositor&         kernel_compositor() { return g_gfx; }

@@ -141,6 +141,8 @@ public:
         else if (is(c, "tree", "arvore")) { con_->line("/", Tone::ACCENT); tree(OmniFS::ROOT, 1); }
         else if (is(c, "ps", "tarefas")) cmd_ps();
         else if (is(c, "spawn", "iniciar")) cmd_spawn(argc > 1 ? argv[1] : "primos");
+        else if (is(c, "cpus", "nucleos")) cmd_cpus();
+        else if (is(c, "falha", "fault")) cmd_fault(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
         else if (is(c, "retomar", "resume")) { if (need(argc, 2, "retomar <cap_id>")) cmd_pause(argv[1], false); }
@@ -368,10 +370,10 @@ private:
     // ---------- comandos ----------
     void cmd_help() {
         con_->line("Arquivos : ls cd pwd cat mkdir touch rm mv tree echo txt > arq (>> anexa)", Tone::NORMAL);
-        con_->line("Tarefas  : ps spawn [primos|collatz|hash] kill pausar retomar <cap>", Tone::NORMAL);
+        con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us]", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
-        con_->line("Testes   : stress bench   Energia: bloquear reiniciar desligar", Tone::NORMAL);
+        con_->line("Testes   : stress bench falha <tipo>   Energia: bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -604,16 +606,31 @@ private:
 public:
     static const char* state_name(const SovereignTask& t) {
         if (t.kind == TaskKind::KERNEL) return "NUCLEO";
+        if (t.state == TaskState::FAULTED) return "FALHOU";
+        if (t.zombie) return "SAINDO";
         if (t.state == TaskState::PAUSED) return "PAUSADA";
         return t.cpu_pct_x10 > 0 ? "EXECUTANDO" : "PRONTA";
     }
 
     static void progress(const SovereignTask& t, char* out, size_t n) {
         out[0] = '\0';
+        if (t.state == TaskState::FAULTED) {             // a excecao que isolou a thread
+            char h[24];
+            const char* v = kt::vector_name(t.fault_vec);
+            size_t k = 0;
+            while (v[k] && v[k] != ' ' && k + 1 < n) { out[k] = v[k]; ++k; }
+            out[k] = '\0';
+            kstd::u64_to_hex(t.fault_vec == 14 ? t.fault_addr : t.fault_rip, h, 1);
+            kstd::strcat_safe(out, t.fault_vec == 14 ? " end. " : " RIP ", n);
+            kstd::strcat_safe(out, h, n);
+            return;
+        }
         switch (t.job) {
             case JobType::PRIMES:  kstd::cat_u64(out, t.st[1], n); kstd::strcat_safe(out, " primos", n); break;
             case JobType::COLLATZ: kstd::strcat_safe(out, "max ", n); kstd::cat_u64(out, t.st[1], n); kstd::strcat_safe(out, " passos", n); break;
             case JobType::HASH:    kstd::cat_u64(out, t.st[2] >> 20, n); kstd::strcat_safe(out, " MiB hash", n); break;
+            case JobType::LOOP:    kstd::cat_u64(out, t.st[0] >> 20, n); kstd::strcat_safe(out, " Mi voltas", n); break;
+            case JobType::FAULT:   kstd::strcat_safe(out, t.st[1] ? "sem falha (protecao ausente)" : "aguardando", n); break;
             default:               kstd::strcat_safe(out, "-", n); break;
         }
     }
@@ -629,13 +646,104 @@ private:
         JobType j = JobType::PRIMES;
         if (is(kind, "collatz")) j = JobType::COLLATZ;
         else if (is(kind, "hash")) j = JobType::HASH;
-        else if (!is(kind, "primos", "primes")) { con_->line("tipos: primos, collatz, hash", Tone::WARN); return; }
+        else if (is(kind, "laco", "loop")) j = JobType::LOOP;
+        else if (!is(kind, "primos", "primes")) { con_->line("tipos: primos, collatz, hash, laco", Tone::WARN); return; }
+        if (TaskScheduler::needs_preemption(j) && !TaskScheduler::preemptive()) {
+            con_->line("spawn laco: exige multitarefa preemptiva (x86_64 no modo nativo); aqui ele travaria o sistema", Tone::ERR);
+            return;
+        }
         uint32_t id = ctx_.sched->spawn_job(j);
         char msg[64];
         if (id == 0) { con_->line("spawn: tabela de tarefas cheia", Tone::ERR); return; }
         kstd::strcpy_safe(msg, "tarefa criada: CAP ", sizeof(msg));
         kstd::cat_u64(msg, id, sizeof(msg));
         con_->line(msg, Tone::OK);
+    }
+
+    // cpus: nucleos, carga por CPU, interrupcoes e threads de kernel.
+    void cmd_cpus() {
+        kv("Nucleo", hal::kernel_status());
+        if (!kt::available()) {
+            char v[64] = "";
+            kstd::cat_u64(v, hal::cpu_count(), sizeof(v));
+            kstd::strcat_safe(v, " na MADT; o laco usa 1", sizeof(v));
+            kv("Processadores", v);
+            return;
+        }
+        const kt::System& s = kt::sys();
+        con_->line("CPU  APIC  ESTADO   OCUPADA  TICKS      TROCAS     ATUAL", Tone::ACCENT);
+        for (uint32_t c = 0; c < s.ncpu; ++c) {
+            const kt::Cpu& k = s.cpu[c];
+            char line[160];
+            line[0] = '\0';
+            kstd::cat_u64(line, c, sizeof(line));
+            pad(line, 5, sizeof(line)); kstd::cat_u64(line, k.apic_id, sizeof(line));
+            pad(line, 11, sizeof(line)); kstd::strcat_safe(line, k.online ? "online" : "falhou", sizeof(line));
+            pad(line, 20, sizeof(line)); kstd::cat_u64(line, k.busy_pct_x10 / 10, sizeof(line));
+            kstd::strcat_safe(line, ".", sizeof(line)); kstd::cat_u64(line, k.busy_pct_x10 % 10, sizeof(line)); kstd::strcat_safe(line, "%", sizeof(line));
+            pad(line, 29, sizeof(line)); kstd::cat_u64(line, k.ticks, sizeof(line));
+            pad(line, 40, sizeof(line)); kstd::cat_u64(line, k.switches, sizeof(line));
+            pad(line, 51, sizeof(line)); kstd::strcat_safe(line, k.cur ? k.cur->name : "-", sizeof(line));
+            con_->line(line, k.online ? Tone::OK : Tone::ERR);
+        }
+        con_->line("ID   THREAD            PRIO    ESTADO      CPU  USO     TROCAS", Tone::ACCENT);
+        for (const auto& th : s.th) {
+            if (th.st == kt::St::FREE) continue;
+            char line[160];
+            line[0] = '\0';
+            kstd::cat_u64(line, th.id, sizeof(line));
+            pad(line, 5, sizeof(line)); kstd::strcat_safe(line, th.name, sizeof(line));
+            pad(line, 23, sizeof(line)); kstd::strcat_safe(line, th.prio == kt::P_HIGH ? "alta" : th.prio == kt::P_IDLE ? "ociosa" : "normal", sizeof(line));
+            pad(line, 31, sizeof(line)); kstd::strcat_safe(line, kt::state_name(th.st), sizeof(line));
+            pad(line, 43, sizeof(line));
+            if (th.last_cpu >= 0) kstd::cat_u64(line, static_cast<uint64_t>(th.last_cpu), sizeof(line)); else kstd::strcat_safe(line, "-", sizeof(line));
+            pad(line, 48, sizeof(line)); kstd::cat_u64(line, th.cpu_pct_x10 / 10, sizeof(line));
+            kstd::strcat_safe(line, ".", sizeof(line)); kstd::cat_u64(line, th.cpu_pct_x10 % 10, sizeof(line)); kstd::strcat_safe(line, "%", sizeof(line));
+            pad(line, 56, sizeof(line)); kstd::cat_u64(line, th.switches, sizeof(line));
+            con_->line(line, th.st == kt::St::FAULTED ? Tone::ERR : Tone::NORMAL);
+        }
+        char v[96] = "";
+        kstd::cat_u64(v, s.faults, sizeof(v));
+        kstd::strcat_safe(v, " (o resto do sistema seguiu)", sizeof(v));
+        kv("Falhas isoladas", v);
+    }
+
+    // falha <tipo>: diagnostico do isolamento. Cria uma thread que provoca a
+    // excecao escolhida; o nucleo deve encerrar so ela. "falha nucleo" provoca a
+    // excecao na propria thread da interface: tela de panico (o sistema para).
+    void cmd_fault(const char* kind) {
+        struct K { const char* name; FaultKind k; const char* what; };
+        static constexpr K KINDS[] = {
+            {"div0", FaultKind::DIV0, "divisao por zero (#DE)"},
+            {"ud", FaultKind::UD, "instrucao invalida (#UD)"},
+            {"gp", FaultKind::GP, "endereco nao canonico (#GP)"},
+            {"nulo", FaultKind::NULLPTR, "leitura no endereco 0 (#PF, pagina 0 ausente)"},
+            {"nx", FaultKind::NX, "execucao de dado gravavel (#PF, NX)"},
+            {"ro", FaultKind::RODATA, "escrita em dado somente leitura (#PF, W^X)"},
+            {"pilha", FaultKind::STACK, "recursao sem fim (pagina de guarda, #PF/#DF)"},
+        };
+        if (!kt::available()) {
+            con_->line("falha: exige multitarefa preemptiva (x86_64 no modo nativo)", Tone::ERR);
+            return;
+        }
+        if (kind && is(kind, "nucleo")) {
+            con_->line("provocando #UD na thread da interface: o sistema vai parar com a tela de panico", Tone::WARN);
+            __builtin_trap();
+            return;
+        }
+        for (const K& k : KINDS) {
+            if (!kind || !is(kind, k.name)) continue;
+            uint32_t id = ctx_.sched->spawn_job(JobType::FAULT, k.name, false, static_cast<uint64_t>(k.k));
+            if (!id) { con_->line("falha: tabela de tarefas cheia", Tone::ERR); return; }
+            char msg[128];
+            kstd::strcpy_safe(msg, "thread de teste criada (CAP ", sizeof(msg));
+            kstd::cat_u64(msg, id, sizeof(msg));
+            kstd::strcat_safe(msg, "): ", sizeof(msg));
+            kstd::strcat_safe(msg, k.what, sizeof(msg));
+            con_->line(msg, Tone::OK);
+            return;
+        }
+        con_->line("tipos: div0 ud gp nulo nx ro pilha (thread isolada) | nucleo (panico)", Tone::WARN);
     }
 
     bool parse_cap(const char* s, uint32_t& cap) {
@@ -714,7 +822,11 @@ private:
         kv("CPU", bi.cpu_vendor);
         v[0] = '\0';
         uint32_t cpus = hal::cpu_count();
-        if (cpus) { kstd::cat_u64(v, cpus, sizeof(v)); kstd::strcat_safe(v, " (ACPI MADT; nucleo usa 1)", sizeof(v)); }
+        if (cpus) {
+            kstd::cat_u64(v, cpus, sizeof(v));
+            if (kt::available()) { kstd::strcat_safe(v, " (ACPI MADT; ", sizeof(v)); kstd::cat_u64(v, kt::online_cpus(), sizeof(v)); kstd::strcat_safe(v, " em uso)", sizeof(v)); }
+            else kstd::strcat_safe(v, " (ACPI MADT; laco cooperativo usa 1)", sizeof(v));
+        }
         else kstd::strcpy_safe(v, "desconhecido", sizeof(v));
         kv("Processadores", v);
         v[0] = '\0';

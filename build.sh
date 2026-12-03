@@ -18,7 +18,7 @@ SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 
 echo "=== [1/2] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
-    $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp \
+    $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp arch/x86_64/kernel_x86.cpp \
     -o build/x86_64/EFI/BOOT/BOOTX64.EFI
 
 echo "=== [2/2] GiraOS Elite v$VER — ARM64 (AArch64) ==="
@@ -39,6 +39,9 @@ if [[ "${1:-}" == "qemu" ]]; then
         echo "=== QEMU $arch: rede de ponta a ponta (modo firmware, SNP do UEFI) ==="
         python3 tests/qemu_net_test.py $arch --firmware
     done
+    # v1.3: interrupcoes, preempcao, SMP (-smp 1/2/4), falhas isoladas, paginacao propria e panico
+    echo "=== QEMU x86_64: nucleo preemptivo (IDT, LAPIC, threads, SMP, falhas isoladas, panico) ==="
+    python3 tests/qemu_kernel_test.py
     exit 0
 fi
 

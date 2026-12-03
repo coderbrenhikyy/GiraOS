@@ -1863,6 +1863,7 @@ void test_profile_photo(Sim& s) {
 #include "apps_tests.hpp"
 #include "media_tests.hpp"
 #include "fuzz_tests.hpp"
+#include "kthread_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2611,6 +2612,7 @@ int main(int argc, char** argv) {
         if (want("soc")) test_soc();
         if (want("vfs")) test_vfs();
         if (want("sched")) test_sched();
+        if (want("kthread")) test_kthread();
         if (want("mm_exclusions")) test_mm_exclusions();
         if (want("compositor_primitives")) test_compositor_primitives();
         if (want("compositor_blt")) test_compositor_blt();

@@ -79,6 +79,18 @@ audio::Sink* audio_sink();                       // nullptr se nao ha hardware d
 const char*  audio_status();
 } // namespace hal
 
+// v1.3: interrupcoes reais, multitarefa preemptiva e SMP (kernel/kthread.hpp).
+// Por enquanto so o x86_64 no modo nativo; nas outras plataformas
+// threads_start() devolve false e o laco cooperativo continua como antes.
+namespace hal {
+bool        threads_start(const BootInfo& info); // fim do kernel_init: IDT, timer, paginacao, CPUs
+// Cria uma thread de kernel em prioridade normal (qualquer CPU). 0 = indisponivel/cheio.
+uint32_t    thread_create(const char* name, void (*entry)(void*), void* arg, bool start_paused);
+void        thread_reap();                        // devolve pilhas de threads encerradas (so a thread 0)
+void        idle();                               // fim do kernel_step: dorme ate o proximo tick (ou "pause")
+const char* kernel_status();                      // descricao (APIC, timer, paginacao) para cpus/sys
+} // namespace hal
+
 // Fila circular pequena de eventos usada pelos decodificadores de entrada.
 struct EventQueue {
     static constexpr uint32_t CAP = 128;

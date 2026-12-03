@@ -65,6 +65,39 @@ inline uint32_t madt_cpu_count(uint64_t rsdp_addr) {
     return count;
 }
 
+// MADT (x86): IDs dos LAPICs habilitados (tipos 0 e 9), na ordem da tabela.
+// Entradas so "online capable" (bit 1 sem o bit 0) ficam de fora: nao estao
+// presentes no boot. Retorna quantos IDs foram gravados.
+inline uint32_t madt_apic_ids(uint64_t rsdp_addr, uint32_t* ids, uint32_t max) {
+    const uint8_t* madt = find_table(rsdp_addr, "APIC");
+    if (!madt) return 0;
+    uint32_t len = rd32(madt + 4), n = 0;
+    for (uint32_t off = 44; off + 2 <= len && n < max;) {
+        uint8_t type = madt[off];
+        uint8_t elen = madt[off + 1];
+        if (elen < 2 || off + elen > len) break;
+        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x1)) ids[n++] = madt[off + 3];
+        else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x1)) ids[n++] = rd32(madt + off + 4);
+        off += elen;
+    }
+    return n;
+}
+
+// MADT (x86): enderecos MMIO dos IOAPICs (tipo 1).
+inline uint32_t madt_ioapics(uint64_t rsdp_addr, uint64_t* addrs, uint32_t max) {
+    const uint8_t* madt = find_table(rsdp_addr, "APIC");
+    if (!madt) return 0;
+    uint32_t len = rd32(madt + 4), n = 0;
+    for (uint32_t off = 44; off + 2 <= len && n < max;) {
+        uint8_t type = madt[off];
+        uint8_t elen = madt[off + 1];
+        if (elen < 2 || off + elen > len) break;
+        if (type == 1 && elen >= 12) addrs[n++] = rd32(madt + off + 4);
+        off += elen;
+    }
+    return n;
+}
+
 struct SpcrInfo {
     uint64_t base = 0;
     uint8_t  interface_type = 0xFF; // 0x03 = PL011, 0x0D/0x0E = SBSA

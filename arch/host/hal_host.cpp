@@ -49,6 +49,13 @@ const char* boot_mode_name() { return "simulado"; }
 bool        can_write_boot_volume() { return true; }
 bool        write_boot_file(const char*, const void*, size_t size) { g_boot_writes += size; return true; }
 const char* cpu_features() { return cpu::features().summary; }
+
+// v1.3: multitarefa preemptiva ainda nao existe aqui (laco cooperativo).
+bool        threads_start(const BootInfo&) { return false; }
+uint32_t    thread_create(const char*, void (*)(void*), void*, bool) { return 0; }
+void        thread_reap() {}
+void        idle() { cpu_relax(); }
+const char* kernel_status() { return "simulador hospedeiro: multitarefa cooperativa"; }
 const char* arch_name()    { return "Simulador (host)"; }
 const char* hw_bus_info()  { return "Entrada roteirizada"; }
 const char* timer_source() { return "relogio virtual 1 GHz"; }

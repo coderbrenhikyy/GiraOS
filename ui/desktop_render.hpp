@@ -710,7 +710,7 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
             g.text(c_cap, y, num, t.text2, bf);
             g.text(c_name, y, tk[i].name, t.text, mf, px(160));
             const char* st = Shell::state_name(tk[i]);
-            Color sc = tk[i].kind == TaskKind::KERNEL ? t.text3 : (tk[i].state == TaskState::PAUSED ? t.orange : t.green);
+            Color sc = tk[i].kind == TaskKind::KERNEL ? t.text3 : tk[i].state == TaskState::FAULTED ? t.red : (tk[i].state == TaskState::PAUSED ? t.orange : t.green);
             g.fill_circle(static_cast<float>(c_state + px(4)), static_cast<float>(row.y + row.h / 2), static_cast<float>(px(3)), sc);
             g.text(c_state + px(12), y, st, t.text2, bf, px(96));
             num[0] = 0;
@@ -747,7 +747,26 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
                 px0 = xx; py0 = yy;
             }
         };
-        chart({area.x, area.y, area.w, gh}, stats_->cpu_history, "Processador", stats_->cpu_pct_x10, t.accent);
+        chart({area.x, area.y, area.w, gh}, stats_->cpu_history, kt::available() ? "Processador (média das CPUs)" : "Processador", stats_->cpu_pct_x10, t.accent);
+        if (kt::available()) {
+            // uso de cada CPU na ultima janela de 1 s (barras no canto do cartao)
+            const kt::System& ks = kt::sys();
+            int32_t bw = px(54), bh = px(8), gap = px(8);
+            int32_t n = static_cast<int32_t>(ks.ncpu);
+            int32_t x0 = area.right() - px(14) - n * (bw + gap) + gap;
+            for (int32_t c = 0; c < n; ++c) {
+                const kt::Cpu& kc = ks.cpu[c];
+                int32_t x = x0 + c * (bw + gap);
+                if (x < area.x + area.w / 2) continue;
+                char lb[16] = "CPU";
+                kstd::cat_u64(lb, static_cast<uint64_t>(c), sizeof(lb));
+                g.text(x, area.y + px(8), lb, t.text2, cf, bw);
+                Rect bar = {x, area.y + px(26), bw, bh};
+                g.fill_round(bar, bh / 2, t.divider);
+                int32_t fw = static_cast<int32_t>(static_cast<int64_t>(bw) * (kc.online ? kc.busy_pct_x10 : 0) / 1000);
+                if (fw > 0) g.fill_round({bar.x, bar.y, kstd::max_i32(bh, fw), bh}, bh / 2, kc.online ? t.accent : t.red);
+            }
+        }
         uint64_t cap = kheap().capacity();
         uint32_t mp = cap ? static_cast<uint32_t>(kheap().used() * 1000 / cap) : 0;
         chart({area.x, area.y + gh + px(10), area.w, gh}, mem_history_, "Memória (heap do kernel)", mp, t.purple);
@@ -772,12 +791,13 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         // informacoes do sistema
         ui_.card(area);
         struct KV { const char* k; char v[120]; };
-        KV kv[11];
+        KV kv[12];
         kv[0].k = "Sistema"; kstd::strcpy_safe(kv[0].v, GIRAOS_NOME " (bare-metal, UEFI)", 120);
         kv[1].k = "Arquitetura"; kstd::strcpy_safe(kv[1].v, hal::arch_name(), 120);
         kv[2].k = "Processador"; kstd::strcpy_safe(kv[2].v, info_->cpu_vendor, 120);
         kv[3].k = "Recursos"; kstd::strcpy_safe(kv[3].v, hal::cpu_features(), 120);
         kv[4].k = "Núcleos"; kv[4].v[0] = 0; kstd::cat_u64(kv[4].v, hal::cpu_count(), 120); kstd::strcat_safe(kv[4].v, " (ACPI MADT)", 120);
+        if (kt::available()) { kstd::strcat_safe(kv[4].v, " · ", 120); kstd::cat_u64(kv[4].v, kt::online_cpus(), 120); kstd::strcat_safe(kv[4].v, " em uso", 120); }
         kv[5].k = "Memória"; kv[5].v[0] = 0; kstd::cat_u64(kv[5].v, info_->total_ram_bytes >> 20, 120); kstd::strcat_safe(kv[5].v, " MiB · heap ", 120);
         kstd::cat_u64(kv[5].v, kheap().used() >> 20, 120); kstd::strcat_safe(kv[5].v, "/", 120); kstd::cat_u64(kv[5].v, kheap().capacity() >> 20, 120); kstd::strcat_safe(kv[5].v, " MiB em uso", 120);
         kv[6].k = "Vídeo"; kv[6].v[0] = 0; kstd::cat_u64(kv[6].v, info_->fb.width, 120); kstd::strcat_safe(kv[6].v, "×", 120); kstd::cat_u64(kv[6].v, info_->fb.height, 120);
@@ -786,6 +806,7 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         kv[8].k = "Modo de boot"; kstd::strcpy_safe(kv[8].v, hal::boot_mode_name(), 120); kstd::strcat_safe(kv[8].v, " — ", 120); kstd::strcat_safe(kv[8].v, boot_mode_reason_str(info_->boot_mode_reason), 120);
         kv[9].k = "Entrada"; kstd::strcpy_safe(kv[9].v, hal::hw_bus_info(), 120);
         kv[10].k = "Áudio"; kstd::strcpy_safe(kv[10].v, hal::audio_status(), 120);
+        kv[11].k = "Núcleo do SO"; kstd::strcpy_safe(kv[11].v, hal::kernel_status(), 120);
         int32_t y = area.y + px(12);
         int32_t kw = kstd::min_i32(px(130), area.w / 3);
         for (const KV& e : kv) {

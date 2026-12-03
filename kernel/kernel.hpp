@@ -17,6 +17,7 @@
 void kernel_init(BootInfo* bi);
 void kernel_step();
 Compositor&         kernel_compositor();
+void                kernel_panic_screen(const char* text);   // v1.3: tela de panico (arch chama com tudo parado)
 DesktopEnvironment& kernel_desktop();
 TaskScheduler&      kernel_scheduler();
 OmniFS&             kernel_fs();
