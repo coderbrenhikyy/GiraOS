@@ -368,7 +368,7 @@ private:
     }
 
     void kv(const char* k, const char* v, Tone t = Tone::NORMAL) {
-        char line[192];
+        char line[288];   // chave (16) + valor de ate 256 (kernel_status) + folga
         kstd::strcpy_safe(line, k, sizeof(line));
         size_t n = kstd::utf8_len(k);
         while (n++ < 16) kstd::strcat_safe(line, " ", sizeof(line));

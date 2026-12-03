@@ -24,7 +24,7 @@ repetido aqui; esta rodada mexeu no **núcleo**, nos **drivers nativos**, no **c
 | Vitrine 1280×720 + arquivos exportados conferidos por Pillow, `wave` e ffmpeg | 233 aprovadas |
 | QEMU: rede de ponta a ponta (x86_64 e ARM64, modos nativo e firmware) | mesmas 2 × 10 + 2 × 11 verificações da v1.2 (`tests/qemu_net_test.py`), agora com o núcleo preemptivo ativo no modo nativo |
 | QEMU: núcleo preemptivo, SMP, falhas isoladas e pânico (`tests/qemu_kernel_test.py`) | **60/60** — x86_64 com `-smp 1`, `-smp 4`, falhas (`-smp 2`) e modo firmware; ARM64 com 1 CPU (GICv2), 4 CPUs (GICv3) e falhas; inclui a frase digitada com a interface presa (2.8) |
-| QEMU: USB nativo xHCI (`tests/qemu_usb_test.py`) | **14/14** — teclado, mouse, tablet, escolha automática do modo, UHCI e hub ficam no firmware |
+| QEMU: USB nativo xHCI (`tests/qemu_usb_test.py`) | **20/20** — teclado, mouse, tablet, escolha automática do modo, UHCI e hub ficam no firmware, BAR do xHCI acima de 512 GiB numa CPU sem páginas de 1 GiB (2.9) |
 | QEMU: NVMe nativo (`tests/qemu_nvme_test.py`) | **20/20** — leitura, FAT16 de 32 MiB importado, SHA-256 igual ao do hospedeiro, teste de escrita com o disco intacto depois, modo firmware sem tocar o NVMe |
 | QEMU: rotação da tela | x86_64 nativo (VRAM linear, `rotacao=90` no `giraos.cfg`) e ARM64 firmware (virtio-gpu, só GOP.Blt) giram e voltam; conferido nas capturas |
 | Hardware físico | **não testado** |
@@ -43,7 +43,7 @@ Só no **modo nativo** (no modo firmware o UEFI continua dono das interrupções
 | Temporizador | idem | LAPIC (xAPIC ou x2APIC) a 1 kHz, calibrado pelo TSC; PIC e IOAPICs mascarados |
 | Threads | `kernel/kthread.hpp` | troca de contexto dentro do tratador do timer; estado x87/SSE/AVX salvo por XSAVE (FXSAVE se não houver); prioridade por nível com *round-robin* próprio de cada nível; sono, pausa, fim, contabilidade por CPU |
 | SMP | `kernel_x86.cpp` | INIT-SIPI-SIPI com trampolim abaixo de 1 MiB (modo real → longo), uma pilha e um TSS por CPU |
-| Paginação | idem | identidade de todo o espaço físico; **NX** fora do código; **W^X** na imagem (código não gravável, dados não executáveis); página 0 ausente; **páginas de guarda** sob as pilhas |
+| Paginação | idem | identidade de todo o espaço físico, mais os BARs PCI acima da faixa principal (2.9); **NX** fora do código; **W^X** na imagem (código não gravável, dados não executáveis); página 0 ausente; **páginas de guarda** sob as pilhas |
 | Falhas | `kernel/main.cpp`, `kernel/sched.hpp` | falha numa thread de trabalho marca só ela como FALHOU; falha na thread da interface → tela de pânico com registradores, sem reiniciar sozinho |
 | Terminal | `ui/shell.hpp` | `cpus`, `ps`, `spawn laco`, `falha div0\|ud\|gp\|nulo\|nx\|ro\|pilha`; o Monitor mostra uso por CPU |
 
@@ -152,7 +152,28 @@ inteira, em x86_64 (PS/2) e ARM64. Com o binário anterior, o mesmo roteiro rece
 simulador, 300 000 eventos passam pela fila entre duas threads POSIX reais sem perda, repetição ou troca
 de ordem.
 
-### 2.9 Capturas e vídeo
+### 2.9 BARs PCI acima da faixa mapeada (pânico na i440FX com CPU `qemu64`)
+**Achado:** a matriz de emuladores refeita com as ISOs v1.3 (seção 5) deu **pânico** numa das 14
+configurações: máquina `pc` (i440FX), CPU `qemu64`, xHCI com tablet. A tela mostrou #PF de escrita na
+thread "Entrada", CR2 = `0xC000001038`. A `qemu64` não tem páginas de 1 GiB, então a paginação própria
+mapeava só até 2^39 = 512 GiB (com páginas de 2 MiB); o OVMF pôs o BAR de 64 bits do xHCI em 768 GiB.
+Até a troca de CR3 o firmware mapeava tudo, por isso o driver funcionou no boot e só a thread de entrada,
+já com as tabelas próprias, caiu. Qualquer BAR de NVMe, virtio ou vídeo nessa faixa teria o mesmo fim.
+
+Correção (`arch/x86_64/kernel_x86.cpp`, `arch/pci.hpp`): antes de montar as tabelas, com uma CPU e as
+interrupções desligadas, percorre o PCI e mede cada BAR de memória que começa acima da faixa principal
+(escreve 1 em todos os bits com a decodificação desligada, lê a máscara, devolve o valor). Como uma BAR é
+alinhada ao próprio tamanho, ela ocupa GiBs inteiros a partir do seu; esses GiBs entram no mapa de
+identidade com PCD (sem cache; um MTRR de *write-combining* do firmware ainda vale). O `cpus` passa a
+dizer, por exemplo, "2 MiB, 512 GiB + 1 GiB de BARs PCI acima". A linha do `cpus` também deixou de ser
+cortada (o buffer era menor que o texto do núcleo).
+
+Teste: quinta rodada de `tests/qemu_usb_test.py` na mesma configuração (`-machine pc -cpu qemu64`, xHCI
+com teclado e tablet): mapa extra presente, sem pânico, teclado digitando, posição exata do tablet e a
+linha do núcleo inteira (6 verificações). O pânico do binário anterior está guardado nos registros da
+matriz.
+
+### 2.10 Capturas e vídeo
 Em `docs/capturas/qemu/` (todas tiradas do QEMU, nenhuma de hardware físico):
 
 | Arquivo | O que mostra |
@@ -217,7 +238,7 @@ QEMU, com o hospedeiro carregado, uma rodada deu 1,01× e 0,96×. O `fill` AVX2 
 | Raspberry Pi 4/5 (com firmware UEFI de terceiros) | **não testado**; imagem SD gerada pela ferramenta da v1.2. O núcleo ARM64 depende de MADT/GTDT/FADT válidas e de PSCI |
 | Controladores xHCI reais, SSDs NVMe reais | **não testados**. Os drivers seguem as especificações, mas só conversaram com os modelos do QEMU |
 | ARMv7 (32 bits) e RISC-V | **não suportados** (nenhum código de arquitetura) |
-| Emuladores Android (Zelicra e afins) | ISO testada só no QEMU imitando essas configurações (v1.2, 2.20) |
+| Emuladores Android (Zelicra e afins) | ISOs v1.3 testadas só no QEMU, nas 14 configurações da v1.2 (x86_64 q35 e i440FX, ARM64 `virt` com `cortex-a72`; 512 MB, 1 núcleo); a rodada revelou e corrigiu o defeito da seção 2.9. **No aplicativo, não testado** |
 
 Não há promessa de compatibilidade universal: cada linha "testado" acima se refere a hardware emulado.
 
@@ -235,9 +256,10 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 - **Rotação da tela** 0/90/180/270 com entrada girada; **categoria do dispositivo** com modo compacto no
   celular e alvos de toque maiores.
 - **Thread de entrada** a cada 2 ms (teclas não se perdem com a interface ocupada); `EventQueue` segura entre threads.
+- **BARs PCI acima da faixa mapeada** entram no mapa de identidade (pânico na i440FX com CPU sem páginas de 1 GiB).
 - Terminal: `cpus`, `ps`, `spawn`, `falha`, `paralelo teste`, `usb`, `nvme`, `sha256`, `tela`.
 - `giraos.cfg`: `rotacao=0|90|180|270`.
-- Testes: `tests/qemu_kernel_test.py` (56 + 4 da thread de entrada), `tests/qemu_usb_test.py` (14), `tests/qemu_nvme_test.py` (20),
+- Testes: `tests/qemu_kernel_test.py` (56 + 4 da thread de entrada), `tests/qemu_usb_test.py` (20), `tests/qemu_nvme_test.py` (20),
   `tests/kthread_tests.hpp`, `tests/simd_tests.hpp`, `tests/xhci_tests.hpp`; rotação em `tests/host_sim.cpp`.
 - Versão 1.3 em `include/versao.hpp`.
 
@@ -246,11 +268,11 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 | Componente | Corrigido | Implementado / refeito | Testes e resultado | Virtual × físico | Depende de hardware | Limites restantes |
 |---|---|---|---|---|---|---|
 | Escalonador (`kthread.hpp`) | ponteiro único do *round-robin*; "principal" pela prioridade (agora pelo id) | preempção por timer, prioridades, sono, pausa, contabilidade, threads de sistema | unitários + QEMU | só QEMU e simulador | timer LAPIC / CNTV | sem processos de usuário, sem IPC entre processos |
-| Núcleo x86_64 | — | IDT/GDT/TSS, LAPIC, SMP, paginação | QEMU `-smp 1/2/4`, falhas, firmware | só QEMU | APIC, TSC, ACPI MADT | ring 0 apenas; desligar/reiniciar pelos serviços do firmware (sem AML/ACPI próprio, sem suspensão) |
+| Núcleo x86_64 | BAR PCI acima de 512 GiB sem mapa (pânico com CPU sem páginas de 1 GiB) | IDT/GDT/TSS, LAPIC, SMP, paginação | QEMU `-smp 1/2/4`, falhas, firmware, i440FX + `qemu64` | só QEMU | APIC, TSC, ACPI MADT | ring 0 apenas; desligar/reiniciar pelos serviços do firmware (sem AML/ACPI próprio, sem suspensão) |
 | Núcleo ARM64 | — | vetores, GICv2/v3, timer, PSCI | QEMU GICv2/GICv3, 1–4 CPUs | só QEMU | GIC, timer genérico, PSCI | EL1; tabelas do firmware; sem guardas de pilha |
 | Entrada (8042, serial, virtio-input, xHCI) | teclas perdidas com a interface ocupada | thread "Entrada" a cada 2 ms, fila entre threads | QEMU x86_64/ARM64 (frase com a interface presa) + 300 000 eventos no simulador | só QEMU e simulador | — | sem interrupções de dispositivo (a leitura é por consulta a cada 2 ms) |
 | Paralelismo | — | `par::rows`, Lume paralelo | unitários (threads POSIX) + QEMU bit a bit | só QEMU | SMP | só o Lume/Câmera usam por enquanto |
-| xHCI | — | driver HID completo por consulta | QEMU 14/14, 23 verificações do teclado | só QEMU | controlador xHCI | sem hubs, bulk, isócrono, MSI; o caminho SuperSpeed existe no código, mas os dispositivos testados eram full/high speed |
+| xHCI | — | driver HID completo por consulta | QEMU 20/20, 23 verificações do teclado | só QEMU | controlador xHCI | sem hubs, bulk, isócrono, MSI; o caminho SuperSpeed existe no código, mas os dispositivos testados eram full/high speed |
 | NVMe | — | driver por consulta, leitura/escrita/flush | QEMU 20/20 | só QEMU | controlador NVMe | um *namespace*, uma fila, sem MSI-X; FAT só em RAM |
 | Compositor SIMD | promessa falsa de AVX2 no comentário | AVX2 real em duas rotinas | equivalência bit a bit + medição | simulador (CPU real do hospedeiro) | CPU com AVX2 | demais rotinas seguem em SSE2 |
 | Rotação | — | 4 orientações, entrada girada, cfg | 18 verificações + QEMU x86/ARM | só QEMU | GOP / VRAM | sem sensor; sem rotação automática |

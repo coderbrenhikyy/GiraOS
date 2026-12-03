@@ -37,6 +37,36 @@ inline void decode_bars(ConfigAccess& a, Device& d) {
     }
 }
 
+// Tamanho de uma BAR de memoria (0 = BAR de I/O, ausente ou o indice e a metade alta de uma
+// BAR de 64 bits). Metodo padrao: escreve 1 em todos os bits, le a mascara e devolve o valor
+// original, com a decodificacao de memoria desligada no meio. So pode ser usado enquanto
+// ninguem mais acessa o dispositivo (no x86_64: na montagem das tabelas de pagina, com uma CPU).
+inline uint64_t mem_bar_size(ConfigAccess& a, const Device& d, int i) {
+    if (i < 0 || i > 5) return 0;
+    auto off = static_cast<uint16_t>(0x10 + i * 4);
+    uint32_t lo = a.read32(d.bus, d.dev, d.fn, off);
+    if (lo & 1) return 0;
+    bool is64 = ((lo >> 1) & 3) == 2;
+    if (is64 && i == 5) return 0;
+    uint32_t cmd = a.read32(d.bus, d.dev, d.fn, 0x04) & 0xFFFF;      // sem os bits de status (RW1C)
+    a.write32(d.bus, d.dev, d.fn, 0x04, cmd & ~0x2u);
+    a.write32(d.bus, d.dev, d.fn, off, 0xFFFFFFFFu);
+    uint32_t mlo = a.read32(d.bus, d.dev, d.fn, off);
+    a.write32(d.bus, d.dev, d.fn, off, lo);
+    uint32_t mhi = 0xFFFFFFFFu;
+    if (is64) {
+        auto off_hi = static_cast<uint16_t>(off + 4);
+        uint32_t hi = a.read32(d.bus, d.dev, d.fn, off_hi);
+        a.write32(d.bus, d.dev, d.fn, off_hi, 0xFFFFFFFFu);
+        mhi = a.read32(d.bus, d.dev, d.fn, off_hi);
+        a.write32(d.bus, d.dev, d.fn, off_hi, hi);
+    }
+    a.write32(d.bus, d.dev, d.fn, 0x04, cmd);
+    uint64_t mask = (static_cast<uint64_t>(mhi) << 32) | (mlo & ~0xFu);
+    if ((mlo & ~0xFu) == 0) return 0;                                  // BAR nao implementada
+    return ~mask + 1;
+}
+
 // Habilita espaco de I/O, memoria e bus mastering (necessario para DMA).
 inline void enable(ConfigAccess& a, const Device& d) {
     uint32_t cmd = a.read32(d.bus, d.dev, d.fn, 0x04);

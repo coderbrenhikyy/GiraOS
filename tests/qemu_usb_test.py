@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Teste do USB nativo v1.3 (arch/xhci.hpp) no QEMU com firmware UEFI real.
 
-Quatro rodadas:
+Cinco rodadas:
 
   1. x86_64 q35, so USB (qemu-xhci + usb-kbd + usb-tablet), sem giraos.cfg:
      a escolha automatica vai para o modo nativo (maquina virtual, HID USB em
@@ -13,6 +13,10 @@ Quatro rodadas:
      hubs, entao a escolha automatica fica no modo firmware.
   4. ARM64 virt, modo nativo forcado e sem virtio-input: teclado e mouse
      relativo so pelo xHCI nativo.
+  5. x86_64 pc (i440FX) com CPU qemu64 (sem paginas de 1 GiB) e xHCI: o OVMF
+     poe o BAR de 64 bits do xHCI em 768 GiB, acima da faixa principal das
+     tabelas de pagina (512 GiB). Antes da correcao a thread de entrada caia em
+     #PF (panico) no primeiro acesso; agora o BAR e mapeado a parte.
 
 Uso: tests/qemu_usb_test.py [pasta_saida]
 Saida: N verificacoes, M falhas.
@@ -98,6 +102,27 @@ check("ARM64: teclado USB digita (com Shift)", re.search(r"^armUsb\s*$", log, re
 m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+)", log)
 check("ARM64: mouse USB relativo entrega relatorios", m is not None and int(m.group(2)) >= 2, m.group(0) if m else "sem relatorio")
 check("QEMU chegou ao fim do roteiro (ARM64)", r.returncode == 0)
+
+# ------------------------------------------------------------------ 5. i440FX + qemu64: BAR acima de 512 GiB
+r, log = run("x86_bar_alto", "x86_64", [
+    "type echo", "key spc", "type bar-alto", "key ret", "wait 2",
+    "toque 0.5 0.25", "wait 1",
+    "type cpus", "key ret", "wait 2",
+    "type usb", "key ret", "wait 2",
+    "shot bar_alto",
+], devices=VGA + " -device qemu-xhci -device usb-kbd -device usb-tablet", cfg="teclado=us",
+   extra=["--machine", "pc", "--cpu", "qemu64"])
+m = re.search(r"paginacao propria \(2 MiB, 512 GiB \+ (\d+) GiB de BARs PCI acima", log)
+check("CPU sem paginas de 1 GiB: o BAR do xHCI acima de 512 GiB ganha mapa proprio",
+      m is not None, m.group(0) if m else "sem a linha do nucleo com o mapa extra")
+check("sem panico na thread de entrada", "PANICO" not in log)
+check("teclado USB digita com o BAR alto", re.search(r"^bar-alto\s*$", log, re.M) is not None)
+m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+), outros \d+, ultima posicao absoluta (\d+),(\d+)", log)
+check("tablet USB entrega a posicao (0,5; 0,25 -> 32767, 16384)",
+      m is not None and abs(int(m.group(3)) - 32767) <= 2 and abs(int(m.group(4)) - 16384) <= 2,
+      m.group(0) if m else "sem relatorio")
+check("cpus mostra a linha do nucleo inteira", re.search(r"^Nucleo\s+preemptiva.*guardas de pilha\)\s*$", log, re.M) is not None)
+check("QEMU chegou ao fim do roteiro (BAR alto)", r.returncode == 0)
 
 fails = results.count(False)
 print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))

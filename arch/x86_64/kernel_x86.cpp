@@ -18,6 +18,7 @@
 // O modo firmware nao passa por aqui: os Boot Services sao donos do timer.
 #include "../hal.hpp"
 #include "../acpi.hpp"
+#include "../pci_access.hpp"
 #include "../../kernel/kthread.hpp"
 #include "../../kernel/heap.hpp"
 
@@ -264,7 +265,7 @@ constexpr int      NUM_SLOTS    = kt::MAX_THREADS;
 constexpr uint64_t IST_BYTES    = 16 * 1024;
 
 // bits das entradas de pagina
-constexpr uint64_t PT_P = 1, PT_RW = 2, PT_PS = 0x80, PT_NX = 1ULL << 63;
+constexpr uint64_t PT_P = 1, PT_RW = 2, PT_PWT = 8, PT_PCD = 0x10, PT_PS = 0x80, PT_NX = 1ULL << 63;
 constexpr uint64_t ADDR_MASK = 0x000FFFFFFFFFF000ULL;
 
 // ------------------------------------------------------------------ baixo nivel
@@ -452,7 +453,7 @@ uint64_t* leaf_4k(uint64_t va) {
     if (e3 & PT_PS) {
         uint64_t* pd = pool_page();
         if (!pd) return nullptr;
-        uint64_t base = e3 & 0x000FFFFFC0000000ULL, fl = e3 & (PT_P | PT_RW | PT_NX);
+        uint64_t base = e3 & 0x000FFFFFC0000000ULL, fl = e3 & (PT_P | PT_RW | PT_PWT | PT_PCD | PT_NX);
         for (uint64_t j = 0; j < 512; ++j) pd[j] = (base + (j << 21)) | fl | PT_PS;
         e3 = reinterpret_cast<uint64_t>(pd) | PT_P | PT_RW;
     }
@@ -462,7 +463,7 @@ uint64_t* leaf_4k(uint64_t va) {
     if (e2 & PT_PS) {
         uint64_t* pt = pool_page();
         if (!pt) return nullptr;
-        uint64_t base = e2 & 0x000FFFFFFFE00000ULL, fl = e2 & (PT_P | PT_RW | PT_NX);
+        uint64_t base = e2 & 0x000FFFFFFFE00000ULL, fl = e2 & (PT_P | PT_RW | PT_PWT | PT_PCD | PT_NX);
         for (uint64_t j = 0; j < 512; ++j) pt[j] = (base + (j << 12)) | fl;
         e2 = reinterpret_cast<uint64_t>(pt) | PT_P | PT_RW;
     }
@@ -524,6 +525,63 @@ bool protect_image() {
     return true;
 }
 
+// BARs PCI de memoria acima da faixa principal do mapa de identidade. Caso real (matriz de
+// emuladores da v1.3): i440FX + CPU qemu64, sem paginas de 1 GiB, faixa principal ate 512 GiB,
+// e o OVMF pos o BAR de 64 bits do xHCI em 768 GiB; a thread de entrada caia em #PF no primeiro
+// acesso ao controlador. Uma BAR e alinhada ao proprio tamanho, entao ocupa GiBs inteiros a
+// partir do GiB em que comeca (ou parte de um so, se tem ate 1 GiB).
+struct GibRange { uint64_t first, count; };
+constexpr int      MAX_EXTRA = 32;
+constexpr uint64_t MAX_EXTRA_GIB_PER_BAR = 64;
+constinit GibRange g_extra[MAX_EXTRA]{};
+constinit int      g_extra_n = 0;
+constinit uint32_t g_extra_skipped = 0;    // BARs que nao couberam na lista (diagnostico)
+constinit uint64_t g_extra_gib = 0;        // GiBs mapeados alem da faixa principal
+
+void collect_high_bars(uint64_t top) {
+    g_extra_n = 0;
+    g_extra_skipped = 0;
+    pci::PortAccess pa;
+    pci::for_each(pa, [&](const pci::Device& d) {
+        uint32_t hdr = (pa.read32(d.bus, d.dev, d.fn, 0x0C) >> 16) & 0x7F;
+        int nbars = hdr == 0 ? 6 : hdr == 1 ? 2 : 0;       // ponte PCI-PCI: so BAR0 e BAR1
+        for (int i = 0; i < nbars; ++i) {
+            if (d.bar_io[i] || d.bar[i] < top) continue;     // a metade alta de uma BAR de 64 bits fica 0
+            uint64_t size = pci::mem_bar_size(pa, d, i);
+            if (!size) continue;
+            uint64_t first = d.bar[i] >> 30, count = ((d.bar[i] + size - 1) >> 30) - first + 1;
+            if (count > MAX_EXTRA_GIB_PER_BAR) count = MAX_EXTRA_GIB_PER_BAR;
+            if (g_extra_n < MAX_EXTRA) g_extra[g_extra_n++] = {first, count};
+            else ++g_extra_skipped;
+        }
+    });
+}
+
+// Mapeia (identidade) o GiB 'gib' fora da faixa principal. So ha MMIO ali, entao vai com PCD
+// (UC-: sem cache, mas um MTRR de write-combining do firmware ainda vale para framebuffers).
+bool map_extra_gib(uint64_t* pml4, uint64_t gib, uint64_t nx) {
+    uint64_t i4 = gib >> 9, i3 = gib & 511;
+    if (i4 >= 256) return false;                         // fora da metade baixa (48 bits)
+    uint64_t* pdpt;
+    if (pml4[i4] & PT_P) pdpt = reinterpret_cast<uint64_t*>(pml4[i4] & ADDR_MASK);
+    else {
+        pdpt = pool_page();
+        if (!pdpt) return false;
+        pml4[i4] = reinterpret_cast<uint64_t>(pdpt) | PT_P | PT_RW;
+    }
+    if (pdpt[i3] & PT_P) return true;                    // ja mapeado
+    if (g_gb) {
+        pdpt[i3] = (gib << 30) | PT_P | PT_RW | PT_PS | PT_PCD | nx;
+    } else {
+        uint64_t* pd = pool_page();
+        if (!pd) return false;
+        for (uint64_t j = 0; j < 512; ++j) pd[j] = ((gib << 30) + (j << 21)) | PT_P | PT_RW | PT_PS | PT_PCD | nx;
+        pdpt[i3] = reinterpret_cast<uint64_t>(pd) | PT_P | PT_RW;
+    }
+    ++g_extra_gib;
+    return true;
+}
+
 bool build_page_tables(const BootInfo& bi, uint64_t& note_flags) {
     uint32_t a, b, c, d, maxext;
     cpuid(0x80000000, 0, maxext, b, c, d);
@@ -543,6 +601,9 @@ bool build_page_tables(const BootInfo& bi, uint64_t& note_flags) {
     uint64_t n_gib = g_map_top >> 30;
     uint64_t n_pml4e = (g_map_top + (1ULL << 39) - 1) >> 39;
     uint64_t pages = 1 + n_pml4e + (g_gb ? 0 : n_gib) + 160;   // +160 para as quebras em 4 KiB
+    collect_high_bars(g_map_top);
+    for (int i = 0; i < g_extra_n; ++i)                         // PDs (2 MiB) e PDPTs novas
+        pages += (g_gb ? 0 : g_extra[i].count) + g_extra[i].count / 512 + 2;
     void* raw = kheap().alloc(pages * PAGE + PAGE, false);
     if (!raw) { g_paging_note = "sem memoria para as tabelas"; return false; }
     g_pool = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(raw) + PAGE - 1) & ~(PAGE - 1));
@@ -563,6 +624,10 @@ bool build_page_tables(const BootInfo& bi, uint64_t& note_flags) {
             for (uint64_t j = 0; j < 512; ++j) pd[j] = (gib << 30) + (j << 21) | PT_P | PT_RW | PT_PS | nx;
         }
     }
+    g_extra_gib = 0;
+    for (int i = 0; i < g_extra_n; ++i)
+        for (uint64_t k = 0; k < g_extra[i].count; ++k)
+            if (!map_extra_gib(pml4, g_extra[i].first + k, nx)) { g_pml4 = 0; g_paging_note = "BAR PCI fora do alcance do mapa"; return false; }
     // Codigo de runtime do UEFI continua executavel (ResetSystem, SetVariable).
     for (uint32_t i = 0; i < bi.region_count; ++i) {
         const MemoryRegion& r = bi.regions[i];
@@ -969,6 +1034,12 @@ bool threads_start(const BootInfo& bi) {
         kstd::strcat_safe(st, ", ", N);
         kstd::cat_u64(st, g_map_top >> 30, N);
         kstd::strcat_safe(st, " GiB", N);
+        if (g_extra_gib) {
+            kstd::strcat_safe(st, " + ", N);
+            kstd::cat_u64(st, g_extra_gib, N);
+            kstd::strcat_safe(st, " GiB de BARs PCI acima", N);
+        }
+        if (g_extra_skipped) kstd::strcat_safe(st, " (BARs demais: algumas sem mapa)", N);
         kstd::strcat_safe(st, nxflag ? ", NX" : ", sem NX", N);
         kstd::strcat_safe(st, ", W^X na imagem, pagina 0 ausente, ", N);
         kstd::cat_u64(st, g_guards, N);
