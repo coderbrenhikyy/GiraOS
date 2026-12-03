@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """GiraOS Elite — executor de boot real no QEMU (x86_64 / ARM64 / ARMv7).
 
-Monta um volume FAT virtual (vvfat) com EFI/BOOT/BOOT*.EFI e, opcionalmente,
-a pasta giraos_disk/, liga o QEMU com o firmware UEFI (OVMF/AAVMF), injeta
-teclas e movimentos de mouse pelo monitor HMP e grava capturas de tela PNG.
+Monta uma imagem FAT (mtools) com EFI/BOOT/BOOT*.EFI e, opcionalmente, a pasta
+giraos_disk/, liga o QEMU com o firmware UEFI (OVMF/AAVMF), injeta teclas e
+movimentos de mouse pelo monitor HMP e grava capturas de tela PNG. Ao final,
+confere a FAT (fsck.fat -n) e lista o que o GiraOS gravou nela (modo firmware).
 
 Uso:
   tools/qemu_run.py <arch> <saida_dir> [--disk DIR] [--script ARQ] [--res WxH]
@@ -12,8 +13,8 @@ Uso:
                     [--dispositivos "args de video e entrada"] [--mem 512] [--smp 1]
   tools/qemu_run.py <arch> <saida_dir> --hd disco.img|disco.qcow2 [--hd-bus virtio|nvme|usb|ide]
 
---iso/--hd dao boot por uma imagem pronta (tools/make_iso.py) em vez do volume FAT
-virtual; --dispositivos troca o video e a entrada padrao (ex.: "-vga std -device
+--iso/--hd dao boot por uma imagem pronta (tools/make_iso.py) em vez da imagem FAT
+montada aqui; --dispositivos troca o video e a entrada padrao (ex.: "-vga std -device
 qemu-xhci -device usb-tablet"), para reproduzir emuladores como o Zelicra ou o UTM.
 
 O roteiro (--script) tem um comando por linha:
@@ -127,6 +128,56 @@ def ppm_to_png(ppm, png):
         print("aviso: conversao PNG falhou:", e)
 
 
+def esp_image(esp, img):
+    """Imagem FAT da pasta esp (mtools, como em make_iso.py), com 32 MiB livres para o convidado gravar."""
+    if not all(shutil.which(c) for c in ("mformat", "mmd", "mcopy")):
+        print("[qemu] aviso: sem mtools; ESP pelo vvfat do QEMU (fat:rw)")
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import make_iso
+    make_iso.montar_esp(esp, img, folga=32 << 20)
+    return img
+
+
+def fat_listing(img):
+    """{caminho: (tamanho, sha256)} de todos os arquivos da imagem FAT."""
+    import hashlib
+    dest = tempfile.mkdtemp(prefix="giraesp_")
+    try:
+        env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+        subprocess.run(["mcopy", "-s", "-n", "-i", img, "::/*", dest], capture_output=True, env=env)
+        res = {}
+        for base, _, nomes in os.walk(dest):
+            for n in nomes:
+                c = os.path.join(base, n)
+                d = open(c, "rb").read()
+                res[os.path.relpath(c, dest).replace(os.sep, "/")] = (len(d), hashlib.sha256(d).hexdigest())
+        return res
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+
+
+def report_esp(img, before):
+    """Depois da execucao: integridade da FAT (fsck.fat -n) e o que o convidado gravou nela."""
+    if shutil.which("fsck.fat"):
+        r = subprocess.run(["fsck.fat", "-n", img], capture_output=True, text=True)
+        if r.returncode == 0:
+            print("[qemu] ESP: fsck.fat sem erros depois da execucao")
+        else:
+            print("[qemu] ESP: fsck.fat ENCONTROU ERROS (codigo %d):\n%s" % (r.returncode, (r.stdout + r.stderr)[-1500:]))
+    else:
+        print("[qemu] ESP: fsck.fat ausente (pacote dosfstools); integridade nao conferida")
+    after = fat_listing(img)
+    novos = [(c, after[c][0]) for c in sorted(after) if before.get(c) != after[c]]
+    for c, n in novos:
+        print("[qemu] ESP: gravado pelo convidado: %s (%d bytes)" % (c, n))
+    sumiu = [c for c in sorted(before) if c not in after]
+    for c in sumiu:
+        print("[qemu] ESP: apagado pelo convidado: %s" % c)
+    if not novos and not sumiu:
+        print("[qemu] ESP: nada gravado pelo convidado")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("arch", choices=FW.keys())
@@ -165,6 +216,7 @@ def main():
         sys.exit("EFI ausente: " + efi)
     os.makedirs(a.out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="giraqemu_")
+    esp_img, esp_before = None, {}
     esp = os.path.join(work, "esp")
     os.makedirs(os.path.join(esp, "EFI", "BOOT"))
     if not imagem:
@@ -232,7 +284,16 @@ def main():
         else:
             cmd += ["-device", "qemu-xhci,id=xhcihd", "-drive", "if=none,id=hd0," + drv, "-device", "usb-storage,bus=xhcihd.0,drive=hd0"]
     else:
-        cmd += ["-drive", "format=raw,file=fat:rw:" + esp]
+        # ESP numa imagem FAT de verdade (mtools), nao no vvfat do QEMU (fat:rw:pasta):
+        # no modo firmware o GiraOS grava no volume de boot, e o vvfat do QEMU 8.2
+        # estoura a pilha de uma corrotina dele ao ler de volta o que foi gravado
+        # (SIGSEGV no proprio QEMU). Sem mtools, volta ao vvfat.
+        esp_img = esp_image(esp, os.path.join(work, "esp.img"))
+        if esp_img:
+            esp_before = fat_listing(esp_img)
+            cmd += ["-drive", "format=raw,file=" + esp_img]
+        else:
+            cmd += ["-drive", "format=raw,file=fat:rw:" + esp]
     qmp_sock = os.path.join(work, "qmp.sock")
     cmd += ["-display", "none", "-monitor", "unix:%s,server,nowait" % mon, "-qmp", "unix:%s,server,nowait" % qmp_sock]
     ser_sock = os.path.join(work, "ser.sock")
@@ -358,6 +419,8 @@ def main():
         out = proc.stdout.read().decode(errors="replace") if proc.stdout else ""
         if out.strip():
             print("[qemu stdout]", out[-2000:])
+        if esp_img:
+            report_esp(esp_img, esp_before)
         shutil.rmtree(work, ignore_errors=True)
     print("[qemu] serial:", serial)
     sys.exit(rc)

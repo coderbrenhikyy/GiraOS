@@ -78,9 +78,10 @@ def tamanho_fat(arquivos, pastas):
     return mib << 20
 
 
-def montar_esp(esp, img):
+def montar_esp(esp, img, folga=0):
+    """Imagem FAT com o conteudo de esp; folga (bytes, multiplo de 1 MiB) fica livre para gravacoes."""
     arquivos, pastas = arvore(esp)
-    tam = tamanho_fat(arquivos, pastas)
+    tam = tamanho_fat(arquivos, pastas) + folga
     with open(img, 'wb') as f:
         f.truncate(tam)
     rodar(['mformat', '-i', img, '-T', str(tam // SETOR), '-h', '64', '-s', '32', '-v', 'GIRAOS_EFI', '::'])

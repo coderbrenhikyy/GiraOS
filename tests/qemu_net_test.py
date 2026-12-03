@@ -57,6 +57,8 @@ try:
             "shot internet",
             "send navegador https://example.com/", "wait 30",
             "shot navegador_internet",
+            "key f4", "wait 2",            # F4 devolve o foco ao Terminal (a serial digita na janela em foco)
+            "send mem", "wait 4",
             "quit"]) + "\n")
     res = "1280x800"
     cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, out, "--net", "--disk", disk,
@@ -79,17 +81,31 @@ checks = [
     ("web http:// pelo TCP real (pagina do hospedeiro)", r"HTTP 200 .*text/html"),
     ("web https:// com TLS 1.3 e certificado validado", r"TLS 1\.3 · TLS_\w+ · ECDSA P-256"),
     ("https:// de 120 000 bytes", r"HTTP 200 · text/plain · 120000 bytes"),
+    ("o sistema responde depois do Navegador (comando mem)", r"Heap kernel\s+\d+ KiB usados"),
 ]
+# Imagem FAT do ESP integra depois da execucao (no modo firmware o Navegador grava o historico nela).
+checks_out = [("FAT do ESP integra depois das gravacoes (fsck.fat)", r"ESP: fsck\.fat sem erros|ESP: fsck\.fat ausente")]
+if firmware:
+    checks_out.append(("historico do Navegador gravado no volume de boot", r"ESP: gravado pelo convidado: giraos_disk/navegador/historico"))
 fails = 0
 for name, pat in checks:
     ok = re.search(pat, log) is not None
     fails += 0 if ok else 1
     print("  [%s] %s" % ("OK" if ok else "FALHA", name))
+for name, pat in checks_out:
+    ok = re.search(pat, r.stdout) is not None
+    fails += 0 if ok else 1
+    print("  [%s] %s" % ("OK" if ok else "FALHA", name))
+# O QEMU tem de chegar vivo ao fim do roteiro: qemu_run devolve 3 se o processo
+# terminou antes (queda do QEMU ou do convidado), mesmo com as verificacoes acima ja feitas.
+ok = r.returncode == 0
+fails += 0 if ok else 1
+print("  [%s] QEMU chegou ao fim do roteiro (codigo %d)" % ("OK" if ok else "FALHA", r.returncode))
 info = [("ping no gateway 10.0.2.2", r"\d+ recebidos, \d+% de perda"),
         ("dns example.com (Internet real)", r"example\.com -> [\d.]+|dns: example\.com: .*"),
         ("https://example.com/ (Internet real)", r"HTTP \d+ .*\n(?:.*\n)*?TLS 1\.3 .*|web: .*")]
 for name, pat in info:
     m = re.findall(pat, log)
     print("  [info] %s: %s" % (name, (m[-1].strip().splitlines()[0] if m else "sem resposta")))
-print("%d verificacoes, %d falhas (serial: %s)" % (len(checks), fails, os.path.join(out, arch + "_serial.log")))
+print("%d verificacoes, %d falhas (serial: %s)" % (len(checks) + len(checks_out) + 1, fails, os.path.join(out, arch + "_serial.log")))
 sys.exit(1 if fails else 0)
