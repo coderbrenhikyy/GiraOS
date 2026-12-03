@@ -1,4 +1,5 @@
 #pragma once
+#include "device_class.hpp"
 // Aplicativos do GiraOS Elite 1.0: identificadores, metadados (icone, cores,
 // tamanho padrao) e a interface comum dos apps nativos.
 #include "widgets.hpp"
@@ -81,6 +82,9 @@ public:
     virtual void open_file(int node) = 0;
     virtual void apply_appearance() = 0;     // tema/destaque/papel de parede mudaram
     virtual void request_redraw() = 0;
+    // v1.3: rotacao da tela (quartos de volta no sentido horario).
+    virtual bool rotate_screen(int quarter_turns) = 0;
+    virtual int  screen_rotation() const = 0;
 protected:
     ~DeskServices() = default;
 };

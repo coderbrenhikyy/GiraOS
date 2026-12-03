@@ -95,6 +95,7 @@ public:
         info_ = &info; mm_ = &mm; sched_ = &sched; fs_ = &fs; player_ = player;
         settings_ = &settings; stats_ = &stats; con_ = &con; gfx_ = &gfx;
         screen_ = SystemScreen::BOOT_SPLASH;
+        if (uint32_t q = (info.cfg_flags & CFG_ROT_MASK) >> CFG_ROT_SHIFT) gfx.set_rotation(static_cast<int>(q));   // giraos.cfg: rotacao=
         cursor_x_ = static_cast<int32_t>(gfx.width() / 2);
         cursor_y_ = static_cast<int32_t>(gfx.height() / 2);
         exp_dir_ = fs.resolve("/usuarios/admin", OmniFS::ROOT);
@@ -470,6 +471,22 @@ public:
     void open_app(int id) override { if (id >= 0 && id < WIN_COUNT) focus_window(id); }
     void open_file(int node) override { open_node(node); }
     void request_redraw() override { scene_dirty_ = true; }
+    int  screen_rotation() const override { return gfx_->rotation(); }
+    // Gira a tela: o compositor passa a desenhar no tamanho girado, a escala,
+    // as janelas e o papel de parede sao refeitos e o cursor fica dentro.
+    bool rotate_screen(int q) override {
+        if (!gfx_->set_rotation(q)) return false;
+        update_scale();
+        layout_windows();
+        apply_appearance();
+        cursor_x_ = kstd::clamp_i32(cursor_x_, 0, sw() - 1);
+        cursor_y_ = kstd::clamp_i32(cursor_y_, 0, sh() - 1);
+        scene_dirty_ = true;
+        return true;
+    }
+    devc::Kind device_kind() const {
+        return devc::classify(sw() * 100 / ui_pct_, sh() * 100 / ui_pct_, devc::state().touch_seen);
+    }
     void apply_appearance() override {
         gfont::engine().set_outline(settings_->ui_font == 0, settings_->ui_font == 0);
         theme_ = make_theme(settings_->theme != 1, settings_->accent);
@@ -495,9 +512,9 @@ private:
     int32_t sh() const { return static_cast<int32_t>(gfx_->height()); }
     int32_t MB() const { return px(30); }                 // barra de menus
     int32_t TB() const { return px(40); }                 // barra de titulo
-    int32_t DOCK_ICON() const { return compact() ? px(40) : px(50); }
+    int32_t DOCK_ICON() const { return devc::touch_targets(device_kind()) ? px(56) : (compact() ? px(40) : px(50)); }
     int32_t DOCK_H() const { return DOCK_ICON() + px(16); }
-    bool compact() const { return sw() * 100 / ui_pct_ < 900 || sh() * 100 / ui_pct_ < 600; }
+    bool compact() const { return sw() * 100 / ui_pct_ < 900 || sh() * 100 / ui_pct_ < 600 || devc::force_compact(device_kind()); }
     int32_t S() const { return gfx_->scale(); }
 
     void update_scale() {
@@ -513,6 +530,7 @@ private:
         }
         ui_pct_ = pct;
         ui_.pct = pct;
+        devc::state().kind = static_cast<uint8_t>(device_kind());
     }
 
     Rect work_area() const {
@@ -1021,14 +1039,29 @@ private:
         bool was_touch = last_touch_;
         last_touch_ = ev.source == 1;
         if (was_touch != last_touch_) scene_dirty_ = true;
+        if (last_touch_ && !devc::state().touch_seen) {
+            // primeiro toque: a categoria pode mudar (tablet/celular) e com ela o layout
+            devc::state().touch_seen = true;
+            devc::state().kind = static_cast<uint8_t>(device_kind());
+            layout_windows();
+        }
+        // Entrada chega no sistema de coordenadas fisico; com a tela girada,
+        // gira junto (mesmo mapeamento do Compositor::to_phys, invertido).
+        int32_t ex = ev.dx, ey = ev.dy;
+        switch (gfx_->rotation()) {
+            case 1: ex = ev.dy;                                ey = ev.absolute ? 65535 - ev.dx : -ev.dx; break;
+            case 2: ex = ev.absolute ? 65535 - ev.dx : -ev.dx; ey = ev.absolute ? 65535 - ev.dy : -ev.dy; break;
+            case 3: ex = ev.absolute ? 65535 - ev.dy : -ev.dy; ey = ev.dx; break;
+            default: break;
+        }
         if (ev.absolute) {
-            cursor_x_ = static_cast<int32_t>((static_cast<int64_t>(ev.dx) * (sw() - 1)) / 65535);
-            cursor_y_ = static_cast<int32_t>((static_cast<int64_t>(ev.dy) * (sh() - 1)) / 65535);
+            cursor_x_ = static_cast<int32_t>((static_cast<int64_t>(ex) * (sw() - 1)) / 65535);
+            cursor_y_ = static_cast<int32_t>((static_cast<int64_t>(ey) * (sh() - 1)) / 65535);
         } else {
             int32_t gain = S();
             int32_t sp = settings_->mouse_speed ? settings_->mouse_speed : 5;
-            cursor_x_ = kstd::clamp_i32(cursor_x_ + ev.dx * gain * sp / 5, 0, sw() - 1);
-            cursor_y_ = kstd::clamp_i32(cursor_y_ + ev.dy * gain * sp / 5, 0, sh() - 1);
+            cursor_x_ = kstd::clamp_i32(cursor_x_ + ex * gain * sp / 5, 0, sw() - 1);
+            cursor_y_ = kstd::clamp_i32(cursor_y_ + ey * gain * sp / 5, 0, sh() - 1);
         }
         bool left = (ev.buttons & 1) != 0, right = (ev.buttons & 2) != 0;
         bool pressed = left && !(mouse_buttons_ & 1);
@@ -1344,6 +1377,21 @@ private:
     void handle_shell_action() {
         switch (shell_.take_action()) {
             case ShellAction::LOCK: lock(); break;
+            case ShellAction::ROTATE: {
+                int q = shell_.action_arg();
+                bool ok = rotate_screen(q);
+                char m[160];
+                kstd::strcpy_safe(m, ok ? "tela girada para " : "rotacao recusada (sem memoria para o quadro girado): ", sizeof(m));
+                kstd::strcat_safe(m, devc::rotation_name(q), sizeof(m));
+                if (ok) {
+                    kstd::strcat_safe(m, "; ", sizeof(m)); kstd::cat_u64(m, gfx_->width(), sizeof(m));
+                    kstd::strcat_safe(m, "x", sizeof(m)); kstd::cat_u64(m, gfx_->height(), sizeof(m));
+                    kstd::strcat_safe(m, "; categoria: ", sizeof(m)); kstd::strcat_safe(m, devc::name(device_kind()), sizeof(m));
+                }
+                con_->line(m, ok ? Tone::OK : Tone::ERR);
+                hal::serial_write("[GiraOS] "); hal::serial_write(m); hal::serial_write("\n");
+                break;
+            }
             case ShellAction::STRESS: run_stress_suite(); break;
             case ShellAction::BENCH: run_stress_suite(); overlay_ = Overlay::NONE; break;
             case ShellAction::REBOOT: hal::reboot(*info_); toast("Firmware recusou o reinício", Tone::ERR); break;

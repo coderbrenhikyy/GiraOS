@@ -886,6 +886,62 @@ void test_compositor_blt() {
     free(ram);
 }
 
+// v1.3: rotacao da tela. Desenha em coordenadas logicas e confere cada pixel
+// fisico (framebuffer linear com pitch != largura, e por GOP.Blt) nas 4 rotacoes.
+void test_rotation() {
+    MemoryManager mm;
+    void* ram = malloc(32 << 20);
+    mm.init_raw(ram, 32 << 20, 32 << 20, 32 << 20);
+    const uint32_t W = 160, H = 96, PITCH = 168;
+    for (int blt = 0; blt < 2; ++blt) {
+        FramebufferInfo fb{};
+        auto* tela = static_cast<uint32_t*>(malloc(PITCH * H * 4));
+        memset(tela, 0, PITCH * H * 4);
+        fb.width = W; fb.height = H; fb.pixel_order = PixelOrder::BGRX;
+        if (blt) { fb.base_addr = 0; fb.pixels_per_scanline = W; fb.blt_gop = 1; host_set_blt_target(tela, PITCH, W, H); }
+        else { fb.base_addr = reinterpret_cast<uint64_t>(tela); fb.pixels_per_scanline = PITCH; }
+        Compositor g;
+        g.init(fb, mm);
+        if (blt) g.set_blt(&hal::fb_blt);
+        for (int q = 0; q < 4; ++q) {
+            bool ok = g.set_rotation(q);
+            const int32_t lw = static_cast<int32_t>(g.width()), lh = static_cast<int32_t>(g.height());
+            bool dims = ok && (q & 1 ? (lw == static_cast<int32_t>(H) && lh == static_cast<int32_t>(W)) : (lw == static_cast<int32_t>(W) && lh == static_cast<int32_t>(H)));
+            g.fill_rect(0, 0, lw, lh, Palette::OLED_BLACK);
+            g.fill_rect(3, 5, 20, 7, Palette::ACCENT_RED);              // marca perto do canto superior esquerdo logico
+            g.fill_rect(lw - 9, lh - 4, 9, 4, Palette::ACCENT_GREEN);   // e no canto inferior direito
+            g.present();
+            bool same = true;
+            for (int32_t y = 0; y < lh && same; ++y)
+                for (int32_t x = 0; x < lw; ++x) {
+                    int32_t px, py;
+                    switch (q) {
+                        case 1: px = static_cast<int32_t>(W) - 1 - y; py = x; break;
+                        case 2: px = static_cast<int32_t>(W) - 1 - x; py = static_cast<int32_t>(H) - 1 - y; break;
+                        case 3: px = y; py = static_cast<int32_t>(H) - 1 - x; break;
+                        default: px = x; py = y; break;
+                    }
+                    if (tela[static_cast<size_t>(py) * PITCH + static_cast<size_t>(px)] != g.pixel(x, y)) { same = false; break; }
+                }
+            char m[96] = "rotacao ";
+            kstd::cat_u64(m, static_cast<uint64_t>(q * 90), sizeof(m));
+            kstd::strcat_safe(m, blt ? " (GOP.Blt)" : " (framebuffer linear)", sizeof(m));
+            kstd::strcat_safe(m, ": dimensoes e cada pixel fisico", sizeof(m));
+            CHECK(dims && same, m);
+            g.fill_rect(1, 1, 2, 1, Palette::TEXT_PRIMARY);
+            g.present();
+            CHECK(g.last_present_rows() == 1, "rotacao: so a linha logica alterada e enviada");
+        }
+        if (blt) host_set_blt_target(nullptr, 0, 0, 0);
+        free(tela);
+    }
+    CHECK(devc::classify(1280, 800, false) == devc::Kind::COMPUTER && devc::classify(800, 1280, false) == devc::Kind::PORTRAIT_MONITOR,
+          "categoria: sem toque = computador / monitor em retrato");
+    CHECK(devc::classify(412, 915, true) == devc::Kind::PHONE && devc::classify(1280, 800, true) == devc::Kind::TABLET,
+          "categoria: com toque = celular (lado menor < 700 pt) / tablet");
+    free(ram);
+}
+
 // ------------------------------------------------------------------ cenario
 
 // ------------------------------------------------------------------ disco de fixtures -> OmniFS
@@ -2624,6 +2680,7 @@ int main(int argc, char** argv) {
         if (want("simd")) test_simd();
         if (want("compositor_primitives")) test_compositor_primitives();
         if (want("compositor_blt")) test_compositor_blt();
+        if (want("rotation")) test_rotation();
         if (want("fat")) test_fat();
         if (want("archive")) test_archive();
         if (want("audio")) test_audio();

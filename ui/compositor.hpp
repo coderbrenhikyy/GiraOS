@@ -54,6 +54,9 @@ public:
         fb_ = fb;
         if (fb_.width == 0 || fb_.height == 0) { fb_.width = 1280; fb_.height = 720; fb_.base_addr = 0; }
         if (fb_.pixels_per_scanline < fb_.width) fb_.pixels_per_scanline = fb_.width;
+        phys_ = fb_;
+        mm_ = &mm;
+        rot_ = 0;
         scale_ = (fb_.width >= 2560 && fb_.height >= 1440) ? 2 : 1;
         size_t px = static_cast<size_t>(fb_.width) * fb_.height;
         back_ = static_cast<uint32_t*>(mm.alloc(px * 4, 64, true));
@@ -88,6 +91,40 @@ public:
     bool     has_shadow() const { return shadow_ != nullptr; }
     uint32_t last_present_rows() const { return present_rows_; }
     const FramebufferInfo& fb() const { return fb_; }
+
+    // ---------- rotacao da tela (v1.3) ----------
+    // Desenho sempre em coordenadas logicas (width() x height(), ja giradas);
+    // present() leva cada pixel logico (x, y) ao fisico:
+    //   90:  (Lf - 1 - y, x)   180: (Lf - 1 - x, Af - 1 - y)   270: (y, Af - 1 - x)
+    // (Lf x Af = framebuffer fisico). Exige backbuffer + shadow; com GOP.Blt
+    // usa um quadro extra no formato fisico. A entrada (mouse/toque) e girada
+    // em Desktop::handle_mouse.
+    int  rotation() const { return rot_; }
+    bool can_rotate() const { return back_ && shadow_; }
+    uint32_t phys_width() const { return phys_.width; }
+    uint32_t phys_height() const { return phys_.height; }
+    bool set_rotation(int r) {
+        r &= 3;
+        if (r == rot_) return true;
+        if (!can_rotate()) return false;
+        if (r && fb_.base_addr == 0 && !physbuf_) {
+            physbuf_ = static_cast<uint32_t*>(mm_->alloc(static_cast<size_t>(phys_.width) * phys_.height * 4, 64, false));
+            if (!physbuf_) return false;
+        }
+        rot_ = r;
+        fb_.width = (r & 1) ? phys_.height : phys_.width;
+        fb_.height = (r & 1) ? phys_.width : phys_.height;
+        fb_.pixels_per_scanline = fb_.width;
+        stride_ = fb_.width;
+        target_ = back_;
+        sw_ = static_cast<int32_t>(fb_.width / 4 + 16);      // mesmo produto: os rascunhos servem
+        sh_ = static_cast<int32_t>(fb_.height / 4 + 16);
+        mica_ready_ = false;
+        cur_saved_ = false;
+        reset_clip();
+        invalidate_shadow();
+        return true;
+    }
     uint32_t* backbuffer() { return back_; }
 
     // ---------- recorte ----------
@@ -609,6 +646,7 @@ public:
         present_rows_ = 0;
         if (!back_) return;
         if (fb_.base_addr == 0) { if (blt_) present_blt(y0, y1); return; }
+        if (rot_) { present_rotated(y0, y1); return; }
         y0 = kstd::max_i32(0, y0);
         y1 = kstd::min_i32(static_cast<int32_t>(fb_.height), y1);
         auto* vram = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(fb_.base_addr));
@@ -802,6 +840,42 @@ private:
     // comandos ao host (transferencia + flush), entao poucas faixas grandes
     // saem mais baratas que uma chamada por linha. Ate 8 linhas iguais entre
     // duas alteradas continuam na mesma faixa; uma faixa tem no maximo 128.
+    // Pixel logico (x, y) -> posicao fisica.
+    void to_phys(int32_t x, int32_t y, int32_t& px, int32_t& py) const {
+        const int32_t pw = static_cast<int32_t>(phys_.width), ph = static_cast<int32_t>(phys_.height);
+        switch (rot_) {
+            case 1: px = pw - 1 - y; py = x; break;
+            case 2: px = pw - 1 - x; py = ph - 1 - y; break;
+            case 3: px = y; py = ph - 1 - x; break;
+            default: px = x; py = y; break;
+        }
+    }
+    // Tela girada com framebuffer linear: cada trecho alterado de uma linha
+    // logica vira uma coluna (90/270) ou uma linha invertida (180) na VRAM,
+    // sempre com escritas alinhadas de 32 bits (memoria Device no ARM).
+    void present_rotated(int32_t y0, int32_t y1) {
+        y0 = kstd::max_i32(0, y0);
+        y1 = kstd::min_i32(static_cast<int32_t>(fb_.height), y1);
+        auto* vram = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(phys_.base_addr));
+        const uint32_t w = fb_.width, pitch = phys_.pixels_per_scanline;
+        const bool swap = phys_.pixel_order == PixelOrder::RGBX;
+        for (int32_t y = y0; y < y1; ++y) {
+            uint32_t* src = back_ + static_cast<size_t>(y) * w;
+            uint32_t* shd = shadow_ + static_cast<size_t>(y) * w;
+            size_t first = pix::first_diff(src, shd, w);
+            if (first >= w) continue;
+            size_t last = pix::last_diff(src, shd, first, w);
+            for (size_t x = first; x < last; ++x) {
+                int32_t px, py;
+                to_phys(static_cast<int32_t>(x), y, px, py);
+                uint32_t v = src[x];
+                vram[static_cast<size_t>(py) * pitch + static_cast<size_t>(px)] = swap ? pix::swap_rb(v) : v;
+            }
+            memcpy(shd + first, src + first, (last - first) * 4);
+            ++present_rows_;
+        }
+    }
+
     void present_blt(int32_t y0, int32_t y1) {
         present_blits_ = 0;
         y0 = kstd::max_i32(0, y0);
@@ -810,7 +884,24 @@ private:
         int32_t by0 = -1, by1 = 0, gap = 0;
         size_t bx0 = w, bx1 = 0;
         auto flush = [&] {
-            if (by0 >= 0 && bx1 > bx0) {
+            if (by0 >= 0 && bx1 > bx0 && rot_ && physbuf_) {
+                // Faixa logica [bx0,bx1) x [by0,by1) -> retangulo fisico no quadro extra.
+                int32_t ax, ay, bx, byy;
+                to_phys(static_cast<int32_t>(bx0), by0, ax, ay);
+                to_phys(static_cast<int32_t>(bx1) - 1, by1 - 1, bx, byy);
+                int32_t X0 = kstd::min_i32(ax, bx), X1 = kstd::max_i32(ax, bx) + 1;
+                int32_t Y0 = kstd::min_i32(ay, byy), Y1 = kstd::max_i32(ay, byy) + 1;
+                const uint32_t pw = phys_.width;
+                for (int32_t yy = by0; yy < by1; ++yy)
+                    for (size_t xx = bx0; xx < bx1; ++xx) {
+                        int32_t px, py;
+                        to_phys(static_cast<int32_t>(xx), yy, px, py);
+                        physbuf_[static_cast<size_t>(py) * pw + static_cast<size_t>(px)] = back_[static_cast<size_t>(yy) * w + xx];
+                    }
+                blt_(physbuf_, pw, static_cast<uint32_t>(X0), static_cast<uint32_t>(Y0),
+                     static_cast<uint32_t>(X1 - X0), static_cast<uint32_t>(Y1 - Y0));
+                ++present_blits_;
+            } else if (by0 >= 0 && bx1 > bx0) {
                 blt_(back_, w, static_cast<uint32_t>(bx0), static_cast<uint32_t>(by0),
                      static_cast<uint32_t>(bx1 - bx0), static_cast<uint32_t>(by1 - by0));
                 ++present_blits_;
@@ -839,6 +930,10 @@ private:
     }
 
     FramebufferInfo fb_{};
+    FramebufferInfo phys_{};          // framebuffer fisico (fb_ e o logico, girado)
+    MemoryManager*  mm_ = nullptr;
+    uint32_t* physbuf_ = nullptr;     // quadro fisico para GOP.Blt com rotacao
+    int       rot_ = 0;
     uint32_t* back_   = nullptr;
     uint32_t* shadow_ = nullptr;
     uint32_t* wall_   = nullptr;

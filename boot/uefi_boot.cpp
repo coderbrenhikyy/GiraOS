@@ -281,6 +281,10 @@ void parse_cfg(const char* txt, BootCfg& c) {
         } else if (kstd::streq(key, "teclado")) {
             if (memcmp(p, "us", 2) == 0 || memcmp(p, "US", 2) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_US;
             else if (memcmp(p, "abnt", 4) == 0 || memcmp(p, "ABNT", 4) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_ABNT2;
+        } else if (kstd::streq(key, "rotacao")) {
+            uint32_t deg = parse_u32(p);
+            uint32_t q = deg == 90 ? 1 : deg == 180 ? 2 : deg == 270 ? 3 : 0;
+            c.flags = (c.flags & ~CFG_ROT_MASK) | (q << CFG_ROT_SHIFT);
         }
         while (*p && *p != '\n') ++p;
     }

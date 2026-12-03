@@ -32,6 +32,10 @@ public:
             case 100: case 101: s.theme = static_cast<uint8_t>(ctrl - 100); appearance = true; break;
             case 110: case 111: case 112: case 113: case 114: s.ui_scale = static_cast<uint8_t>(ctrl - 110); appearance = true; break;
             case 116: case 117: s.ui_font = static_cast<uint8_t>(ctrl - 116); appearance = true; break;
+            case 190: case 191: case 192: case 193:      // rotacao da tela (v1.3)
+                if (env_.desk && !env_.desk->rotate_screen(ctrl - 190))
+                    env_.desk->notify("Tela", "Rotação indisponível: sem memória para o quadro girado", Tone::ERR);
+                return;
             case 120: s.transparency = !s.transparency; break;
             case 121: s.animations = !s.animations; break;
             case 122: s.dock_magnify = !s.dock_magnify; break;
@@ -453,6 +457,15 @@ private:
         for (int i = 0; i < 5; ++i) {
             Rect c = {r.right() - ui.px(20) - (5 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
             ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        }
+        // rotacao da tela (v1.3): sem acelerometro, a escolha e manual
+        r = row(ui, "Rotação da tela", "Retrato ou paisagem; a entrada (mouse e toque) gira junto", gfont::ICON_FULLSCREEN);
+        static constexpr const char* RT[4] = {"0°", "90°", "180°", "270°"};
+        int32_t rb = ui.px(56);
+        int cur_rot = env_.desk ? env_.desk->screen_rotation() : 0;
+        for (int i = 0; i < 4; ++i) {
+            Rect c = {r.right() - ui.px(20) - (4 - i) * (rb + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, rb, ui.px(30)};
+            ui.button(c, RT[i], Hit::APP, app_ctrl(WIN_SETTINGS, 190 + i), cur_rot == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
         }
         // fonte do sistema
         r = row(ui, "Fonte do sistema", s.ui_font == 0 ? "Inter e JetBrains Mono — Open Font License" : "GiraSans e GiraMono — desenho autoral do GiraOS", gfont::ICON_NOTE);

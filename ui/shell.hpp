@@ -15,7 +15,7 @@
 #include "../kernel/crypto/sha2.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
-enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE };
+enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE };
 
 struct LsOpts { bool longf = false, all = false, human = false; };
 
@@ -58,6 +58,7 @@ public:
 
     ShellAction take_action() { ShellAction a = action_; action_ = ShellAction::NONE; return a; }
     int action_node() const { return action_node_; }
+    int action_arg() const { return action_arg_; }
     const char* action_url() const { return action_url_; }
     Console* console() const { return con_; }
 
@@ -150,6 +151,7 @@ public:
         else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "usb")) kv("USB", hal::usb_status());
         else if (is(c, "nvme")) cmd_nvme(argc, argv);
+        else if (is(c, "tela", "screen")) cmd_screen(argc, argv);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
         else if (is(c, "retomar", "resume")) { if (need(argc, 2, "retomar <cap_id>")) cmd_pause(argv[1], false); }
@@ -382,6 +384,7 @@ private:
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   Energia: bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   usb   sha256 <arquivo>", Tone::NORMAL);
+        con_->line("Tela     : tela [girar 0|90|180|270]", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -779,6 +782,32 @@ private:
             return;
         }
         con_->line("tipos: div0 ud gp nulo nx ro pilha (thread isolada) | nucleo (panico)", Tone::WARN);
+    }
+
+    // tela [girar 0|90|180|270]: tamanho, rotacao e categoria estimada do
+    // dispositivo (ui/device_class.hpp). Girar e pedido ao desktop.
+    void cmd_screen(int argc, char** argv) {
+        Compositor& g = *ctx_.gfx;
+        if (argc >= 3 && is(argv[1], "girar", "rotate")) {
+            int64_t deg = -1;
+            if (!kstd::parse_i64(argv[2], deg) || (deg != 0 && deg != 90 && deg != 180 && deg != 270)) {
+                con_->line("uso: tela girar 0|90|180|270", Tone::WARN);
+                return;
+            }
+            action_ = ShellAction::ROTATE;
+            action_arg_ = static_cast<int>(deg / 90);
+            return;
+        }
+        char v[160] = "";
+        kstd::cat_u64(v, g.width(), sizeof(v)); kstd::strcat_safe(v, "x", sizeof(v)); kstd::cat_u64(v, g.height(), sizeof(v));
+        kstd::strcat_safe(v, " logica; fisica ", sizeof(v));
+        kstd::cat_u64(v, g.phys_width(), sizeof(v)); kstd::strcat_safe(v, "x", sizeof(v)); kstd::cat_u64(v, g.phys_height(), sizeof(v));
+        kstd::strcat_safe(v, g.uses_blt() ? " (GOP.Blt)" : " (framebuffer linear)", sizeof(v));
+        kv("Tela", v);
+        kv("Rotacao", devc::rotation_name(g.rotation()));
+        kv("Categoria", devc::name(static_cast<devc::Kind>(devc::state().kind)));
+        kv("Toque", devc::state().touch_seen ? "eventos de toque recebidos" : "nenhum toque ainda (a categoria muda no 1o toque)");
+        if (argc >= 2) con_->line("uso: tela | tela girar 0|90|180|270", Tone::WARN);
     }
 
     // nvme [ler <lba> [blocos] | montar | teste-escrita confirmo]: disco NVMe pelo
@@ -1563,6 +1592,7 @@ private:
     ShellAction  action_ = ShellAction::NONE;
     char         action_url_[320] = "";
     int          action_node_ = -1;
+    int          action_arg_ = 0;
 
     int need_node(const char* path) {
         int n = ctx_.fs->resolve(path, cwd_);
