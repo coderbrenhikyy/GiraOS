@@ -42,3 +42,19 @@ extern "C" long bridge_recv(int fd, void* d, unsigned long n, int wait_ms) {
 }
 
 extern "C" void bridge_close(int fd) { if (fd >= 0) close(fd); }
+
+// v1.3: roda fn(arg) em n threads POSIX reais ao mesmo tempo e espera todas
+// (teste de concorrencia do kernel/parallel.hpp no hospedeiro).
+#include <pthread.h>
+extern "C" int bridge_run_threads(int n, void (*fn)(void*), void* arg) {
+    struct Box { void (*fn)(void*); void* arg; };
+    static Box box;
+    box = {fn, arg};
+    pthread_t th[16];
+    if (n > 16) n = 16;
+    int made = 0;
+    for (int i = 0; i < n; ++i)
+        if (pthread_create(&th[made], nullptr, [](void* b) -> void* { Box* x = static_cast<Box*>(b); x->fn(x->arg); return nullptr; }, &box) == 0) ++made;
+    for (int i = 0; i < made; ++i) pthread_join(th[i], nullptr);
+    return made;
+}

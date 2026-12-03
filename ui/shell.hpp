@@ -9,6 +9,8 @@
 #include "apps.hpp"
 #include "../net/net.hpp"
 #include "../net/http.hpp"
+#include "../kernel/photo/develop.hpp"
+#include "../kernel/parallel.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
 enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE };
@@ -143,6 +145,7 @@ public:
         else if (is(c, "spawn", "iniciar")) cmd_spawn(argc > 1 ? argv[1] : "primos");
         else if (is(c, "cpus", "nucleos")) cmd_cpus();
         else if (is(c, "falha", "fault")) cmd_fault(argc > 1 ? argv[1] : nullptr);
+        else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
         else if (is(c, "retomar", "resume")) { if (need(argc, 2, "retomar <cap_id>")) cmd_pause(argv[1], false); }
@@ -373,7 +376,7 @@ private:
         con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us]", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
-        con_->line("Testes   : stress bench falha <tipo>   Energia: bloquear reiniciar desligar", Tone::NORMAL);
+        con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   Energia: bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -744,6 +747,102 @@ private:
             return;
         }
         con_->line("tipos: div0 ud gp nulo nx ro pilha (thread isolada) | nucleo (panico)", Tone::WARN);
+    }
+
+    // paralelo [teste]: trabalho de dados dividido entre as CPUs (kernel/parallel.hpp).
+    // "teste" revela a mesma imagem no motor do Lume em serie e em paralelo,
+    // compara as duas saidas pixel a pixel e mede o tempo de cada uma.
+    void cmd_parallel(const char* arg) {
+        par::Pool& P = par::pool();
+        if (!arg) {
+            char v[128] = "";
+            if (!par::parallel_available()) {
+                kv("Paralelo", kt::available() ? "1 CPU online: tudo roda em serie" : "sem nucleo preemptivo (modo firmware/ARM64): tudo roda em serie");
+            } else {
+                int alive = 0;
+                for (int w = 0; w < P.helpers; ++w) if (P.id[w]) ++alive;
+                kstd::cat_u64(v, static_cast<uint64_t>(alive), sizeof(v));
+                kstd::strcat_safe(v, P.started ? " ajudantes" : " ajudantes (criadas no primeiro uso)", sizeof(v));
+                if (P.lost) { kstd::strcat_safe(v, ", ", sizeof(v)); kstd::cat_u64(v, P.lost, sizeof(v)); kstd::strcat_safe(v, " perdidas por falha", sizeof(v)); }
+                kv("Paralelo", v);
+            }
+            v[0] = '\0';
+            kstd::cat_u64(v, P.par_calls, sizeof(v)); kstd::strcat_safe(v, " de ", sizeof(v));
+            kstd::cat_u64(v, P.calls, sizeof(v)); kstd::strcat_safe(v, " chamadas em paralelo; ", sizeof(v));
+            uint32_t sh = par::helper_share_x10();
+            kstd::cat_u64(v, sh / 10, sizeof(v)); kstd::strcat_safe(v, ".", sizeof(v)); kstd::cat_u64(v, sh % 10, sizeof(v));
+            kstd::strcat_safe(v, "% das linhas feitas pelas ajudantes", sizeof(v));
+            kv("Uso", v);
+            return;
+        }
+        if (!kstd::streq(arg, "teste")) { con_->line("uso: paralelo [teste]", Tone::ERR); return; }
+        // Imagem sintetica de teste (gradientes, xadrez e discos claros para o
+        // bokeh) com o mesmo tamanho de uma previa grande do Lume.
+        constexpr int32_t W = 1200, H = 800;
+        img::Image src;
+        const char* err = nullptr;
+        if (!img::alloc(src, W, H, &err)) { con_->line("paralelo teste: memoria insuficiente", Tone::ERR); return; }
+        for (int32_t y = 0; y < H; ++y)
+            for (int32_t x = 0; x < W; ++x) {
+                uint32_t r = static_cast<uint32_t>(x * 255 / W), g = static_cast<uint32_t>(y * 255 / H);
+                uint32_t b = ((x / 40 + y / 40) & 1) ? 190u : 60u;
+                int32_t dx = x % 150 - 75, dy = y % 150 - 75;
+                if (dx * dx + dy * dy < 120) r = g = b = 255;
+                uint32_t n = lume::hash32(static_cast<uint32_t>(y * W + x)) & 15;
+                auto c8 = [](uint32_t v) { return v > 255 ? 255u : v; };
+                src.px[y * W + x] = 0xFF000000u | (c8(r + n) << 16) | (c8(g + n) << 8) | c8(b + n);
+            }
+        lume::Params p;
+        p.lens_a = 0; p.blur = 60; p.film = 1; p.film_amount = 85; p.nr_luma = 30; p.nr_color = 20;
+        p.sharpen = 40; p.grain = 20; p.vignette = -20; p.contrast = 10; p.saturation = 10;
+        size_t npx = static_cast<size_t>(W) * static_cast<size_t>(H);
+        uint32_t* out[2] = {static_cast<uint32_t*>(kmalloc(npx * 4)), static_cast<uint32_t*>(kmalloc(npx * 4))};
+        uint64_t us[2] = {0, 0};
+        bool ok = out[0] && out[1];
+        uint64_t calls0 = P.par_calls;
+        for (int k = 0; k < 2 && ok; ++k) {
+            lume::Engine e;
+            ok = e.set_source(src, W, H);
+            P.force_serial = (k == 0);
+            uint64_t t0 = hal::read_ticks();
+            if (ok) ok = e.render(p, out[k]);
+            us[k] = (hal::read_ticks() - t0) * 1000000 / hal::ticks_per_second();
+            P.force_serial = false;
+            e.release();
+        }
+        if (!ok) {
+            con_->line("paralelo teste: memoria insuficiente para revelar", Tone::ERR);
+        } else {
+            size_t diff = 0;
+            uint32_t h = 2166136261u;
+            for (size_t i = 0; i < npx; ++i) {
+                if (out[0][i] != out[1][i]) ++diff;
+                h = (h ^ out[1][i]) * 16777619u;
+            }
+            char line[200] = "paralelo teste (Lume, 1200x800, Helios-44 + Portra 400 + ruido + grao): serie ";
+            kstd::cat_u64(line, us[0] / 1000, sizeof(line));
+            kstd::strcat_safe(line, " ms, paralelo ", sizeof(line));
+            kstd::cat_u64(line, us[1] / 1000, sizeof(line));
+            kstd::strcat_safe(line, " ms em ", sizeof(line));
+            kstd::cat_u64(line, kt::available() ? kt::online_cpus() : 1, sizeof(line));
+            kstd::strcat_safe(line, " CPU(s)", sizeof(line));
+            con_->line(line, Tone::NORMAL);
+            line[0] = '\0';
+            uint64_t gain = us[1] ? us[0] * 100 / us[1] : 0;
+            kstd::strcat_safe(line, "ganho ", sizeof(line));
+            kstd::cat_u64(line, gain / 100, sizeof(line));
+            kstd::strcat_safe(line, ".", sizeof(line));
+            kstd::cat_u64_pad(line, gain % 100, 2, sizeof(line));
+            kstd::strcat_safe(line, "x; estagios em paralelo: ", sizeof(line));
+            kstd::cat_u64(line, P.par_calls - calls0, sizeof(line));
+            kstd::strcat_safe(line, diff ? "; SAIDAS DIFERENTES: " : "; saida identica a serial (FNV ", sizeof(line));
+            if (diff) { kstd::cat_u64(line, diff, sizeof(line)); kstd::strcat_safe(line, " pixels", sizeof(line)); }
+            else { char hx[20]; kstd::u64_to_hex(h, hx, 8); kstd::strcat_safe(line, hx, sizeof(line)); kstd::strcat_safe(line, ")", sizeof(line)); }
+            con_->line(line, diff ? Tone::ERR : Tone::OK);
+        }
+        if (out[0]) kfree(out[0]);
+        if (out[1]) kfree(out[1]);
+        src.release();
     }
 
     bool parse_cap(const char* s, uint32_t& cap) {

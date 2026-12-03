@@ -18,6 +18,10 @@ Quatro rodadas, cada uma com a imagem UEFI real (build/x86_64/EFI/BOOT/BOOTX64.E
   4. modo firmware: preempcao desligada (Boot Services sao donos do timer) e
      "spawn laco" e recusado.
 
+Nas rodadas 1, 2 e 4 tambem o paralelismo de dados (kernel/parallel.hpp):
+"paralelo teste" revela a mesma imagem no motor do Lume em serie e dividida
+entre as CPUs; a saida tem de ser identica bit a bit e, com 4 CPUs, mais rapida.
+
 Uso: tests/qemu_kernel_test.py [pasta_saida]
 Requer: qemu-system-x86_64 e OVMF. Saida: N verificacoes, M falhas.
 """
@@ -66,6 +70,7 @@ r, log = run("smp1", [
     "send mem", "wait 3",
     "send cpus", "wait 3",
     "shot uma_cpu_dois_lacos",
+    "send paralelo", "wait 2",
 ], smp=1)
 check("boot com preempcao e paginacao propria (1 CPU)",
       re.search(r"Nucleo: preemptiva, x2?APIC, timer 1000 Hz, 1 CPU online, (XSAVE|FXSAVE) \d+ B; paginacao propria", log) is not None)
@@ -75,6 +80,7 @@ lacos = re.findall(r"^\d+\s+Laco\s+normal\s+(?:EXECUTANDO|PRONTA)\s+0\s+([\d.]+)
 check("os dois lacos dividem a CPU 0 (preemptados pelo timer)",
       len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
       "uso/trocas " + ", ".join("%s%%/%s" % x for x in lacos[-2:]))
+check("com 1 CPU o paralelo fica em serie", "1 CPU online: tudo roda em serie" in log)
 check("QEMU chegou ao fim do roteiro (1 CPU)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 2. quatro CPUs
@@ -88,14 +94,21 @@ r, log = run("smp4", [
     "send cpus", "wait 3",
     "shot quatro_cpus",
     "send mem", "wait 3",
-], smp=4, timeout=180)
+    "send kill 107", "send kill 108", "send kill 109", "wait 2",
+    "send paralelo teste", "wait 45",
+    "send paralelo", "wait 2",
+    "send cpus", "wait 2",
+    "shot paralelo_lume",
+], smp=4, timeout=260)
 check("os 4 nucleos sobem (INIT-SIPI-SIPI)",
       re.search(r"Nucleo: preemptiva, x2?APIC, timer 1000 Hz, 4 CPUs online", log) is not None)
 online = re.findall(r"^([0-3])\s+\d+\s+online\s+", log, re.M)
 check("cpus lista as CPUs 0 a 3 online", set(online) >= {"0", "1", "2", "3"})
 busy = {}
-i = log.rfind("CPU  APIC")
-for m in re.finditer(r"^([0-3])\s+\d+\s+online\s+([\d.]+)%", log[i:], re.M):
+end = log.find("paralelo teste")            # a tabela de cpus com os 3 workers ainda vivos
+end = end if end >= 0 else len(log)
+i = log.rfind("CPU  APIC", 0, end)
+for m in re.finditer(r"^([0-3])\s+\d+\s+online\s+([\d.]+)%", log[i:end], re.M):
     busy[m.group(1)] = float(m.group(2))
 hot = [c for c in ("1", "2", "3") if busy.get(c, 0) >= 90]
 check("tres workers rodam ao mesmo tempo em tres CPUs (>= 90% cada)", len(hot) == 3, "ocupacao " + str(busy))
@@ -105,13 +118,21 @@ check("tres workers rodam ao mesmo tempo em tres CPUs (>= 90% cada)", len(hot) =
 # soma das 3 taxas daria ~1x a de uma thread sozinha; em paralelo de verdade, ~3x.
 k = log.find("tarefa encerrada")
 one = hash_rows(log[:k])
-three = hash_rows(log)
+three = hash_rows(log[:end])
 rate = lambda rows: sum(mib / ms for ms, mib in rows if ms > 0)
 speed = rate(three) / rate(one) if one and rate(one) > 0 else 0
 check("3 threads de hash fazem mais trabalho por unidade de tempo que 1 (ganho >= 1,8x)",
       len(one) == 1 and len(three) == 3 and speed >= 1.8,
       "1 thread: %s; 3 threads: %s; ganho %.2fx" % (one, three, speed))
 check("a interface segue respondendo com 4 CPUs ocupadas (mem)", log.rfind("Heap kernel") > log.rfind("spawn hash"))
+m = re.search(r"serie (\d+) ms, paralelo (\d+) ms em 4 CPU\(s\)\s+ganho (\d+)\.(\d+)x; estagios em paralelo: (\d+); saida identica a serial \(FNV (0x[0-9A-F]+)\)", log)
+check("Lume revelado em paralelo nas 4 CPUs da saida identica a serial (bit a bit)",
+      m is not None and int(m.group(5)) >= 10, m.group(0) if m else "sem resultado")
+gain = float(m.group(3) + "." + m.group(4)) if m else 0
+check("revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= 1.5, "ganho %.2fx" % gain)
+m = re.search(r"Paralelo\s+3 ajudantes\s+Uso\s+\d+ de \d+ chamadas em paralelo; ([\d.]+)% das linhas feitas pelas ajudantes", log)
+check("3 ajudantes (uma por CPU extra) fazem parte das linhas", m is not None and float(m.group(1)) >= 30,
+      (m.group(1) + "% das linhas") if m else "sem estado")
 check("QEMU chegou ao fim do roteiro (4 CPUs)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 3. falhas isoladas e panico
@@ -148,10 +169,11 @@ check("falha na thread da interface: panico com registradores (sem reiniciar)",
 check("QEMU chegou ao fim do roteiro (falhas)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 4. modo firmware
-r, log = run("firmware", ["send spawn laco", "wait 2", "send cpus", "wait 2"], smp=2,
+r, log = run("firmware", ["send spawn laco", "wait 2", "send cpus", "wait 2", "send paralelo", "wait 2"], smp=2,
              extra=["--cfg", "modo=firmware;teclado=us"])
 check("modo firmware fica no laco cooperativo", re.search(r"Nucleo: .*\(laco cooperativo\)", log) is not None)
 check("modo firmware recusa o laco que travaria o sistema", "spawn laco: exige multitarefa preemptiva" in log)
+check("modo firmware: paralelo fica em serie", "sem nucleo preemptivo (modo firmware/ARM64): tudo roda em serie" in log)
 check("QEMU chegou ao fim do roteiro (firmware)", r.returncode == 0)
 
 fails = results.count(False)

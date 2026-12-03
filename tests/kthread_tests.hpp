@@ -4,6 +4,8 @@
 // de outra CPU. A troca de contexto real (x86_64) e testada no QEMU
 // (tests/qemu_kernel_test.py); aqui so a logica, com relogio falso.
 
+extern "C" int bridge_run_threads(int n, void (*fn)(void*), void* arg);
+
 namespace kthread_t {
 
 uint64_t g_now = 0;
@@ -224,4 +226,118 @@ void test_kthread() {
 
     reset();   // o simulador segue no modo cooperativo
     CHECK(!kt::available(), "kthread: simulador volta ao modo cooperativo");
+}
+
+// ------------------------------------------------------------------ par::rows
+namespace par_t {
+int32_t g_marks[4096];
+void mark(void* ctx, int32_t a, int32_t b) {
+    int32_t* m = static_cast<int32_t*>(ctx);
+    for (int32_t i = a; i < b; ++i) __atomic_add_fetch(&m[i], 1, __ATOMIC_RELAXED);
+}
+bool all_once(int32_t n) {
+    for (int32_t i = 0; i < n; ++i) if (g_marks[i] != 1) return false;
+    return true;
+}
+struct Conc { par::Job* j; int32_t rows[16]; int32_t idx; };
+void conc_worker(void* c) {
+    Conc* k = static_cast<Conc*>(c);
+    int me = __atomic_fetch_add(&k->idx, 1, __ATOMIC_SEQ_CST);
+    k->rows[me] = par::run_chunks(*k->j, nullptr);
+}
+struct CurSeen { int32_t* cur; bool ok; };
+void check_cur(void* ctx, int32_t a, int32_t) {
+    CurSeen* c = static_cast<CurSeen*>(ctx);
+    if (*c->cur != a) c->ok = false;
+}
+} // namespace par_t
+
+void test_parallel() {
+    using namespace par_t;
+    printf("-- Paralelismo de dados (par::rows): fatias, serie sem SMP, concorrencia real, ajudante que falha\n");
+    // Sem o nucleo preemptivo (simulador, modo firmware, ARM64) tudo roda em serie, numa chamada.
+    {
+        int calls = 0;
+        int32_t lo = -1, hi = -1;
+        par::rows(1000, [&](int32_t a, int32_t b) { ++calls; lo = a; hi = b; });
+        CHECK(calls == 1 && lo == 0 && hi == 1000, "par: sem SMP preemptivo roda em serie, uma chamada com [0, n)");
+        calls = 0;
+        par::rows(0, [&](int32_t, int32_t) { ++calls; });
+        CHECK(calls == 0, "par: n = 0 nao chama nada");
+    }
+    // Fatias intercaladas entre 4 "CPUs", passo a passo: cada linha exatamente uma vez.
+    {
+        memset(g_marks, 0, sizeof(g_marks));
+        par::Job j;
+        j.fn = mark; j.ctx = g_marks; j.n = 1001; j.grain = 7;
+        int32_t a = 0, b = 0, last_b = 0;
+        int turns = 0;
+        for (bool any = true; any;) {
+            any = false;
+            for (int w = 0; w < 4; ++w)
+                if (par::take(j, a, b)) { j.fn(j.ctx, a, b); par::finish(j, a, b); last_b = b > last_b ? b : last_b; any = true; ++turns; }
+        }
+        CHECK(all_once(1001) && par::complete(j), "par: fatias intercaladas cobrem cada linha uma vez");
+        CHECK(turns == 143 && last_b == 1001, "par: 1001 linhas em fatias de 7 = 143 fatias, a ultima curta");
+        CHECK(!par::take(j, a, b) && !par::take(j, a, b), "par: depois do fim nao ha mais fatias");
+    }
+    // Concorrencia real: 4 threads POSIX e quem chamou disputam as mesmas fatias.
+    for (int rep = 0; rep < 20; ++rep) {
+        memset(g_marks, 0, sizeof(g_marks));
+        par::Job j;
+        j.fn = mark; j.ctx = g_marks; j.n = 4093; j.grain = 3;
+        Conc k{&j, {}, 0};
+        int made = bridge_run_threads(4, conc_worker, &k);
+        int32_t total = par::run_chunks(j, nullptr);
+        for (int i = 0; i < made; ++i) total += k.rows[i];
+        if (rep == 0) CHECK(made == 4, "par: 4 threads POSIX reais criadas para o teste");
+        if (!(total == 4093 && all_once(4093) && par::complete(j))) {
+            CHECK(false, "par: concorrencia real perdeu ou repetiu linhas");
+            break;
+        }
+        if (rep == 19) CHECK(true, "par: 20 rodadas com 5 threads reais: cada linha exatamente uma vez");
+    }
+    // run_chunks expoe a fatia em andamento (para refazer se a ajudante falhar) e limpa no fim.
+    {
+        int32_t cur = 99;
+        CurSeen cs{&cur, true};
+        par::Job j;
+        j.fn = check_cur; j.ctx = &cs; j.n = 10; j.grain = 4;
+        int32_t rows = par::run_chunks(j, &cur);
+        CHECK(cs.ok && cur == -1 && rows == 10, "par: fatia em andamento visivel durante a chamada e -1 no fim");
+    }
+    // Ajudante que falhou no meio de uma fatia: quem chamou refaz so aquela fatia e
+    // deixa de esperar por ela; a outra ajudante continua valendo.
+    {
+        kthread_t::reset();
+        kt::System& s = kt::sys();
+        s.arch.now = kthread_t::fake_now;
+        s.arch.this_cpu = kthread_t::fake_cpu;
+        kt::Thread* h1 = kthread_t::make("Paralelo 1", kt::P_NORMAL, -1);
+        kt::Thread* h2 = kthread_t::make("Paralelo 2", kt::P_NORMAL, -1);
+        h1->st = kt::St::FAULTED;
+        h1->on_cpu = -1;
+        s.running = true;
+        par::Pool& P = par::pool();
+        P = par::Pool{};
+        P.helpers = 2;
+        P.id[0] = h1->id; P.id[1] = h2->id;
+        P.cur[0] = 20; P.cur[1] = -1;
+        P.in_job[0] = 1;
+        memset(g_marks, 0, sizeof(g_marks));
+        par::Job j;
+        j.fn = mark; j.ctx = g_marks; j.n = 40; j.grain = 10; j.next = 40;
+        mark(g_marks, 0, 20); par::finish(j, 0, 20);
+        mark(g_marks, 30, 40); par::finish(j, 30, 40);
+        CHECK(!par::complete(j), "par: fatia da ajudante que falhou ficou pendente");
+        par::recover(P, j);
+        CHECK(all_once(40) && par::complete(j), "par: quem chamou refaz a fatia perdida (linhas 20..29) e termina");
+        CHECK(P.recovered == 1 && P.lost == 1 && P.id[0] == 0 && P.in_job[0] == 0 && P.id[1] == h2->id,
+              "par: a ajudante que falhou sai do grupo; a outra continua");
+        par::recover(P, j);
+        CHECK(P.recovered == 1 && P.lost == 1, "par: a recuperacao nao se repete");
+        P = par::Pool{};
+        kthread_t::reset();
+    }
+    CHECK(!kt::available(), "par: simulador volta ao modo cooperativo");
 }

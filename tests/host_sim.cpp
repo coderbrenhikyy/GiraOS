@@ -2613,6 +2613,7 @@ int main(int argc, char** argv) {
         if (want("vfs")) test_vfs();
         if (want("sched")) test_sched();
         if (want("kthread")) test_kthread();
+        if (want("parallel")) test_parallel();
         if (want("mm_exclusions")) test_mm_exclusions();
         if (want("compositor_primitives")) test_compositor_primitives();
         if (want("compositor_blt")) test_compositor_blt();

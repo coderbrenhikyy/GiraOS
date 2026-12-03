@@ -29,6 +29,7 @@
 // pele e posicao no quadro), sem rede neural.
 #include "../image.hpp"
 #include "../kmath.hpp"
+#include "../parallel.hpp"
 
 namespace lume {
 
@@ -578,14 +579,17 @@ public:
     template <class F> bool build(F fn) {
         if (!data) data = static_cast<float*>(kmalloc(sizeof(float) * N * N * N * 3));
         if (!data) return false;
-        for (int b = 0; b < N; ++b)
-            for (int g = 0; g < N; ++g)
-                for (int r = 0; r < N; ++r) {
-                    float in[3] = {static_cast<float>(r) / (N - 1), static_cast<float>(g) / (N - 1), static_cast<float>(b) / (N - 1)}, out[3];
-                    fn(in, out);
-                    float* o = data + ((static_cast<size_t>(b) * N + static_cast<size_t>(g)) * N + static_cast<size_t>(r)) * 3;
-                    o[0] = out[0]; o[1] = out[1]; o[2] = out[2];
-                }
+        float* d = data;
+        par::rows(N, [&](int32_t b0, int32_t b1) {
+            for (int b = b0; b < b1; ++b)
+                for (int g = 0; g < N; ++g)
+                    for (int r = 0; r < N; ++r) {
+                        float in[3] = {static_cast<float>(r) / (N - 1), static_cast<float>(g) / (N - 1), static_cast<float>(b) / (N - 1)}, out[3];
+                        fn(in, out);
+                        float* o = d + ((static_cast<size_t>(b) * N + static_cast<size_t>(g)) * N + static_cast<size_t>(r)) * 3;
+                        o[0] = out[0]; o[1] = out[1]; o[2] = out[2];
+                    }
+        }, 8);
         return true;
     }
     void apply(float* c) const {
@@ -1002,7 +1006,8 @@ inline void Engine::geometry(const Params& p, const LensEff& L) {
     }
     if (fit < 0.05f) fit = 1;
     float norm = 1.0f / (fit * zoom);
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float dx = static_cast<float>(x) - cx, dy = static_cast<float>(y) - cy;
             float r2 = (dx * dx + dy * dy) / (hd * hd);
@@ -1017,6 +1022,7 @@ inline void Engine::geometry(const Params& p, const LensEff& L) {
                 o[2] = base_.sample(cx + dx * sb, cy + dy * sb, 2);
             }
         }
+    });
 }
 
 // ---------------------------------------------------------------- 2. ruido
@@ -1032,7 +1038,8 @@ inline void Engine::denoise(const Params& p) {
         float wr[65];
         for (int i = 0; i <= 64; ++i) { float d = static_cast<float>(i) / 16.0f; wr[i] = expf_(-0.5f * d * d); }
         static constexpr float WS[3] = {1.0f, 0.8007f, 0.4111f};   // gaussiana espacial (sigma ~1.5) para |d| = 0, 1, 2
-        for (int32_t y = 0; y < H; ++y)
+        par::rows(H, [&](int32_t ya, int32_t yb) {
+        for (int32_t y = ya; y < yb; ++y)
             for (int32_t x = 0; x < W; ++x) {
                 float c = Y[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
                 float sum = 0, wsum = 0;
@@ -1051,6 +1058,7 @@ inline void Engine::denoise(const Params& p) {
                 }
                 O[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = wsum > 0 ? sum / wsum : c;
             }
+        });
         for (size_t i = 0; i < n; ++i) {
             float* c = work_.p + i * 3;
             float y0 = Y[i] * Y[i], y1 = O[i] * O[i];
@@ -1090,7 +1098,8 @@ inline void Engine::expose(const Params& p) {
     for (const Mask& k : p.mask) if (k.on && (k.exposure != 0 || k.temp != 0)) local = true;
     float fixv = clampf(p.fix_vignette, 0, 100) / 100.0f * 0.8f;
     float hcx = static_cast<float>(W) * 0.5f, hcy = static_cast<float>(H) * 0.5f, hd2 = hcx * hcx + hcy * hcy;
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float* c = work_.at(x, y);
             float g[3] = {m[0], m[1], m[2]};
@@ -1113,6 +1122,7 @@ inline void Engine::expose(const Params& p) {
             }
             c[0] *= g[0]; c[1] *= g[1]; c[2] *= g[2];
         }
+    });
 }
 
 // ---------------------------------------------------------------- 4. optica
@@ -1122,7 +1132,9 @@ inline bool Engine::build_pyramid(FImage* lv, const FImage& base, int levels) {
         const FImage& s = l == 1 ? base : lv[l - 1];
         int32_t w = kstd::max_i32(1, (s.w + 1) / 2), h = kstd::max_i32(1, (s.h + 1) / 2);
         if (!lv[l].alloc(w, h)) return false;
-        for (int32_t y = 0; y < h; ++y)
+        FImage& dst = lv[l];
+        par::rows(h, [&](int32_t ya, int32_t yb) {
+        for (int32_t y = ya; y < yb; ++y)
             for (int32_t x = 0; x < w; ++x) {
                 float acc[3] = {0, 0, 0}, ws = 0;
                 for (int32_t dy = -1; dy <= 2; ++dy)
@@ -1133,9 +1145,10 @@ inline bool Engine::build_pyramid(FImage* lv, const FImage& base, int levels) {
                         const float* q = s.at(sx, sy);
                         acc[0] += q[0] * w8; acc[1] += q[1] * w8; acc[2] += q[2] * w8; ws += w8;
                     }
-                float* o = lv[l].at(x, y);
+                float* o = dst.at(x, y);
                 o[0] = acc[0] / ws; o[1] = acc[1] / ws; o[2] = acc[2] / ws;
             }
+        });
     }
     return true;
 }
@@ -1155,7 +1168,8 @@ inline void Engine::optics(const Params& p, const LensEff& L) {
     float cx = static_cast<float>(W) * 0.5f, cy = static_cast<float>(H) * 0.5f;
     float hd = sqrtf_(cx * cx + cy * cy);
     // raio do desfoque por pixel
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W), v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
             float dx = static_cast<float>(x) - cx, dy = static_cast<float>(y) - cy;
@@ -1163,6 +1177,7 @@ inline void Engine::optics(const Params& p, const LensEff& L) {
             float r = blur_px * defocus_at(p, u, v) + field_px * rn2;
             R[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = r < max_r ? r : max_r;
         }
+    });
     // Convolucao normalizada: cada pixel entra no desfoque com peso = quanto ele esta fora de foco.
     // Assim o assunto nitido nao "vaza" para o fundo desfocado em volta dele (sem aureola).
     FImage& sharp = pyr_[0];                                   // copia nitida (bokeh e pixels em foco)
@@ -1178,7 +1193,8 @@ inline void Engine::optics(const Params& p, const LensEff& L) {
     }
     if (!build_pyramid(pyr_, work_, levels) || !build_pyramid(wpyr_, wpyr_[0], levels)) { for (size_t i = 0; i < n * 3; ++i) work_.p[i] = sharp.p[i]; return; }
     // coleta: interpola entre niveis da piramide (sigma ~ 2^(l-1)) -> tmp_
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float r = R[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
             float* o = tmp_.at(x, y);
@@ -1209,9 +1225,11 @@ inline void Engine::optics(const Params& p, const LensEff& L) {
             if (wsum < 1e-4f) { o[0] = src[0]; o[1] = src[1]; o[2] = src[2]; continue; }
             for (int k = 0; k < 3; ++k) o[k] = lerpf(a[k], b[k], t) / wsum;
         }
+    });
     // redemoinho: arrasto tangencial que cresce com o raio e com o desfoque
     if (L.swirl > 0.01f) {
-        for (int32_t y = 0; y < H; ++y)
+        par::rows(H, [&](int32_t ya, int32_t yb) {
+        for (int32_t y = ya; y < yb; ++y)
             for (int32_t x = 0; x < W; ++x) {
                 float r = R[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
                 float* o = work_.at(x, y);
@@ -1229,6 +1247,7 @@ inline void Engine::optics(const Params& p, const LensEff& L) {
                 }
                 o[0] = acc[0] / 7; o[1] = acc[1] / 7; o[2] = acc[2] / 7;
             }
+        });
     } else {
         for (size_t i = 0; i < n * 3; ++i) work_.p[i] = tmp_.p[i];
     }
@@ -1325,7 +1344,8 @@ inline void Engine::lens_character(const LensEff& L) {
         float cnt = static_cast<float>((work_.count() + 6) / 7);
         for (float& m : mean) m /= cnt;
     }
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float* c = work_.at(x, y);
             float dx = static_cast<float>(x) - cx, dy = static_cast<float>(y) - cy;
@@ -1341,6 +1361,7 @@ inline void Engine::lens_character(const LensEff& L) {
             c[0] *= 1.0f + 0.07f * L.warm;
             c[2] *= 1.0f - 0.07f * L.warm;
         }
+    });
     glow.release();
 }
 
@@ -1383,18 +1404,22 @@ inline bool Engine::tone(const Params& p) {
         tone_key_valid_ = true;
     }
     float* d = work_.p;
-    for (size_t i = 0, n = work_.count() * 3; i < n; ++i) {
-        float x = d[i];
-        float f;
-        if (x <= 0) { d[i] = tone_[0]; continue; }
-        if (x < 1.0f) f = x * 3072.0f;
-        else if (x < 16.0f) f = 3072.0f + (x - 1.0f) * (1024.0f / 15.0f);
-        else { d[i] = tone_[TONE_N]; continue; }
-        int k = static_cast<int>(f);
-        if (k >= TONE_N) { d[i] = tone_[TONE_N]; continue; }
-        float t = f - static_cast<float>(k);
-        d[i] = tone_[k] + (tone_[k + 1] - tone_[k]) * t;
-    }
+    const float* tn = tone_;
+    const size_t row = static_cast<size_t>(work_.w) * 3;
+    par::rows(work_.h, [&](int32_t y0, int32_t y1) {
+        for (size_t i = static_cast<size_t>(y0) * row, n = static_cast<size_t>(y1) * row; i < n; ++i) {
+            float x = d[i];
+            float f;
+            if (x <= 0) { d[i] = tn[0]; continue; }
+            if (x < 1.0f) f = x * 3072.0f;
+            else if (x < 16.0f) f = 3072.0f + (x - 1.0f) * (1024.0f / 15.0f);
+            else { d[i] = tn[TONE_N]; continue; }
+            int k = static_cast<int>(f);
+            if (k >= TONE_N) { d[i] = tn[TONE_N]; continue; }
+            float t = f - static_cast<float>(k);
+            d[i] = tn[k] + (tn[k + 1] - tn[k]) * t;
+        }
+    });
     return true;
 }
 
@@ -1405,7 +1430,8 @@ inline void Engine::color(const Params& p) {
     bool local = false;
     for (const Mask& k : p.mask) if (k.on && (k.saturation != 0 || k.contrast != 0)) local = true;
     if (sat == 0 && vib == 0 && !local) return;
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float* c = work_.at(x, y);
             float s = sat, ctr = 0;
@@ -1430,6 +1456,7 @@ inline void Engine::color(const Params& p) {
             float l = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
             for (int k = 0; k < 3; ++k) c[k] = clampf(l + (c[k] - l) * f, 0, 1);
         }
+    });
 }
 
 // ---------------------------------------------------------------- 8. pelicula
@@ -1447,7 +1474,12 @@ inline void Engine::film(const Params& p, float& grain_extra, float& grain_size)
         for (int i = 0; i < 5; ++i) film_key_[i] = key[i];
         film_key_valid_ = true;
     }
-    for (size_t i = 0, n = work_.count(); i < n; ++i) film_.apply(work_.p + i * 3);
+    {
+        const size_t W0 = static_cast<size_t>(work_.w);
+        par::rows(work_.h, [&](int32_t y0, int32_t y1) {
+            for (size_t i = static_cast<size_t>(y0) * W0, n = static_cast<size_t>(y1) * W0; i < n; ++i) film_.apply(work_.p + i * 3);
+        });
+    }
     grain_extra = s.grain * amount * clampf(p.film_grain, 0, 200) / 100.0f;
     grain_size = s.grain_size;
     // halacao: realces vazam um brilho vermelho-alaranjado em volta
@@ -1473,7 +1505,8 @@ inline void Engine::film(const Params& p, float& grain_extra, float& grain_size)
     box_blur_plane(planeA_, gw, gh, r, line_);
     box_blur_plane(planeA_, gw, gh, r, line_);
     box_blur_plane(planeA_, gw, gh, r, line_);
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float gx = clampf((static_cast<float>(x) + 0.5f) / 4.0f - 0.5f, 0, static_cast<float>(gw - 1));
             float gy = clampf((static_cast<float>(y) + 0.5f) / 4.0f - 0.5f, 0, static_cast<float>(gh - 1));
@@ -1485,6 +1518,7 @@ inline void Engine::film(const Params& p, float& grain_extra, float& grain_size)
             float* c = work_.at(x, y);
             c[0] = clampf(c[0] + h * 0.85f, 0, 1); c[1] = clampf(c[1] + h * 0.22f, 0, 1); c[2] = clampf(c[2] + h * 0.05f, 0, 1);
         }
+    });
 }
 
 // ---------------------------------------------------------------- 9. nitidez
@@ -1501,7 +1535,8 @@ inline void Engine::sharpen(const Params& p, const LensEff& L) {
     box_blur_plane(B, W, H, r, line_);
     box_blur_plane(B, W, H, r, line_);
     float cx = static_cast<float>(W) * 0.5f, cy = static_cast<float>(H) * 0.5f, hd2 = cx * cx + cy * cy;
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
             float dx = static_cast<float>(x) - cx, dy = static_cast<float>(y) - cy;
@@ -1511,6 +1546,7 @@ inline void Engine::sharpen(const Params& p, const LensEff& L) {
             float* c = work_.p + i * 3;
             c[0] = clampf(c[0] + d, 0, 1); c[1] = clampf(c[1] + d, 0, 1); c[2] = clampf(c[2] + d, 0, 1);
         }
+    });
 }
 
 // ---------------------------------------------------------------- 10. vinheta de efeito e grao
@@ -1526,7 +1562,8 @@ inline void Engine::post(const Params& p, float grain_extra, float film_grain_si
     float inv_cell = 1.0f / cell;
     float rough = clampf(p.grain_rough, 0, 100) / 100.0f * 0.5f;
     float amp = g * 0.11f;
-    for (int32_t y = 0; y < H; ++y)
+    par::rows(H, [&](int32_t ya, int32_t yb) {
+    for (int32_t y = ya; y < yb; ++y)
         for (int32_t x = 0; x < W; ++x) {
             float* c = work_.at(x, y);
             if (vig != 0) {
@@ -1552,6 +1589,7 @@ inline void Engine::post(const Params& p, float grain_extra, float film_grain_si
                 }
             }
         }
+    });
 }
 
 // ---------------------------------------------------------------- pipeline completo
@@ -1570,14 +1608,23 @@ inline bool Engine::render(const Params& p, uint32_t* out, Histogram* hist) {
     sharpen(p, L);
     bool mono = p.film >= 0 && p.film < FILMS && film_stock(p.film).type == 2 && p.film_amount >= 99.0f;
     post(p, gx, gs, mono);
-    if (hist) { for (int i = 0; i < 256; ++i) hist->r[i] = hist->g[i] = hist->b[i] = hist->l[i] = 0; hist->peak = 1; }
-    for (size_t i = 0, n = work_.count(); i < n; ++i) {
-        const float* c = work_.p + i * 3;
-        uint32_t r = static_cast<uint32_t>(clampf(c[0], 0, 1) * 255.0f + 0.5f);
-        uint32_t g = static_cast<uint32_t>(clampf(c[1], 0, 1) * 255.0f + 0.5f);
-        uint32_t b = static_cast<uint32_t>(clampf(c[2], 0, 1) * 255.0f + 0.5f);
-        out[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
-        if (hist) { ++hist->r[r]; ++hist->g[g]; ++hist->b[b]; ++hist->l[(r * 54 + g * 183 + b * 19) >> 8]; }
+    const size_t W0 = static_cast<size_t>(work_.w);
+    par::rows(work_.h, [&](int32_t y0, int32_t y1) {
+        for (size_t i = static_cast<size_t>(y0) * W0, n = static_cast<size_t>(y1) * W0; i < n; ++i) {
+            const float* c = work_.p + i * 3;
+            uint32_t r = static_cast<uint32_t>(clampf(c[0], 0, 1) * 255.0f + 0.5f);
+            uint32_t g = static_cast<uint32_t>(clampf(c[1], 0, 1) * 255.0f + 0.5f);
+            uint32_t b = static_cast<uint32_t>(clampf(c[2], 0, 1) * 255.0f + 0.5f);
+            out[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    });
+    if (hist) {
+        for (int i = 0; i < 256; ++i) hist->r[i] = hist->g[i] = hist->b[i] = hist->l[i] = 0;
+        hist->peak = 1;
+        for (size_t i = 0, n = work_.count(); i < n; ++i) {
+            uint32_t r = (out[i] >> 16) & 0xFF, g = (out[i] >> 8) & 0xFF, b = out[i] & 0xFF;
+            ++hist->r[r]; ++hist->g[g]; ++hist->b[b]; ++hist->l[(r * 54 + g * 183 + b * 19) >> 8];
+        }
     }
     if (hist) {
         for (int i = 1; i < 255; ++i) {   // pico sem os extremos (cortes nao achatam o grafico)

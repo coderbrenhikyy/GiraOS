@@ -285,6 +285,15 @@ inline uint32_t current_id() {
     return cur ? cur->id : 0;
 }
 
+// A thread atual e a da interface (thread 0, prioridade alta)? Sem o nucleo
+// preemptivo so existe ela.
+inline bool current_is_main() {
+    if (!available()) return true;
+    Guard g;
+    Thread* cur = sys().cpu[sys().arch.this_cpu()].cur;
+    return cur && cur->prio == P_HIGH;
+}
+
 // Pede o fim da thread; quem roda em outra CPU sai no proximo tick dela.
 inline bool kill(uint32_t id) {
     Guard g;
