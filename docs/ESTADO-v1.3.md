@@ -209,6 +209,21 @@ Correção: a saída vai direto para o arquivo (chardev `file`) e a entrada cheg
 do QEMU, sem socket no caminho. A suíte inteira foi refeita com o roteiro corrigido; os números da
 seção 4 são dessa rodada.
 
+### 2.12 Roteiros de teste dependiam de tempo fixo depois do boot
+**Achado:** com o roteiro da serial já corrigido, a suíte inteira falhou uma vez em 2 das 20 verificações do
+NVMe no ARM64. Os comandos "nvme" e "nvme ler 0" não chegaram ao terminal; ele recebeu só " ler 0".
+O registro e a captura mostraram o que houve. O roteiro esperava 3 s depois da linha "Nucleo:" e mandava
+Enter, mas nessa rodada (ARM64 emulado, hospedeiro lento) a tela de abertura ainda estava no ar. O Enter
+só pulou a abertura, o F4 caiu na tela de bloqueio, que o ignora, e o "n" digitado pela serial desbloqueou a
+sessão. O resto virou atalho do app Arquivos: "n" criou um arquivo, "m" uma pasta e "e" executou a pasta
+("GiraForge: projeto nao reconhecido"). O sistema fez o que cada tecla pede; o defeito era o roteiro supor
+que a abertura já tinha acabado. Reproduzi de propósito, mandando Enter durante a abertura: mesma saída.
+
+Correção (`ui/desktop.hpp` e os quatro `tests/qemu_*_test.py`): o sistema escreve na serial cada troca de
+tela (`Tela: bloqueio`, `Tela: sessao iniciada`), e os roteiros esperam essas linhas antes de mandar Enter
+e F4. Os roteiros da matriz de emuladores também. As linhas servem ainda para diagnóstico num emulador que
+mostre a serial.
+
 ## 3. Relatório de segurança
 
 Auditoria **do próprio projeto**, em ambiente controlado (simulador e QEMU locais). Nenhum sistema externo
@@ -280,6 +295,7 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 - **Thread de entrada** a cada 2 ms, fixa na CPU da interface (teclas não se perdem com a interface ocupada, e os workers das outras CPUs não são preemptados por ela); `EventQueue` segura entre threads.
 - **BARs PCI acima da faixa mapeada** entram no mapa de identidade (pânico na i440FX com CPU sem páginas de 1 GiB).
 - Roteiro de testes QEMU: serial gravada por chardev `file` (o `logfile=` do socket duplicava bytes quando o socket enchia).
+- Trocas de tela na serial (`Tela: bloqueio`, `Tela: sessao iniciada`); os roteiros de teste esperam a sessão em vez de um tempo fixo.
 - Terminal: `cpus`, `ps`, `spawn`, `falha`, `paralelo teste`, `usb`, `nvme`, `sha256`, `tela`.
 - `giraos.cfg`: `rotacao=0|90|180|270`.
 - Testes: `tests/qemu_kernel_test.py` (56 + 4 da thread de entrada), `tests/qemu_usb_test.py` (20), `tests/qemu_nvme_test.py` (20),
