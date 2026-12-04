@@ -87,8 +87,9 @@ namespace hal {
 bool        threads_start(const BootInfo& info); // fim do kernel_init: IDT, timer, paginacao, CPUs
 // Cria uma thread de kernel em prioridade normal (qualquer CPU). 0 = indisponivel/cheio.
 uint32_t    thread_create(const char* name, void (*entry)(void*), void* arg, bool start_paused);
-// Thread de sistema: prioridade alta (como a interface), qualquer CPU, nao pode
-// ser pausada nem encerrada pelo usuario; falha nela = panico. 0 = indisponivel.
+// Thread de sistema: prioridade alta (como a interface), fixa na CPU 0 (a da interface,
+// revezando com ela), nao pode ser pausada nem encerrada pelo usuario; falha nela = panico.
+// 0 = indisponivel.
 uint32_t    thread_create_system(const char* name, void (*entry)(void*), void* arg);
 // Leitura da entrada (8042, serial, virtio-input, xHCI) numa thread propria a
 // cada 2 ms, para nao perder teclas quando um quadro da interface demora.

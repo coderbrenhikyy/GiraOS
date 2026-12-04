@@ -140,8 +140,8 @@ quadro longo (Pipo rodando atrás do menu desfocado, QEMU sem KVM), a fila do pr
 (16 bytes no 8042 do QEMU; o virtio-input e o HID USB também têm buffers contados) e teclas sumiram. Em
 hardware real o mesmo acontece se um quadro demorar o bastante.
 
-Correção: com o núcleo preemptivo, uma thread de sistema **"Entrada"** (prioridade alta, qualquer CPU, que o
-usuário não pode pausar nem encerrar) lê todos os dispositivos de entrada a cada 2 ms e entrega à interface
+Correção: com o núcleo preemptivo, uma thread de sistema **"Entrada"** (prioridade alta, fixa na CPU 0, a da
+interface, que o usuário não pode pausar nem encerrar) lê todos os dispositivos de entrada a cada 2 ms e entrega à interface
 pela `EventQueue`, agora segura para um produtor e um consumidor (índices com *acquire/release*) e com 512
 lugares (~5 s de mouse a 100 Hz com a interface parada). A troca de layout do teclado passa a ser um pedido
 que a própria thread aplica. Sem o núcleo preemptivo (modo firmware, simulador) nada muda. `x86_64` e `ARM64`.
@@ -151,6 +151,15 @@ pelo teclado emulado enquanto `paralelo teste` prende a interface por ~20 s (1 C
 inteira, em x86_64 (PS/2) e ARM64. Com o binário anterior, o mesmo roteiro recebeu só `echo tec`. No
 simulador, 300 000 eventos passam pela fila entre duas threads POSIX reais sem perda, repetição ou troca
 de ordem.
+
+**Segundo achado (rodada final da suíte):** na primeira versão a thread de entrada não tinha CPU fixa. Ao
+acordar, a cada 2 ms, ela era escolhida no tick de qualquer CPU e preemptava o worker que estivesse ali; o
+worker voltava para a fila, outra CPU (a da interface, que tem folga) o pegava, e a CPU de origem ficava
+ociosa até o tick seguinte. Na suíte QEMU com `-smp 4`, uma CPU de worker caiu para 86,5 % de ocupação, e a
+verificação "três workers ≥ 90 %" falhou (a CPU da interface subiu de 33,8 % para 42,3 %). Correção: a
+thread fica fixa na CPU 0 e reveza com a interface, como já acontecia com 1 CPU. Teste unitário novo em
+`tests/kthread_tests.hpp`: com 2 CPUs e um worker na CPU 1, a entrada acordada roda na CPU 0 e não o
+preempta (falha com a thread sem CPU fixa, passa com ela fixa).
 
 ### 2.9 BARs PCI acima da faixa mapeada (pânico na i440FX com CPU `qemu64`)
 **Achado:** a matriz de emuladores refeita com as ISOs v1.3 (seção 5) deu **pânico** numa das 14
@@ -255,7 +264,7 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 - **AVX2** no compositor (misturas e comparação de linhas), idêntico ao escalar.
 - **Rotação da tela** 0/90/180/270 com entrada girada; **categoria do dispositivo** com modo compacto no
   celular e alvos de toque maiores.
-- **Thread de entrada** a cada 2 ms (teclas não se perdem com a interface ocupada); `EventQueue` segura entre threads.
+- **Thread de entrada** a cada 2 ms, fixa na CPU da interface (teclas não se perdem com a interface ocupada, e os workers das outras CPUs não são preemptados por ela); `EventQueue` segura entre threads.
 - **BARs PCI acima da faixa mapeada** entram no mapa de identidade (pânico na i440FX com CPU sem páginas de 1 GiB).
 - Terminal: `cpus`, `ps`, `spawn`, `falha`, `paralelo teste`, `usb`, `nvme`, `sha256`, `tela`.
 - `giraos.cfg`: `rotacao=0|90|180|270`.
@@ -270,7 +279,7 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 | Escalonador (`kthread.hpp`) | ponteiro único do *round-robin*; "principal" pela prioridade (agora pelo id) | preempção por timer, prioridades, sono, pausa, contabilidade, threads de sistema | unitários + QEMU | só QEMU e simulador | timer LAPIC / CNTV | sem processos de usuário, sem IPC entre processos |
 | Núcleo x86_64 | BAR PCI acima de 512 GiB sem mapa (pânico com CPU sem páginas de 1 GiB) | IDT/GDT/TSS, LAPIC, SMP, paginação | QEMU `-smp 1/2/4`, falhas, firmware, i440FX + `qemu64` | só QEMU | APIC, TSC, ACPI MADT | ring 0 apenas; desligar/reiniciar pelos serviços do firmware (sem AML/ACPI próprio, sem suspensão) |
 | Núcleo ARM64 | — | vetores, GICv2/v3, timer, PSCI | QEMU GICv2/GICv3, 1–4 CPUs | só QEMU | GIC, timer genérico, PSCI | EL1; tabelas do firmware; sem guardas de pilha |
-| Entrada (8042, serial, virtio-input, xHCI) | teclas perdidas com a interface ocupada | thread "Entrada" a cada 2 ms, fila entre threads | QEMU x86_64/ARM64 (frase com a interface presa) + 300 000 eventos no simulador | só QEMU e simulador | — | sem interrupções de dispositivo (a leitura é por consulta a cada 2 ms) |
+| Entrada (8042, serial, virtio-input, xHCI) | teclas perdidas com a interface ocupada; a primeira versão da thread preemptava workers em outras CPUs | thread "Entrada" a cada 2 ms, fixa na CPU 0, fila entre threads | QEMU x86_64/ARM64 (frase com a interface presa) + 300 000 eventos no simulador | só QEMU e simulador | — | sem interrupções de dispositivo (a leitura é por consulta a cada 2 ms) |
 | Paralelismo | — | `par::rows`, Lume paralelo | unitários (threads POSIX) + QEMU bit a bit | só QEMU | SMP | só o Lume/Câmera usam por enquanto |
 | xHCI | — | driver HID completo por consulta | QEMU 20/20, 23 verificações do teclado | só QEMU | controlador xHCI | sem hubs, bulk, isócrono, MSI; o caminho SuperSpeed existe no código, mas os dispositivos testados eram full/high speed |
 | NVMe | — | driver por consulta, leitura/escrita/flush | QEMU 20/20 | só QEMU | controlador NVMe | um *namespace*, uma fila, sem MSI-X; FAT só em RAM |

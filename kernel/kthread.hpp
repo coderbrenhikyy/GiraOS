@@ -11,6 +11,8 @@
 // Modelo:
 //  * thread 0 = laco da interface (kernel_step), prioridade ALTA, fixa na CPU 0;
 //    quando nao tem trabalho, dorme ate o proximo tick e as outras rodam;
+//  * thread de entrada (hal::input_thread_start), prioridade ALTA, tambem fixa
+//    na CPU 0: reveza com a interface e nunca preempta workers de outras CPUs;
 //  * workers (tarefas do ps: primos, collatz, hash, laco...) em prioridade
 //    NORMAL, em qualquer CPU, em round-robin a cada tick (quantum de 1 ms);
 //  * uma thread ociosa por CPU (prioridade OCIOSA, "hlt"), escolhida quando nao

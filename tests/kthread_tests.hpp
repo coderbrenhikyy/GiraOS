@@ -396,7 +396,7 @@ void test_input_thread() {
     ks.arch.now = kthread_t::fake_now;
     ks.arch.this_cpu = kthread_t::fake_cpu;
     kt::Thread* ui = kthread_t::make("Interface", kt::P_HIGH, 0);
-    kt::Thread* in = kthread_t::make("Entrada", kt::P_HIGH, -1);
+    kt::Thread* in = kthread_t::make("Entrada", kt::P_HIGH, 0);   // como thread_create_system
     ks.main_id = ui->id;
     ks.running = true;
     ks.cpu[0].cur = in;
@@ -413,6 +413,20 @@ void test_input_thread() {
     kt::Thread* a = kthread_t::tick(0);                 // ainda dormindo
     kt::Thread* b = kthread_t::tick(0);                 // prazo vencido: mesma prioridade, round-robin
     CHECK(a == ui && b == in, "entrada: acorda no prazo e reveza com a interface ocupada");
+    // Com 2 CPUs e um worker na CPU 1, a entrada acordada nao o preempta: fica na CPU 0.
+    // (Sem CPU fixa ela tomava a CPU do worker, que migrava; no QEMU -smp 4 uma CPU de
+    // worker caiu para 86,5 % de ocupacao.)
+    {
+        kt::Thread *t0, *w1, *w2;
+        kthread_t::setup_two_cpus(t0, w1, w2);
+        kt::Thread* e = kthread_t::make("Entrada", kt::P_HIGH, 0);
+        e->st = kt::St::SLEEPING; e->wake_at = kthread_t::g_now + 1500;
+        kt::Thread* c1a = kthread_t::tick(1);           // CPU 1 pega um worker
+        kt::Thread* c1b = kthread_t::tick(1);           // prazo vencido: a entrada nao vem para ca
+        kt::Thread* c0 = kthread_t::tick(0, kt::Why::TICK, 0);
+        CHECK(c1a && c1a->prio == kt::P_NORMAL && c1b && c1b->prio == kt::P_NORMAL && c0 == e,
+              "entrada: acordada, roda na CPU 0 e nao preempta o worker da CPU 1");
+    }
     kthread_t::reset();
     CHECK(!kt::available(), "entrada: simulador volta ao modo cooperativo");
 }

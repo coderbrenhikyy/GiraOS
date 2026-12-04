@@ -698,7 +698,10 @@ uint32_t thread_create(const char* name, void (*entry)(void*), void* arg, bool s
 
 uint32_t thread_create_system(const char* name, void (*entry)(void*), void* arg) {
     if (!kt::available()) return 0;
-    kt::Thread* t = new_thread(name, kt::P_HIGH, -1, entry, arg);
+    // Fixa na CPU 0, a da interface: sem CPU fixa, ela acordava a cada 2 ms em qualquer CPU e
+    // preemptava um worker, que migrava e deixava a CPU de origem ociosa ate o tick seguinte
+    // (QEMU -smp 4: uma CPU de worker caiu para 86,5 %; teste em tests/kthread_tests.hpp).
+    kt::Thread* t = new_thread(name, kt::P_HIGH, 0, entry, arg);
     if (!t) return 0;
     build_initial_frame(*t);
     uint32_t id = t->id;
