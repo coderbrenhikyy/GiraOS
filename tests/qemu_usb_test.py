@@ -39,7 +39,7 @@ def run(name, arch, script, devices=None, cfg=None, extra=None, timeout=120, wai
     os.makedirs(d, exist_ok=True)
     fd, path = tempfile.mkstemp(prefix="roteiro_", suffix=".txt")
     with os.fdopen(fd, "w") as f:
-        f.write("\n".join(["serial " + wait_for, "wait 3", "key ret", "wait 2", "key f4", "wait 2"] + script + ["quit"]) + "\n")
+        f.write("\n".join(["serial " + wait_for, "serial Tela: bloqueio", "key ret", "serial Tela: sessao iniciada", "wait 1", "key f4", "wait 2"] + script + ["quit"]) + "\n")
     cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, d, "--script", path, "--timeout", str(timeout)]
     if devices is not None:
         cmd += ["--dispositivos", devices]

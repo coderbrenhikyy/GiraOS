@@ -1328,18 +1328,27 @@ private:
     }
 
     // ================================================================ estados
+    // As trocas de tela vao para a serial: quem le o registro (ou um roteiro de teste) sabe em
+    // que tela as teclas vao cair. Uma tecla na abertura so a pula, e na tela de bloqueio so
+    // Enter, letras, Tab e Super desbloqueiam; o resto e ignorado.
     void finish_boot() {
         if (screen_ != SystemScreen::BOOT_SPLASH) return;
         boot_progress_ = 100;
         screen_ = SystemScreen::LOCK_SCREEN;
         scene_dirty_ = true;
+        hal::serial_write("[GiraOS Elite] Tela: bloqueio\n");
     }
     void unlock() {
+        if (screen_ == SystemScreen::DESKTOP) return;
         screen_ = SystemScreen::DESKTOP;
         scene_dirty_ = true;
         notify("Bem-vindo ao " GIRAOS_NOME, "Win/F10: Iniciar · Ctrl+Espaço: busca · F1: atalhos");
+        hal::serial_write("[GiraOS Elite] Tela: sessao iniciada\n");
     }
-    void lock() { screen_ = SystemScreen::LOCK_SCREEN; overlay_ = Overlay::NONE; popup_ = Popup::NONE; drag_win_ = -1; scene_dirty_ = true; }
+    void lock() {
+        screen_ = SystemScreen::LOCK_SCREEN; overlay_ = Overlay::NONE; popup_ = Popup::NONE; drag_win_ = -1; scene_dirty_ = true;
+        hal::serial_write("[GiraOS Elite] Tela: bloqueio\n");
+    }
 
     struct Note { char title[48]; char msg[112]; Tone tone; uint64_t until; uint64_t t0; int16_t app; };
     void push_note(const char* title, const char* msg, Tone tone, int app) {

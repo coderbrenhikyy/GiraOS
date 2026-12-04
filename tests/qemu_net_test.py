@@ -44,7 +44,7 @@ try:
     with open(script, "w") as f:
         f.write("\n".join([
             "serial Rede: IPv4",
-            "wait 3", "key ret", "wait 2", "key f4", "wait 2",
+            "serial Tela: bloqueio", "key ret", "serial Tela: sessao iniciada", "wait 1", "key f4", "wait 2",
             "send rede", "wait 3",
             "send ping 10.0.2.2 -c 2", "wait 5",
             "send dns localhost", "wait 2",

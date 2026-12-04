@@ -55,7 +55,7 @@ def run(name, arch, script, img, cfg, timeout=150, wait_for="Nucleo:"):
     os.makedirs(d, exist_ok=True)
     fd, path = tempfile.mkstemp(prefix="roteiro_", suffix=".txt")
     with os.fdopen(fd, "w") as f:
-        f.write("\n".join(["serial " + wait_for, "wait 3", "key ret", "wait 2", "key f4", "wait 2"] + script + ["quit"]) + "\n")
+        f.write("\n".join(["serial " + wait_for, "serial Tela: bloqueio", "key ret", "serial Tela: sessao iniciada", "wait 1", "key f4", "wait 2"] + script + ["quit"]) + "\n")
     extra = "-drive if=none,id=nv0,format=raw,file=%s -device nvme,serial=GIRA0001,drive=nv0" % img
     cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, d, "--script", path,
            "--timeout", str(timeout), "--smp", "2", "--res", "1280x800", "--cfg", cfg, "--extra", extra]

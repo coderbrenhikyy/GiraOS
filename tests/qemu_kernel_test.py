@@ -46,7 +46,7 @@ def run(name, script, smp, extra=None, timeout=150, arch="x86_64"):
     os.makedirs(d, exist_ok=True)
     fd, path = tempfile.mkstemp(prefix="roteiro_", suffix=".txt")
     with os.fdopen(fd, "w") as f:
-        f.write("\n".join(["serial Nucleo:", "wait 3", "key ret", "wait 2", "key f4", "wait 2"] + script + ["quit"]) + "\n")
+        f.write("\n".join(["serial Nucleo:", "serial Tela: bloqueio", "key ret", "serial Tela: sessao iniciada", "wait 1", "key f4", "wait 2"] + script + ["quit"]) + "\n")
     cmd = [sys.executable, os.path.join(root, "tools", "qemu_run.py"), arch, d, "--script", path,
            "--timeout", str(timeout), "--smp", str(smp), "--res", "1280x800"] + (extra or [])
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * 6)
