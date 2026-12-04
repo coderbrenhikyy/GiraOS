@@ -95,6 +95,7 @@ inline bool parse(const uint8_t* d, size_t n, Device& dev) {
             } else if (tag == 8) {     // Input
                 bool constant = v & 1, variable = v & 2, rel = v & 4;
                 uint32_t& bp = bitpos[rid];
+                if (rcount > 64 || rsize < 1 || rsize > 32) { nus = 0; have_range = false; umin = umax = 0; continue; }   // item invalido: ignora
                 for (uint32_t k = 0; k < rcount; ++k) {
                     uint16_t u = 0;
                     if (have_range) u = static_cast<uint16_t>(umin + k <= umax ? umin + k : umax);

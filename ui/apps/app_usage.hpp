@@ -10,11 +10,43 @@ public:
     enum Tab : uint8_t { T_TODAY = 0, T_WEEK, T_PET, T_LIMIT, TABS };
     enum : int32_t {
         C_TAB = 1, C_PET_ON = 10, C_PET_PAUSE, C_PET_PRINTS, C_PET_NOTES, C_PET_CHASE, C_PET_TALK, C_PET_SPEED, C_PET_SIZE, C_PET_BREAK,
-        C_PET_KEY = 20, C_PET_NOTE_NOW = 30, C_LIMIT = 40, C_PAUSE, C_RESET, C_RESET_CONFIRM
+        C_PET_KEY = 20, C_PET_NOTE_NOW = 30, C_LIMIT = 40, C_PAUSE, C_RESET, C_RESET_CONFIRM, C_RESET_CANCEL,
+        C_POMO_TOGGLE = 50, C_POMO_RESET, C_EXPORT_MD
     };
     void bind(UsageTracker* u, Companion* c, int32_t* walk_hint) { usage_ = u; pet_ = c; (void)walk_hint; }
-    void set_tab(Tab t) { tab_ = t; redraw(); }
+    void set_tab(Tab t) { tab_ = t; confirm_ = false; redraw(); }
     Tab tab() const { return tab_; }
+    bool pomo_running() const { return pomo_run_; }
+    uint32_t pomo_left() const { return pomo_left_; }
+    bool export_report() {
+        if (!env_.fs || !usage_) return false;
+        OmniFS& fs = *env_.fs;
+        int dir = fs.mkdirs(OmniFS::ROOT, "/disco/uso");
+        if (dir < 0) return false;
+        kbuf md;
+        md.append("# Relatório de Tempo de Uso — GiraOS\n\n");
+        char d[48];
+        fmt_dur(d, sizeof(d), usage_->days[0].total);
+        md.append("- **Hoje:** "); md.append(d); md.push('\n');
+        fmt_dur(d, sizeof(d), usage_->session_secs);
+        md.append("- **Sessão atual:** "); md.append(d); md.push('\n');
+        md.append("- **Sessões Pomodoro concluídas:** "); md.append_u64(pomo_done_); md.append("\n\n## Aplicativos hoje\n\n");
+        for (int i = 0; i <= WIN_COUNT; ++i) {
+            if (!usage_->days[0].secs[i]) continue;
+            md.append("- ");
+            md.append(i < WIN_COUNT ? app_info(i).name : "Área de trabalho");
+            md.append(": ");
+            fmt_dur(d, sizeof(d), usage_->days[0].secs[i]);
+            md.append(d); md.push('\n');
+        }
+        int f = fs.find_child(dir, "relatorio.md");
+        if (f < 0) f = fs.create(dir, "relatorio.md", false, "");
+        bool ok = f >= 0 && fs.write_bin(f, md.data, md.size, false) == FsError::OK;
+        md.release();
+        if (ok) persist_to_boot_volume(fs, env_.info, f);
+        if (env_.desk) env_.desk->notify("Tempo de uso", ok ? "Relatório salvo em /disco/uso/relatorio.md" : "Falha ao exportar relatório", ok ? Tone::OK : Tone::ERR);
+        return ok;
+    }
     // efeitos colaterais que o desktop executa (ligar o ganso precisa da area de trabalho)
     bool take_pet_toggle() { bool t = pet_toggle_; pet_toggle_ = false; return t; }
     bool take_settings_changed() { bool t = settings_changed_; settings_changed_ = false; return t; }
@@ -27,7 +59,7 @@ public:
         if (repeat && !slider) return;
         if (!usage_ || !pet_) return;
         CompanionSettings& c = pet_->cfg;
-        if (ctrl >= C_TAB && ctrl < C_TAB + static_cast<int32_t>(TABS)) tab_ = static_cast<Tab>(ctrl - C_TAB);
+        if (ctrl >= C_TAB && ctrl < C_TAB + static_cast<int32_t>(TABS)) { tab_ = static_cast<Tab>(ctrl - C_TAB); confirm_ = false; }
         else if (ctrl == C_PET_ON) pet_toggle_ = true;
         else if (ctrl == C_PET_PAUSE) pet_->paused = !pet_->paused;
         else if (ctrl == C_PET_PRINTS) { c.footprints = !c.footprints; if (!c.footprints) pet_->nprints = 0; }
@@ -43,12 +75,39 @@ public:
         else if (ctrl == C_PAUSE) { usage_->paused = !usage_->paused; usage_->dirty = true; }
         else if (ctrl == C_RESET) confirm_ = true;
         else if (ctrl == C_RESET_CONFIRM) { usage_->reset(); confirm_ = false; }
+        else if (ctrl == C_RESET_CANCEL) confirm_ = false;
+        else if (ctrl == C_POMO_TOGGLE) pomo_run_ = !pomo_run_;
+        else if (ctrl == C_POMO_RESET) { pomo_run_ = false; pomo_break_ = false; pomo_left_ = 25 * 60; }
+        else if (ctrl == C_EXPORT_MD) export_report();
         if (ctrl >= C_PET_PAUSE && ctrl <= C_PET_KEY + 3) settings_changed_ = true;
         redraw();
     }
     void pointer(int32_t, int32_t, uint8_t, bool, bool up) override { if (up) held_ = -1; }
-    bool animating() const override { return tab_ == T_TODAY; }       // relogio de hoje anda
-    void tick(uint64_t now_ms) override { if (now_ms / 1000 != last_s_) { last_s_ = now_ms / 1000; if (tab_ == T_TODAY) redraw(); } }
+    bool animating() const override { return tab_ == T_TODAY || pomo_run_; }       // relogio de hoje / pomodoro anda
+    void tick(uint64_t now_ms) override {
+        uint64_t sec = now_ms / 1000;
+        if (sec != last_s_) {
+            uint64_t dt = last_s_ ? kstd::min_u64(sec - last_s_, 10) : 1;
+            last_s_ = sec;
+            if (pomo_run_) {
+                if (pomo_left_ > dt) pomo_left_ -= static_cast<uint32_t>(dt);
+                else {
+                    if (!pomo_break_) {
+                        ++pomo_done_;
+                        pomo_break_ = true;
+                        pomo_left_ = 5 * 60;
+                        if (env_.desk) env_.desk->notify("Foco (Pomodoro)", "Ciclo de 25 min concluído! Hora de 5 min de pausa.", Tone::OK);
+                    } else {
+                        pomo_break_ = false;
+                        pomo_left_ = 25 * 60;
+                        pomo_run_ = false;
+                        if (env_.desk) env_.desk->notify("Foco (Pomodoro)", "Pausa encerrada. Pronto para o próximo ciclo.", Tone::NORMAL);
+                    }
+                }
+                redraw();
+            } else if (tab_ == T_TODAY) redraw();
+        }
+    }
 
     void render(Ui& ui, Rect b, bool focused) override;
 
@@ -58,6 +117,8 @@ private:
     Tab      tab_ = T_TODAY;
     int32_t  held_ = -1, pct_ = 100;
     bool     pet_toggle_ = false, settings_changed_ = false, confirm_ = false;
+    bool     pomo_run_ = false, pomo_break_ = false;
+    uint32_t pomo_left_ = 25 * 60, pomo_done_ = 0;
     uint64_t last_s_ = 0;
     Rect     sr_[4] = {};
 
@@ -105,7 +166,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         g.text(r.x + ui.px(16), r.y + ui.px(8), label, t.text, ui.font(Type::body_med));
         g.text_right(r.right() - ui.px(16), r.y + ui.px(8), value, t.accent, ui.font(Type::body_med));
         sr_[idx] = {r.x + ui.px(16), r.y + ui.px(30), r.w - ui.px(32), ui.px(20)};
-        ui.slider(sr_[idx], v1000, Hit::APP, app_ctrl(WIN_USAGE, ctrl));
+        ui.slider(sr_[idx], kstd::clamp_i32(v1000, 0, 1000), Hit::APP, app_ctrl(WIN_USAGE, ctrl));
         y += ui.px(62);
     };
     if (tab_ == T_TODAY) {
@@ -117,6 +178,21 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         kstd::strcat_safe(ses, d, sizeof(ses));
         if (usage_->paused) kstd::strcat_safe(ses, " · contagem pausada", sizeof(ses));
         g.text(x, y + ui.px(38), ses, t.text3, ui.font(Type::caption));
+        // cartao Pomodoro ao lado direito
+        if (w >= ui.px(420)) {
+            Rect pm = {x + w - ui.px(250), y - ui.px(2), ui.px(250), ui.px(56)};
+            ui.card(pm, ui.px(10));
+            char ptime[16] = "";
+            uint32_t pm_m = pomo_left_ / 60, pm_s = pomo_left_ % 60;
+            if (pm_m < 10) kstd::strcat_safe(ptime, "0", sizeof(ptime));
+            kstd::cat_u64(ptime, pm_m, sizeof(ptime)); kstd::strcat_safe(ptime, ":", sizeof(ptime));
+            if (pm_s < 10) kstd::strcat_safe(ptime, "0", sizeof(ptime));
+            kstd::cat_u64(ptime, pm_s, sizeof(ptime));
+            g.text(pm.x + ui.px(12), pm.y + ui.px(7), pomo_break_ ? "Pausa (5 min)" : "Foco (Pomodoro)", pomo_break_ ? t.green : t.text2, ui.font(Type::caption));
+            g.text(pm.x + ui.px(12), pm.y + ui.px(24), ptime, pomo_run_ ? t.accent : t.text, ui.font(Font{18, Weight::BOLD, true, gfont::Family::UI, true}));
+            ui.button({pm.right() - ui.px(116), pm.y + ui.px(14), ui.px(72), ui.px(28)}, pomo_run_ ? "Pausar" : "Iniciar", Hit::APP, app_ctrl(WIN_USAGE, C_POMO_TOGGLE), pomo_run_ ? Ui::Btn::SECONDARY : Ui::Btn::PRIMARY);
+            ui.icon_button({pm.right() - ui.px(38), pm.y + ui.px(14), ui.px(28), ui.px(28)}, gfont::ICON_REFRESH, Hit::APP, app_ctrl(WIN_USAGE, C_POMO_RESET));
+        }
         y += ui.px(66);
         // apps em ordem decrescente
         int order[WIN_COUNT + 1];
@@ -135,7 +211,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
                 g.icon_center(ic, ui.px(14), ai.icon, rgba(255, 255, 255));
             }
             g.text(x + ui.px(34), y + ui.px(3), name, t.text, ui.font(Type::body), ui.px(150));
-            int32_t bx = x + ui.px(190), bw = w - ui.px(190) - ui.px(90);
+            int32_t bx = x + ui.px(190), bw = kstd::max_i32(ui.px(24), w - ui.px(190) - ui.px(90));
             int32_t fill = static_cast<int32_t>(static_cast<uint64_t>(d0.secs[id]) * static_cast<uint64_t>(bw) / mx);
             g.fill_round({bx, y + ui.px(8), bw, ui.px(8)}, ui.px(4), t.card);
             g.fill_round({bx, y + ui.px(8), kstd::max_i32(ui.px(4), fill), ui.px(8)}, ui.px(4), t.accent);
@@ -146,7 +222,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
     } else if (tab_ == T_WEEK) {
         g.text(x, y, "Últimos 7 dias", t.text, ui.font(Type::subtitle));
         y += ui.px(36);
-        int32_t ch = b.bottom() - y - ui.px(60);
+        int32_t ch = kstd::max_i32(ui.px(40), b.bottom() - y - ui.px(60));
         uint32_t mx = 60;
         for (const auto& d : usage_->days) if (d.total > mx) mx = d.total;
         int32_t bw = w / UsageTracker::DAYS;
@@ -191,12 +267,15 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         y += ui.px(44) * 3 + ui.px(4);
         static constexpr const char* SP[3] = {"devagar", "normal", "rápido"};
         static constexpr const char* SZ[3] = {"pequeno", "médio", "grande"};
-        row_slider("Velocidade", SP[(c.speed - 1) % 3], (c.speed - 1) * 500, C_PET_SPEED, 0);
-        row_slider("Tamanho", SZ[(c.size - 1) % 3], (c.size - 1) * 500, C_PET_SIZE, 1);
+        int32_t sp_idx = kstd::clamp_i32(static_cast<int32_t>(c.speed) - 1, 0, 2);
+        int32_t sz_idx = kstd::clamp_i32(static_cast<int32_t>(c.size) - 1, 0, 2);
+        int32_t br_min = kstd::clamp_i32(static_cast<int32_t>(c.break_minutes), 10, 120);
+        row_slider("Velocidade", SP[sp_idx], sp_idx * 500, C_PET_SPEED, 0);
+        row_slider("Tamanho", SZ[sz_idx], sz_idx * 500, C_PET_SIZE, 1);
         char bm[24] = "";
-        kstd::cat_u64(bm, c.break_minutes, sizeof(bm));
+        kstd::cat_u64(bm, static_cast<uint64_t>(br_min), sizeof(bm));
         kstd::strcat_safe(bm, " min de uso contínuo", sizeof(bm));
-        row_slider("Bilhete de pausa depois de", bm, (c.break_minutes - 10) * 1000 / 110, C_PET_BREAK, 2);
+        row_slider("Bilhete de pausa depois de", bm, (br_min - 10) * 1000 / 110, C_PET_BREAK, 2);
         if (c.enabled && y + ui.px(34) < b.bottom()) ui.button({x, y, ui.px(200), ui.px(32)}, "Pedir um bilhete agora", Hit::APP, app_ctrl(WIN_USAGE, C_PET_NOTE_NOW));
     } else {
         char lim[48] = "sem limite";
@@ -205,10 +284,13 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         row_toggle("Pausar a contagem", "Nada é contado enquanto estiver ligado", usage_->paused, C_PAUSE);
         g.text(x, y + ui.px(4), "Os dados ficam só neste computador, em /disco/uso/tempo.txt.", t.text3, ui.font(Type::caption), w);
         y += ui.px(30);
-        if (!confirm_) ui.button({x, y, ui.px(180), ui.px(32)}, "Zerar os dados", Hit::APP, app_ctrl(WIN_USAGE, C_RESET));
-        else {
+        if (!confirm_) {
+            ui.button({x, y, ui.px(180), ui.px(32)}, "Zerar os dados", Hit::APP, app_ctrl(WIN_USAGE, C_RESET));
+            ui.button({x + ui.px(192), y, ui.px(210), ui.px(32)}, "Exportar relatório (.md)", Hit::APP, app_ctrl(WIN_USAGE, C_EXPORT_MD), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
+        } else {
             g.text(x, y + ui.px(8), "Apagar todo o histórico?", t.red, ui.font(Type::body_med));
-            ui.button({x + ui.px(200), y, ui.px(150), ui.px(32)}, "Sim, zerar", Hit::APP, app_ctrl(WIN_USAGE, C_RESET_CONFIRM), Ui::Btn::PRIMARY);
+            ui.button({x + ui.px(200), y, ui.px(120), ui.px(32)}, "Sim, zerar", Hit::APP, app_ctrl(WIN_USAGE, C_RESET_CONFIRM), Ui::Btn::PRIMARY);
+            ui.button({x + ui.px(330), y, ui.px(100), ui.px(32)}, "Cancelar", Hit::APP, app_ctrl(WIN_USAGE, C_RESET_CANCEL));
         }
     }
 }

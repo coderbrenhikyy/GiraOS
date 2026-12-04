@@ -17,7 +17,7 @@ inline bool rsa_public(const uint8_t* n_be, size_t nlen, const uint8_t* e_be, si
     if (!bn_from_be(s, mt.n, sig, slen) || bn_cmp(s, mt.m, mt.n) >= 0) return false;   // s < n
     if (!bn_from_be(e, mt.n, e_be, elen)) return false;
     int eb = bn_bits(e, mt.n);
-    if (eb < 2 || !(e[0] & 1)) return false;                    // expoente impar >= 3
+    if (eb < 2 || eb > 64 || !(e[0] & 1)) return false;         // expoente impar >= 3 e <= 64 bits
     mt.to(s, s);
     mt.pow(r, s, e, eb);
     mt.from(r, r);

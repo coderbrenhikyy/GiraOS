@@ -2368,7 +2368,19 @@ int showcase(Sim& s) {
         CHECK(f.export_obj(path, sizeof(path)), "forma 3d: exporta OBJ");
         int on = fs.resolve(path, OmniFS::ROOT);
         CHECK(on >= 0 && fs.node(on).size_bytes > 1000 && kstd::starts_with(fs.node(on).content, "# Forma 3D"), "forma 3d: arquivo OBJ valido no VFS");
+        // v1.4: textura procedural (marmore), escultura/deformacao (torcer) e animacao turntable
         f.set_shading(FormaApp::SOLID);
+        f.select(0);
+        f.set_texture(forma::TEX_MARBLE);
+        f.set_deform(forma::DEF_TWIST);
+        f.set_animate(true);
+        run_ms(160);
+        CHECK(f.animating(), "forma 3d v1.4: animacao turntable ativa");
+        f.set_animate(false);
+        settle();
+        shot(s, "v80_forma3d_textura_escultura");
+        f.set_texture(forma::TEX_SOLID);
+        f.set_deform(forma::DEF_NONE);
     }
     // Revela: edicao multifaixa, transicoes, audio, cor, pelicula, escopos e exportacao MP4
     close_all();
@@ -2644,12 +2656,202 @@ int showcase(Sim& s) {
         CHECK(!la.empty() && c && on_screen == (c[(la.w / 2) * la.w + la.w / 2] & 0xFFFFFF), "tela de bloqueio desenha a foto de perfil");
     }
     shot(s, "v49_bloqueio_tema_claro");
+
+    // --- Vitrine v1.4: Pesquisa na pilula inferior, Dispositivos & Drivers, Video->GIF e GIF animado no bloqueio ---
+    key(Key::ENTER);
+    settle();
+    CHECK(d.screen() == SystemScreen::DESKTOP, "v14: desbloqueia para vitrine v1.4");
+    d.settings_app().click(100, 0, 0); // volta ao tema escuro
+    close_all();
+    settle();
+
+    // 1. Aba de pesquisa integrada na pilula inferior (dock)
+    {
+        CHECK(click_hit(s, Hit::DOCK_SEARCH, 0), "v14: clique na aba de pesquisa da pilula inferior");
+        settle();
+        CHECK(d.popup() == Popup::DOCK_SEARCH, "v14: abre painel de pesquisa ancorado na pilula inferior");
+        shot(s, "v81_pilula_pesquisa");
+        type("calc");
+        settle();
+        CHECK(click_hit(s, Hit::DOCK_SEARCH_TAB, 1), "v14: filtro Apps na pesquisa da pilula");
+        settle();
+        shot(s, "v82_pilula_pesquisa_filtro");
+        key(Key::ENTER);
+        settle();
+        CHECK(!d.window_rect(WIN_CALC).empty(), "v14: pesquisa da pilula abre Calculadora");
+        close_all();
+        // Pesquisa direta na Web pela pilula
+        CHECK(click_hit(s, Hit::DOCK_SEARCH, 0), "v14: reabre pesquisa da pilula para busca Web");
+        type("GiraOS");
+        settle();
+        CHECK(click_hit(s, Hit::DOCK_SEARCH_TAB, 4), "v14: aba Web na pesquisa da pilula");
+        settle();
+        key(Key::ENTER);
+        settle();
+        CHECK(!d.window_rect(WIN_BROWSER).empty(), "v14: pesquisa Web pela pilula abriu o Navegador");
+        close_all();
+    }
+
+    // 2. Configuracoes -> Dispositivos e Drivers (deteccao automatica + otimizacao)
+    {
+        d.focus_for_test(WIN_SETTINGS);
+        d.settings_app().go_page(SettingsApp::PAGE_DRIVERS);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 601)), "v14: otimizar local em Dispositivos e Drivers");
+        settle();
+        shot(s, "v83_config_drivers");
+    }
+
+    // 3. Configuracoes -> Conta -> Conversor nativo de Video -> GIF animado para perfil e tela de bloqueio
+    {
+        d.settings_app().go_page(SettingsApp::PAGE_ACCOUNT);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 303)), "v14: abre seletor de video em Configuracoes > Conta");
+        settle();
+        int vid_idx = -1;
+        for (int i = 0; i < 48; ++i) {
+            if (!d.hit_rect(Hit::APP, app_ctrl(WIN_SETTINGS, 400 + i)).empty()) { vid_idx = i; break; }
+        }
+        CHECK(vid_idx >= 0 && click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + vid_idx)), "v14: escolhe video MP4 real para converter em GIF");
+        settle();
+        shot(s, "v84_config_video_gif");
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 320)), "v14: converte video para GIF animado de perfil");
+        settle();
+        int fgif = fs.resolve("/disco/usuario/foto.gif", OmniFS::ROOT);
+        int ugif = fs.resolve("/usuarios/admin/perfil_video.gif", OmniFS::ROOT);
+        CHECK(user_profile().is_animated() && user_profile().frame_count() >= 6 && fgif >= 0 && ugif >= 0,
+              "v14: GIF animado gerado a partir do video, aplicado ao perfil e salvo em /disco/usuario/foto.gif");
+        if (fgif >= 0) {
+            const OmniNode& gn = fs.node(fgif);
+            write_host("build/vitrine/v14_perfil_video.gif", gn.content, static_cast<size_t>(gn.size_bytes));
+        }
+        // Tela de bloqueio exibindo o GIF animado de perfil (verifica animacao real de pixels entre quadros)
+        chord('l', Mod::SUPER);
+        settle();
+        CHECK(d.screen() == SystemScreen::LOCK_SCREEN, "v14: tela de bloqueio com GIF animado");
+        shot(s, "v85_bloqueio_gif_q0");
+        uint32_t fr0 = user_profile().current_frame();
+        Rect la = d.lock_avatar_rect();
+        auto avatar_hash = [&]() -> uint64_t {
+            uint64_t h = 1469598103934665603ULL;
+            for (int32_t y = la.y + 8; y < la.bottom() - 8; y += 3)
+                for (int32_t x = la.x + 8; x < la.right() - 8; x += 3)
+                    h = (h ^ (kernel_compositor().pixel(x, y) & 0xFFFFFFu)) * 1099511628211ULL;
+            return h;
+        };
+        uint64_t h0 = avatar_hash();
+        run_ms(320);
+        uint32_t fr1 = user_profile().current_frame();
+        uint64_t h1 = avatar_hash();
+        CHECK(fr1 != fr0 && h1 != h0, "v14: GIF animado da tela de bloqueio muda de quadro e pixels em tempo real");
+        shot(s, "v86_bloqueio_gif_q1");
+        key(Key::ENTER);
+        settle();
+    }
+
+    // 4. Central de Controle (bloco Rede corrigido + UI v1.4)
+    {
+        close_all();
+        key(Key::F9);
+        settle();
+        shot(s, "v87_central_v14");
+        key(Key::ESC);
+        settle();
+    }
+
+    // --- Vitrine v1.5: Energia & Bateria, Calc Cientifica/Prog, Notas Markdown, Navegador Inspetor, 2048, Revela Parade, Terminal Audit ---
+    {
+        // Volta ao tema escuro para destacar os novos paineis v1.5
+        d.settings_app().click(100, 0, 0);
+        settle();
+
+        // v88: Configuracoes -> Energia e Bateria (testa bateria virtual e perfis reais, depois limpa)
+        close_all();
+        d.focus_for_test(WIN_SETTINGS);
+        d.settings_app().go_page(SettingsApp::PAGE_POWER);
+        power::manager().inject_virtual_battery_for_test(84, true, true, "Celula Li-Ion GiraBook", 58000, 15200);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 701)), "v15 vitrine: seleciona perfil Economia (30 Hz)");
+        settle();
+        CHECK(power::manager().saver_mode() && power::manager().target_frame_hz() == 30, "v15 vitrine: modo Economia ativo em 30 Hz");
+        shot(s, "v88_config_energia_v15");
+
+        // v89: Central de Controle com cartao de Energia & Bateria
+        key(Key::F9);
+        settle();
+        shot(s, "v89_central_energia_v15");
+        key(Key::ESC);
+        d.settings_app().click(700, 0, 0);
+        power::manager().clear_virtual_battery_for_test();
+        settle();
+
+        // v90: Calculadora modo Cientifico
+        close_all();
+        d.focus_for_test(WIN_CALC);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_CALC, 201)), "v15 vitrine: Calculadora modo Cientifico");
+        settle();
+        shot(s, "v90_calc_cientifica_v15");
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_CALC, 200)), "v15 vitrine: restaura Calculadora Padrao");
+        settle();
+
+        // v91: Notas com Previa Markdown
+        close_all();
+        d.focus_for_test(WIN_NOTES);
+        settle();
+        chord('m', Mod::CTRL);
+        settle();
+        shot(s, "v91_notas_markdown_v15");
+        chord('m', Mod::CTRL);
+        settle();
+
+        // v92: Navegador com Inspetor de Codigo HTML (Ctrl+U)
+        close_all();
+        d.focus_for_test(WIN_BROWSER);
+        settle();
+        chord('u', Mod::CTRL);
+        settle();
+        shot(s, "v92_navegador_codigo_v15");
+        chord('u', Mod::CTRL);
+        settle();
+
+        // v93: Jogos — 2048
+        close_all();
+        d.focus_for_test(WIN_GAME);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_GAME, 903)), "v15 vitrine: abre jogo 2048");
+        settle();
+        type("wdas");
+        settle();
+        shot(s, "v93_jogos_2048_v15");
+
+        // v94: Revela com escopo RGB Parade
+        close_all();
+        d.focus_for_test(WIN_REVELA);
+        d.revela().set_page(RevelaApp::P_COLOR);
+        d.revela().click(23, 0, 0); // C_SCOPE + S_PARADE
+        settle();
+        shot(s, "v94_revela_parade_v15");
+
+        // v95: Terminal com comandos 'bateria' e 'audit'
+        close_all();
+        d.focus_for_test(WIN_TERMINAL);
+        settle();
+        type("clear"); key(Key::ENTER);
+        type("bateria"); key(Key::ENTER);
+        type("audit"); key(Key::ENTER);
+        settle();
+        shot(s, "v95_terminal_audit_v15");
+    }
+
     CHECK(kheap().check(), "heap integro apos a vitrine");
     return 0;
 }
 
 #include "net_tests.hpp"
 #include "tls_tests.hpp"
+#include "v14_tests.hpp"
+#include "v15_tests.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2698,6 +2900,8 @@ int main(int argc, char** argv) {
         if (want("apps_unit")) test_apps_unit();
         if (want("media")) test_media();
         if (want("fuzz")) test_fuzz();
+        if (want("v14")) test_v14();
+        if (want("v15")) test_v15();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

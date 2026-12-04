@@ -61,7 +61,23 @@ void read_smbios(const uint8_t* table, size_t len, size_t count, BootInfo& info)
         const uint8_t* q = strings;
         while (q + 1 < end && (q[0] || q[1])) ++q;   // fim: dois NUL
         if (type == 1 && hl >= 6) { str(strings, q, p[4], info.smbios_maker, sizeof(info.smbios_maker)); str(strings, q, p[5], info.smbios_product, sizeof(info.smbios_product)); }
+        if (type == 3 && hl >= 6 && !info.smbios_chassis) info.smbios_chassis = static_cast<uint8_t>(p[5] & 0x7Fu);
         if (type == 4 && hl > 0x10 && !info.smbios_cpu[0]) str(strings, q, p[0x10], info.smbios_cpu, sizeof(info.smbios_cpu));
+        if (type == 22 && hl >= 0x10 && !info.smbios_battery.present) {
+            auto& b = info.smbios_battery;
+            b.present = 1;
+            str(strings, q, p[0x04], b.location, sizeof(b.location));
+            str(strings, q, p[0x05], b.manufacturer, sizeof(b.manufacturer));
+            str(strings, q, p[0x08], b.device_name, sizeof(b.device_name));
+            b.chemistry = p[0x09];
+            uint16_t dcap = 0, dvolt = 0;
+            memcpy(&dcap, p + 0x0A, 2);
+            memcpy(&dvolt, p + 0x0C, 2);
+            b.design_cap_raw = dcap;
+            b.design_volt_mv = dvolt;
+            b.design_cap_mult = (hl >= 0x16 && p[0x15]) ? p[0x15] : 1;
+            b.design_cap_mwh = static_cast<uint32_t>(dcap) * static_cast<uint32_t>(b.design_cap_mult);
+        }
         if (type == 127) break;
         p = q + 2;
     }
@@ -229,6 +245,22 @@ void read_firmware_rng(EFI_BOOT_SERVICES* bs, BootInfo& info) {
     EFI_RNG_PROTOCOL* rng = nullptr;
     if (!bs || bs->LocateProtocol(&EfiGuid::RNG, nullptr, reinterpret_cast<void**>(&rng)) != EFI_SUCCESS || !rng || !rng->GetRNG) return;
     if (rng->GetRNG(rng, nullptr, sizeof(info.rng_seed), info.rng_seed) == EFI_SUCCESS) info.rng_seed_len = sizeof(info.rng_seed);
+}
+
+// Bateria via EFI_BATTERY_CHARGING_PROTOCOL (quando exposto pelo firmware UEFI).
+void read_firmware_battery(EFI_BOOT_SERVICES* bs, BootInfo& info) {
+    EFI_BATTERY_CHARGING_PROTOCOL* bat = nullptr;
+    if (!bs || bs->LocateProtocol(&EfiGuid::BATTERY_CHARGING, nullptr, reinterpret_cast<void**>(&bat)) != EFI_SUCCESS || !bat || !bat->GetBatteryStatus) return;
+    uint32_t soc = 0xFF, cap = 0;
+    int32_t cur = 0;
+    if (bat->GetBatteryStatus(bat, &soc, &cap, &cur) == EFI_SUCCESS && soc <= 100) {
+        info.efi_battery.present = 1;
+        info.efi_battery.soc_pct = static_cast<uint8_t>(soc);
+        info.efi_battery.charging = cur > 0 ? 1 : 0;
+        info.efi_battery.ac_online = cur >= 0 ? 1 : 0;
+        info.efi_battery.charge_current_ma = cur;
+        info.efi_battery.rated_cap_mwh = cap;
+    }
 }
 
 void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
@@ -621,6 +653,17 @@ bool reserve_firmware_heap(EFI_BOOT_SERVICES* bs, BootInfo& info) {
 } // namespace
 
 extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
+#if defined(__arm__)
+    // Habilita VFP/NEON (CPACR cp10/cp11 = 0b11, FPEXC.EN = 1) no ARMv7 UEFI.
+    {
+        uint32_t cpacr = 0;
+        asm volatile("mrc p15, 0, %0, c1, c0, 2" : "=r"(cpacr));
+        cpacr |= (0xFu << 20);
+        asm volatile("mcr p15, 0, %0, c1, c0, 2\n\tisb" :: "r"(cpacr) : "memory");
+        uint32_t fpexc = 0x40000000u;
+        asm volatile("vmsr fpexc, %0\n\tisb" :: "r"(fpexc) : "memory");
+    }
+#endif
     if (!SystemTable || !SystemTable->BootServices) return EFI_INVALID_PARAMETER;
     EFI_BOOT_SERVICES* bs = SystemTable->BootServices;
 
@@ -693,6 +736,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     read_firmware_clock(SystemTable->RuntimeServices, g_boot_info);
     load_settings(SystemTable->RuntimeServices, g_boot_info);
     read_firmware_rng(bs, g_boot_info);
+    read_firmware_battery(bs, g_boot_info);
 
     // 5. Video GOP.
     setup_graphics(bs, g_boot_info);

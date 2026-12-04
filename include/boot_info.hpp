@@ -15,7 +15,8 @@ enum class CpuArch : uint32_t {
     UNKNOWN = 0,
     X86_64  = 1,
     ARM64   = 2,
-    ARM32   = 3
+    ARM32   = 3,
+    RISCV64 = 4
 };
 
 // Modo de operacao escolhido pelo bootloader.
@@ -101,7 +102,8 @@ struct PersistedSettings {
     uint8_t  ui_font;        // v3: 0 = Inter (contorno), 1 = GiraSans (autoral)
     uint8_t  touch_mode;     // v3: 0 = automatico, 1 = sempre, 2 = nunca
     uint8_t  search_engine;  // v4: 0 = Google, 1 = DuckDuckGo, 2 = Bing
-    uint8_t  reserved[10];
+    uint8_t  power_profile;  // v5: 0 = Equilibrado, 1 = Economia, 2 = Alto Desempenho
+    uint8_t  reserved[9];
 };
 static_assert(sizeof(PersistedSettings) == 32, "PersistedSettings deve ter 32 bytes");
 constexpr uint32_t SETTINGS_MAGIC = 0x47434647u;
@@ -117,6 +119,30 @@ struct DiskEntry {
     uint64_t size;
     uint32_t is_dir;
     uint32_t truncated;   // 1 se o arquivo excedeu o limite e nao foi carregado
+};
+
+// v1.5: SMBIOS Tipo 22 (Portable Battery) lida pelo carregador UEFI.
+struct SmbiosBattery {
+    uint8_t  present;             // 1 se tabela SMBIOS Tipo 22 valida encontrada
+    uint8_t  chemistry;           // 1=Other, 2=Unknown, 3=LeadAcid, 4=NiCd, 5=NiMH, 6=LiIon, 7=ZnAir, 8=LiPoly
+    uint8_t  design_cap_mult;     // multiplicador SMBIOS 2.2+ (0 = 1)
+    uint8_t  reserved;
+    uint16_t design_cap_raw;      // capacidade nominal bruta (mWh)
+    uint16_t design_volt_mv;      // tensao nominal (mV)
+    uint32_t design_cap_mwh;      // design_cap_raw * mult (mWh)
+    char     manufacturer[32];
+    char     device_name[32];
+    char     location[24];
+};
+
+// v1.5: leitura instantanea do EFI_BATTERY_CHARGING_PROTOCOL (quando exposto pelo firmware).
+struct EfiBatterySnap {
+    uint8_t  present;             // 1 se protocolo UEFI de bateria respondeu
+    uint8_t  soc_pct;             // 0..100 (ou 0xFF desconhecido)
+    uint8_t  charging;            // 1 carregando (corrente > 0)
+    uint8_t  ac_online;           // 1 conectado a fonte externa
+    int32_t  charge_current_ma;   // corrente (mA, positivo = carga, negativo = descarga)
+    uint32_t rated_cap_mwh;       // capacidade nominal reportada pelo firmware (mWh)
 };
 
 struct BootInfo {
@@ -167,6 +193,11 @@ struct BootInfo {
     // ---- v1.2: semente do EFI_RNG_PROTOCOL (lida antes do ExitBootServices)
     uint8_t           rng_seed[64];
     uint32_t          rng_seed_len;        // 0 = firmware sem gerador
+    // ---- v1.4: tipo de chassi SMBIOS (tipo 3, byte 5: desktop/notebook/tablet/hibrido)
+    uint8_t           smbios_chassis;
+    // ---- v1.5: bateria real (SMBIOS Tipo 22 + UEFI Battery Charging Protocol)
+    SmbiosBattery     smbios_battery;
+    EfiBatterySnap    efi_battery;
 };
 
 inline const char* boot_mode_reason_str(uint32_t r) {

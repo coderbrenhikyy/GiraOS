@@ -42,11 +42,11 @@ struct EcamAccess : ConfigAccess {
 
 // Instancia unica por plataforma (nullptr se nao houver PCI acessivel).
 inline ConfigAccess* system_access(const BootInfo& info) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(__linux__) && !defined(__APPLE__)
     (void)info;
     static constinit PortAccess port{};
     return &port;
-#elif defined(__aarch64__) || defined(__arm__)
+#elif (defined(__aarch64__) || defined(__arm__) || defined(__riscv)) && !defined(__linux__) && !defined(__APPLE__)
     static constinit EcamAccess ecam{};
     if (!ecam.base) {
         acpi::McfgInfo m = acpi::mcfg(info.acpi_rsdp);

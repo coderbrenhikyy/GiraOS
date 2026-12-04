@@ -61,8 +61,12 @@ public:
         sock_ = sock;
         cfg_ = cfg;
         kstd::strcpy_safe(host_, host, sizeof(host_));
-        st_ = State::HANDSHAKE;
         crypto::Rng& r = crypto::rng();
+        if (r.strength() == crypto::Rng::Strength::NONE) {
+            fail(s, "gerador aleatorio nao semeado (TLS recusado)", 0);
+            return;
+        }
+        st_ = State::HANDSHAKE;
         r.fill(client_random_, 32);
         r.fill(session_id_, 32);
         r.fill(priv_, 32);
@@ -117,6 +121,7 @@ public:
     void close(Stack& s) {
         if (st_ == State::OPEN) { uint8_t a[2] = {1, 0}; seal_record(21, a, 2); flush(s); }
         if (st_ == State::OPEN || st_ == State::HANDSHAKE) st_ = State::CLOSED;
+        wipe_secrets();
     }
 
     State       state() const { return st_; }
@@ -126,16 +131,28 @@ public:
     const char* sig_name() const { return sig_name_; }
     const char* peer_name() const { return peer_cn_; }
     uint32_t    key_updates() const { return key_updates_; }
-    void        release() { in_.release(); hs_.release(); app_.release(); out_.release(); certs_.release(); }
+    void        release() { wipe_secrets(); in_.release(); hs_.release(); app_.release(); out_.release(); certs_.release(); }
 
 private:
     enum Expect : uint8_t { E_SH, E_EE, E_CERT, E_CV, E_FIN, E_DONE };
     struct Dir { uint8_t key[32] = {}; uint8_t iv[12] = {}; uint64_t seq = 0; bool on = false; };
 
+    void wipe_secrets() {
+        crypto::wipe(priv_, sizeof(priv_));
+        crypto::wipe(hs_secret_, sizeof(hs_secret_));
+        crypto::wipe(c_hs_, sizeof(c_hs_));
+        crypto::wipe(s_hs_, sizeof(s_hs_));
+        crypto::wipe(c_ap_, sizeof(c_ap_));
+        crypto::wipe(s_ap_, sizeof(s_ap_));
+        crypto::wipe(&rd_, sizeof(rd_));
+        crypto::wipe(&wr_, sizeof(wr_));
+    }
+
     void reset() {
         st_ = State::IDLE; expect_ = E_SH; sock_ = -1; err_[0] = 0;
         in_.clear(); hs_.clear(); app_.clear(); out_.clear(); certs_.clear();
         in_off_ = app_off_ = out_off_ = 0;
+        wipe_secrets();
         rd_ = Dir{}; wr_ = Dir{};
         th_.init();
         suite_ = 0; ncerts_ = 0; peer_closed_ = tcp_eof_ = cert_req_ = false; req_ctx_len_ = 0;
@@ -182,9 +199,7 @@ private:
         }
         kstd::strcpy_safe(err_, e, sizeof(err_));
         st_ = State::FAILED;
-        crypto::wipe(priv_, sizeof(priv_));
-        crypto::wipe(&rd_, sizeof(rd_));
-        crypto::wipe(&wr_, sizeof(wr_));
+        wipe_secrets();
     }
 
     void flush(Stack& s) {

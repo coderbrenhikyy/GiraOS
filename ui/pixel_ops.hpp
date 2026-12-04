@@ -181,11 +181,22 @@ inline void blend_span(uint32_t* d, uint32_t src, uint32_t a, size_t n) {
 
 // Mascara de cobertura (texto/icones): d = mistura(d, cor, m * alfa).
 inline void blend_mask(uint32_t* d, const uint8_t* m, uint32_t src, uint32_t alpha, size_t n) {
+    if (alpha == 0) return;
+    const uint32_t solid = src | 0xFF000000u;
+    if (alpha >= 255) {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t cov = m[i];
+            if (!cov) continue;
+            d[i] = cov >= 255 ? solid : blend(d[i], src, cov);
+        }
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         uint32_t cov = m[i];
         if (!cov) continue;
-        uint32_t a = alpha >= 255 ? cov : (cov * alpha + 127) / 255;
-        d[i] = a >= 255 ? (src | 0xFF000000u) : blend(d[i], src, a);
+        uint32_t t = cov * alpha + 128;
+        uint32_t a = (t + (t >> 8)) >> 8;
+        if (a) d[i] = a >= 255 ? solid : blend(d[i], src, a);
     }
 }
 
@@ -259,6 +270,13 @@ inline size_t last_diff(const uint32_t* a, const uint32_t* b, size_t first, size
         if (_mm_movemask_epi8(_mm_and_si128(x0, x1)) != 0xFFFF) break;
         last -= 8;
     }
+#elif defined(GIRA_NEON) && defined(__aarch64__)
+    while (last >= first + 8) {
+        uint32x4_t x0 = veorq_u32(vld1q_u32(a + last - 8), vld1q_u32(b + last - 8));
+        uint32x4_t x1 = veorq_u32(vld1q_u32(a + last - 4), vld1q_u32(b + last - 4));
+        if (vmaxvq_u32(vorrq_u32(x0, x1)) != 0) break;
+        last -= 8;
+    }
 #endif
     while (last > first && a[last - 1] == b[last - 1]) --last;
     return last;
@@ -277,14 +295,22 @@ inline void vram_copy(uint32_t* dst, const uint32_t* src, size_t px, bool swap) 
         --px;
     }
     auto* d64 = reinterpret_cast<volatile uint64_t*>(addr);
-    while (px >= 2) {
-        uint32_t lo = src[0], hi = src[1];
-        if (swap) { lo = swap_rb(lo); hi = swap_rb(hi); }
-        *d64++ = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-        src += 2;
-        px -= 2;
+    if (!swap) {
+        while (px >= 2) {
+            *d64++ = static_cast<uint64_t>(src[0]) | (static_cast<uint64_t>(src[1]) << 32);
+            src += 2;
+            px -= 2;
+        }
+        if (px) *reinterpret_cast<volatile uint32_t*>(d64) = *src;
+    } else {
+        while (px >= 2) {
+            uint32_t lo = swap_rb(src[0]), hi = swap_rb(src[1]);
+            *d64++ = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            src += 2;
+            px -= 2;
+        }
+        if (px) *reinterpret_cast<volatile uint32_t*>(d64) = swap_rb(*src);
     }
-    if (px) *reinterpret_cast<volatile uint32_t*>(d64) = swap ? swap_rb(*src) : *src;
 }
 
 } // namespace pix

@@ -37,7 +37,7 @@
 
 enum class SystemScreen : uint8_t { BOOT_SPLASH = 0, LOCK_SCREEN = 1, DESKTOP = 2 };
 enum class Overlay : uint8_t { NONE, HELP, STRESS, VIEWER, ARCHIVE };
-enum class Popup : uint8_t { NONE, START, SPOTLIGHT, CONTROL, CALENDAR, LOGO_MENU, APP_MENU, CONTEXT, POWER, SNAP, ALTTAB, TASKVIEW };
+enum class Popup : uint8_t { NONE, START, SPOTLIGHT, DOCK_SEARCH, CONTROL, CALENDAR, LOGO_MENU, APP_MENU, CONTEXT, POWER, SNAP, ALTTAB, TASKVIEW };
 
 struct StressReport {
     bool executed = false;
@@ -119,7 +119,20 @@ public:
         revela_app_.set_player(player);
         usage_app_.bind(&usage_, &pet_, nullptr);
         for (App* a : apps_) if (a) a->attach(env);
-        user_profile().load(fs);                 // foto de perfil salva (se houver)
+        user_profile().load(fs);                 // foto ou GIF animado de perfil salvo
+        drvmgr::manager().init(info, fs, settings);
+        {
+            uint8_t h = 0;
+            switch (hw::inventory().form_factor()) {
+                case hw::FormFactor::NOTEBOOK: h = 2; break;
+                case hw::FormFactor::TABLET:   h = 3; break;
+                case hw::FormFactor::PHONE:    h = 4; break;
+                case hw::FormFactor::TV:       h = 5; break;
+                case hw::FormFactor::HYBRID:   h = 6; break;
+                default: h = 0; break;
+            }
+            devc::state().hw_hint = h;
+        }
         if (player_) player_->set_volume(settings.volume);
         update_scale();
         layout_windows();
@@ -232,12 +245,18 @@ public:
         for (int i = 0; i < MAX_NOTES; ++i)
             if (notes_[i].until && now_ms >= notes_[i].until) { notes_[i].until = 0; scene_dirty_ = true; }
         if (del_confirm_until_ && now_ms >= del_confirm_until_) del_confirm_until_ = 0;
+        // GIF animado do perfil: avanca quadro na tela de bloqueio, menu Iniciar e Ajustes
+        if (user_profile().tick(now_ms)) {
+            if (screen_ == SystemScreen::LOCK_SCREEN || popup_ == Popup::START || visible(WIN_SETTINGS))
+                scene_dirty_ = true;
+        }
+        if (drvmgr::manager().poll()) scene_dirty_ = true;
         bool phase = ((now_ms / 530) & 1) != 0;
         if (phase != caret_phase_) {
             caret_phase_ = phase;
             int f = focused();
             if (screen_ == SystemScreen::DESKTOP && overlay_ == Overlay::NONE &&
-                (f == WIN_TERMINAL || (f >= 0 && apps_[f]) || popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || exp_search_focus_))
+                (f == WIN_TERMINAL || (f >= 0 && apps_[f]) || popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || popup_ == Popup::DOCK_SEARCH || exp_search_focus_))
                 scene_dirty_ = true;
         }
         shell_.tick();                     // ping/dns do terminal progridem sem bloquear
@@ -295,14 +314,29 @@ public:
         handle_shell_action();
     }
 
-    // Uma vez por segundo: relogio, CPU e lista de tarefas mudaram.
+    // Uma vez por segundo: atualiza historicos e redesenha apenas quando algo visivel mudou.
     void on_second() {
         for (int i = 0; i < 59; ++i) stats_->cpu_history[i] = stats_->cpu_history[i + 1];
         stats_->cpu_history[59] = static_cast<uint8_t>(kstd::min_i32(100, static_cast<int32_t>(stats_->cpu_pct_x10 / 10)));
         for (int i = 0; i < 59; ++i) mem_history_[i] = mem_history_[i + 1];
         uint64_t cap = kheap().capacity();
         mem_history_[59] = static_cast<uint8_t>(cap ? (kheap().used() * 100 / cap) : 0);
-        scene_dirty_ = true;
+
+        wallclock::DateTime dt = Shell::now_local(*info_, *settings_, stats_->uptime_sec);
+        int32_t cur_min = static_cast<int32_t>(dt.hour * 60 + dt.minute);
+        const auto& ps = power::manager().snapshot();
+        int32_t cur_pwr = (static_cast<int32_t>(ps.pct) & 0xFF) | (static_cast<int32_t>(ps.state) << 8) | (static_cast<int32_t>(ps.profile) << 12);
+        bool clock_changed = (cur_min != last_clock_min_);
+        bool power_changed = (cur_pwr != last_power_sig_);
+        last_clock_min_ = cur_min;
+        last_power_sig_ = cur_pwr;
+
+        if (clock_changed || power_changed || settings_->show_fps ||
+            visible(WIN_TASKS) ||
+            (visible(WIN_SETTINGS) && (settings_app_.page() == 5 || settings_app_.page() == SettingsApp::PAGE_POWER)) ||
+            visible(WIN_USAGE)) {
+            scene_dirty_ = true;
+        }
     }
 
     bool wants_frame() const { return scene_dirty_ || cursor_moved_; }
@@ -485,7 +519,7 @@ public:
         return true;
     }
     devc::Kind device_kind() const {
-        return devc::classify(sw() * 100 / ui_pct_, sh() * 100 / ui_pct_, devc::state().touch_seen);
+        return devc::classify(sw() * 100 / ui_pct_, sh() * 100 / ui_pct_, devc::state().touch_seen, devc::state().hw_hint);
     }
     void apply_appearance() override {
         gfont::engine().set_outline(settings_->ui_font == 0, settings_->ui_font == 0);
@@ -720,6 +754,7 @@ private:
         popup_t0_ = now_ms_;
         if (p == Popup::SPOTLIGHT) { spot_q_[0] = 0; spot_sel_ = 0; }
         if (p == Popup::START) { start_q_[0] = 0; start_sel_ = 0; start_all_ = false; }
+        if (p == Popup::DOCK_SEARCH) { dock_q_[0] = 0; dock_sel_ = 0; dock_tab_ = 0; }
         scene_dirty_ = true;
     }
     void toggle_popup(Popup p) { if (popup_ == p) close_popups(); else open_popup(p); }
@@ -763,9 +798,14 @@ private:
             if (ev.key == Key::LEFT) { alttab_sel_ = (alttab_sel_ + alttab_n_ - 1) % kstd::max_i32(1, alttab_n_); alttab_t0_ = now_ms_; return true; }
             return false;
         }
-        if (popup_ == Popup::SPOTLIGHT || popup_ == Popup::START) {
-            char* q = popup_ == Popup::SPOTLIGHT ? spot_q_ : start_q_;
-            int32_t& sel = popup_ == Popup::SPOTLIGHT ? spot_sel_ : start_sel_;
+        if (popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || popup_ == Popup::DOCK_SEARCH) {
+            char* q = popup_ == Popup::SPOTLIGHT ? spot_q_ : (popup_ == Popup::START ? start_q_ : dock_q_);
+            int32_t& sel = popup_ == Popup::SPOTLIGHT ? spot_sel_ : (popup_ == Popup::START ? start_sel_ : dock_sel_);
+            if (popup_ == Popup::DOCK_SEARCH && ev.key == Key::TAB) {
+                dock_tab_ = (dock_tab_ + ((ev.mods & Mod::SHIFT) ? 4 : 1)) % 5;
+                sel = 0;
+                return true;
+            }
             if (ev.key == Key::CHAR && !(ev.mods & Mod::CTRL)) {
                 char enc[5];
                 int n = kstd::utf8_encode(ev.cp, enc);
@@ -777,7 +817,11 @@ private:
             if (ev.key == Key::BACKSPACE) { utf8_pop(q); sel = 0; return true; }
             if (ev.key == Key::DOWN) { ++sel; return true; }
             if (ev.key == Key::UP) { if (sel > 0) --sel; return true; }
-            if (ev.key == Key::ENTER) { activate_search(q, sel); return true; }
+            if (ev.key == Key::ENTER) {
+                if (popup_ == Popup::DOCK_SEARCH) activate_dock_search(q, dock_tab_, sel);
+                else activate_search(q, sel);
+                return true;
+            }
             return true;
         }
         if (popup_ == Popup::TASKVIEW) {
@@ -810,7 +854,7 @@ private:
     }
 
     // ================================================================ busca universal
-    struct SearchHit { uint8_t kind; int32_t id; char label[72]; char detail[72]; };  // kind: 0 app, 1 arquivo, 2 calculo, 3 acao
+    struct SearchHit { uint8_t kind; int32_t id; char label[72]; char detail[72]; };  // kind: 0 app, 1 arquivo, 2 calculo, 3 acao, 4 web
 
     static uint8_t fold(uint8_t c) { return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32) : c; }
     static bool ci_starts(const char* hay, const char* needle) {
@@ -889,6 +933,32 @@ private:
         return n;
     }
 
+    // Busca filtrada por aba da pilula inferior (0=Tudo, 1=Apps, 2=Arquivos, 3=Acoes, 4=Web).
+    int32_t search_filtered(const char* q, int32_t tab, SearchHit* out, int32_t cap) {
+        if (!q || !q[0]) return 0;
+        SearchHit all[24];
+        int32_t an = search(q, all, 24);
+        int32_t n = 0;
+        for (int32_t i = 0; i < an && n < cap; ++i) {
+            bool keep = false;
+            if (tab == 0) keep = true;
+            else if (tab == 1) keep = (all[i].kind == 0 || all[i].kind == 2);
+            else if (tab == 2) keep = (all[i].kind == 1);
+            else if (tab == 3) keep = (all[i].kind == 3);
+            if (keep) out[n++] = all[i];
+        }
+        // Aba Web (4) ou Tudo (0): oferece busca direta no Navegador (Google por padrao)
+        if ((tab == 4 || tab == 0) && n < cap) {
+            SearchHit& h = out[n++];
+            h.kind = 4; h.id = WIN_BROWSER;
+            kstd::strcpy_safe(h.label, "Pesquisar na web: ", sizeof(h.label));
+            kstd::strcat_safe(h.label, q, sizeof(h.label));
+            kstd::strcpy_safe(h.detail, BrowserApp::ENGINE_NAMES[browser_app_.search_engine()], sizeof(h.detail));
+            kstd::strcat_safe(h.detail, " · Navegador", sizeof(h.detail));
+        }
+        return n;
+    }
+
     void activate_search(const char* q, int32_t sel) {
         char qq[96];
         kstd::strcpy_safe(qq, q, sizeof(qq));
@@ -901,6 +971,25 @@ private:
         else if (h.kind == 1) open_node(h.id);
         else if (h.kind == 2) { calc_app_.set_expression(qq); focus_window(WIN_CALC); }
         else do_action(h.id);
+    }
+
+    void activate_dock_search(const char* q, int32_t tab, int32_t sel) {
+        char qq[96];
+        kstd::strcpy_safe(qq, q, sizeof(qq));
+        SearchHit hits[12];
+        int32_t n = search_filtered(qq, tab, hits, 12);
+        if (n == 0) { close_popups(); return; }
+        SearchHit h = hits[kstd::clamp_i32(sel, 0, n - 1)];
+        close_popups();
+        if (h.kind == 0) focus_window(h.id);
+        else if (h.kind == 1) open_node(h.id);
+        else if (h.kind == 2) { calc_app_.set_expression(qq); focus_window(WIN_CALC); }
+        else if (h.kind == 4) {
+            char url[320];
+            browser_app_.search_url(qq, url, sizeof(url));
+            focus_window(WIN_BROWSER);
+            browser_app_.navigate(url, true);
+        } else do_action(h.id);
     }
 
     // ================================================================ menus
@@ -1211,19 +1300,41 @@ private:
             case Hit::STATUS_CC: toggle_popup(Popup::CONTROL); return;
             case Hit::STATUS_CLOCK: toggle_popup(Popup::CALENDAR); return;
             case Hit::STATUS_SEARCH: toggle_popup(Popup::SPOTLIGHT); return;
+            case Hit::STATUS_POWER: close_popups(); settings_app_.go_page(SettingsApp::PAGE_POWER); focus_window(WIN_SETTINGS); return;
             case Hit::STATUS_NET: case Hit::STATUS_VOL: toggle_popup(Popup::CONTROL); return;
             case Hit::DOCK_START: toggle_popup(Popup::START); return;
+            case Hit::DOCK_SEARCH: toggle_popup(Popup::DOCK_SEARCH); return;
+            case Hit::DOCK_SEARCH_TAB: dock_tab_ = kstd::clamp_i32(h.arg, 0, 4); dock_sel_ = 0; return;
+            case Hit::DOCK_SEARCH_WEB: {
+                char qq[96];
+                kstd::strcpy_safe(qq, dock_q_[0] ? dock_q_ : "GiraOS", sizeof(qq));
+                char url[320];
+                browser_app_.search_url(qq, url, sizeof(url));
+                close_popups();
+                focus_window(WIN_BROWSER);
+                browser_app_.navigate(url, true);
+                return;
+            }
             case Hit::START_APP: close_popups(); focus_window(h.arg); return;
             case Hit::START_FILE: close_popups(); open_node(h.arg); return;
             case Hit::START_ALL: start_all_ = !start_all_; return;
             case Hit::START_POWER: build_power_menu(); menu_sel_ = -1; ctx_x_ = cursor_x_; ctx_y_ = cursor_y_; open_popup(Popup::POWER); return;
             case Hit::START_USER: close_popups(); settings_app_.go_page(SettingsApp::PAGE_ACCOUNT); focus_window(WIN_SETTINGS); return;
-            case Hit::SPOT_RESULT: activate_search(popup_ == Popup::START ? start_q_ : spot_q_, h.arg); return;
+            case Hit::SPOT_RESULT:
+                if (popup_ == Popup::DOCK_SEARCH) activate_dock_search(dock_q_, dock_tab_, h.arg);
+                else activate_search(popup_ == Popup::START ? start_q_ : spot_q_, h.arg);
+                return;
             case Hit::SPOT_BOX: case Hit::START_SEARCH: return;
             case Hit::CC_TILE: control_tile(h.arg); return;
             case Hit::CC_SLIDER: slider_active_ = h; slider_drag(h); return;
             case Hit::CC_ACCENT: settings_->accent = static_cast<uint8_t>(h.arg); apply_appearance(); return;
             case Hit::CC_WALL: settings_->wallpaper = static_cast<uint8_t>(h.arg); apply_appearance(); return;
+            case Hit::CC_POWER: {
+                power::Profile p = static_cast<power::Profile>(kstd::clamp_i32(h.arg, 0, 2));
+                power::manager().set_profile(p, settings_);
+                notify("Energia", power::profile_name(p), Tone::OK);
+                return;
+            }
             case Hit::CC_MEDIA: if (player_) { if (h.arg == 0) player_->prev(); else if (h.arg == 1) player_->toggle(); else player_->next(); } return;
             case Hit::SNAP_ZONE: { int w = snap_win_; close_popups(); snap_window(w, h.arg); return; }
             case Hit::DESK_SWITCH: switch_desktop(h.arg); return;
@@ -1292,12 +1403,22 @@ private:
             case Hit::EXP_FWD: focus_window(WIN_EXPLORER); explorer_forward(); break;
             case Hit::EXP_VIEW: focus_window(WIN_EXPLORER); exp_view_ = h.arg; break;
             case Hit::EXP_SEARCH: focus_window(WIN_EXPLORER); exp_search_focus_ = true; break;
+            case Hit::EXP_SORT:
+                focus_window(WIN_EXPLORER);
+                if (exp_sort_col_ == h.arg) exp_sort_desc_ = !exp_sort_desc_;
+                else { exp_sort_col_ = h.arg; exp_sort_desc_ = (h.arg == 2); }
+                break;
             case Hit::EXP_NEW: focus_window(WIN_EXPLORER); explorer_create(false); break;
             case Hit::EXP_MKDIR: focus_window(WIN_EXPLORER); explorer_create(true); break;
             case Hit::EXP_DEL: focus_window(WIN_EXPLORER); explorer_delete(true); break;
             case Hit::EXP_OPEN: focus_window(WIN_EXPLORER); open_selected(); break;
             case Hit::TM_ROW: focus_window(WIN_TASKS); tm_sel_ = h.arg; break;
             case Hit::TM_TAB: focus_window(WIN_TASKS); tm_tab_ = h.arg; break;
+            case Hit::TM_SORT:
+                focus_window(WIN_TASKS);
+                if (tm_sort_col_ == h.arg) tm_sort_desc_ = !tm_sort_desc_;
+                else { tm_sort_col_ = h.arg; tm_sort_desc_ = (h.arg == 2); }
+                break;
             case Hit::TM_NEW: focus_window(WIN_TASKS); spawn_next(); break;
             case Hit::TM_KILL: focus_window(WIN_TASKS); kill_selected(); break;
             case Hit::TM_PAUSE: focus_window(WIN_TASKS); pause_selected(); break;
@@ -1450,12 +1571,58 @@ private:
             for (size_t i = 0; i < out.size; ++i) if (ci_contains(fs_->node(out[i]).name, exp_filter_)) out[k++] = out[i];
             out.size = k;
         }
+        if (exp_sort_col_ != 0 || exp_sort_desc_) {
+            auto cmp = [&](int a, int b) -> bool {
+                const OmniNode& na = fs_->node(a);
+                const OmniNode& nb = fs_->node(b);
+                if (na.is_dir != nb.is_dir) return na.is_dir; // pastas sempre primeiro
+                int d = 0;
+                if (exp_sort_col_ == 1) {
+                    const char* ea = na.name; for (const char* p = na.name; *p; ++p) if (*p == '.') ea = p;
+                    const char* eb = nb.name; for (const char* p = nb.name; *p; ++p) if (*p == '.') eb = p;
+                    d = kstd::strcasecmp(ea, eb);
+                    if (d == 0) d = kstd::strcasecmp(na.name, nb.name);
+                } else if (exp_sort_col_ == 2) {
+                    d = na.size_bytes < nb.size_bytes ? -1 : (na.size_bytes > nb.size_bytes ? 1 : kstd::strcasecmp(na.name, nb.name));
+                } else {
+                    d = kstd::strcasecmp(na.name, nb.name);
+                }
+                return exp_sort_desc_ ? (d > 0) : (d < 0);
+            };
+            for (size_t i = 1; i < out.size; ++i) {
+                int v = out[i];
+                size_t j = i;
+                while (j > 0 && cmp(v, out[j - 1])) { out[j] = out[j - 1]; --j; }
+                out[j] = v;
+            }
+        }
         return static_cast<int32_t>(out.size);
     }
 
     int32_t exp_sel_pos(const int* list, int32_t n) const {
         for (int32_t i = 0; i < n; ++i) if (list[i] == exp_sel_) return i;
         return -1;
+    }
+
+    void explorer_paste() {
+        if (!fs_->is_valid(exp_clip_node_) || fs_->node(exp_clip_node_).is_dir) { toast("Nada copiado", Tone::WARN); return; }
+        const OmniNode& src = fs_->node(exp_clip_node_);
+        char name[64];
+        kstd::strcpy_safe(name, src.name, sizeof(name));
+        if (fs_->find_child(exp_dir_, name) >= 0) {
+            for (uint32_t i = 1; i < 999; ++i) {
+                kstd::strcpy_safe(name, "copia_", sizeof(name));
+                kstd::cat_u64(name, i, sizeof(name));
+                kstd::strcat_safe(name, "_", sizeof(name));
+                kstd::strcat_safe(name, src.name, sizeof(name));
+                if (fs_->find_child(exp_dir_, name) < 0) break;
+            }
+        }
+        int id = fs_->create_bin(exp_dir_, name, false, src.content, static_cast<size_t>(src.size_bytes));
+        if (id < 0) { toast(fs_error_str(static_cast<FsError>(id)), Tone::ERR); return; }
+        exp_sel_ = id;
+        toast("Arquivo colado", Tone::OK);
+        ensure_sel_visible();
     }
 
     void explorer_key(const InputEvent& ev) {
@@ -1499,7 +1666,13 @@ private:
             case Key::ESC: close_popups(); return;
             case Key::CHAR: {
                 uint32_t c = ev.cp | 0x20;
-                if (ev.mods & Mod::CTRL) { if (c == 'f') exp_search_focus_ = true; else if (c == 'n') explorer_create(false); return; }
+                if (ev.mods & Mod::CTRL) {
+                    if (c == 'f') exp_search_focus_ = true;
+                    else if (c == 'n') explorer_create(false);
+                    else if (c == 'c' && fs_->is_valid(exp_sel_) && !fs_->node(exp_sel_).is_dir) { exp_clip_node_ = exp_sel_; toast("Copiado para a área de arquivos", Tone::OK); }
+                    else if (c == 'v') explorer_paste();
+                    return;
+                }
                 if (c == 'n') explorer_create(false);
                 else if (c == 'm') explorer_create(true);
                 else if (c == 'd') explorer_delete(false);
@@ -1580,8 +1753,18 @@ private:
         archive::TypeInfo t = apps::type_of(*fs_, exp_sel_);
         if (images_app_.can_open(*fs_, exp_sel_)) { images_app_.open_node(exp_sel_); focus_window(WIN_IMAGES); return; }
         if (BrowserApp::is_html(fs_->node(exp_sel_).name)) { browser_app_.open_node(exp_sel_); focus_window(WIN_BROWSER); return; }
-        {   // videos (MP4/MOV/M4V/GVQ) e projetos do Revela (o M4A, MP4 so de audio, vai para o player)
+        {   // videos (MP4/MOV/M4V/GVQ), projetos Revela/Studio e predefinicoes Lume
             const OmniNode& vn = fs_->node(exp_sel_);
+            if (archive::ends_with_ci(vn.name, ".gstudio")) {
+                focus_window(WIN_STUDIO);
+                if (studio_app_.open_node(exp_sel_)) toast("Projeto aberto no Estúdio", Tone::OK);
+                return;
+            }
+            if (archive::ends_with_ci(vn.name, ".lumepreset")) {
+                focus_window(WIN_LUME);
+                lume_app_.open_node(exp_sel_);
+                return;
+            }
             if ((t.kind != K::M4A && media::sniff_video(reinterpret_cast<const uint8_t*>(vn.content), static_cast<size_t>(vn.size_bytes))) || archive::ends_with_ci(vn.name, ".revela")) {
                 focus_window(WIN_REVELA);
                 if (revela_app_.open_node(exp_sel_)) toast("Aberto no Revela", Tone::OK);
@@ -1805,6 +1988,7 @@ private:
     void render_menu(Compositor& g, int32_t x, int32_t y);
     void render_start(Compositor& g);
     void render_spotlight(Compositor& g);
+    void render_dock_search(Compositor& g);
     void render_control(Compositor& g);
     void render_calendar_flyout(Compositor& g);
     void render_snap_flyout(Compositor& g);
@@ -1812,7 +1996,7 @@ private:
     void render_taskview(Compositor& g);
     void render_overlay(Compositor& g);
     Rect overlay_panel(Compositor& g, int32_t w, int32_t h, const char* title, uint16_t icon);
-    void render_search_results(Compositor& g, Rect area, const char* q, int32_t sel);
+    void render_search_results(Compositor& g, Rect area, const char* q, int32_t sel, int32_t tab = -1);
     void pinwheel(Compositor& g, float cx, float cy, float size, float angle_deg, uint8_t alpha = 255);
     void sunflower(Compositor& g, float cx, float cy, float radius, float p, float spin_deg);
     float anim_t(const Window& w) const {
@@ -1956,6 +2140,9 @@ private:
     char    start_q_[96]{};
     int32_t start_sel_ = 0;
     bool    start_all_ = false;
+    char    dock_q_[96]{};
+    int32_t dock_sel_ = 0;
+    int32_t dock_tab_ = 0;       // 0 Tudo, 1 Apps, 2 Arquivos, 3 Acoes, 4 Web
 
     // alt+tab
     uint8_t  alttab_ids_[WIN_COUNT]{};
@@ -1971,6 +2158,9 @@ private:
 
     // explorador
     int32_t exp_dir_ = 0, exp_sel_ = -1, exp_scroll_ = 0, exp_visible_rows_ = 8, exp_view_ = 0, exp_grid_cols_ = 1;
+    int32_t exp_sort_col_ = 0;   // 0 Nome, 1 Tipo, 2 Tamanho
+    bool    exp_sort_desc_ = false;
+    int32_t exp_clip_node_ = -1;
     int     exp_back_[16]{}, exp_fwd_[16]{};
     int32_t exp_back_n_ = 0, exp_fwd_n_ = 0;
     char    exp_filter_[64]{};
@@ -1980,8 +2170,11 @@ private:
     int32_t  del_confirm_node_ = -1;
     uint64_t del_confirm_until_ = 0;
 
-    // monitor
+    // monitor e energia
     int32_t tm_sel_ = -1, tm_scroll_ = 0, tm_tab_ = 0;
+    int32_t tm_sort_col_ = 0;    // 0 CAP, 1 Nome, 2 CPU%
+    bool    tm_sort_desc_ = false;
+    int32_t last_clock_min_ = -1, last_power_sig_ = -1;
     uint32_t spawn_rot_ = 0;
     uint8_t  mem_history_[60]{};
     int32_t term_scroll_ = 0, term_rows_ = 10;

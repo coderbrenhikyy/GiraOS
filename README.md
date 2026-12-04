@@ -1,18 +1,16 @@
-# GiraOS Elite
+# GiraOS Elite v1.5
 
-Sistema operacional UEFI (x86_64 e ARM64) com desktop, apps e ferramentas de desenvolvimento próprios.
-No modo nativo: núcleo preemptivo com SMP, USB (xHCI) e NVMe próprios. Validado só em hardware emulado (QEMU).
+Sistema operacional UEFI autoral em C++20 freestanding (`x86_64`, `ARM64`, `ARMv7-A` e objetos `RISC-V 64`) com ambiente gráfico **GiraGlass**, núcleo preemptivo com SMP, alocador `KHeap` de 32 bins segregados + `realloc` *in-place*, `OmniFS` indexado em O(1), rede TCP/IP blindada (IPv4 + IPv6/NDP/SLAAC RFC 4861/4862, TLS 1.3 com zeroização de chaves e verificação EKU intermediária, `virtio-net` e Intel `e1000`/`e1000e`), USB `xHCI`, `NVMe`, gerenciamento real de **Energia e Bateria** (UEFI Battery Protocol, SMBIOS Tipo 22, varredura ACPI AML, Intel DTS e perfis funcionais 30/60 Hz), detecção automática de hardware/drivers `.gdrv` com SHA-256, GIF animado na tela de bloqueio com conversor **Vídeo → GIF** (até 48 MiB) e suíte completa de **21 aplicativos** modernizados (Navegador com Inspetor HTML/Zoom/Busca, GiraStudio IDE, Lume com Auto Tom/Corte, Revela com RGB Parade e J/K/L, Câmera com Histograma/Zebras, Estúdio DAW com Tap-Tempo/Escalas, Forma 3D com Gizmos/Luz/Malha/Undo, Música com Letras/Sleep/Bass, Calculadora Científica/Programador, Notas com Prévia Markdown, Desenho com Conta-gotas/Multi-Undo/PNG, Jogos com 2048, Pipo Speedrun, Tempo de uso com Pomodoro e Calendário com Lembretes).
 
-- Compilar: `./build.sh` · Compilar e testar: `./build.sh test` (clang, lld, g++, ffmpeg, node, python3)
-- Só um grupo de testes (depois de um `./build.sh test`): `./build/host/giraos_sim unit build/fixtures gif`
-  (os nomes estão no fim de `tests/host_sim.cpp`) · *fuzzing* mais longo: `GIRAOS_FUZZ_MULT=20 GIRAOS_FUZZ_SEED=7 ./build/host/giraos_sim unit build/fixtures fuzz`
-- Fontes: `python3 tools/gen_fonts.py <pasta_woff2>` (fonttools + brotli)
-- ISO UEFI para emuladores (Zelicra, UTM, Vectras, QEMU) e pendrive: `python3 tools/make_iso.py --arch x86_64 --out giraos.iso`
-  (opções: `--disk PASTA` vira `/disco`, `--cfg "resolucao=1280x720;teclado=us"`; requer xorriso e mtools; seção 2.20 do estado)
-- QEMU: `python3 tools/qemu_run.py x86_64 saida/ --iso giraos.iso --dispositivos "-vga std -device qemu-xhci -device usb-tablet"`
-  · rede, núcleo preemptivo/SMP, USB xHCI e NVMe (x86_64 e ARM64): `./build.sh qemu`
-- `giraos.cfg` (raiz do volume de boot): `modo=auto|nativo|firmware`, `resolucao=LxA`, `escala=100|125|150|200`, `teclado=abnt2|us`, `rotacao=0|90|180|270`
-- Terminal (v1.3): `cpus`, `ps`, `spawn primos|collatz|hash|laco`, `falha <tipo>`, `paralelo teste`, `usb`, `nvme [ler|montar|teste-escrita confirmo]`, `sha256 <arquivo>`, `tela [girar 0|90|180|270]`
-- Cartão SD para Raspberry Pi: [docs/raspberry-pi.md](docs/raspberry-pi.md)
-- Estado atual, o que funciona e o que falta: [docs/ESTADO-v1.3.md](docs/ESTADO-v1.3.md) (núcleo, drivers, rotação, relatórios de segurança, desempenho e compatibilidade) e [docs/ESTADO-v1.2.md](docs/ESTADO-v1.2.md) (rede, TLS, apps e mídia)
-- Vídeo de demonstração (captura do QEMU): [docs/capturas/qemu/v13_demo_qemu_x86_64.mp4](docs/capturas/qemu/v13_demo_qemu_x86_64.mp4)
+Validado em simulador hospedeiro (**ASan + UBSan**: 1.105 unitários + 212 cenários em 4 resoluções + 254 vitrine + decodificadores independentes) e em hardware emulado (**QEMU `x86_64`, `ARM64` e `ARMv7-A`**). **Hardware físico ainda não testado.**
+
+- **Compilar (4 arquiteturas, `-Werror`):** `./build.sh` (`BOOTX64.EFI`, `BOOTAA64.EFI`, `BOOTARM.EFI` e objetos `riscv64`)
+- **Compilar e testar (simulador ASan+UBSan + Pillow/wave/ffmpeg):** `./build.sh test`
+- **Só um grupo de testes unitários:** `./build/host/giraos_sim unit build/fixtures v15` (nomes no fim de `tests/host_sim.cpp`)
+- **Testes reais no QEMU:** `python3 tests/qemu_v15_test.py`, `python3 tests/qemu_v14_test.py`, `python3 tests/qemu_kernel_test.py`, `python3 tests/qemu_usb_test.py`, `python3 tests/qemu_nvme_test.py`, `python3 tests/qemu_net_test.py x86_64`
+- **ISO UEFI para emuladores (Zelicra, UTM, Vectras, QEMU) e pendrive:** `python3 tools/make_iso.py --arch x86_64 --out giraos.iso`
+- **Cartão SD para Raspberry Pi:** `python3 tools/make_sd_image.py` — instruções em [docs/raspberry-pi.md](docs/raspberry-pi.md)
+- **`giraos.cfg` (raiz do volume de boot):** `modo=auto|nativo|firmware`, `resolucao=LxA`, `escala=100|125|150|200`, `teclado=abnt2|us`, `rotacao=0|90|180|270`
+- **Terminal (v1.5):** `bateria` / `energia [perfil equilibrado|economia|desempenho]`, `audit`, `alias`, `cp`, `grep`, `find`, `hexdump`, redirecionamento universal `>` / `>>`, `Ctrl+R`, `drivers [otimizar|atualizar|repo <url>]`, `rede`, `cpus`, `ps`, `spawn`, `falha`, `paralelo`, `usb`, `nvme`, `sha256`, `tela`
+- **Relatórios completos (auditoria Red-Team, segurança, desempenho, compatibilidade e limites):** [docs/ESTADO-v1.5.md](docs/ESTADO-v1.5.md), [docs/ESTADO-v1.4.md](docs/ESTADO-v1.4.md), [docs/ESTADO-v1.3.md](docs/ESTADO-v1.3.md) e [docs/ESTADO-v1.2.md](docs/ESTADO-v1.2.md)
+- **Vídeos de demonstração (QEMU):** [docs/capturas/qemu/v14_demo_qemu_x86_64.mp4](docs/capturas/qemu/v14_demo_qemu_x86_64.mp4) e [docs/capturas/qemu/v13_demo_qemu_x86_64.mp4](docs/capturas/qemu/v13_demo_qemu_x86_64.mp4)

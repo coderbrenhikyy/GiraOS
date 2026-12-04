@@ -176,4 +176,136 @@ inline McfgInfo mcfg(uint64_t rsdp_addr) {
     if (len >= 44 + 16) { r.base = rd64(t + 44); r.bus_start = t[54]; r.bus_end = t[55]; }
     return r;
 }
+
+// Itera por todas as tabelas ACPI validas do RSDT/XSDT.
+template <typename Fn>
+inline void for_each_table(uint64_t rsdp_addr, Fn&& fn) {
+    if (rsdp_addr == 0) return;
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_addr));
+    if (memcmp(rsdp, "RSD PTR ", 8) != 0 || !checksum_ok(rsdp, 20)) return;
+    uint8_t revision = rsdp[15];
+    uint64_t sdt = 0;
+    uint32_t entry_size = 4;
+    if (revision >= 2 && rd64(rsdp + 24) != 0) { sdt = rd64(rsdp + 24); entry_size = 8; }
+    else sdt = rd32(rsdp + 16);
+    if (sdt == 0) return;
+    const auto* hdr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sdt));
+    uint32_t len = rd32(hdr + 4);
+    if (len < 36 || len > (1u << 20)) return;
+    for (uint32_t off = 36; off + entry_size <= len; off += entry_size) {
+        uint64_t addr = (entry_size == 8) ? rd64(hdr + off) : rd32(hdr + off);
+        if (addr == 0) continue;
+        const auto* t = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+        uint32_t tlen = rd32(t + 4);
+        if (tlen >= 36 && tlen <= (1u << 20)) fn(t, tlen);
+    }
+}
+
+// v1.5: Informacoes de energia da FADT (FACP) e DSDT.
+struct FadtPowerInfo {
+    bool     valid = false;
+    uint8_t  pm_profile = 0;       // 1=Desktop, 2=Mobile, 3=Workstation, 8=Tablet
+    bool     hw_reduced = false;   // bit 20 de FADT.Flags
+    uint32_t pm1a_cnt = 0;
+    uint32_t pm1b_cnt = 0;
+    uint64_t dsdt_addr = 0;
+};
+
+inline FadtPowerInfo fadt_power(uint64_t rsdp_addr) {
+    FadtPowerInfo r;
+    const uint8_t* f = find_table(rsdp_addr, "FACP");
+    if (!f) return r;
+    uint32_t len = rd32(f + 4);
+    if (len < 72) return r;
+    r.valid = true;
+    r.pm_profile = f[45];
+    r.pm1a_cnt = rd32(f + 64);
+    r.pm1b_cnt = rd32(f + 68);
+    if (len >= 116) r.hw_reduced = (rd32(f + 112) & (1u << 20)) != 0;
+    uint64_t dsdt = rd32(f + 40);
+    if (len >= 148) {
+        uint64_t xdsdt = rd64(f + 140);
+        if (xdsdt) dsdt = xdsdt;
+    }
+    r.dsdt_addr = dsdt;
+    return r;
+}
+
+// v1.5: ECDT (Embedded Controller Boot Resources Table) — somente leitura.
+struct EcdtInfo {
+    bool     valid = false;
+    uint8_t  cmd_space = 0;   // 0=MMIO, 1=SystemIO
+    uint8_t  data_space = 0;
+    uint64_t cmd_addr = 0;
+    uint64_t data_addr = 0;
+};
+
+inline EcdtInfo ecdt(uint64_t rsdp_addr) {
+    EcdtInfo r;
+    const uint8_t* t = find_table(rsdp_addr, "ECDT");
+    if (!t || rd32(t + 4) < 60) return r;
+    r.valid = true;
+    r.cmd_space  = t[36];
+    r.cmd_addr   = rd64(t + 40);
+    r.data_space = t[48];
+    r.data_addr  = rd64(t + 52);
+    return r;
+}
+
+// v1.5: Varredura somente-leitura de AML (DSDT/SSDT) por dispositivos reais de energia:
+//   PNP0C0A (Control Method Battery), ACPI0002 (Smart Battery),
+//   ACPI0003 (AC Adapter), PNP0C09 (Embedded Controller), PNP0C0D (Lid Switch).
+struct PowerDevices {
+    uint8_t battery_count = 0;
+    bool    has_ac_adapter = false;
+    bool    has_ec = false;
+    bool    has_lid = false;
+    bool    has_smart_battery = false;
+    bool    scanned_aml = false;
+};
+
+inline void scan_aml_power(const uint8_t* aml, size_t len, PowerDevices& out) {
+    if (!aml || len < 4) return;
+    out.scanned_aml = true;
+    // EISA compressed PNP IDs (little-endian):
+    //   PNP0C0A -> 41 D0 0C 0A, PNP0C09 -> 41 D0 0C 09, PNP0C0D -> 41 D0 0C 0D
+    static constexpr uint8_t EISA_BAT[4] = {0x41, 0xD0, 0x0C, 0x0A};
+    static constexpr uint8_t EISA_EC[4]  = {0x41, 0xD0, 0x0C, 0x09};
+    static constexpr uint8_t EISA_LID[4] = {0x41, 0xD0, 0x0C, 0x0D};
+    for (size_t i = 0; i + 4 <= len; ++i) {
+        if (aml[i] == 0x41 && aml[i + 1] == 0xD0 && aml[i + 2] == 0x0C) {
+            if (memcmp(aml + i, EISA_BAT, 4) == 0 && out.battery_count < 8) { ++out.battery_count; i += 3; continue; }
+            if (memcmp(aml + i, EISA_EC, 4) == 0) { out.has_ec = true; i += 3; continue; }
+            if (memcmp(aml + i, EISA_LID, 4) == 0) { out.has_lid = true; i += 3; continue; }
+        }
+        if (i + 7 <= len && aml[i] == 'P' && aml[i + 1] == 'N' && aml[i + 2] == 'P') {
+            if (memcmp(aml + i, "PNP0C0A", 7) == 0 && out.battery_count < 8) { ++out.battery_count; i += 6; continue; }
+            if (memcmp(aml + i, "PNP0C09", 7) == 0) { out.has_ec = true; i += 6; continue; }
+            if (memcmp(aml + i, "PNP0C0D", 7) == 0) { out.has_lid = true; i += 6; continue; }
+        }
+        if (i + 8 <= len && aml[i] == 'A' && aml[i + 1] == 'C' && aml[i + 2] == 'P' && aml[i + 3] == 'I') {
+            if (memcmp(aml + i, "ACPI0003", 8) == 0) { out.has_ac_adapter = true; i += 7; continue; }
+            if (memcmp(aml + i, "ACPI0002", 8) == 0) { out.has_smart_battery = true; if (out.battery_count < 8) ++out.battery_count; i += 7; continue; }
+        }
+    }
+}
+
+inline PowerDevices scan_power_devices(uint64_t rsdp_addr) {
+    PowerDevices out{};
+    if (!rsdp_addr) return out;
+    FadtPowerInfo fp = fadt_power(rsdp_addr);
+    if (fp.valid && fp.dsdt_addr) {
+        const auto* d = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(fp.dsdt_addr));
+        if (memcmp(d, "DSDT", 4) == 0) {
+            uint32_t dlen = rd32(d + 4);
+            if (dlen > 36 && dlen <= (1u << 20)) scan_aml_power(d + 36, dlen - 36, out);
+        }
+    }
+    for_each_table(rsdp_addr, [&](const uint8_t* t, uint32_t tlen) {
+        if (memcmp(t, "SSDT", 4) == 0 && tlen > 36) scan_aml_power(t + 36, tlen - 36, out);
+    });
+    if (ecdt(rsdp_addr).valid) out.has_ec = true;
+    return out;
+}
+
 } // namespace acpi

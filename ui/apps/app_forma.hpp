@@ -200,12 +200,76 @@ private:
 
 inline MeshLib& meshes() { static constinit MeshLib m{}; m.build(); return m; }
 
+enum Tex : uint8_t { TEX_SOLID = 0, TEX_CHECKER, TEX_WOOD, TEX_MARBLE, TEX_GRID, TEX_COUNT };
+inline const char* tex_name(int t) {
+    static constexpr const char* N[TEX_COUNT] = {"Liso", "Xadrez", "Madeira", "Mármore", "Grade"};
+    return N[(t >= 0 && t < TEX_COUNT) ? t : 0];
+}
+
+enum Deform : uint8_t { DEF_NONE = 0, DEF_TWIST, DEF_WAVE, DEF_TAPER, DEF_COUNT };
+inline const char* deform_name(int d) {
+    static constexpr const char* N[DEF_COUNT] = {"Nenhum", "Torcer", "Onda", "Afunilar"};
+    return N[(d >= 0 && d < DEF_COUNT) ? d : 0];
+}
+
+inline V3 deform_point(V3 p, uint8_t def) {
+    switch (def) {
+        case DEF_TWIST: {
+            float a = p.y * 55.0f;
+            float s = sind(a), c = cosd(a);
+            return v3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
+        }
+        case DEF_WAVE: {
+            float w = sind((p.x + p.z) * 140.0f) * 0.16f;
+            return v3(p.x, p.y + w, p.z);
+        }
+        case DEF_TAPER: {
+            float k = clampf(1.0f - (p.y + 1.0f) * 0.30f, 0.35f, 1.4f);
+            return v3(p.x * k, p.y, p.z * k);
+        }
+        default: return p;
+    }
+}
+
+inline V3 eval_texture(V3 base, V3 lp, uint8_t tex) {
+    auto flr = [](float x) -> int32_t { int32_t i = static_cast<int32_t>(x); return x < static_cast<float>(i) ? i - 1 : i; };
+    switch (tex) {
+        case TEX_CHECKER: {
+            int32_t c = (flr(lp.x * 2.5f) + flr(lp.y * 2.5f) + flr(lp.z * 2.5f)) & 1;
+            return c ? base : base * 0.32f + v3(0.03f, 0.03f, 0.035f);
+        }
+        case TEX_WOOD: {
+            float r = gfont::fsqrt(lp.x * lp.x + lp.z * lp.z) * 9.0f + sind(lp.y * 90.0f) * 0.6f;
+            float ring = 0.5f + 0.5f * sind(r * 180.0f);
+            V3 dark = base * 0.42f;
+            return dark + (base - dark) * (0.35f + 0.65f * ring);
+        }
+        case TEX_MARBLE: {
+            float v = 0.5f + 0.5f * sind((lp.x * 2.2f + lp.y * 1.6f + sind(lp.z * 160.0f) * 0.55f) * 180.0f);
+            v = v * v;
+            V3 vein = v3(0.08f, 0.09f, 0.11f);
+            return vein + (base * 1.08f - vein) * (0.25f + 0.75f * v);
+        }
+        case TEX_GRID: {
+            auto edge = [&](float u) {
+                float f = u * 4.0f - static_cast<float>(flr(u * 4.0f));
+                return f < 0.09f || f > 0.91f;
+            };
+            bool ln = edge(lp.x) || edge(lp.y) || edge(lp.z);
+            return ln ? v3(0.88f, 0.90f, 0.95f) : base * 0.85f;
+        }
+        default: return base;
+    }
+}
+
 struct Object {
     char    name[24];
     uint8_t prim;
     V3      pos, rot, scl;   // rotacao em graus (X, Y, Z)
     Color   color;
     uint8_t rough;           // 0..100
+    uint8_t tex;             // forma::Tex
+    uint8_t deform;          // forma::Deform
     bool    visible, smooth;
 };
 
@@ -252,6 +316,28 @@ public:
     void select(int i) { sel_ = (i >= 0 && i < count_) ? i : -1; dirty_ = true; redraw(); }
     void set_shading(Shading s) { shading_ = s; final_shown_ = false; dirty_ = true; redraw(); }
     Shading shading() const { return shading_; }
+    void set_texture(uint8_t t) { if (sel_ >= 0 && t < forma::TEX_COUNT) { objs_[sel_].tex = t; dirty_ = true; final_shown_ = false; redraw(); } }
+    void set_deform(uint8_t d) { if (sel_ >= 0 && d < forma::DEF_COUNT) { objs_[sel_].deform = d; dirty_ = true; final_shown_ = false; redraw(); } }
+    void set_animate(bool on) { animate_ = on; last_anim_ms_ = ms_now(); final_shown_ = false; dirty_ = true; redraw(); }
+    bool animating() const override { return animate_; }
+    bool tick_anim(uint64_t now_ms) {
+        if (!animate_) return false;
+        if (last_anim_ms_ == 0) { last_anim_ms_ = now_ms; return false; }
+        uint64_t dt = now_ms > last_anim_ms_ ? now_ms - last_anim_ms_ : 0;
+        if (dt < 33) return false;
+        if (dt > 250) dt = 250;
+        last_anim_ms_ = now_ms;
+        if (sel_ >= 0) {
+            objs_[sel_].rot.y += static_cast<float>(dt) * 0.045f;
+            if (objs_[sel_].rot.y >= 360.0f) objs_[sel_].rot.y -= 360.0f;
+        } else {
+            yaw_ += static_cast<float>(dt) * 0.030f;
+            if (yaw_ >= 360.0f) yaw_ -= 360.0f;
+        }
+        final_shown_ = false;
+        dirty_ = true;
+        return true;
+    }
     int add(int prim) {
         if (count_ >= MAXOBJ) return -1;
         forma::Object& o = objs_[count_];
@@ -298,13 +384,34 @@ private:
         {175, 82, 222, 255}, {255, 214, 10, 255}, {100, 210, 255, 255}, {140, 100, 70, 255}, {60, 60, 66, 255}};
 
     enum : int32_t {
-        C_ADD = 1, C_SHADE = 20, C_RENDER = 30, C_EXPORT, C_FRAME, C_ORTHO, C_VFRONT, C_VRIGHT, C_VTOP, C_NAV,
-        C_TOOL = 40, C_SEL = 100, C_VIS = 200, C_FIELD = 300, C_UNI = 330, C_SW = 340, C_ROUGH = 360, C_SMOOTH, C_DUP, C_DEL
+        C_ADD = 1, C_SHADE = 20, C_RENDER = 30, C_EXPORT, C_FRAME, C_ORTHO, C_VFRONT, C_VRIGHT, C_VTOP, C_NAV, C_ANIM, C_WIRE_OV, C_LIGHT, C_UNDO,
+        C_TOOL = 40, C_SEL = 100, C_VIS = 200, C_FIELD = 300, C_UNI = 330, C_SW = 340, C_ROUGH = 360, C_SMOOTH, C_DUP, C_DEL,
+        C_TEX = 370, C_DEF = 380
     };
 
     // ---------------- cena ----------------
+    void push_undo() {
+        if (undo_n_ < UNDO_MAX) {
+            undo_[undo_n_].count = count_; undo_[undo_n_].sel = sel_;
+            for (int i = 0; i < count_; ++i) undo_[undo_n_].objs[i] = objs_[i];
+            ++undo_n_;
+        } else {
+            for (int i = 0; i + 1 < UNDO_MAX; ++i) undo_[i] = undo_[i + 1];
+            undo_[UNDO_MAX - 1].count = count_; undo_[UNDO_MAX - 1].sel = sel_;
+            for (int i = 0; i < count_; ++i) undo_[UNDO_MAX - 1].objs[i] = objs_[i];
+        }
+    }
+    void undo() {
+        if (undo_n_ <= 0) return;
+        --undo_n_;
+        count_ = undo_[undo_n_].count; sel_ = undo_[undo_n_].sel;
+        for (int i = 0; i < count_; ++i) objs_[i] = undo_[undo_n_].objs[i];
+        final_shown_ = false;
+        dirty_ = true;
+    }
     void default_scene() {
         count_ = 0;
+        undo_n_ = 0;
         int a = add(forma::CUBE);
         objs_[a].pos = forma::v3(-2.2f, 1.0f, 0.0f); objs_[a].rot = forma::v3(0, 25, 0); objs_[a].color = SWATCH[1]; objs_[a].rough = 55;
         int b = add(forma::SPHERE);
@@ -314,9 +421,11 @@ private:
         int d = add(forma::GEAR);
         objs_[d].pos = forma::v3(0.0f, 0.25f, -2.6f); objs_[d].scl = forma::v3(1.3f, 1.0f, 1.3f); objs_[d].color = SWATCH[6]; objs_[d].rough = 35;
         sel_ = b;
+        undo_n_ = 0;
     }
     void delete_sel() {
         if (sel_ < 0) return;
+        push_undo();
         for (int i = sel_; i + 1 < count_; ++i) objs_[i] = objs_[i + 1];
         --count_;
         sel_ = count_ ? kstd::min_i32(sel_, count_ - 1) : -1;
@@ -324,6 +433,7 @@ private:
     }
     void duplicate_sel() {
         if (sel_ < 0 || count_ >= MAXOBJ) return;
+        push_undo();
         objs_[count_] = objs_[sel_];
         objs_[count_].pos.x += 0.6f; objs_[count_].pos.z += 0.6f;
         kstd::strcat_safe(objs_[count_].name, "'", sizeof(objs_[count_].name));
@@ -393,6 +503,10 @@ private:
     void field_row(Ui& ui, Rect r, const char* label, const float* v, int field_base, const char* unit);
 
     // estado
+    static constexpr int UNDO_MAX = 8;
+    struct UndoSnap { forma::Object objs[MAXOBJ]; int count = 0, sel = -1; };
+    UndoSnap undo_[UNDO_MAX]{};
+    int undo_n_ = 0;
     forma::Object objs_[MAXOBJ]{};
     int count_ = 0, sel_ = -1;
     forma::V3 target_ = forma::v3(0, 0.6f, 0);
@@ -400,6 +514,9 @@ private:
     bool ortho_ = false;
     Shading shading_ = SOLID;
     Tool tool_ = T_MOVE;
+    bool wire_overlay_ = false;
+    uint8_t light_preset_ = 0;       // 0 Estudio, 1 Quente, 2 Frio, 3 Dramatico
+    int32_t ui_pct_ = 100;
     bool nav_pan_ = false;           // ferramenta de navegacao para toque/mouse de 1 botao
     bool dirty_ = true;
     // buffers da viewport
@@ -418,7 +535,7 @@ private:
     int32_t last_mx_ = 0, last_my_ = 0, down_mx_ = 0, down_my_ = 0;
     uint8_t drag_ = 0;               // 0 nada, 1 orbitar, 2 mover vista, 3 eixo do gizmo, 4 mover no plano da tela
     int drag_axis_ = -1;
-    forma::V3 drag_start_pos_;
+    forma::V3 drag_start_pos_, drag_start_rot_, drag_start_scl_;
     bool final_shown_ = false;
     uint32_t render_ms_ = 0, tris_ = 0;
     // modal G/R/S pelo teclado
@@ -428,6 +545,8 @@ private:
     int32_t modal_mx0_ = 0, modal_my0_ = 0;
     char status_[96] = "";
     Rect rough_r_{0, 0, 0, 0};
+    bool animate_ = false;
+    uint64_t last_anim_ms_ = 0;
 };
 
 // ======================================================================= entrada
@@ -451,15 +570,19 @@ inline bool FormaApp::key(const InputEvent& ev) {
     if (ev.key == Key::DOWN) { pitch_ = forma::clampf(pitch_ - 10, -85, 85); dirty_ = true; return true; }
     if (ev.key != Key::CHAR) return false;
     uint32_t c = ev.cp;
+    if ((ev.mods & Mod::CTRL) && (c | 0x20) == 'z') { undo(); return true; }
     if ((c == 'D' || c == 'd') && (ev.mods & Mod::SHIFT)) { duplicate_sel(); return true; }
     switch (c | 0x20) {
         case 'g': case 'r': case 's':
             if (sel_ < 0) return true;
+            push_undo();
             modal_ = static_cast<uint8_t>(c | 0x20); modal_axis_ = -1; modal_backup_ = objs_[sel_];
             modal_mx0_ = last_mx_; modal_my0_ = last_my_;
             return true;
         case 'x': delete_sel(); return true;
         case 'z': shading_ = static_cast<Shading>((shading_ + 1) % 3); dirty_ = true; return true;
+        case 'w': wire_overlay_ = !wire_overlay_; dirty_ = true; return true;
+        case 'l': light_preset_ = static_cast<uint8_t>((light_preset_ + 1) % 4); final_shown_ = false; dirty_ = true; return true;
         case 'a': sel_ = sel_ >= 0 ? -1 : (count_ ? 0 : -1); dirty_ = true; return true;
         default: break;
     }
@@ -473,7 +596,7 @@ inline bool FormaApp::key(const InputEvent& ev) {
 
 inline void FormaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     (void)my;
-    if (ctrl >= C_ADD && ctrl < C_ADD + static_cast<int32_t>(forma::PRIM_COUNT)) { add(ctrl - C_ADD); final_shown_ = false; return; }
+    if (ctrl >= C_ADD && ctrl < C_ADD + static_cast<int32_t>(forma::PRIM_COUNT)) { push_undo(); add(ctrl - C_ADD); final_shown_ = false; return; }
     if (ctrl >= C_SHADE && ctrl < C_SHADE + 3) { shading_ = static_cast<Shading>(ctrl - C_SHADE); final_shown_ = false; dirty_ = true; return; }
     if (ctrl >= C_TOOL && ctrl < C_TOOL + 3) { tool_ = static_cast<Tool>(ctrl - C_TOOL); return; }
     switch (ctrl) {
@@ -485,16 +608,23 @@ inline void FormaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         case C_VRIGHT: yaw_ = 90; pitch_ = 0; dirty_ = true; return;
         case C_VTOP: yaw_ = 0; pitch_ = 89.5f; dirty_ = true; return;
         case C_NAV: nav_pan_ = !nav_pan_; return;
-        case C_SMOOTH: if (sel_ >= 0) { objs_[sel_].smooth = !objs_[sel_].smooth; dirty_ = true; } return;
+        case C_ANIM: set_animate(!animate_); return;
+        case C_WIRE_OV: wire_overlay_ = !wire_overlay_; dirty_ = true; return;
+        case C_LIGHT: light_preset_ = static_cast<uint8_t>((light_preset_ + 1) % 4); final_shown_ = false; dirty_ = true; return;
+        case C_UNDO: undo(); return;
+        case C_SMOOTH: if (sel_ >= 0) { push_undo(); objs_[sel_].smooth = !objs_[sel_].smooth; dirty_ = true; } return;
         case C_DUP: duplicate_sel(); return;
         case C_DEL: delete_sel(); return;
         default: break;
     }
     if (ctrl >= C_SEL && ctrl < C_SEL + MAXOBJ) { select(ctrl - C_SEL); return; }
-    if (ctrl >= C_VIS && ctrl < C_VIS + MAXOBJ) { int i = ctrl - C_VIS; if (i < count_) { objs_[i].visible = !objs_[i].visible; dirty_ = true; } return; }
+    if (ctrl >= C_VIS && ctrl < C_VIS + MAXOBJ) { int i = ctrl - C_VIS; if (i < count_) { push_undo(); objs_[i].visible = !objs_[i].visible; dirty_ = true; } return; }
     if (sel_ < 0) return;
     forma::Object& o = objs_[sel_];
+    if (ctrl >= C_TEX && ctrl < C_TEX + static_cast<int32_t>(forma::TEX_COUNT)) { push_undo(); set_texture(static_cast<uint8_t>(ctrl - C_TEX)); return; }
+    if (ctrl >= C_DEF && ctrl < C_DEF + static_cast<int32_t>(forma::DEF_COUNT)) { push_undo(); set_deform(static_cast<uint8_t>(ctrl - C_DEF)); return; }
     if (ctrl >= C_FIELD && ctrl < C_FIELD + 18) {
+        push_undo();
         int f = (ctrl - C_FIELD) / 2, sign = ((ctrl - C_FIELD) % 2) ? 1 : -1;
         float* v = f < 3 ? &o.pos.x : (f < 6 ? &o.rot.x : &o.scl.x);
         int k = f % 3;
@@ -506,12 +636,13 @@ inline void FormaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         return;
     }
     if (ctrl == C_UNI || ctrl == C_UNI + 1) {
+        push_undo();
         float k = ctrl == C_UNI ? 1.0f / 1.1f : 1.1f;
         o.scl = o.scl * k;
         dirty_ = true;
         return;
     }
-    if (ctrl >= C_SW && ctrl < C_SW + NSW) { o.color = SWATCH[ctrl - C_SW]; dirty_ = true; return; }
+    if (ctrl >= C_SW && ctrl < C_SW + NSW) { push_undo(); o.color = SWATCH[ctrl - C_SW]; dirty_ = true; return; }
     if (ctrl == C_ROUGH && rough_r_.w > 0) { o.rough = static_cast<uint8_t>(kstd::clamp_i32((mx - rough_r_.x) * 100 / rough_r_.w, 0, 100)); dirty_ = true; return; }
 }
 
@@ -528,13 +659,25 @@ inline void FormaApp::pointer(int32_t mx, int32_t my, uint8_t buttons, bool down
         Cam c = camera(bw_, bh_);
         if (buttons & 2) { drag_ = 2; return; }
         if (nav_pan_) { drag_ = 2; return; }
-        int ax = sel_ >= 0 && tool_ == T_MOVE ? gizmo_hit(c, mx - view_.x, my - view_.y) : -1;
-        if (ax >= 0) { drag_ = 3; drag_axis_ = ax; drag_start_pos_ = objs_[sel_].pos; return; }
+        int ax = sel_ >= 0 ? gizmo_hit(c, mx - view_.x, my - view_.y) : -1;
+        if (ax >= 0) {
+            push_undo();
+            drag_ = 3; drag_axis_ = ax;
+            drag_start_pos_ = objs_[sel_].pos;
+            drag_start_rot_ = objs_[sel_].rot;
+            drag_start_scl_ = objs_[sel_].scl;
+            return;
+        }
         int lx = mx - view_.x, ly = my - view_.y;
         int hit = (ids_ && lx >= 0 && ly >= 0 && lx < bw_ && ly < bh_) ? ids_[ly * bw_ + lx] : 0xFF;
         if (hit != 0xFF && hit < count_) {
-            if (hit == sel_ && tool_ == T_MOVE) { drag_ = 4; drag_start_pos_ = objs_[sel_].pos; }
-            else { sel_ = hit; drag_ = 1; }
+            if (hit == sel_) {
+                push_undo();
+                drag_ = 4;
+                drag_start_pos_ = objs_[sel_].pos;
+                drag_start_rot_ = objs_[sel_].rot;
+                drag_start_scl_ = objs_[sel_].scl;
+            } else { sel_ = hit; drag_ = 1; }
             dirty_ = true;
         } else {
             drag_ = 1;
@@ -586,7 +729,16 @@ inline void FormaApp::pointer(int32_t mx, int32_t my, uint8_t buttons, bool down
         float k = dist_ / kmax(1.0f, static_cast<float>(bh_)) * 0.95f;
         float tdx = static_cast<float>(mx - down_mx_), tdy = static_cast<float>(my - down_my_);
         if (drag_ == 4) {
-            objs_[sel_].pos = drag_start_pos_ + c.r * (tdx * k) + c.u * (-tdy * k);
+            if (tool_ == T_MOVE) objs_[sel_].pos = drag_start_pos_ + c.r * (tdx * k) + c.u * (-tdy * k);
+            else if (tool_ == T_ROTATE) { objs_[sel_].rot.y = drag_start_rot_.y + tdx * 0.6f; objs_[sel_].rot.x = drag_start_rot_.x + tdy * 0.6f; }
+            else { float s = kmax(0.05f, 1.0f + (tdx - tdy) * 0.006f); objs_[sel_].scl = drag_start_scl_ * s; }
+        } else if (tool_ == T_ROTATE) {
+            objs_[sel_].rot = drag_start_rot_;
+            (&objs_[sel_].rot.x)[drag_axis_] += tdx * 0.65f;
+        } else if (tool_ == T_SCALE) {
+            objs_[sel_].scl = drag_start_scl_;
+            float s = kmax(0.05f, 1.0f + (tdx - tdy) * 0.008f);
+            (&objs_[sel_].scl.x)[drag_axis_] = kmax(0.05f, (&drag_start_scl_.x)[drag_axis_] * s);
         } else {
             // projeta o arrasto na direcao do eixo na tela
             forma::V3 axis = forma::v3(drag_axis_ == 0 ? 1.0f : 0.0f, drag_axis_ == 1 ? 1.0f : 0.0f, drag_axis_ == 2 ? 1.0f : 0.0f);
@@ -607,6 +759,17 @@ inline int FormaApp::gizmo_hit(const Cam& c, int32_t mx, int32_t my) const {
     if (sel_ < 0) return -1;
     float cx, cy, cz;
     if (!project(c, objs_[sel_].pos, cx, cy, cz)) return -1;
+    if (tool_ == T_ROTATE) {
+        float dist = gfont::fsqrt((mx - cx) * (mx - cx) + (my - cy) * (my - cy));
+        int best = -1;
+        float bd = 7.0f * static_cast<float>(ui_pct_) / 100.0f;
+        for (int a = 0; a < 3; ++a) {
+            float rad = static_cast<float>((46 + a * 10) * ui_pct_) / 100.0f;
+            float d = kabs(dist - rad);
+            if (d < bd) { bd = d; best = a; }
+        }
+        return best;
+    }
     float L = dist_ * 0.16f;
     int best = -1;
     float bd = 9.0f * 9.0f;
@@ -679,7 +842,8 @@ inline void FormaApp::build_shadow_map() {
         for (uint32_t t = 0; t + 2 < m.ni; t += 3) {
             float px[3], py[3], pz[3];
             for (int k = 0; k < 3; ++k) {
-                forma::V3 w = xf.point(ml.pos[m.v0 + ml.idx[m.i0 + t + k]]) - sm_c_;
+                forma::V3 lp = forma::deform_point(ml.pos[m.v0 + ml.idx[m.i0 + t + k]], o.deform);
+                forma::V3 w = xf.point(lp) - sm_c_;
                 px[k] = (forma::dot(w, sm_r_) / sm_half_ * 0.5f + 0.5f) * SM;
                 py[k] = (0.5f - forma::dot(w, sm_u_) / sm_half_ * 0.5f) * SM;
                 pz[k] = forma::dot(w, sm_f_);
@@ -726,16 +890,20 @@ inline float FormaApp::shadow_at(forma::V3 p) const {
 }
 
 namespace forma {
-struct PV { V3 view; V3 world; V3 n; };   // vertice para recorte/rasterizacao
+struct PV { V3 view; V3 world; V3 n; V3 local; };   // vertice para recorte/rasterizacao
 
 // Sombreamento (cores em linear 0..1). Retorna cor 0xFFRRGGBB.
-inline uint32_t shade(V3 n, V3 vdir, V3 base, float rough, float sh, bool render_mode) {
-    V3 L = norm(v3(-0.45f, 0.85f, 0.35f));
+inline uint32_t shade(V3 n, V3 vdir, V3 base, float rough, float sh, bool render_mode, uint8_t light_preset = 0) {
+    V3 L = norm(light_preset == 3 ? v3(-0.75f, 0.55f, 0.35f) : v3(-0.45f, 0.85f, 0.35f));
     V3 F = norm(v3(0.6f, 0.3f, -0.5f));
     float ndl = dot(n, L); if (ndl < 0) ndl = 0;
     float ndf = dot(n, F); if (ndf < 0) ndf = 0;
     float hemi = 0.5f + 0.5f * n.y;
     V3 amb = v3(0.16f + 0.10f * hemi, 0.17f + 0.11f * hemi, 0.19f + 0.14f * hemi);
+    float kr = 1.00f, kg = 0.96f, kb = 0.90f, fill_k = 1.0f;
+    if (light_preset == 1) { amb = v3(0.20f + 0.10f * hemi, 0.16f + 0.08f * hemi, 0.12f + 0.07f * hemi); kr = 1.15f; kg = 0.92f; kb = 0.72f; } // Quente
+    else if (light_preset == 2) { amb = v3(0.13f + 0.08f * hemi, 0.17f + 0.11f * hemi, 0.24f + 0.16f * hemi); kr = 0.82f; kg = 0.96f; kb = 1.16f; } // Frio
+    else if (light_preset == 3) { amb = v3(0.06f + 0.05f * hemi, 0.06f + 0.05f * hemi, 0.08f + 0.07f * hemi); kr = 1.25f; kg = 1.12f; kb = 0.98f; fill_k = 0.35f; } // Dramatico
     V3 h = norm(L + vdir);
     float ndh = dot(n, h); if (ndh < 0) ndh = 0;
     float shin = 6.0f + (1.0f - rough) * (1.0f - rough) * 140.0f;
@@ -744,11 +912,11 @@ inline uint32_t shade(V3 n, V3 vdir, V3 base, float rough, float sh, bool render
     for (int i = 0; i < 8 && e < shin; ++i) { if (static_cast<int>(shin) & static_cast<int>(e)) acc *= sp; sp *= sp; e *= 2.0f; }
     float spec = acc * (1.0f - rough) * (render_mode ? 0.75f : 0.45f) * sh;
     float ndv = dot(n, vdir); if (ndv < 0) ndv = 0;
-    float rim = (1.0f - ndv); rim = rim * rim * rim * 0.22f;
+    float rim = (1.0f - ndv); rim = rim * rim * rim * (light_preset == 3 ? 0.42f : 0.22f);
     float key = ndl * (render_mode ? 1.05f : 0.95f) * sh;
-    float r = base.x * (amb.x + key * 1.00f + ndf * 0.22f) + spec + rim * 0.8f;
-    float g = base.y * (amb.y + key * 0.96f + ndf * 0.24f) + spec + rim * 0.85f;
-    float b = base.z * (amb.z + key * 0.90f + ndf * 0.30f) + spec + rim;
+    float r = base.x * (amb.x + key * kr + ndf * 0.22f * fill_k) + spec + rim * 0.8f;
+    float g = base.y * (amb.y + key * kg + ndf * 0.24f * fill_k) + spec + rim * 0.85f;
+    float b = base.z * (amb.z + key * kb + ndf * 0.30f * fill_k) + spec + rim;
     // mapeamento de tons suave + gama ~2
     auto tm = [](float c) { c = c / (1.0f + c * 0.35f) * 1.18f; c = clampf(c, 0, 1); return static_cast<uint32_t>(gfont::fsqrt(c) * 255.0f + 0.5f); };
     return 0xFF000000u | (tm(r) << 16) | (tm(g) << 8) | tm(b);
@@ -773,18 +941,20 @@ inline void FormaApp::raster_object(const Cam& c, int oi, uint32_t* color, float
         PV in[3];
         for (int k = 0; k < 3; ++k) {
             uint32_t vi = m.v0 + ml.idx[m.i0 + t + k];
-            V3 wp = xf.point(ml.pos[vi]);
+            V3 lp = deform_point(ml.pos[vi], o.deform);
+            V3 wp = xf.point(lp);
             V3 d = wp - c.eye;
             in[k].view = v3(dot(d, c.r), dot(d, c.u), dot(d, c.f));
             in[k].world = wp;
             in[k].n = xf.normal(ml.nrm[vi]);
+            in[k].local = ml.pos[vi];
         }
-        // normal da face (para culling e sombreamento facetado)
+        // normal da face (para culling, deformacoes e sombreamento facetado)
         V3 fn = norm(cross(in[1].world - in[0].world, in[2].world - in[0].world));
         V3 to_cam = c.ortho ? c.f * -1.0f : (c.eye - in[0].world);
         bool back = dot(fn, to_cam) < 0;
         if (back && !m.two_sided) continue;
-        if (!o.smooth) for (auto& v : in) v.n = fn;
+        if (!o.smooth || o.deform != DEF_NONE) for (auto& v : in) v.n = fn;
         if (back && m.two_sided) for (auto& v : in) v.n = v.n * -1.0f;
         // recorte no plano proximo (perspectiva)
         PV poly[4];
@@ -802,6 +972,7 @@ inline void FormaApp::raster_object(const Cam& c, int oi, uint32_t* color, float
                     q.view = a.view + (b.view - a.view) * s;
                     q.world = a.world + (b.world - a.world) * s;
                     q.n = a.n + (b.n - a.n) * s;
+                    q.local = a.local + (b.local - a.local) * s;
                     poly[np++] = q;
                 }
             }
@@ -831,6 +1002,7 @@ inline void FormaApp::raster_object(const Cam& c, int oi, uint32_t* color, float
             // atributos pre-divididos por z (correcao de perspectiva)
             V3 nA = poly[ia].n * IZ[ia], nB = poly[ib].n * IZ[ib], nC = poly[ic].n * IZ[ic];
             V3 wA = poly[ia].world * IZ[ia], wB = poly[ib].world * IZ[ib], wC = poly[ic].world * IZ[ic];
+            V3 lA = poly[ia].local * IZ[ia], lB = poly[ib].local * IZ[ib], lC = poly[ic].local * IZ[ic];
             float zA = poly[ia].view.z, zB = poly[ib].view.z, zC = poly[ic].view.z;
             for (int32_t y = y0; y <= y1; ++y) {
                 float fy = y + 0.5f;
@@ -850,9 +1022,10 @@ inline void FormaApp::raster_object(const Cam& c, int oi, uint32_t* color, float
                     V3 n = norm((nA * wa + nB * wb + nC * wc) * rz);
                     V3 wp = (wA * wa + wB * wb + wC * wc) * rz;
                     V3 vdir = c.ortho ? c.f * -1.0f : norm(c.eye - wp);
+                    V3 px_base = o.tex ? eval_texture(base, (lA * wa + lB * wb + lC * wc) * rz, o.tex) : base;
                     // deslocamento pela normal (normal offset) evita "acne" de sombra
                     float sh = render_mode ? (0.25f + 0.75f * shadow_at(wp + n * (sm_half_ * 0.012f))) : 1.0f;
-                    color[pi] = shade(n, vdir, base, rough, sh, render_mode);
+                    color[pi] = shade(n, vdir, px_base, rough, sh, render_mode, light_preset_);
                 }
             }
         }
@@ -1007,12 +1180,13 @@ inline bool FormaApp::export_obj(char* path_out, size_t pn) {
     uint32_t vbase = 1;
     for (int oi = 0; oi < count_; ++oi) {
         const Object& o = objs_[oi];
+        if (!o.visible) continue;
         const Mesh& m = ml.mesh[o.prim];
         Xf xf;
         xf.build(o);
         out.append("o "); out.append(o.name); out.append("\n");
         for (uint32_t v = 0; v < m.nv; ++v) {
-            V3 p = xf.point(ml.pos[m.v0 + v]);
+            V3 p = xf.point(deform_point(ml.pos[m.v0 + v], o.deform));
             V3 n = xf.normal(ml.nrm[m.v0 + v]);
             auto f6 = [&out](float f) {
                 if (f < 0) { out.push('-'); f = -f; }
@@ -1046,7 +1220,9 @@ inline bool FormaApp::export_obj(char* path_out, size_t pn) {
             kstd::strcpy_safe(name, "cena_", sizeof(name)); kstd::cat_u64(name, i, sizeof(name)); kstd::strcat_safe(name, ".obj", sizeof(name));
             if (fs.find_child(dir, name) < 0) break;
         }
-        ok = fs.create_bin(dir, name, false, out.data, out.size) >= 0;
+        int fnode = fs.create_bin(dir, name, false, out.data, out.size);
+        ok = fnode >= 0;
+        if (ok) persist_to_boot_volume(fs, env_.info, fnode);
     }
     out.release();
     if (path_out && pn) { kstd::strcpy_safe(path_out, "/usuarios/admin/Modelos/", pn); kstd::strcat_safe(path_out, name, pn); }
@@ -1058,9 +1234,11 @@ inline bool FormaApp::export_obj(char* path_out, size_t pn) {
 // ======================================================================= interface
 inline void FormaApp::render(Ui& ui, Rect body, bool focused) {
     (void)focused;
+    ui_pct_ = ui.pct;
     Compositor& g = *ui.g;
     const Theme& t = *ui.t;
     if (!count_ && !dirty_) default_scene();
+    if (animate_) { tick_anim(ms_now()); redraw(); }
     g.fill_rect(body, t.dark ? rgba(30, 31, 35) : rgba(236, 236, 240));
     int32_t hh = ui.px(46);
     Rect header = {body.x, body.y, body.w, hh};
@@ -1079,6 +1257,7 @@ inline void FormaApp::render(Ui& ui, Rect body, bool focused) {
     g.hline(tools.x + ui.px(10), tools.right() - ui.px(10), tools.y + ui.px(140), t.divider);
     ui.icon_button({tools.x + ui.px(6), tools.y + ui.px(150), ui.px(36), ui.px(36)}, gfont::ICON_SEARCH, Hit::APP, app_ctrl(WIN_FORMA, C_FRAME));
     ui.icon_button({tools.x + ui.px(6), tools.y + ui.px(192), ui.px(36), ui.px(36)}, gfont::ICON_DESKTOPS, Hit::APP, app_ctrl(WIN_FORMA, C_NAV), nav_pan_);
+    ui.icon_button({tools.x + ui.px(6), tools.y + ui.px(234), ui.px(36), ui.px(36)}, gfont::ICON_PLAY, Hit::APP, app_ctrl(WIN_FORMA, C_ANIM), animate_);
     // viewport
     if (ensure_buffers(view_.w, view_.h)) {
         if (dirty_ && !final_shown_) {
@@ -1217,38 +1396,50 @@ inline void FormaApp::draw_axes_widget(Ui& ui, const Cam& c) {
 
 inline void FormaApp::draw_overlays(Ui& ui, const Cam& c) {
     Compositor& g = *ui.g;
-    // arame
-    if (shading_ == WIRE || (shading_ == SOLID && sel_ >= 0)) {
+    // arame (modo Arame ou Wireframe-on-Shaded)
+    if (shading_ == WIRE || wire_overlay_) {
         forma::MeshLib& ml = forma::meshes();
         for (int oi = 0; oi < count_; ++oi) {
             const forma::Object& o = objs_[oi];
             if (!o.visible) continue;
-            if (shading_ == SOLID && oi != sel_) continue;
-            if (shading_ == SOLID) continue;   // no Solido a selecao ja tem contorno
             const forma::Mesh& m = ml.mesh[o.prim];
             forma::Xf xf;
             xf.build(o);
-            Color col = oi == sel_ ? ui.t->accent : rgba(205, 208, 216, 170);
+            Color col = shading_ == WIRE
+                ? (oi == sel_ ? ui.t->accent : rgba(205, 208, 216, 170))
+                : (oi == sel_ ? with_alpha(ui.t->accent, 140) : rgba(20, 22, 28, 95));
             for (uint32_t e = 0; e + 1 < m.ne; e += 2) {
-                forma::V3 a = xf.point(ml.pos[m.v0 + ml.edge[m.e0 + e]]), b = xf.point(ml.pos[m.v0 + ml.edge[m.e0 + e + 1]]);
+                forma::V3 a = xf.point(forma::deform_point(ml.pos[m.v0 + ml.edge[m.e0 + e]], o.deform));
+                forma::V3 b = xf.point(forma::deform_point(ml.pos[m.v0 + ml.edge[m.e0 + e + 1]], o.deform));
                 float ax, ay, az, bx, by, bz;
                 if (!project(c, a, ax, ay, az) || !project(c, b, bx, by, bz)) continue;
-                g.line(view_.x + ax, view_.y + ay, view_.x + bx, view_.y + by, oi == sel_ ? 1.4f : 1.0f, col);
+                g.line(view_.x + ax, view_.y + ay, view_.x + bx, view_.y + by, oi == sel_ ? 1.3f : 0.9f, col);
             }
         }
     }
     if (!final_shown_) draw_gizmo(ui, c);
     draw_axes_widget(ui, c);
-    // textos
+    // textos e controles rapidos da cena (Luz / Malha / Desfazer)
+    static constexpr const char* LP[4] = {"Estúdio", "Quente", "Frio", "Dramático"};
     Font cf = ui.font(Type::caption);
-    char l1[96];
+    char l1[128];
     kstd::strcpy_safe(l1, ortho_ ? "Ortográfica" : "Perspectiva", sizeof(l1));
     kstd::strcat_safe(l1, " · ", sizeof(l1));
     kstd::strcat_safe(l1, shading_ == SOLID ? "Sólido" : (shading_ == WIRE ? "Arame" : (final_shown_ ? "Render final (2×2 SSAA)" : "Render")), sizeof(l1));
+    kstd::strcat_safe(l1, " · Luz ", sizeof(l1));
+    kstd::strcat_safe(l1, LP[light_preset_ & 3], sizeof(l1));
+    if (wire_overlay_) kstd::strcat_safe(l1, " · Malha", sizeof(l1));
     bool light_bg = shading_ == RENDER;
     Color ov = light_bg ? rgba(30, 32, 38, 220) : rgba(235, 235, 240, 220);
     g.text(view_.x + ui.px(14), view_.y + ui.px(12), l1, ov, ui.font(Type::body_med));
     if (sel_ >= 0) g.text(view_.x + ui.px(14), view_.y + ui.px(32), objs_[sel_].name, ui.t->accent_text, cf);
+    // botoes flutuantes de malha, luz e desfazer
+    int32_t qy = view_.y + ui.px(52), qx = view_.x + ui.px(14);
+    ui.button({qx, qy, ui.px(74), ui.px(24)}, "Malha (W)", Hit::APP, app_ctrl(WIN_FORMA, C_WIRE_OV), wire_overlay_ ? Ui::Btn::PRIMARY : Ui::Btn::SUBTLE);
+    qx += ui.px(78);
+    ui.button({qx, qy, ui.px(84), ui.px(24)}, LP[light_preset_ & 3], Hit::APP, app_ctrl(WIN_FORMA, C_LIGHT), Ui::Btn::SUBTLE);
+    qx += ui.px(88);
+    if (undo_n_ > 0) ui.button({qx, qy, ui.px(74), ui.px(24)}, "Desfazer", Hit::APP, app_ctrl(WIN_FORMA, C_UNDO), Ui::Btn::SUBTLE);
     char st[160] = "";
     kstd::cat_u64(st, static_cast<uint64_t>(count_), sizeof(st)); kstd::strcat_safe(st, " objetos · ", sizeof(st));
     kstd::cat_u64(st, tris_, sizeof(st)); kstd::strcat_safe(st, " triângulos · ", sizeof(st));
@@ -1259,7 +1450,7 @@ inline void FormaApp::draw_overlays(Ui& ui, const Cam& c) {
         kstd::strcat_safe(st, " (Enter confirma, Esc cancela)", sizeof(st));
     }
     g.text(view_.x + ui.px(14), view_.bottom() - ui.px(24), st, with_alpha(ov, 200), cf);
-    const char* hint = nav_pan_ ? "Arrastar: mover a vista · Roda: zoom" : "Arrastar: orbitar · Botão direito: mover a vista · Roda: zoom · G/R/S";
+    const char* hint = nav_pan_ ? "Arrastar: mover a vista · Roda: zoom" : "Arrastar: orbitar · Botão direito: mover a vista · Roda: zoom · G/R/S · W/L";
     g.text_right(view_.right() - ui.px(14), view_.bottom() - ui.px(24), hint, with_alpha(ov, 150), cf);
 }
 
@@ -1357,12 +1548,36 @@ inline void FormaApp::render_panel(Ui& ui, Rect r) {
     rough_r_ = {x, y, w, ui.px(22)};
     ui.slider(rough_r_, o.rough * 10, Hit::APP, app_ctrl(WIN_FORMA, C_ROUGH));
     y += ui.px(32);
-    Rect sm = {x, y, w, ui.px(26)};
+    Rect sm = {x, y, w, ui.px(24)};
     g.text(sm.x, g.vcenter(sm, ui.font(Type::body)), "Sombreamento suave", t.text, ui.font(Type::body));
     ui.toggle({sm.right() - ui.px(44), sm.y, ui.px(44), sm.h}, o.smooth, Hit::APP, app_ctrl(WIN_FORMA, C_SMOOTH));
-    y += ui.px(38);
-    if (y + ui.px(30) < r.bottom()) {
-        ui.button({x, y, (w - ui.px(6)) / 2, ui.px(30)}, "Duplicar", Hit::APP, app_ctrl(WIN_FORMA, C_DUP), Ui::Btn::SECONDARY, gfont::ICON_COPY);
-        ui.button({x + (w + ui.px(6)) / 2, y, (w - ui.px(6)) / 2, ui.px(30)}, "Excluir", Hit::APP, app_ctrl(WIN_FORMA, C_DEL), Ui::Btn::DANGER, gfont::ICON_TRASH);
+    y += ui.px(30);
+    if (y + ui.px(42) < r.bottom()) {
+        g.text(x, y, "Textura procedural", t.text2, ui.font(Type::caption));
+        y += ui.px(16);
+        int32_t tw = (w - ui.px(4) * (forma::TEX_COUNT - 1)) / forma::TEX_COUNT;
+        for (int i = 0; i < forma::TEX_COUNT; ++i) {
+            Rect p = {x + i * (tw + ui.px(4)), y, tw, ui.px(22)};
+            bool hv = ui.hot(p, Hit::APP, app_ctrl(WIN_FORMA, C_TEX + i));
+            g.fill_round(p, ui.px(5), o.tex == i ? t.accent : (hv ? t.hover : t.input));
+            g.text_center(p, forma::tex_name(i), o.tex == i ? rgba(255, 255, 255) : t.text2, ui.font(Font{10, Weight::MEDIUM, false}));
+        }
+        y += ui.px(28);
+    }
+    if (y + ui.px(42) < r.bottom()) {
+        g.text(x, y, "Escultura / Deformação", t.text2, ui.font(Type::caption));
+        y += ui.px(16);
+        int32_t dw = (w - ui.px(4) * (forma::DEF_COUNT - 1)) / forma::DEF_COUNT;
+        for (int i = 0; i < forma::DEF_COUNT; ++i) {
+            Rect p = {x + i * (dw + ui.px(4)), y, dw, ui.px(22)};
+            bool hv = ui.hot(p, Hit::APP, app_ctrl(WIN_FORMA, C_DEF + i));
+            g.fill_round(p, ui.px(5), o.deform == i ? t.accent : (hv ? t.hover : t.input));
+            g.text_center(p, forma::deform_name(i), o.deform == i ? rgba(255, 255, 255) : t.text2, ui.font(Font{10, Weight::MEDIUM, false}));
+        }
+        y += ui.px(30);
+    }
+    if (y + ui.px(28) < r.bottom()) {
+        ui.button({x, y, (w - ui.px(6)) / 2, ui.px(28)}, "Duplicar", Hit::APP, app_ctrl(WIN_FORMA, C_DUP), Ui::Btn::SECONDARY, gfont::ICON_COPY);
+        ui.button({x + (w + ui.px(6)) / 2, y, (w - ui.px(6)) / 2, ui.px(28)}, "Excluir", Hit::APP, app_ctrl(WIN_FORMA, C_DEL), Ui::Btn::DANGER, gfont::ICON_TRASH);
     }
 }

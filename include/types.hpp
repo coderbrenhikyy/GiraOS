@@ -14,7 +14,43 @@ using size_t    = decltype(sizeof(0));
 using uintptr_t = size_t;
 
 static_assert(sizeof(uint64_t) == 8 && sizeof(uint32_t) == 4 && sizeof(uint16_t) == 2, "tipos");
-static_assert(sizeof(void*) == 8, "GiraOS Elite exige 64 bits");
+static_assert(sizeof(void*) == 8 || sizeof(void*) == 4, "GiraOS Elite suporta arquiteturas de 32 e 64 bits");
+
+namespace kstd {
+inline void umul128(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo) {
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 p = static_cast<unsigned __int128>(a) * b;
+    lo = static_cast<uint64_t>(p);
+    hi = static_cast<uint64_t>(p >> 64);
+#else
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+inline void imul128(int64_t a, int64_t b, int64_t& hi, uint64_t& lo) {
+#if defined(__SIZEOF_INT128__)
+    __int128 p = static_cast<__int128>(a) * b;
+    lo = static_cast<uint64_t>(p);
+    hi = static_cast<int64_t>(p >> 64);
+#else
+    bool neg = (a < 0) != (b < 0);
+    uint64_t ua = a < 0 ? (~static_cast<uint64_t>(a) + 1ULL) : static_cast<uint64_t>(a);
+    uint64_t ub = b < 0 ? (~static_cast<uint64_t>(b) + 1ULL) : static_cast<uint64_t>(b);
+    uint64_t uhi = 0, ulo = 0;
+    umul128(ua, ub, uhi, ulo);
+    if (neg) {
+        ulo = ~ulo + 1ULL;
+        uhi = ~uhi + (ulo == 0 ? 1ULL : 0ULL);
+    }
+    lo = ulo;
+    hi = static_cast<int64_t>(uhi);
+#endif
+}
+} // namespace kstd
 
 extern "C" {
 void* memset(void* dest, int val, size_t len);

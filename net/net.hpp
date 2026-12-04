@@ -17,6 +17,7 @@
 #include "nic.hpp"
 #include "dhcp.hpp"
 #include "dns.hpp"
+#include "ipv6.hpp"
 #include "../kernel/crypto/random.hpp"
 
 namespace net {
@@ -120,6 +121,7 @@ public:
         ping_id_ = static_cast<uint16_t>(rand());
         next_port_ = static_cast<uint16_t>(49152 + rand() % 16384);
         link_ = nic_->link_up();
+        ipv6_.reset(mac_);
         dhcp_state_ = DhcpState::INIT;
         dhcp_next_us_ = 0;
         udp_bind(dhcp::CLIENT_PORT, &Stack::dhcp_rx, this);
@@ -146,6 +148,10 @@ public:
             ++n;
         }
         link_tick();
+        if (link_ && !ipv6_.rs_sent()) {
+            size_t rlen = ipv6_.build_rs(txf_, sizeof(txf_));
+            if (rlen && nic_->send(txf_, rlen)) { ++stats_.tx_frames; stats_.tx_bytes += rlen; }
+        }
         arp_tick();
         dhcp_tick();
         dns_tick();
@@ -160,18 +166,22 @@ public:
         ++stats_.rx_frames;
         stats_.rx_bytes += len;
         if (len < ETH_HDR || len > ETH_MAX) { ++stats_.rx_dropped; return; }
-        if (!mac_eq(f, mac_) && !mac_is_broadcast(f)) { ++stats_.rx_dropped; return; }
+        bool ipv6_mcast = (f[0] == 0x33 && f[1] == 0x33);
+        if (!mac_eq(f, mac_) && !mac_is_broadcast(f) && !ipv6_mcast) { ++stats_.rx_dropped; return; }
         uint16_t type = rd16(f + 12);
         if (type == ETH_ARP) arp_input(f + ETH_HDR, len - ETH_HDR);
         else if (type == ETH_IPV4) ip_input(f + ETH_HDR, len - ETH_HDR, false);
-        else ++stats_.rx_dropped;                    // IPv6 e outros: ainda nao
+        else if (type == ETH_IPV6) {
+            size_t rlen = ipv6_.on_rx(f + 6, f + ETH_HDR, len - ETH_HDR, now_us_, txf_, sizeof(txf_));
+            if (rlen && nic_ && nic_->send(txf_, rlen)) { ++stats_.tx_frames; stats_.tx_bytes += rlen; }
+        } else ++stats_.rx_dropped;
     }
 
     // ------------------------------------------------------------ estado
     bool        has_nic() const { return nic_ != nullptr; }
     bool        link() const { return nic_ && link_; }
     bool        up() const { return link() && ip_ != 0; }
-    const char* nic_name() const { return nic_ ? nic_->name() : "Nenhuma placa de rede suportada (virtio-net) encontrada"; }
+    const char* nic_name() const { return nic_ ? nic_->name() : "Nenhuma placa de rede suportada (virtio-net / Intel e1000) encontrada"; }
     uint32_t    ip() const { return ip_; }
     uint32_t    mask() const { return mask_; }
     uint32_t    gateway() const { return gw_; }
@@ -179,6 +189,21 @@ public:
     const uint8_t* mac() const { return mac_; }
     const Stats& stats() const { return stats_; }
     uint64_t    now_us() const { return now_us_; }
+    const Ipv6State& ipv6() const { return ipv6_; }
+    Ipv6State&  ipv6_mut() { return ipv6_; }
+    bool        ping6(const Ipv6Addr& dst, uint16_t seq) {
+        if (!nic_ || !link_) return false;
+        size_t len = ipv6_.build_ping(txf_, sizeof(txf_), dst, ping_id_, seq, now_us_);
+        if (!len) {
+            // Dispara Neighbor Solicitation para resolver o MAC do destino/roteador
+            Ipv6Addr nh = (dst.b[0] == 0xFE && (dst.b[1] & 0xC0) == 0x80) ? dst : (ipv6_.router().is_zero() ? dst : ipv6_.router());
+            size_t ns = ipv6_.build_ns(txf_, sizeof(txf_), nh);
+            if (ns && nic_->send(txf_, ns)) { ++stats_.tx_frames; stats_.tx_bytes += ns; }
+            return false;
+        }
+        if (nic_->send(txf_, len)) { ++stats_.tx_frames; stats_.tx_bytes += len; return true; }
+        return false;
+    }
     // Relogio de parede (validade de certificados): segundos desde 1970, 0 = desconhecido.
     void        set_epoch_base(int64_t e) { epoch_base_ = e; }
     int64_t     epoch_now() const { return epoch_base_ ? epoch_base_ + static_cast<int64_t>(now_us_ / SEC) : 0; }
@@ -231,9 +256,9 @@ public:
     bool udp_bound(uint16_t port) const { for (int i = 0; i < UDP_N; ++i) if (udp_[i].port == port) return true; return false; }
 
     uint16_t ephemeral_port() {
-        for (int guard = 0; guard < 16384; ++guard) {
-            uint16_t p = next_port_;
-            next_port_ = static_cast<uint16_t>(p >= 65535 ? 49152 : p + 1);
+        uint16_t start = static_cast<uint16_t>(49152 + (rand() & 16383u));
+        for (uint16_t off = 0; off < 16384; ++off) {
+            uint16_t p = static_cast<uint16_t>(49152 + ((start - 49152 + off) & 16383u));
             if (!udp_bound(p) && !tcp_port_used(p)) return p;
         }
         return 0;
@@ -436,9 +461,10 @@ private:
     struct DnsQuery { uint8_t state = DQ_FREE, tries = 0; uint16_t id = 0, port = 0; uint32_t ip = 0; uint64_t next_us = 0, done_us = 0; const char* err = nullptr; char name[dns::NAME_MAX + 1]{}; };
 
     // ------------------------------------------------------------ utilitarios
-    uint64_t rand() {                                // xorshift64*
-        rng_ ^= rng_ >> 12; rng_ ^= rng_ << 25; rng_ ^= rng_ >> 27;
-        return rng_ * 0x2545F4914F6CDD1DULL;
+    uint64_t rand() {                                // CSPRNG ChaCha20 (RFC 6528 / RFC 5452)
+        crypto::Rng& r = crypto::rng();
+        if (r.strength() == crypto::Rng::Strength::NONE) r.seed_hardware(nullptr, 0);
+        return r.u64();
     }
 
     void reset() {
@@ -668,8 +694,11 @@ private:
                 PingSlot& s = ping_[rd16(l4 + 6) % PING_N];
                 if (s.seq == rd16(l4 + 6) && s.state == PingState::WAITING) s.state = PingState::UNREACHABLE;
             } else if (in[9] == PROTO_UDP && type == ICMP_UNREACH) {
-                uint16_t sport = rd16(l4);
-                for (auto& q : dq_) if (q.state == DQ_PENDING && q.port == sport) dns_finish(q, DQ_FAIL, "servidor DNS inalcancavel");
+                uint32_t edst = rd32(in + 16);
+                uint16_t sport = rd16(l4), dport = rd16(l4 + 2);
+                if (edst == dns_ && dport == dns::PORT) {
+                    for (auto& q : dq_) if (q.state == DQ_PENDING && q.port == sport) dns_finish(q, DQ_FAIL, "servidor DNS inalcancavel");
+                }
             }
         }
     }
@@ -1212,6 +1241,7 @@ private:
     uint8_t   dhcp_tries_ = 0;
     uint64_t  dhcp_next_us_ = 0, dhcp_start_us_ = 0, dhcp_t1_us_ = 0, dhcp_t2_us_ = 0, dhcp_expire_us_ = 0;
     uint32_t  dhcp_requests_ = 0, dhcp_naks_ = 0, dhcp_bad_ = 0;
+    Ipv6State ipv6_{};
 
     uint8_t rxf_[ETH_MAX]{};      // quadro recebido
     uint8_t txf_[ETH_MAX]{};      // quadro em montagem para envio

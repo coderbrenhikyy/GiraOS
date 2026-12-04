@@ -113,7 +113,7 @@ public:
     }
     bool open(const uint8_t* d, size_t n) {
         release();
-        d_ = d; n_ = n; error = nullptr;
+        d_ = d; n_ = n; error = nullptr; total_entries_ = 0;
         bool have_moov = false;
         size_t p = 0;
         while (p + 8 <= n) {
@@ -141,6 +141,7 @@ public:
 private:
     const uint8_t* d_ = nullptr;
     size_t n_ = 0;
+    uint64_t total_entries_ = 0;   // entradas alocadas somadas em todas as faixas
 
     bool fail(const char* e) { error = e; return false; }
     bool box(size_t p, size_t end, uint64_t& sz, uint32_t& t, size_t& h) const {
@@ -208,10 +209,18 @@ private:
             for (uint32_t i = 0; i < cnt && q + step <= le; ++i, q += step) {
                 uint64_t dur = v1 ? be64(d_ + q) : be32(d_ + q);
                 int64_t mt = v1 ? static_cast<int64_t>(be64(d_ + q + 8)) : static_cast<int32_t>(be32(d_ + q + 4));
-                if (mt == -1) { tr.delay += static_cast<int64_t>(dur * tr.timescale / movie_timescale); continue; }
+                // duracao convertida de movie_timescale para timescale da faixa sem estourar 64 bits
+                uint64_t ms_ = movie_timescale ? movie_timescale : 1;
+                uint64_t ts_ = tr.timescale;
+                uint64_t hi = dur / ms_, lo = dur % ms_;
+                bool ovf = ts_ && hi > (1ull << 62) / ts_;
+                uint64_t ed = ovf ? (1ull << 62) + 1 : hi * ts_ + lo * ts_ / ms_;
+                if (mt == -1) {
+                    int64_t add = ed > (1ull << 62) ? (static_cast<int64_t>(1) << 62) : static_cast<int64_t>(ed);
+                    tr.delay = tr.delay > (static_cast<int64_t>(1) << 62) - add ? (static_cast<int64_t>(1) << 62) : tr.delay + add;
+                    continue;
+                }
                 tr.media_start = mt;
-                // duracao do trecho, convertida sem estourar 64 bits
-                uint64_t ed = dur / movie_timescale * tr.timescale + (dur % movie_timescale) * tr.timescale / movie_timescale;
                 tr.edit_dur = ed > (1ull << 62) ? 0 : static_cast<int64_t>(ed);
                 break;
             }
@@ -360,6 +369,8 @@ private:
         uint32_t frame_bytes = pcm ? static_cast<uint32_t>(tr.channels) * (tr.bits / 8u) : 0;
         uint32_t entries = pcm ? nchunks : count;
         if (entries == 0) return fail("faixa vazia");
+        if (entries > n_ || total_entries_ + entries > MAX_SAMPLES) return fail("amostras demais");
+        total_entries_ += entries;
         tr.off = static_cast<uint64_t*>(kmalloc(sizeof(uint64_t) * entries));
         tr.size = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * entries));
         tr.dts = static_cast<int64_t*>(kmalloc(sizeof(int64_t) * entries));
@@ -368,11 +379,13 @@ private:
         // percorre os chunks pela stsc
         uint32_t si = 0;
         uint64_t pcm_total = 0;
+        uint32_t prev_first = 0;
         for (uint32_t k = 0; k < nstsc; ++k) {
             size_t q = cs + 8 + static_cast<size_t>(k) * 12;
             uint32_t first = be32(d_ + q), per = be32(d_ + q + 4);
             uint32_t last = k + 1 < nstsc ? be32(d_ + q + 12) : nchunks + 1;
-            if (first == 0 || last < first || per > MAX_SAMPLES) return fail("stsc invalido");
+            if (first < 1 || first <= prev_first || last < first || per > MAX_SAMPLES) return fail("stsc invalido");
+            prev_first = first;
             for (uint32_t c = first; c < last && c <= nchunks; ++c) {
                 uint64_t o = chunk_off(c - 1);
                 if (pcm) {

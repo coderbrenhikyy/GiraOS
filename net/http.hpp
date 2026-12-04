@@ -60,6 +60,7 @@ inline bool parse_url(const char* s, Url& u) {
     static constexpr char H[] = "0123456789ABCDEF";
     for (; *p && *p != '#'; ++p) {
         uint8_t c = static_cast<uint8_t>(*p);
+        if (c == '\r' || c == '\n') return false;
         if (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>') {       // codifica (RFC 3986)
             if (o + 4 > sizeof(u.path)) return false;
             u.path[o++] = '%'; u.path[o++] = H[c >> 4]; u.path[o++] = H[c & 15];
@@ -154,7 +155,7 @@ class Client {
 public:
     enum class State : uint8_t { IDLE, RESOLVING, CONNECTING, SECURING, WAITING, DONE, FAILED };
     static constexpr size_t   MAX_HEADER = 32768;
-    static constexpr size_t   MAX_BODY = 8u << 20;
+    static constexpr size_t   MAX_BODY = 48u << 20;
     static constexpr int      MAX_REDIRECTS = 5;
     static constexpr uint64_t IDLE_TIMEOUT_US = 30 * Stack::SEC;
 
@@ -263,7 +264,8 @@ private:
         if (!s.up()) { fail(s, "sem conexao de rede (a placa nao tem endereco IP)"); return; }
         head_.clear(); req_.clear();
         req_off_ = 0; head_done_ = false; status_ = 0; clen_ = -1; chunked_ = false;
-        cstate_ = C_SIZE; chunk_left_ = 0; chunk_digits_ = 0; trailer_len_ = 0;
+        interim_1xx_ = 0;
+        cstate_ = C_SIZE; chunk_left_ = 0; chunk_digits_ = 0; ext_len_ = 0; trailer_len_ = 0; trailer_total_ = 0;
         ctype_[0] = 0; location_[0] = 0; err_[0] = 0;
         received_ = 0;
         body_.clear();
@@ -342,9 +344,9 @@ private:
                 if (clen_ >= 0 && clen_ != c) return false;      // duplicado divergente (contrabando de requisicao)
                 clen_ = c;
             } else if (header_is(line, n, "transfer-encoding", v, vl)) {
-                chunked_ = vl >= 7;
-                for (size_t k = 0; chunked_ && k < 7; ++k) if (kstd::to_lower(v[vl - 7 + k]) != "chunked"[k]) chunked_ = false;
-                if (!chunked_) return false;                     // outra codificacao: nao suportada
+                chunked_ = (vl == 7);
+                for (size_t k = 0; chunked_ && k < 7; ++k) if (kstd::to_lower(v[k]) != "chunked"[k]) chunked_ = false;
+                if (!chunked_) return false;                     // outra codificacao ou concatenacao nao suportada
             } else if (header_is(line, n, "location", v, vl)) {
                 size_t c = vl < sizeof(location_) - 1 ? vl : sizeof(location_) - 1;
                 memcpy(location_, v, c); location_[c] = 0;
@@ -355,15 +357,16 @@ private:
             i = e + 1;
         }
         if (chunked_) clen_ = -1;                                // RFC 9112 6.3: chunked vence
-        if (clen_ > static_cast<int64_t>(MAX_BODY)) { set_err("pagina grande demais (limite de 8 MiB)"); return false; }
+        if (clen_ > static_cast<int64_t>(MAX_BODY)) { set_err("pagina grande demais (limite de 48 MiB)"); return false; }
         return true;
     }
 
     // Recebe bytes da conexao. false = parar (erro, fim ou redirecionamento).
     bool feed(Stack& s, const uint8_t* d, size_t n) {
-        if (!head_done_) {
-            size_t old = head_.size;
-            head_.append(d, n);
+        if (head_done_) return body_bytes(s, d, n);
+        size_t old = head_.size;
+        if (!head_.append(d, n)) { fail(s, "memoria insuficiente para o cabecalho"); return false; }
+        for (;;) {
             size_t end = 0;
             for (size_t i = old >= 3 ? old - 3 : 0; i + 1 < head_.size; ++i) {
                 if (head_.data[i] == '\n' && head_.data[i + 1] == '\n') { end = i + 2; break; }
@@ -375,19 +378,27 @@ private:
             }
             if (!parse_head(end)) { fail(s, err_[0] ? nullptr : "resposta HTTP malformada"); return false; }
             head_done_ = true;
-            if (status_ >= 100 && status_ < 200) {               // 1xx: descarta e espera o definitivo
+            if (status_ >= 100 && status_ < 200) {               // 1xx: iterativo (sem recursao) e limitado a 4
+                if (++interim_1xx_ > 4) { fail(s, "respostas 1xx demais"); return false; }
                 size_t rest = head_.size - end;
-                kbuf tail; tail.append(head_.data + end, rest);
-                head_.clear(); head_done_ = false; status_ = 0; clen_ = -1; chunked_ = false;
-                bool ok = rest ? feed(s, reinterpret_cast<const uint8_t*>(tail.data), rest) : true;
-                tail.release();
-                return ok;
+                if (rest) memmove(head_.data, head_.data + end, rest);
+                head_.size = rest;
+                if (head_.data) head_.data[rest] = '\0';
+                head_done_ = false; status_ = 0; clen_ = -1; chunked_ = false;
+                location_[0] = 0; ctype_[0] = 0;
+                old = 0;
+                if (!rest) return true;
+                continue;
             }
             bool redirect = (status_ == 301 || status_ == 302 || status_ == 303 || status_ == 307 || status_ == 308) && location_[0];
             if (redirect) {
                 if (++redirects_ > MAX_REDIRECTS) { fail(s, "redirecionamentos demais"); return false; }
+                bool was_https = url_.https;
                 char next[URL_MAX];
-                if (!resolve(url_str_, location_, next, sizeof(next)) || !parse_url(next, url_)) { fail(s, "redirecionamento para endereco invalido"); return false; }
+                Url next_url{};
+                if (!resolve(url_str_, location_, next, sizeof(next)) || !parse_url(next, next_url)) { fail(s, "redirecionamento para endereco invalido"); return false; }
+                if (was_https && !next_url.https) { fail(s, "redirecionamento inseguro bloqueado (HTTPS para HTTP)"); return false; }
+                url_ = next_url;
                 if (sock_ >= 0) { s.tcp_abort(sock_); sock_ = -1; }
                 begin(s);
                 return false;
@@ -396,11 +407,10 @@ private:
             size_t rest = head_.size - end;
             return rest ? body_bytes(s, reinterpret_cast<const uint8_t*>(head_.data + end), rest) : true;
         }
-        return body_bytes(s, d, n);
     }
 
     bool append_body(Stack& s, const uint8_t* d, size_t n) {
-        if (body_.size + n > MAX_BODY) { fail(s, "pagina grande demais (limite de 8 MiB)"); return false; }
+        if (body_.size + n > MAX_BODY) { fail(s, "pagina grande demais (limite de 48 MiB)"); return false; }
         if (!body_.append(d, n)) { fail(s, "memoria insuficiente para a pagina"); return false; }
         return true;
     }
@@ -427,19 +437,21 @@ private:
                         break;
                     }
                     if (!chunk_digits_) { fail(s, "codificacao chunked malformada"); return false; }
-                    if (c == ';' || c == ' ' || c == '\t') { cstate_ = C_EXT; break; }
+                    if (c == ';' || c == ' ' || c == '\t') { cstate_ = C_EXT; ext_len_ = 0; break; }
                     if (c == '\r') { cstate_ = C_SIZE_LF; break; }
-                    if (c == '\n') { cstate_ = chunk_left_ ? C_DATA : C_TRAILER; trailer_len_ = 0; break; }
+                    if (c == '\n') { cstate_ = chunk_left_ ? C_DATA : C_TRAILER; trailer_len_ = 0; trailer_total_ = 0; break; }
                     fail(s, "codificacao chunked malformada"); return false;
                 }
                 case C_EXT:
-                    if (c == '\n') { cstate_ = chunk_left_ ? C_DATA : C_TRAILER; trailer_len_ = 0; }
+                    if (c == '\n') { cstate_ = chunk_left_ ? C_DATA : C_TRAILER; trailer_len_ = 0; trailer_total_ = 0; }
                     else if (c == '\r') cstate_ = C_SIZE_LF;
+                    else if (++ext_len_ > 2048) { fail(s, "extensao chunked grande demais"); return false; }
                     break;
                 case C_SIZE_LF:
                     if (c != '\n') { fail(s, "codificacao chunked malformada"); return false; }
                     cstate_ = chunk_left_ ? C_DATA : C_TRAILER;
                     trailer_len_ = 0;
+                    trailer_total_ = 0;
                     break;
                 case C_DATA: {
                     size_t take = n - i;
@@ -460,6 +472,7 @@ private:
                     cstate_ = C_SIZE; chunk_digits_ = 0;
                     break;
                 case C_TRAILER:
+                    if (++trailer_total_ > 8192) { fail(s, "trailer chunked grande demais"); return false; }
                     if (c == '\n') {
                         if (trailer_len_ == 0) { cstate_ = C_DONE; done(s); return false; }
                         trailer_len_ = 0;
@@ -487,6 +500,7 @@ private:
     uint32_t ip_ = 0;
     int      sock_ = -1;
     int      redirects_ = 0;
+    int      interim_1xx_ = 0;
     kbuf     req_{};
     size_t   req_off_ = 0;
     kbuf     head_{};
@@ -497,7 +511,9 @@ private:
     ChunkState cstate_ = C_SIZE;
     uint64_t chunk_left_ = 0;
     int      chunk_digits_ = 0;
+    size_t   ext_len_ = 0;
     size_t   trailer_len_ = 0;
+    size_t   trailer_total_ = 0;
     kbuf     body_{};
     char     ctype_[96] = "";
     char     location_[URL_MAX] = "";

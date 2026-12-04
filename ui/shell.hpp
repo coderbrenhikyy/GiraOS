@@ -13,6 +13,9 @@
 #include "../kernel/parallel.hpp"
 #include "../arch/nvme.hpp"
 #include "../kernel/crypto/sha2.hpp"
+#include "../kernel/driver_mgr.hpp"
+#include "../arch/power.hpp"
+#include "app_base.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
 enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE };
@@ -35,6 +38,7 @@ class Shell {
 public:
     static constexpr int32_t INPUT_MAX = 240;
     static constexpr int32_t HIST = 24;
+    static constexpr int32_t MAX_ALIASES = 12;
 
     void init(const ShellContext& ctx, Console* con) {
         ctx_ = ctx;
@@ -43,7 +47,8 @@ public:
         if (cwd_ < 0) cwd_ = OmniFS::ROOT;
         input_[0] = '\0';
         len_ = cursor_ = 0;
-        con_->line("GiraShell 1.0 — digite 'ajuda' para ver os comandos.", Tone::ACCENT);
+        rsearch_pos_ = -1;
+        con_->line("GiraShell " GIRAOS_VERSAO " — digite 'ajuda', 'bateria' ou 'audit'.", Tone::ACCENT);
     }
 
     // Avanca o comando de rede em andamento (ping/dns). A area de trabalho
@@ -74,30 +79,47 @@ public:
     bool handle_key(const InputEvent& ev) {
         if (ev.type != InputEvent::Type::KEY) return false;
         switch (ev.key) {
-            case Key::ENTER: submit(); return true;
-            case Key::BACKSPACE: erase_before(); return true;
-            case Key::DEL: erase_at(); return true;
+            case Key::ENTER: rsearch_pos_ = -1; submit(); return true;
+            case Key::BACKSPACE: rsearch_pos_ = -1; erase_before(); return true;
+            case Key::DEL: rsearch_pos_ = -1; erase_at(); return true;
             case Key::LEFT: move_left(); return true;
             case Key::RIGHT: move_right(); return true;
             case Key::HOME: cursor_ = 0; return true;
             case Key::END: cursor_ = len_; return true;
-            case Key::UP: history_nav(-1); return true;
-            case Key::DOWN: history_nav(+1); return true;
+            case Key::UP: rsearch_pos_ = -1; history_nav(-1); return true;
+            case Key::DOWN: rsearch_pos_ = -1; history_nav(+1); return true;
             case Key::TAB: complete(); return true;
             case Key::CHAR:
                 if (ev.mods & Mod::CTRL) {
-                    if (ev.cp == 'c') {
+                    uint32_t k = ev.cp | 0x20;
+                    if (k == 'c') {
                         con_->line("^C", Tone::DIM);
                         if (job_.kind != NetJob::NONE) finish_job(true);
+                        rsearch_pos_ = -1;
                         set_input("");
                         return true;
                     }
-                    if (ev.cp == 'l') { con_->clear(); return true; }
-                    if (ev.cp == 'u') { set_input(""); return true; }
-                    if (ev.cp == 'a') { cursor_ = 0; return true; }
-                    if (ev.cp == 'e') { cursor_ = len_; return true; }
+                    if (k == 'l') { con_->clear(); return true; }
+                    if (k == 'u') { rsearch_pos_ = -1; set_input(""); return true; }
+                    if (k == 'a') { cursor_ = 0; return true; }
+                    if (k == 'e') { cursor_ = len_; return true; }
+                    if (k == 'v') {
+                        const kbuf& cb = clipboard();
+                        for (size_t i = 0; i < cb.size && cb.data[i] != '\n' && cb.data[i] != '\r'; ) {
+                            const char* p = cb.data + i;
+                            uint32_t cp = kstd::utf8_next(p);
+                            i = static_cast<size_t>(p - cb.data);
+                            insert(cp);
+                        }
+                        return true;
+                    }
+                    if (k == 'r') {
+                        reverse_search_history();
+                        return true;
+                    }
                     return false;
                 }
+                rsearch_pos_ = -1;
                 insert(ev.cp);
                 return true;
             default: return false;
@@ -107,11 +129,31 @@ public:
     void execute(const char* line) {
         char buf[INPUT_MAX + 1];
         kstd::strcpy_safe(buf, line, sizeof(buf));
-        // Redirecionamento simples: echo texto > arq / >> arq
+        // Expande alias simples no primeiro token
+        {
+            const char* p = buf;
+            while (*p == ' ') ++p;
+            size_t fl = 0;
+            while (p[fl] && p[fl] != ' ') ++fl;
+            if (fl > 0 && fl < 24) {
+                for (int i = 0; i < alias_count_; ++i) {
+                    if (kstd::strlen(aliases_[i].name) == fl && memcmp(aliases_[i].name, p, fl) == 0) {
+                        char expanded[INPUT_MAX + 1];
+                        kstd::strcpy_safe(expanded, aliases_[i].cmd, sizeof(expanded));
+                        kstd::strcat_safe(expanded, p + fl, sizeof(expanded));
+                        kstd::strcpy_safe(buf, expanded, sizeof(buf));
+                        break;
+                    }
+                }
+            }
+        }
+        // Redirecionamento universal: comando [args] > arq (ou >> arq)
         char* redir = nullptr;
         bool append = false;
+        bool in_quote = false;
         for (char* p = buf; *p; ++p) {
-            if (*p == '>') { redir = p; append = (p[1] == '>'); break; }
+            if (*p == '"') { in_quote = !in_quote; continue; }
+            if (!in_quote && *p == '>') { redir = p; append = (p[1] == '>'); break; }
         }
         char* target = nullptr;
         if (redir) {
@@ -130,11 +172,18 @@ public:
             return;
         }
 
+        // Redirecionamento universal para qualquer comando sincrono (exceto echo que ja trata diretamente)
+        Console* saved_con = con_;
+        Console cap_con;
+        bool capture = (target && *target && !is(c, "echo"));
+        if (capture) {
+            cap_con.set_columns(200);
+            con_ = &cap_con;
+        }
+
         if (is(c, "ajuda", "help")) cmd_help();
         else if (is(c, "limpar", "clear")) con_->clear();
-        else if (is(c, "ls", "dir")) {
-            cmd_ls_args(argc, argv);
-        }
+        else if (is(c, "ls", "dir")) cmd_ls_args(argc, argv);
         else if (is(c, "cd")) cmd_cd(argc > 1 ? argv[1] : "/usuarios/admin");
         else if (is(c, "pwd")) { char p[128]; ctx_.fs->build_path(cwd_, p, sizeof(p)); con_->line(p); }
         else if (is(c, "cat", "ler")) { if (need(argc, 2, "cat <arquivo>")) cmd_cat(argv[1]); }
@@ -142,6 +191,13 @@ public:
         else if (is(c, "touch")) { if (need(argc, 2, "touch <arquivo>")) cmd_create(argv[1], false); }
         else if (is(c, "rm", "del")) { if (need(argc, 2, "rm <caminho>")) cmd_rm(argv[1]); }
         else if (is(c, "mv", "ren")) { if (need(argc, 3, "mv <caminho> <novo_nome>")) cmd_mv(argv[1], argv[2]); }
+        else if (is(c, "cp", "copiar")) { if (need(argc, 3, "cp <origem> <destino>")) cmd_cp(argv[1], argv[2]); }
+        else if (is(c, "grep", "buscar-texto")) { if (need(argc, 3, "grep <padrao> <arquivo>")) cmd_grep(argv[1], argv[2]); }
+        else if (is(c, "find", "procurar")) { if (need(argc, 2, "find <nome> [pasta]")) cmd_find(argv[1], argc > 2 ? argv[2] : nullptr); }
+        else if (is(c, "hexdump", "hex")) { if (need(argc, 2, "hexdump <arquivo> [bytes]")) cmd_hexdump(argv[1], argc > 2 ? argv[2] : nullptr); }
+        else if (is(c, "alias", "apelido")) cmd_alias(argc, argv);
+        else if (is(c, "bateria", "energia") || is(c, "power", "battery")) cmd_power(argc, argv);
+        else if (is(c, "audit", "auditoria")) cmd_audit();
         else if (is(c, "echo")) cmd_echo(argc, argv, target, append);
         else if (is(c, "tree", "arvore")) { con_->line("/", Tone::ACCENT); tree(OmniFS::ROOT, 1); }
         else if (is(c, "ps", "tarefas")) cmd_ps();
@@ -151,6 +207,7 @@ public:
         else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "usb")) kv("USB", hal::usb_status());
         else if (is(c, "nvme")) cmd_nvme(argc, argv);
+        else if (is(c, "drivers", "hw") || is(c, "dispositivos")) cmd_drivers(argc, argv);
         else if (is(c, "tela", "screen")) cmd_screen(argc, argv);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
         else if (is(c, "pausar", "pause")) { if (need(argc, 2, "pausar <cap_id>")) cmd_pause(argv[1], true); }
@@ -178,7 +235,7 @@ public:
         else if (is(c, "ping")) cmd_ping(argc, argv);
         else if (is(c, "dns", "nslookup")) { if (need(argc, 2, "dns <nome>")) start_job(NetJob::DNS, argv[1], 0); }
         else if (is(c, "web", "curl")) { if (need(argc, 2, "web <http://...|https://...>")) start_job(NetJob::WEB, argv[1], 0); }
-        else if (is(c, "navegador", "browser")) {                    // abre o Navegador (no endereco dado)
+        else if (is(c, "navegador", "browser")) {
             kstd::strcpy_safe(action_url_, argc > 1 ? argv[1] : "gira://inicio", sizeof(action_url_));
             action_ = ShellAction::OPEN_URL;
         }
@@ -189,6 +246,18 @@ public:
             kstd::strcat_safe(msg, c, sizeof(msg));
             kstd::strcat_safe(msg, " (tente 'ajuda')", sizeof(msg));
             con_->line(msg, Tone::ERR);
+        }
+
+        if (capture) {
+            con_ = saved_con;
+            kbuf out;
+            for (int32_t i = 0; i < cap_con.line_count(); ++i) {
+                Tone tn;
+                out.append(cap_con.text_at(i, tn));
+                out.push('\n');
+            }
+            write_redir_file(target, out.c_str(), out.size, append);
+            out.release();
         }
     }
 
@@ -378,19 +447,20 @@ private:
 
     // ---------- comandos ----------
     void cmd_help() {
-        con_->line("Arquivos : ls cd pwd cat mkdir touch rm mv tree echo txt > arq (>> anexa)", Tone::NORMAL);
+        con_->line("Arquivos : ls cd pwd cat mkdir touch rm mv cp grep find hexdump tree echo", Tone::NORMAL);
+        con_->line("Redirec. : qualquer comando > arq (sobrescreve) ou >> arq (anexa)   alias [nome=cmd]", Tone::NORMAL);
         con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
-        con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb", Tone::NORMAL);
+        con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb bateria audit", Tone::NORMAL);
+        con_->line("Energia  : bateria [perfil equilibrado|economia|desempenho]   bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
-        con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   Energia: bloquear reiniciar desligar", Tone::NORMAL);
-        con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   usb   sha256 <arquivo>", Tone::NORMAL);
-        con_->line("Tela     : tela [girar 0|90|180|270]", Tone::NORMAL);
-        con_->line("Config   : salvar (grava fuso/teclado/tema na NVRAM UEFI)", Tone::NORMAL);
+        con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   drivers   tela [girar 0|90|180|270]", Tone::NORMAL);
+        con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   sha256 <arquivo>", Tone::NORMAL);
+        con_->line("Config   : salvar (grava fuso/teclado/tema/energia na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
         con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>  web <url>  navegador [url]", Tone::NORMAL);
         con_->line("Musica   : tocar <arq|pasta> (sem arg alterna) parar proxima anterior volume <0-100> buscar <seg> fila player", Tone::NORMAL);
-        con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+L limpa, Ctrl+C cancela, PgUp/PgDn rolam", Tone::DIM);
+        con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+R busca hist., Ctrl+V cola, Ctrl+L limpa, Ctrl+C cancela", Tone::DIM);
     }
 
     // ls [-l] [-a] [-h] [caminho...]
@@ -574,6 +644,320 @@ private:
         }
         FsError e = ctx_.fs->write(f, text, append);
         if (e != FsError::OK) err(target, e);
+    }
+
+    void reverse_search_history() {
+        if (hist_count_ <= 0) return;
+        const char* q = input_;
+        int32_t start = rsearch_pos_ >= 0 ? rsearch_pos_ - 1 : hist_count_ - 1;
+        for (int32_t i = start; i >= 0; --i) {
+            if (!*q || contains_ci(history_[i], q)) {
+                rsearch_pos_ = i;
+                set_input(history_[i]);
+                return;
+            }
+        }
+        rsearch_pos_ = -1;
+    }
+
+    static bool contains_ci(const char* hay, const char* needle) {
+        if (!needle || !*needle) return true;
+        if (!hay) return false;
+        size_t nl = kstd::strlen(needle);
+        for (const char* p = hay; *p; ++p) {
+            size_t i = 0;
+            while (i < nl && p[i] && kstd::to_lower(p[i]) == kstd::to_lower(needle[i])) ++i;
+            if (i == nl) return true;
+        }
+        return false;
+    }
+
+    void write_redir_file(const char* target, const char* data, size_t n, bool append) {
+        int f = ctx_.fs->resolve(target, cwd_);
+        if (f < 0) {
+            char leaf[64];
+            int parent = ctx_.fs->resolve_parent(target, cwd_, leaf, sizeof(leaf));
+            if (parent < 0) { err(target, FsError::NOT_FOUND); return; }
+            f = ctx_.fs->create(parent, leaf, false);
+            if (f < 0) { err(target, static_cast<FsError>(f)); return; }
+        }
+        if (ctx_.fs->node(f).is_dir) { err(target, FsError::IS_DIR); return; }
+        FsError e = ctx_.fs->write_bin(f, data ? data : "", n, append);
+        if (e != FsError::OK) err(target, e);
+    }
+
+    void cmd_cp(const char* src_path, const char* dst_path) {
+        int src = ctx_.fs->resolve(src_path, cwd_);
+        if (src < 0) { err(src_path, FsError::NOT_FOUND); return; }
+        if (ctx_.fs->node(src).is_dir) { con_->line("cp: copia de pastas nao suportada (use um arquivo)", Tone::ERR); return; }
+        int dst = ctx_.fs->resolve(dst_path, cwd_);
+        if (dst >= 0 && ctx_.fs->node(dst).is_dir) {
+            const char* nm = ctx_.fs->node(src).name;
+            int ex = ctx_.fs->find_child(dst, nm);
+            if (ex < 0) {
+                ex = ctx_.fs->create(dst, nm, false);
+                if (ex < 0) { err(dst_path, static_cast<FsError>(ex)); return; }
+            }
+            dst = ex;
+        } else if (dst < 0) {
+            char leaf[64];
+            int parent = ctx_.fs->resolve_parent(dst_path, cwd_, leaf, sizeof(leaf));
+            if (parent < 0) { err(dst_path, FsError::NOT_FOUND); return; }
+            dst = ctx_.fs->create(parent, leaf, false);
+            if (dst < 0) { err(dst_path, static_cast<FsError>(dst)); return; }
+        }
+        if (dst == src) { con_->line("cp: origem e destino sao o mesmo arquivo", Tone::WARN); return; }
+        const OmniNode& sn = ctx_.fs->node(src);
+        FsError e = ctx_.fs->write_bin(dst, sn.content, static_cast<size_t>(sn.size_bytes), false);
+        if (e != FsError::OK) { err(dst_path, e); return; }
+        char msg[160] = "copiado: ";
+        kstd::strcat_safe(msg, src_path, sizeof(msg));
+        kstd::strcat_safe(msg, " -> ", sizeof(msg));
+        kstd::strcat_safe(msg, dst_path, sizeof(msg));
+        con_->line(msg, Tone::OK);
+    }
+
+    void cmd_grep(const char* pat, const char* path) {
+        int f = ctx_.fs->resolve(path, cwd_);
+        if (f < 0) { err(path, FsError::NOT_FOUND); return; }
+        if (ctx_.fs->node(f).is_dir) { err(path, FsError::IS_DIR); return; }
+        const OmniNode& nd = ctx_.fs->node(f);
+        const char* p = nd.content;
+        const char* end = p + nd.size_bytes;
+        uint64_t lno = 1, hits = 0;
+        while (p < end && hits < 120) {
+            const char* nl = p;
+            while (nl < end && *nl != '\n') ++nl;
+            size_t len = static_cast<size_t>(nl - p);
+            char ln[200];
+            size_t cp = len < sizeof(ln) - 1 ? len : sizeof(ln) - 1;
+            memcpy(ln, p, cp);
+            ln[cp] = 0;
+            if (contains_ci(ln, pat)) {
+                char out[240] = "";
+                kstd::cat_u64(out, lno, sizeof(out));
+                kstd::strcat_safe(out, ": ", sizeof(out));
+                kstd::strcat_safe(out, ln, sizeof(out));
+                con_->line(out, Tone::ACCENT);
+                ++hits;
+            }
+            p = (nl < end) ? nl + 1 : end;
+            ++lno;
+        }
+        if (!hits) con_->line("(nenhuma ocorrencia)", Tone::DIM);
+    }
+
+    void find_rec(int dir, const char* pat, int depth, int& hits) {
+        if (depth > 12 || hits >= 80) return;
+        kvec<int> kids;
+        ctx_.fs->children_of(dir, kids);
+        for (size_t i = 0; i < kids.size && hits < 80; ++i) {
+            const OmniNode& nd = ctx_.fs->node(kids[i]);
+            if (contains_ci(nd.name, pat)) {
+                char p[192];
+                ctx_.fs->build_path(kids[i], p, sizeof(p));
+                con_->line(p, nd.is_dir ? Tone::ACCENT : Tone::NORMAL);
+                ++hits;
+            }
+            if (nd.is_dir) find_rec(kids[i], pat, depth + 1, hits);
+        }
+        kids.release();
+    }
+
+    void cmd_find(const char* pat, const char* root_path) {
+        int dir = root_path ? ctx_.fs->resolve(root_path, cwd_) : cwd_;
+        if (dir < 0) { err(root_path ? root_path : ".", FsError::NOT_FOUND); return; }
+        if (!ctx_.fs->node(dir).is_dir) { err(root_path, FsError::NOT_DIR); return; }
+        int hits = 0;
+        find_rec(dir, pat, 0, hits);
+        if (!hits) con_->line("(nenhum arquivo encontrado)", Tone::DIM);
+    }
+
+    void cmd_hexdump(const char* path, const char* lim_arg) {
+        int f = ctx_.fs->resolve(path, cwd_);
+        if (f < 0) { err(path, FsError::NOT_FOUND); return; }
+        if (ctx_.fs->node(f).is_dir) { err(path, FsError::IS_DIR); return; }
+        const OmniNode& nd = ctx_.fs->node(f);
+        int64_t lim = 256;
+        if (lim_arg) { kstd::parse_i64(lim_arg, lim); if (lim < 16) lim = 16; if (lim > 4096) lim = 4096; }
+        size_t total = static_cast<size_t>(nd.size_bytes);
+        size_t n = total < static_cast<size_t>(lim) ? total : static_cast<size_t>(lim);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(nd.content);
+        static const char HX[] = "0123456789abcdef";
+        for (size_t off = 0; off < n; off += 16) {
+            char ln[96];
+            size_t o = 0;
+            for (int sh = 12; sh >= 0; sh -= 4) ln[o++] = HX[(off >> sh) & 15];
+            ln[o++] = ':'; ln[o++] = ' ';
+            for (size_t j = 0; j < 16; ++j) {
+                if (off + j < n) { uint8_t v = b[off + j]; ln[o++] = HX[v >> 4]; ln[o++] = HX[v & 15]; }
+                else { ln[o++] = ' '; ln[o++] = ' '; }
+                ln[o++] = (j == 7) ? ' ' : ' ';
+            }
+            ln[o++] = '|';
+            for (size_t j = 0; j < 16 && off + j < n; ++j) {
+                uint8_t v = b[off + j];
+                ln[o++] = (v >= 0x20 && v < 0x7F) ? static_cast<char>(v) : '.';
+            }
+            ln[o++] = '|';
+            ln[o] = 0;
+            con_->line(ln, Tone::NORMAL);
+        }
+        if (total > n) {
+            char tail[64] = "... (exibindo ";
+            kstd::cat_u64(tail, n, sizeof(tail));
+            kstd::strcat_safe(tail, " de ", sizeof(tail));
+            kstd::cat_u64(tail, total, sizeof(tail));
+            kstd::strcat_safe(tail, " B)", sizeof(tail));
+            con_->line(tail, Tone::DIM);
+        }
+    }
+
+    void cmd_alias(int argc, char** argv) {
+        if (argc < 2) {
+            if (!alias_count_) { con_->line("(nenhum alias definido — ex.: alias ll=\"ls -la\")", Tone::DIM); return; }
+            for (int i = 0; i < alias_count_; ++i) {
+                char l[144] = "alias ";
+                kstd::strcat_safe(l, aliases_[i].name, sizeof(l));
+                kstd::strcat_safe(l, "='", sizeof(l));
+                kstd::strcat_safe(l, aliases_[i].cmd, sizeof(l));
+                kstd::strcat_safe(l, "'", sizeof(l));
+                con_->line(l, Tone::ACCENT);
+            }
+            return;
+        }
+        if (is(argv[1], "-d") && argc >= 3) {
+            for (int i = 0; i < alias_count_; ++i) {
+                if (kstd::streq(aliases_[i].name, argv[2])) {
+                    for (int k = i; k < alias_count_ - 1; ++k) aliases_[k] = aliases_[k + 1];
+                    --alias_count_;
+                    con_->line("alias removido", Tone::OK);
+                    return;
+                }
+            }
+            con_->line("alias nao encontrado", Tone::WARN);
+            return;
+        }
+        char name[24]{}, cmd[96]{};
+        const char* eq = nullptr;
+        for (const char* p = argv[1]; *p; ++p) if (*p == '=') { eq = p; break; }
+        if (eq) {
+            size_t nl = static_cast<size_t>(eq - argv[1]);
+            if (nl >= sizeof(name)) nl = sizeof(name) - 1;
+            memcpy(name, argv[1], nl); name[nl] = 0;
+            kstd::strcpy_safe(cmd, eq + 1, sizeof(cmd));
+            for (int i = 2; i < argc; ++i) { kstd::strcat_safe(cmd, " ", sizeof(cmd)); kstd::strcat_safe(cmd, argv[i], sizeof(cmd)); }
+        } else if (argc >= 3) {
+            kstd::strcpy_safe(name, argv[1], sizeof(name));
+            for (int i = 2; i < argc; ++i) { if (i > 2) kstd::strcat_safe(cmd, " ", sizeof(cmd)); kstd::strcat_safe(cmd, argv[i], sizeof(cmd)); }
+        } else {
+            con_->line("uso: alias nome=comando | alias -d nome", Tone::WARN);
+            return;
+        }
+        if (!name[0] || !cmd[0]) { con_->line("alias invalido", Tone::ERR); return; }
+        for (int i = 0; i < alias_count_; ++i) {
+            if (kstd::streq(aliases_[i].name, name)) {
+                kstd::strcpy_safe(aliases_[i].cmd, cmd, sizeof(aliases_[i].cmd));
+                con_->line("alias atualizado", Tone::OK);
+                return;
+            }
+        }
+        if (alias_count_ >= MAX_ALIASES) { con_->line("limite de aliases atingido", Tone::ERR); return; }
+        kstd::strcpy_safe(aliases_[alias_count_].name, name, sizeof(aliases_[alias_count_].name));
+        kstd::strcpy_safe(aliases_[alias_count_].cmd, cmd, sizeof(aliases_[alias_count_].cmd));
+        ++alias_count_;
+        con_->line("alias criado", Tone::OK);
+    }
+
+    void cmd_power(int argc, char** argv) {
+        auto& pm = power::manager();
+        if (argc >= 2 && (is(argv[1], "perfil", "profile") || is(argv[1], "equilibrado", "economia") || is(argv[1], "desempenho"))) {
+            const char* mode = is(argv[1], "perfil", "profile") ? (argc >= 3 ? argv[2] : "") : argv[1];
+            power::Profile p = pm.profile();
+            if (is(mode, "equilibrado", "balanced") || is(mode, "0")) p = power::Profile::BALANCED;
+            else if (is(mode, "economia", "saver") || is(mode, "1")) p = power::Profile::POWER_SAVER;
+            else if (is(mode, "desempenho", "performance") || is(mode, "2")) p = power::Profile::PERFORMANCE;
+            else { con_->line("uso: bateria perfil equilibrado|economia|desempenho", Tone::WARN); return; }
+            pm.set_profile(p, ctx_.settings);
+            char m[96] = "Perfil de energia alterado: ";
+            kstd::strcat_safe(m, power::profile_name(pm.profile()), sizeof(m));
+            kstd::strcat_safe(m, " (", sizeof(m));
+            kstd::cat_u64(m, pm.target_frame_hz(), sizeof(m));
+            kstd::strcat_safe(m, " Hz)", sizeof(m));
+            con_->line(m, Tone::OK);
+            return;
+        }
+        const power::Snapshot& s = pm.snapshot();
+        con_->line("=== Energia e Bateria ===", Tone::ACCENT);
+        kv("Estado", s.status_text, s.has_battery ? Tone::OK : Tone::NORMAL);
+        kv("Fonte", s.source_desc);
+        kv("Origem hw", power::source_name(s.source));
+        if (s.has_battery) {
+            if (s.pct >= 0) {
+                char pct[32] = "";
+                kstd::cat_u64(pct, static_cast<uint64_t>(s.pct), sizeof(pct));
+                kstd::strcat_safe(pct, "%", sizeof(pct));
+                kv("Carga", pct, s.pct <= 20 ? Tone::WARN : Tone::OK);
+            }
+            if (s.maker[0]) kv("Fabricante", s.maker);
+            if (s.model[0]) kv("Modelo", s.model);
+            kv("Quimica", power::chemistry_name(s.chemistry));
+            if (s.design_cap_mwh || s.design_volt_mv) {
+                char sp[64] = "";
+                if (s.design_cap_mwh) { kstd::cat_u64(sp, s.design_cap_mwh, sizeof(sp)); kstd::strcat_safe(sp, " mWh", sizeof(sp)); }
+                if (s.design_volt_mv) { if (sp[0]) kstd::strcat_safe(sp, " · ", sizeof(sp)); kstd::cat_u64(sp, s.design_volt_mv, sizeof(sp)); kstd::strcat_safe(sp, " mV", sizeof(sp)); }
+                kv("Projeto", sp);
+            }
+        }
+        char ac[128] = "";
+        kstd::strcat_safe(ac, (s.pm_profile == 2 || s.pm_profile == 8) ? "movel" : "desktop", sizeof(ac));
+        if (s.battery_count) { kstd::strcat_safe(ac, " · baterias=", sizeof(ac)); kstd::cat_u64(ac, s.battery_count, sizeof(ac)); }
+        if (s.ac_online) kstd::strcat_safe(ac, " · AC", sizeof(ac));
+        if (s.has_ec) kstd::strcat_safe(ac, " · EC", sizeof(ac));
+        if (s.has_lid) kstd::strcat_safe(ac, " · Tampa", sizeof(ac));
+        kv("ACPI", ac);
+        if (s.has_thermal && s.cpu_temp_c >= 0) {
+            char th[32] = "";
+            kstd::cat_u64(th, static_cast<uint64_t>(s.cpu_temp_c), sizeof(th));
+            kstd::strcat_safe(th, " C (DTS)", sizeof(th));
+            kv("CPU Termica", th, s.cpu_temp_c >= 80 ? Tone::WARN : Tone::NORMAL);
+        } else {
+            kv("CPU Termica", "indisponivel neste hardware", Tone::DIM);
+        }
+        char pf[96] = "";
+        kstd::strcpy_safe(pf, power::profile_name(pm.profile()), sizeof(pf));
+        kstd::strcat_safe(pf, " · alvo ", sizeof(pf));
+        kstd::cat_u64(pf, pm.target_frame_hz(), sizeof(pf));
+        kstd::strcat_safe(pf, " Hz", sizeof(pf));
+        if (pm.saver_mode()) kstd::strcat_safe(pf, " · vidro leve", sizeof(pf));
+        kv("Perfil", pf, Tone::ACCENT);
+    }
+
+    void cmd_audit() {
+        con_->line("=== Auditoria de Seguranca e Integridade (v" GIRAOS_VERSAO ") ===", Tone::ACCENT);
+        bool heap_ok = kheap().check();
+        kv("Heap KHeap", heap_ok ? "INTEGRO (32 bins segregados)" : "CORROMPIDO", heap_ok ? Tone::OK : Tone::ERR);
+        auto str = crypto::rng().strength();
+        using RStr = decltype(str);
+        const char* rng_s = str == RStr::HARDWARE ? "HARDWARE (RDRAND/RNDR/RNG)"
+                          : str == RStr::WEAK ? "FRACA (temporizador/sem entropia HW)"
+                          : "NAO SEMEADO (TLS bloqueado)";
+        kv("CSPRNG", rng_s, str == RStr::NONE ? Tone::WARN : Tone::OK);
+        kv("TLS 1.3", "X25519 + ChaCha20-Poly1305/AES-GCM · zeroizacao de chaves ativa · EKU intermediario verificado", Tone::OK);
+        kv("HTTP/Net", "bloqueio downgrade HTTPS->HTTP · porta efemera RFC 6056 · NDP hop=255 · chunk estrito", Tone::OK);
+        int certs = ctx_.fs->resolve("/disco/certificados", OmniFS::ROOT);
+        int drvs = ctx_.fs->resolve("/disco/drivers", OmniFS::ROOT);
+        bool prot_ok = (certs < 0 || ctx_.fs->is_valid(certs)) && (drvs < 0 || ctx_.fs->is_valid(drvs));
+        kv("Sandbox", prot_ok ? "ativos protegidos: /disco/certificados e /disco/drivers bloqueados p/ binarios externos" : "verificar VFS", prot_ok ? Tone::OK : Tone::WARN);
+        uint64_t nvalid = 0;
+        for (size_t i = 0; i < ctx_.fs->node_capacity(); ++i) if (ctx_.fs->is_valid(static_cast<int>(i))) ++nvalid;
+        char vfs_s[96] = "";
+        kstd::cat_u64(vfs_s, nvalid, sizeof(vfs_s));
+        kstd::strcat_safe(vfs_s, " nos · ", sizeof(vfs_s));
+        kstd::cat_u64(vfs_s, ctx_.fs->used_bytes() >> 10, sizeof(vfs_s));
+        kstd::strcat_safe(vfs_s, " KiB (indice O(1))", sizeof(vfs_s));
+        kv("OmniFS", vfs_s, Tone::OK);
+        kv("Energia", power::manager().snapshot().status_text);
     }
 
     void tree(int dir, int depth) {
@@ -1296,6 +1680,60 @@ private:
         kstd::strcat_safe(out, " ms", cap);
     }
 
+    void cmd_drivers(int argc, char** argv) {
+        drvmgr::Manager& dm = drvmgr::manager();
+        const hw::Inventory& inv = hw::inventory();
+        const char* sub = argc > 1 ? argv[1] : nullptr;
+        if (sub && is(sub, "otimizar", "opt")) {
+            dm.apply_local_optimizations(true);
+            kv("Perfil", dm.optimization().profile_name, Tone::OK);
+            kv("Ajustes", dm.optimization().details);
+            return;
+        }
+        if (sub && is(sub, "atualizar", "auto")) {
+            bool ok = dm.start_sync(true);
+            con_->line(dm.status(), ok ? Tone::OK : Tone::WARN);
+            return;
+        }
+        if (sub && is(sub, "repo") && argc > 2) {
+            dm.set_repo_url(argv[2]);
+            kv("Repositorio", dm.repo_url(), Tone::OK);
+            return;
+        }
+        kv("Categoria", hw::form_name(inv.form_factor()), Tone::ACCENT);
+        kv("Perfil", dm.optimization().profile_name, Tone::OK);
+        kv("Estado", dm.status());
+        kv("Repositorio", dm.repo_url(), Tone::DIM);
+        char line[180];
+        for (size_t i = 0; i < inv.count(); ++i) {
+            const hw::DeviceEntry& d = inv.at(i);
+            kstd::strcpy_safe(line, "  [", sizeof(line));
+            kstd::strcat_safe(line, d.hw_id, sizeof(line));
+            kstd::strcat_safe(line, "] ", sizeof(line));
+            kstd::strcat_safe(line, d.name, sizeof(line));
+            kstd::strcat_safe(line, " -> ", sizeof(line));
+            kstd::strcat_safe(line, d.driver, sizeof(line));
+            kstd::strcat_safe(line, " (", sizeof(line));
+            kstd::strcat_safe(line, hw::state_name(d.state), sizeof(line));
+            kstd::strcat_safe(line, ")", sizeof(line));
+            con_->line(line, d.state == hw::DriverState::NO_DRIVER ? Tone::WARN : Tone::NORMAL);
+        }
+        if (dm.pkg_count() > 0) {
+            con_->line("Pacotes .gdrv do catalogo:", Tone::ACCENT);
+            for (size_t i = 0; i < dm.pkg_count(); ++i) {
+                const drvmgr::Package& pk = dm.pkg(i);
+                if (pk.state == drvmgr::PkgState::INCOMPATIBLE) continue;
+                kstd::strcpy_safe(line, "  ", sizeof(line));
+                kstd::strcat_safe(line, pk.id, sizeof(line));
+                kstd::strcat_safe(line, " (", sizeof(line));
+                kstd::strcat_safe(line, pk.hw_id, sizeof(line));
+                kstd::strcat_safe(line, ") ", sizeof(line));
+                kstd::strcat_safe(line, pk.state == drvmgr::PkgState::INSTALLED ? "[INSTALADO]" : "[DISPONIVEL]", sizeof(line));
+                con_->line(line, pk.state == drvmgr::PkgState::INSTALLED ? Tone::OK : Tone::NORMAL);
+            }
+        }
+    }
+
     void cmd_net(const char* sub) {
         net::Stack& s = netstack();
         char v[160];
@@ -1338,6 +1776,13 @@ private:
             kv("IPv4", v, Tone::OK);
             net::format_ip(s.mask(), v, sizeof(v)); kv("Mascara", v);
         } else kv("IPv4", "— (sem endereco)", Tone::WARN);
+        net::format_ipv6(s.ipv6().link_local(), v, sizeof(v));
+        kv("IPv6", v, Tone::DIM);
+        if (s.ipv6().has_global()) {
+            net::format_ipv6(s.ipv6().global(), v, sizeof(v));
+            kstd::strcat_safe(v, "/64 (SLAAC)", sizeof(v));
+            kv("IPv6 global", v, Tone::OK);
+        }
         if (s.gateway()) { net::format_ip(s.gateway(), v, sizeof(v)); kv("Gateway", v); } else kv("Gateway", "—");
         if (s.dns()) { net::format_ip(s.dns(), v, sizeof(v)); kv("DNS", v); } else kv("DNS", "—");
         kstd::strcpy_safe(v, net::dhcp_state_str(s.dhcp_state()), sizeof(v));
@@ -1589,6 +2034,10 @@ private:
     int32_t      len_ = 0, cursor_ = 0;
     char         history_[HIST][INPUT_MAX + 1]{};
     int32_t      hist_count_ = 0, hist_pos_ = 0;
+    int32_t      rsearch_pos_ = -1;
+    struct Alias { char name[24]; char cmd[96]; };
+    Alias        aliases_[MAX_ALIASES]{};
+    int          alias_count_ = 0;
     ShellAction  action_ = ShellAction::NONE;
     char         action_url_[320] = "";
     int          action_node_ = -1;

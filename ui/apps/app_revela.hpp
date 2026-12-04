@@ -296,7 +296,7 @@ inline uint32_t mix_px(uint32_t a, uint32_t b, int32_t t256) {
 class RevelaApp final : public App {
 public:
     enum Page : uint8_t { P_CLIP = 0, P_COLOR = 1, P_FILM = 2, P_EXPORT = 3 };
-    enum Scope : uint8_t { S_WAVE = 0, S_VECTOR = 1, S_HIST = 2 };
+    enum Scope : uint8_t { S_WAVE = 0, S_VECTOR = 1, S_HIST = 2, S_PARADE = 3 };
     enum Fmt : uint8_t { F_MP4 = 0, F_GVQ = 1, F_WAV = 2, F_FLAC = 3 };
     static constexpr int MAXSRC = 24, MAXCLIPS = 64, UNDO = 32;
 
@@ -600,6 +600,8 @@ private:
     // controles com area de arrasto
     Rect wheel_r_[3]{}, wheel_m_r_[3]{}, param_r_[8]{}, fparam_r_[8]{}, isl_r_[ISL]{};
     int32_t media_scroll_ = 0;
+    int     shuttle_ = 1;                   // velocidade J/K/L (-2, -1, 1, 2)
+    int32_t in_mark_ = -1, out_mark_ = -1;  // marcadores de loop I / O
     char out_path_[128] = "";
 };
 
@@ -1208,8 +1210,16 @@ inline void RevelaApp::tick(uint64_t now_ms) {
     if (job_) { step_export(job_->W >= 1280 ? 1 : 3); return; }   // poucos quadros por tique: a interface segue respondendo
     if (!playing_) return;
     if (!play_t0_) { play_t0_ = now_ms; return; }
-    int32_t f = play_from_ + static_cast<int32_t>((now_ms - play_t0_) * static_cast<uint64_t>(fps()) / 1000);
-    if (f >= total_frames()) { head_ = kstd::max_i32(0, total_frames() - 1); stop_play(); dirty_frame_ = true; return; }
+    int32_t sp = shuttle_ == 0 ? 1 : shuttle_;
+    int64_t delta = static_cast<int64_t>((now_ms - play_t0_) * static_cast<uint64_t>(fps()) / 1000) * sp;
+    int32_t f = play_from_ + static_cast<int32_t>(delta);
+    int32_t total = total_frames();
+    if (in_mark_ >= 0 && out_mark_ > in_mark_ && out_mark_ < total) {
+        if (sp > 0 && f > out_mark_) { head_ = in_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true; return; }
+        if (sp < 0 && f < in_mark_) { head_ = out_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true; return; }
+    }
+    if (sp > 0 && f >= total) { head_ = kstd::max_i32(0, total - 1); stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }
+    if (sp < 0 && f <= 0) { head_ = 0; stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }
     if (f != head_) { head_ = f; dirty_frame_ = true; }
 }
 
@@ -1564,11 +1574,31 @@ inline bool RevelaApp::key(const InputEvent& ev) {
         if (ctrl && c == 's') { save_project(nullptr, 0); return true; }
         if (ctrl && c == 'd') { duplicate_selected(); return true; }
         if (ctrl) return false;
-        if (ev.cp == ' ') { set_playing(!playing_); return true; }
+        if (ev.cp == ' ') { shuttle_ = 1; set_playing(!playing_); return true; }
         if (c == 's' || c == 'b') { split_at_playhead(); return true; }
         if (c == 'c') { set_compare(!compare_); return true; }
-        if (c == 'k') { stop_play(); return true; }
-        if (c == 'l') { play(); return true; }
+        if (c == 'i') { in_mark_ = head_; if (out_mark_ >= 0 && out_mark_ <= in_mark_) out_mark_ = -1; redraw(); return true; }
+        if (c == 'o') { out_mark_ = head_; if (in_mark_ < 0 || in_mark_ >= out_mark_) in_mark_ = 0; redraw(); return true; }
+        if (c == 'x' && shift) { in_mark_ = out_mark_ = -1; redraw(); return true; }
+        if (c == 'k') { shuttle_ = 1; stop_play(); return true; }
+        if (c == 'j') {
+            if (!playing_) { shuttle_ = -1; play(); if (audio_on_ && pl_) { pl_->stop(); audio_on_ = false; } }
+            else {
+                shuttle_ = shuttle_ > 1 ? 1 : (shuttle_ == 1 ? -1 : -2);
+                play_from_ = head_; play_t0_ = now_;
+                if (audio_on_ && pl_) { pl_->stop(); audio_on_ = false; }
+            }
+            redraw(); return true;
+        }
+        if (c == 'l') {
+            if (!playing_) { shuttle_ = 1; play(); }
+            else {
+                shuttle_ = shuttle_ < -1 ? -1 : (shuttle_ == -1 ? 1 : 2);
+                play_from_ = head_; play_t0_ = now_;
+                if (shuttle_ != 1 && audio_on_ && pl_) { pl_->stop(); audio_on_ = false; }
+            }
+            redraw(); return true;
+        }
         return false;
     }
     int32_t step = shift ? fps() : 1;
@@ -1599,7 +1629,7 @@ inline void RevelaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     auto mark = [this, gi]() { if (gi >= 0) ++clip_[gi].gver; ++edit_seq_; dirty_frame_ = true; };
     revela::Clip* sc = sel_clip();
     switch (ctrl) {
-        case C_PLAY: set_playing(!playing_); return;
+        case C_PLAY: shuttle_ = 1; set_playing(!playing_); return;
         case C_PREV: if (playing_) stop_play(); seek(head_ - 1); return;
         case C_NEXT: if (playing_) stop_play(); seek(head_ + 1); return;
         case C_START: seek(0); return;
@@ -1634,7 +1664,7 @@ inline void RevelaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         default: break;
     }
     if (ctrl >= C_PAGE && ctrl < C_PAGE + 4) { page_ = static_cast<Page>(ctrl - C_PAGE); return; }
-    if (ctrl >= C_SCOPE && ctrl < C_SCOPE + 3) { scope_ = static_cast<Scope>(ctrl - C_SCOPE); dirty_frame_ = true; return; }
+    if (ctrl >= C_SCOPE && ctrl < C_SCOPE + 4) { scope_ = static_cast<Scope>(ctrl - C_SCOPE); dirty_frame_ = true; return; }
     if (ctrl >= C_TR && ctrl < C_TR + static_cast<int32_t>(revela::TR_COUNT)) { if (first) { set_transition(ctrl - C_TR, 0); } return; }
     if (ctrl >= C_FMT && ctrl < C_FMT + 4) { fmt_ = static_cast<uint8_t>(ctrl - C_FMT); return; }
     if (ctrl >= C_RES && ctrl < C_RES + 4) { res_i_ = static_cast<uint8_t>(ctrl - C_RES); return; }
@@ -2027,12 +2057,12 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
     Compositor& g = *ui.g;
     g.fill_rect(r, rgba(26, 26, 31));
     g.vline(r.x, r.y, r.bottom(), rgba(255, 255, 255, 14));
-    static constexpr const char* SC[3] = {"Onda", "Vetor", "Histog."};
-    Rect seg = {r.x + ui.px(12), r.y + ui.px(10), r.w - ui.px(24), ui.px(28)};
+    static constexpr const char* SC[4] = {"Onda", "Vetor", "Hist.", "Parade"};
+    Rect seg = {r.x + ui.px(10), r.y + ui.px(10), r.w - ui.px(20), ui.px(28)};
     g.fill_round(seg, ui.px(7), rgba(255, 255, 255, 14));
-    int32_t w3 = seg.w / 3;
-    for (int i = 0; i < 3; ++i) {
-        Rect c = {seg.x + i * w3 + ui.px(2), seg.y + ui.px(2), w3 - ui.px(4), seg.h - ui.px(4)};
+    int32_t w4 = seg.w / 4;
+    for (int i = 0; i < 4; ++i) {
+        Rect c = {seg.x + i * w4 + ui.px(2), seg.y + ui.px(2), w4 - ui.px(4), seg.h - ui.px(4)};
         bool hv = ui.hot(c, Hit::APP, app_ctrl(WIN_REVELA, C_SCOPE + i));
         if (scope_ == i) g.fill_round(c, ui.px(5), rgba(255, 255, 255, 38));
         else if (hv) g.fill_round(c, ui.px(5), rgba(255, 255, 255, 14));
@@ -2048,12 +2078,17 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
     if (!scope_px_) return;
     g.blit(sr.x, sr.y, scope_px_, sw_, sh_, sw_);
     int32_t aw = kstd::min_i32(sw_, 512), ah = kstd::min_i32(sh_, 320);
-    if (scope_ == S_WAVE) {
+    if (scope_ == S_WAVE || scope_ == S_PARADE) {
         for (int k = 0; k <= 4; ++k) {
             int32_t y = sr.y + (ah - 1) * k / 4;
             g.hline(sr.x, sr.x + aw, y, rgba(255, 255, 255, 30));
             char lb[8] = ""; kstd::cat_u64(lb, static_cast<uint64_t>(100 - k * 25), sizeof(lb));
             g.text(sr.x + ui.px(2), y - ui.px(6), lb, rgba(255, 255, 255, 90), ui.font(Font{9, Weight::REGULAR, false}));
+        }
+        if (scope_ == S_PARADE) {
+            int32_t cw = aw / 3;
+            g.vline(sr.x + cw, sr.y, sr.y + ah, rgba(255, 255, 255, 28));
+            g.vline(sr.x + cw * 2, sr.y, sr.y + ah, rgba(255, 255, 255, 28));
         }
     } else if (scope_ == S_VECTOR) {
         int32_t sz = kstd::min_i32(aw, ah);
@@ -2075,9 +2110,10 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
         gfont::sincos_deg(123.0f, sn, cs);
         g.line(cx, cy, cx + cs * R, cy - sn * R, 1.0f, rgba(255, 200, 150, 60));
     }
-    char lm[48] = "Luma média ";
+    char lm[80] = "Luma média ";
     kstd::cat_u64(lm, luma_mean_ * 100 / 255, sizeof(lm));
     kstd::strcat_safe(lm, " IRE", sizeof(lm));
+    if (in_mark_ >= 0 && out_mark_ > in_mark_) kstd::strcat_safe(lm, " · Loop I/O", sizeof(lm));
     g.text(sr.x, r.bottom() - ui.px(22), lm, rgba(150, 150, 160), ui.font(Type::caption));
 }
 
@@ -2090,6 +2126,7 @@ inline void RevelaApp::compute_scopes() {
     uint64_t lsum = 0;
     int32_t step = kstd::max_i32(1, (pw_ * ph_) / 60000);
     uint32_t hist[3][256]{};
+    int32_t cw = kstd::max_i32(1, aw / 3);
     for (int32_t i = 0; i < pw_ * ph_; i += step) {
         uint32_t p = prev_[i];
         int32_t r = (p >> 16) & 255, gg = (p >> 8) & 255, b = p & 255;
@@ -2100,6 +2137,15 @@ inline void RevelaApp::compute_scopes() {
             int32_t x = (i % pw_) * aw / pw_;
             int32_t y = (255 - l) * (ah - 1) / 255;
             acc[y * aw + x]++;
+        } else if (scope_ == S_PARADE) {
+            int32_t cx = (i % pw_) * cw / pw_;
+            if (cx >= cw) cx = cw - 1;
+            int32_t yr = (255 - r) * (ah - 1) / 255;
+            int32_t yg = (255 - gg) * (ah - 1) / 255;
+            int32_t yb = (255 - b) * (ah - 1) / 255;
+            acc[yr * aw + cx]++;
+            if (cw + cx < aw) acc[yg * aw + cw + cx]++;
+            if (cw * 2 + cx < aw) acc[yb * aw + cw * 2 + cx]++;
         } else if (scope_ == S_VECTOR) {
             int32_t cb = (-43 * r - 85 * gg + 128 * b) >> 8, cr = (128 * r - 107 * gg - 21 * b) >> 8;
             int32_t sz = kstd::min_i32(aw, ah);
@@ -2136,8 +2182,15 @@ inline void RevelaApp::compute_scopes() {
             uint32_t a = acc[y * aw + x];
             if (!a) continue;
             float v = revela::clampf(0.25f + 0.75f * gfont::fsqrt(static_cast<float>(a) / mx), 0, 1);
-            uint32_t gch = static_cast<uint32_t>(v * 235.0f), rb = static_cast<uint32_t>(v * 150.0f);
-            scope_px_[y * sw_ + x] = 0xFF000000u | (rb << 16) | (gch << 8) | (rb + 20 > 255 ? 255 : rb + 20);
+            if (scope_ == S_PARADE) {
+                uint32_t hi = static_cast<uint32_t>(v * 245.0f), lo = static_cast<uint32_t>(v * 56.0f);
+                if (x < cw) scope_px_[y * sw_ + x] = 0xFF000000u | (hi << 16) | (lo << 8) | lo;
+                else if (x < cw * 2) scope_px_[y * sw_ + x] = 0xFF000000u | (lo << 16) | (hi << 8) | lo;
+                else scope_px_[y * sw_ + x] = 0xFF000000u | (lo << 16) | (lo << 8) | hi;
+            } else {
+                uint32_t gch = static_cast<uint32_t>(v * 235.0f), rb = static_cast<uint32_t>(v * 150.0f);
+                scope_px_[y * sw_ + x] = 0xFF000000u | (rb << 16) | (gch << 8) | (rb + 20 > 255 ? 255 : rb + 20);
+            }
         }
 }
 

@@ -6,6 +6,7 @@
 //    GiraOS usa a interface SNP do firmware (efi_snp.hpp), o que tambem
 //    cobre placas reais com driver UEFI (UNDI) que o modo nativo nao tem.
 #include "virtio_net.hpp"
+#include "e1000.hpp"
 #include "efi_snp.hpp"
 #include "pci_access.hpp"
 
@@ -13,6 +14,8 @@ namespace net_native {
 
 inline constinit virtio_net::Driver g_vnet{};
 inline constinit virtio_net::Rings  g_rings{};      // toda zero: vai para a .bss
+inline constinit e1000::Driver      g_e1000{};
+inline constinit e1000::Rings       g_e1000_rings{};
 inline constinit efi_snp::Nic       g_snp{};
 inline constinit bool               g_ok = false;
 inline constinit net::Nic*          g_nic = nullptr;
@@ -26,9 +29,21 @@ inline void init(const BootInfo& info, bool fw_mode) {
     }
     pci::ConfigAccess* pa = pci::system_access(info);
     if (!pa) { g_status = "sem acesso ao barramento PCI"; return; }
-    g_ok = g_vnet.attach(*pa, g_rings);
-    if (g_ok) g_nic = &g_vnet;
-    g_status = g_ok ? g_vnet.name() : "nenhuma virtio-net encontrada no PCI";
+    if (g_vnet.attach(*pa, g_rings)) {
+        g_ok = true;
+        g_nic = &g_vnet;
+        g_status = g_vnet.name();
+        return;
+    }
+    if (g_e1000.attach(*pa, g_e1000_rings)) {
+        g_ok = true;
+        g_nic = &g_e1000;
+        g_status = g_e1000.name();
+        return;
+    }
+    g_ok = false;
+    g_nic = nullptr;
+    g_status = "nenhuma placa virtio-net ou Intel e1000/e1000e encontrada no PCI";
 }
 
 } // namespace net_native

@@ -46,12 +46,35 @@ def check_revela(mp4, yuv, wav):
     return ok
 
 
+def check_gif(path):
+    im = Image.open(path)
+    n = getattr(im, "n_frames", 1)
+    if im.format != "GIF" or not getattr(im, "is_animated", False) or n < 6:
+        print(f"  [FALHA] GIF animado: formato={im.format} animado={getattr(im, 'is_animated', False)} quadros={n}")
+        return False
+    im.seek(0)
+    f0 = im.convert("RGB").tobytes()
+    im.seek(n - 1)
+    fl = im.convert("RGB").tobytes()
+    diff = sum(1 for a, b in zip(f0, fl) if abs(a - b) > 4)
+    if diff == 0:
+        print(f"  [FALHA] GIF animado {im.size[0]}x{im.size[1]} ({n} quadros): quadro 0 identico ao ultimo")
+        return False
+    print(f"  [OK] Pillow decodifica o GIF animado {im.size[0]}x{im.size[1]} ({n} quadros, {diff} canais distintos entre inicio e fim)")
+    return True
+
+
 def main():
     revela = None
+    gif_path = None
+    if "--gif" in sys.argv:
+        i = sys.argv.index("--gif")
+        gif_path = sys.argv[i + 1]
+        sys.argv = sys.argv[:i] + sys.argv[i + 2:]
     if "--revela" in sys.argv:
         i = sys.argv.index("--revela")
         revela = sys.argv[i + 1:i + 4]
-        sys.argv = sys.argv[:i]
+        sys.argv = sys.argv[:i] + sys.argv[i + 4:]
     jpg, png = sys.argv[1], sys.argv[2]
     j = Image.open(jpg)
     j.load()
@@ -82,6 +105,8 @@ def main():
         else:
             print(f"  [OK] modulo wave do Python le o WAV do Estudio: {ch} canais, {sw * 8} bits, {fr} Hz, {n / fr:.1f} s, RMS {r:.0f}")
     if revela and not check_revela(*revela):
+        ok = False
+    if gif_path and not check_gif(gif_path):
         ok = False
     sys.exit(0 if ok else 1)
 

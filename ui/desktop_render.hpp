@@ -140,19 +140,30 @@ inline void DesktopEnvironment::render_lock(Compositor& g) {
     int32_t ix = sw() - px(36);
     g.icon(ix, px(12), px(18), gfont::ICON_POWER, rgba(255, 255, 255, 210)); ix -= px(30);
     g.icon(ix, px(12), px(18), gfont::ICON_VOLUME, rgba(255, 255, 255, 210)); ix -= px(30);
-    g.icon(ix, px(12), px(18), gfont::ICON_WIFI, rgba(255, 255, 255, 210));
+    g.icon(ix, px(12), px(18), gfont::ICON_WIFI, rgba(255, 255, 255, net::stack().up() ? 220 : 95));
+    {
+        char bat[24];
+        power::manager().format_topbar(bat, sizeof(bat));
+        Font bf = F(Type::caption);
+        int32_t bw = g.text_width(bat, bf) + px(14);
+        Rect br = {ix - bw - px(10), px(11), bw, px(20)};
+        g.fill_round(br, px(10), rgba(255, 255, 255, 36));
+        g.text_center(br, bat, rgba(255, 255, 255, 235), bf);
+    }
     // data acima do horario (estilo macOS)
     bool small = sh() * 100 / ui_pct_ < 640;
     Font big{static_cast<uint16_t>(px(small ? 72 : 104)), Weight::LIGHT, false};
     int32_t cy = sh() / 2 - px(small ? 130 : 200);
     g.text_center({0, cy, sw(), px(28)}, date, rgba(255, 255, 255, 230), F(Font{17, Weight::MEDIUM, false}));
     g.text_center({0, cy + px(28), sw(), px(small ? 84 : 120)}, hm, white, big);
-    // usuario
+    // usuario (suporta foto estatica e GIF animado em tempo real)
     int32_t av = px(84);
     int32_t ay = sh() - px(small ? 210 : 260);
     Rect avatar = {(sw() - av) / 2, ay, av, av};
     g.shadow(avatar, av / 2, px(18), 90, px(4));
     draw_avatar(g, avatar, theme_.accent, F(Font{30, Weight::SEMIBOLD, false}));
+    if (user_profile().is_animated())
+        g.stroke_round(avatar.inset(-px(2)), (av + px(4)) / 2, with_alpha(theme_.accent, 210), 2.0f);
     lock_avatar_ = avatar;
     g.text_center({0, avatar.bottom() + px(12), sw(), px(26)}, user_profile().name, white, F(Type::subtitle));
     int32_t bw = px(240), bh = px(40);
@@ -224,17 +235,18 @@ inline void DesktopEnvironment::render_desktop_icons(Compositor& g) {
 // ================================================================ barra de menus
 inline void DesktopEnvironment::render_menubar(Compositor& g) {
     Rect bar = {0, 0, sw(), MB()};
-    if (settings_->transparency) g.acrylic(bar, 0, theme_.bar_tint);
+    bool glass = settings_->transparency && !power::manager().saver_mode();
+    if (glass) g.acrylic(bar, 0, theme_.bar_tint);
     else g.fill_rect(bar, with_alpha(theme_.window_alt, 255));
     g.hline(0, sw(), MB() - 1, theme_.divider);
     Color fg = theme_.text;
     Font bf = F(Type::body);
     int32_t x = px(10);
-    // logo (menu do sistema)
+    // logo (menu do sistema) — usa ui_.logo() (4 circulos leves em vez de 80 arestas)
     Rect lr = {x, px(3), px(34), MB() - px(6)};
     bool lh = ui_.hot(lr, Hit::MENUBAR_LOGO);
     if (lh || popup_ == Popup::LOGO_MENU) g.fill_round(lr, px(5), theme_.hover);
-    pinwheel(g, lr.x + lr.w * 0.5f, lr.y + lr.h * 0.5f, static_cast<float>(px(19)), 0);
+    ui_.logo(lr.x + (lr.w - px(18)) / 2, lr.y + (lr.h - px(18)) / 2, px(18));
     x = lr.right() + px(6);
     int f = focused();
     const char* app = f >= 0 ? app_info(f).name : "Área de Trabalho";
@@ -250,7 +262,7 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
         g.text_center(mr, MENUS[i], fg, bf);
         x += w;
     }
-    // direita: relogio, central de controle, busca, volume, rede, metricas
+    // direita: relogio, central de controle, busca, volume, rede, bateria/energia, metricas
     wallclock::DateTime dt = Shell::now_local(*info_, *settings_, stats_->uptime_sec);
     static constexpr const char* WD[7] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
     static constexpr const char* MO[12] = {"jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"};
@@ -302,6 +314,37 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     status_icon(gfont::ICON_SEARCH, Hit::STATUS_SEARCH);
     status_icon(gfont::ICON_VOLUME, Hit::STATUS_VOL);
     status_icon(gfont::ICON_WIFI, Hit::STATUS_NET, net::stack().up());
+    // Indicador real de bateria / energia (clique abre Ajustes > Energia e Bateria)
+    {
+        const auto& ps = power::manager().snapshot();
+        char bat[20];
+        power::manager().format_topbar(bat, sizeof(bat));
+        Font cf = F(Type::caption);
+        int32_t bw_glyph = ps.has_battery ? px(22) : px(14);
+        int32_t lw = g.text_width(bat, cf);
+        int32_t pw = bw_glyph + lw + px(14);
+        Rect pr = {rx - pw, px(3), pw, MB() - px(6)};
+        if (pr.x > x + px(8)) {
+            bool hv = ui_.hot(pr, Hit::STATUS_POWER);
+            if (hv) g.fill_round(pr, px(5), theme_.hover);
+            if (ps.has_battery) {
+                Rect body = {pr.x + px(5), pr.y + (pr.h - px(11)) / 2, px(18), px(11)};
+                g.stroke_round(body, px(2), fg, 1.2f);
+                g.fill_rect(body.right(), body.y + px(3), px(2), px(5), fg);
+                int32_t pct = ps.pct >= 0 ? ps.pct : 100;
+                Color fc = (ps.state == power::State::CHARGING || ps.state == power::State::FULL) ? theme_.green :
+                           (pct <= 20 ? theme_.red : (ps.profile == power::Profile::POWER_SAVER ? theme_.orange : fg));
+                int32_t fw = static_cast<int32_t>((body.w - px(4)) * pct / 100);
+                if (fw > 0) g.fill_rect(body.x + px(2), body.y + px(2), fw, body.h - px(4), fc);
+                g.text(body.right() + px(5), g.vcenter(pr, cf), bat, fg, cf);
+            } else {
+                Color ic = ps.profile == power::Profile::POWER_SAVER ? theme_.orange : (ps.profile == power::Profile::PERFORMANCE ? theme_.accent : fg);
+                g.icon(pr.x + px(4), pr.y + (pr.h - px(13)) / 2, px(13), gfont::ICON_POWER, ic);
+                g.text(pr.x + px(19), g.vcenter(pr, cf), bat, theme_.text2, cf);
+            }
+            rx = pr.x - px(2);
+        }
+    }
     if (settings_->show_fps) {
         char m[48] = "";
         kstd::cat_u64(m, stats_->fps, sizeof(m)); kstd::strcat_safe(m, " FPS · CPU ", sizeof(m));
@@ -325,13 +368,14 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     }
 }
 
-// ================================================================ dock
+// ================================================================ dock (pilula inferior + aba de pesquisa)
 inline void DesktopEnvironment::render_dock(Compositor& g) {
     static constexpr uint8_t PIN[] = {WIN_EXPLORER, WIN_BROWSER, WIN_TERMINAL, WIN_IDE, WIN_NOTES, WIN_PLAYER, WIN_CALC, WIN_PAINT, WIN_TASKS, WIN_SETTINGS};
     constexpr int NPIN = static_cast<int>(sizeof(PIN));
-    int items[WIN_COUNT + 2];
+    int items[WIN_COUNT + 3];
     int n = 0;
     items[n++] = -1; // Iniciar
+    items[n++] = -2; // Aba de pesquisa integrada na pilula inferior (v1.4)
     for (int i = 0; i < NPIN; ++i) items[n++] = PIN[i];
     int sep = n;
     for (int id = 0; id < WIN_COUNT; ++id) {
@@ -340,9 +384,22 @@ inline void DesktopEnvironment::render_dock(Compositor& g) {
         if (!pinned && windows_[id].open) items[n++] = id;
     }
     int32_t base = DOCK_ICON(), gap = px(8), pad = px(16);
-    // reduz se nao couber
-    int32_t need = n * base + (n - 1) * gap + 2 * pad + (sep < n ? px(14) : 0);
-    if (need > sw() - px(16)) { base = kstd::max_i32(px(28), (sw() - px(16) - 2 * pad - (n - 1) * gap) / n); need = n * base + (n - 1) * gap + 2 * pad; }
+    bool wide_search = (sw() * 100 / ui_pct_) >= 960;
+    int32_t search_w = wide_search ? px(154) : base;
+    auto calc_need = [&](int32_t b, int32_t sw_item) {
+        return (n - 1) * b + sw_item + (n - 1) * gap + 2 * pad + (sep < n ? px(14) : 0);
+    };
+    int32_t need = calc_need(base, search_w);
+    if (need > sw() - px(16)) {
+        wide_search = false;
+        search_w = base;
+        need = calc_need(base, search_w);
+    }
+    if (need > sw() - px(16)) {
+        base = kstd::max_i32(px(28), (sw() - px(16) - 2 * pad - (n - 1) * gap - (sep < n ? px(14) : 0)) / n);
+        search_w = base;
+        need = calc_need(base, search_w);
+    }
     int32_t dh = base + px(18);
     int32_t pill = dh / 2;   // formato pilula: raio = metade da altura
     Rect dock = {(sw() - need) / 2, sh() - dh - px(10), need, dh};
@@ -358,29 +415,49 @@ inline void DesktopEnvironment::render_dock(Compositor& g) {
     int f = focused();
     int32_t x = dock.x + pad;
     Font tf = F(Type::caption);
-    int tip = -2;
+    int tip = -3;
     Rect tip_r{0, 0, 0, 0};
     for (int i = 0; i < n; ++i) {
         if (i == sep && sep < n) { g.vline(x + px(3), dock.y + px(12), dock.bottom() - px(12), theme_.border_strong); x += px(14); }
         int id = items[i];
+        int32_t item_w = (id == -2) ? search_w : base;
         float scale = 1.0f;
-        float cxi = x + base * 0.5f;
-        if (mag) {
+        float cxi = x + item_w * 0.5f;
+        if (mag && id != -2) {
             float d = (cursor_x_ - cxi) / (base * 1.7f);
             float e = 1.0f - d * d;
             if (e > 0) scale = 1.0f + 0.42f * e * e;
         }
         int32_t sz = static_cast<int32_t>(base * scale);
         Rect ir = {static_cast<int32_t>(cxi) - sz / 2, dock.bottom() - px(8) - sz, sz, sz};
-        Rect hot_r = {x - gap / 2, dock.y, base + gap, dock.h};
+        Rect hot_r = {x - gap / 2, dock.y, item_w + gap, dock.h};
         bool hv;
-        if (id < 0) {
+        if (id == -1) {
             hv = ui_.hot(hot_r, Hit::DOCK_START);
             g.shadow(ir, sz * 23 / 100, kstd::max_i32(2, sz / 8), 60, kstd::max_i32(1, sz / 24));
             g.fill_round_vgradient(ir, sz * 23 / 100, theme_.dark ? rgba(70, 70, 82) : rgba(255, 255, 255), theme_.dark ? rgba(32, 32, 40) : rgba(226, 228, 236));
             g.stroke_round(ir, sz * 23 / 100, theme_.border_strong);
             pinwheel(g, ir.x + sz * 0.5f, ir.y + sz * 0.5f, sz * 0.78f, 0);
             if (hv) { tip = -1; tip_r = ir; }
+        } else if (id == -2) {
+            // Aba de pesquisa embutida na pilula inferior
+            int32_t sh_h = wide_search ? kstd::max_i32(px(34), base - px(8)) : base;
+            Rect sr = {x, dock.y + (dock.h - sh_h) / 2, item_w, sh_h};
+            int32_t srad = sh_h / 2;
+            hv = ui_.hot(hot_r, Hit::DOCK_SEARCH);
+            bool active = popup_ == Popup::DOCK_SEARCH;
+            Color bg = active ? with_alpha(theme_.accent, theme_.dark ? 64 : 44)
+                              : (hv ? theme_.card_hover : (theme_.dark ? rgba(255, 255, 255, 22) : rgba(255, 255, 255, 190)));
+            g.fill_round(sr, srad, bg);
+            g.stroke_round(sr, srad, active ? theme_.accent : theme_.border_strong, active ? 1.6f : 1.0f);
+            if (wide_search) {
+                g.icon(sr.x + px(12), sr.y + (sr.h - px(16)) / 2, px(16), gfont::ICON_SEARCH, active ? theme_.accent_text : theme_.text2);
+                const char* txt = (active && dock_q_[0]) ? dock_q_ : "Pesquisar";
+                g.text(sr.x + px(34), g.vcenter(sr, F(Type::body)), txt, (active && dock_q_[0]) ? theme_.text : theme_.text3, F(Type::body), sr.w - px(44));
+            } else {
+                g.icon_center(sr, kstd::max_i32(px(16), sr.w * 46 / 100), gfont::ICON_SEARCH, active ? theme_.accent_text : theme_.text);
+            }
+            if (hv) { tip = -2; tip_r = sr; }
         } else {
             const AppInfo& ai = app_info(id);
             hv = ui_.hot(hot_r, Hit::DOCK, id);
@@ -392,11 +469,11 @@ inline void DesktopEnvironment::render_dock(Compositor& g) {
             }
             if (hv) { tip = id; tip_r = ir; }
         }
-        x += base + gap;
+        x += item_w + gap;
     }
     // dica com o nome (estilo macOS)
-    if (tip != -2 && popup_ == Popup::NONE) {
-        const char* name = tip == -1 ? "Iniciar" : app_info(tip).name;
+    if (tip != -3 && popup_ == Popup::NONE) {
+        const char* name = tip == -1 ? "Iniciar" : (tip == -2 ? "Pesquisar" : app_info(tip).name);
         int32_t w = g.text_width(name, tf) + px(18), h = px(24);
         Rect tr = {tip_r.x + tip_r.w / 2 - w / 2, tip_r.y - h - px(10), w, h};
         tr.x = kstd::clamp_i32(tr.x, px(4), sw() - w - px(4));
@@ -556,15 +633,24 @@ inline void DesktopEnvironment::render_explorer(Compositor& g, Rect b, bool focu
     Rect saved = g.clip();
     g.set_clip(content.intersect(saved));
     if (exp_view_ == 0) {
-        // lista com colunas
+        // lista com colunas clicaveis (ordenacao)
         int32_t rh = px(28);
         Rect hdr = {content.x + px(12), content.y + px(6), content.w - px(24), px(20)};
         int32_t col_size = content.w >= px(420) ? px(90) : 0;
         int32_t col_type = content.w >= px(360) ? px(110) : 0;
         int32_t name_w = hdr.w - col_size - col_type;
-        g.text(hdr.x + px(28), hdr.y, "Nome", t.text3, cf);
-        if (col_type) g.text(hdr.x + name_w, hdr.y, "Tipo", t.text3, cf);
-        if (col_size) g.text_right(hdr.right(), hdr.y, "Tamanho", t.text3, cf);
+        auto col_hdr = [&](Rect hr, const char* lbl, int col, bool right_align) {
+            bool hv = ui_.hot(hr, Hit::EXP_SORT, col);
+            char buf[32];
+            kstd::strcpy_safe(buf, lbl, sizeof(buf));
+            if (exp_sort_col_ == col) kstd::strcat_safe(buf, exp_sort_desc_ ? " ▼" : " ▲", sizeof(buf));
+            Color c = (exp_sort_col_ == col || hv) ? t.text : t.text3;
+            if (right_align) g.text_right(hr.right(), hr.y, buf, c, cf);
+            else g.text(hr.x, hr.y, buf, c, cf);
+        };
+        col_hdr({hdr.x + px(28), hdr.y, kstd::max_i32(px(40), name_w - px(32)), hdr.h}, "Nome", 0, false);
+        if (col_type) col_hdr({hdr.x + name_w, hdr.y, col_type - px(4), hdr.h}, "Tipo", 1, false);
+        if (col_size) col_hdr({hdr.right() - col_size, hdr.y, col_size, hdr.h}, "Tamanho", 2, true);
         Rect rows = {content.x + px(6), hdr.bottom() + px(2), content.w - px(12), content.bottom() - hdr.bottom() - px(4)};
         exp_visible_rows_ = kstd::max_i32(1, rows.h / rh);
         exp_scroll_ = kstd::clamp_i32(exp_scroll_, 0, kstd::max_i32(0, n - exp_visible_rows_));
@@ -613,7 +699,7 @@ inline void DesktopEnvironment::render_explorer(Compositor& g, Rect b, bool focu
         }
     }
     g.set_clip(saved);
-    // pre-visualizacao
+    // pre-visualizacao + inspetor SHA-256
     if (show_prev) {
         Rect pv = {content.right(), content.y, prev_w, content.h};
         g.fill_rect(pv, t.window_alt);
@@ -632,7 +718,21 @@ inline void DesktopEnvironment::render_explorer(Compositor& g, Rect b, bool focu
             g.text_center({pv.x + px(10), pv.y + px(116), pv.w - px(20), px(18)}, info, t.text2, cf);
             if (!nd.is_dir) {
                 ui_.button({pv.x + px(16), pv.y + px(144), pv.w - px(32), px(30)}, "Abrir", Hit::EXP_OPEN, 0, Ui::Btn::PRIMARY);
-                Rect txt = {pv.x + px(14), pv.y + px(188), pv.w - px(28), pv.bottom() - pv.y - px(196)};
+                // SHA-256 resumido para arquivos <= 2 MiB (verificacao de integridade rapida)
+                int32_t ty_prev = pv.y + px(184);
+                if (nd.size_bytes <= (2ULL << 20)) {
+                    uint8_t dig[32];
+                    crypto::Sha256::hash(nd.content, static_cast<size_t>(nd.size_bytes), dig);
+                    static constexpr char H[] = "0123456789abcdef";
+                    char sh[32] = "SHA-256: ";
+                    size_t p = 9;
+                    for (int k = 0; k < 8 && p + 2 < sizeof(sh); ++k) { sh[p++] = H[dig[k] >> 4]; sh[p++] = H[dig[k] & 15]; }
+                    sh[p] = 0;
+                    kstd::strcat_safe(sh, "…", sizeof(sh));
+                    g.text(pv.x + px(14), ty_prev, sh, t.text3, F(Font{11, Weight::REGULAR, true}), pv.w - px(28));
+                    ty_prev += px(18);
+                }
+                Rect txt = {pv.x + px(14), ty_prev, pv.w - px(28), pv.bottom() - ty_prev - px(8)};
                 Rect c2 = g.clip();
                 g.set_clip(txt.intersect(c2));
                 if (archive::looks_text(reinterpret_cast<const uint8_t*>(nd.content), nd.size_bytes < 512 ? nd.size_bytes : 512)) g.text_wrapped(txt, nd.content, t.text2, cf);
@@ -675,34 +775,52 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         ui_.card(table);
         bool wide = table.w >= px(520);
         int32_t c_cap = table.x + px(14), c_name = c_cap + px(64), c_state = c_name + px(170), c_cpu = c_state + px(110), c_prog = c_cpu + px(80);
-        g.text(c_cap, table.y + px(10), "CAP", t.text3, cf);
-        g.text(c_name, table.y + px(10), "Tarefa", t.text3, cf);
+        auto tm_hdr = [&](int32_t hx, int32_t hw, const char* lbl, int col) {
+            bool hv = ui_.hot({hx, table.y + px(6), hw, px(24)}, Hit::TM_SORT, col);
+            char buf[24];
+            kstd::strcpy_safe(buf, lbl, sizeof(buf));
+            if (tm_sort_col_ == col) kstd::strcat_safe(buf, tm_sort_desc_ ? " ▼" : " ▲", sizeof(buf));
+            g.text(hx, table.y + px(10), buf, (tm_sort_col_ == col || hv) ? t.text : t.text3, cf);
+        };
+        tm_hdr(c_cap, px(60), "CAP", 0);
+        tm_hdr(c_name, px(164), "Tarefa", 1);
         g.text(c_state, table.y + px(10), "Estado", t.text3, cf);
-        g.text(c_cpu, table.y + px(10), "CPU %", t.text3, cf);
+        tm_hdr(c_cpu, px(76), "CPU %", 2);
         if (wide) g.text(c_prog, table.y + px(10), "Progresso", t.text3, cf);
         g.hline(table.x + px(8), table.right() - px(8), table.y + px(32), t.divider);
         Rect rows = {table.x + px(4), table.y + px(36), table.w - px(8), table.h - px(40)};
         int32_t rh = px(28);
         int32_t visible_n = kstd::max_i32(1, rows.h / rh);
-        int32_t sel_rank = 0, rank = 0;
-        for (size_t i = 0; i < TaskScheduler::MAX_TASKS; ++i) {
-            if (tk[i].state == TaskState::UNUSED) continue;
-            if (static_cast<int32_t>(i) == tm_sel_) sel_rank = rank;
-            ++rank;
+        int32_t order[TaskScheduler::MAX_TASKS];
+        int32_t ntasks = 0;
+        for (size_t i = 0; i < TaskScheduler::MAX_TASKS; ++i) if (tk[i].state != TaskState::UNUSED) order[ntasks++] = static_cast<int32_t>(i);
+        if (tm_sort_col_ != 0 || tm_sort_desc_) {
+            auto tcmp = [&](int32_t a, int32_t b) {
+                int d = 0;
+                if (tm_sort_col_ == 1) d = kstd::strcasecmp(tk[a].name, tk[b].name);
+                else if (tm_sort_col_ == 2) d = tk[a].cpu_pct_x10 < tk[b].cpu_pct_x10 ? -1 : (tk[a].cpu_pct_x10 > tk[b].cpu_pct_x10 ? 1 : 0);
+                else d = tk[a].cap_id < tk[b].cap_id ? -1 : (tk[a].cap_id > tk[b].cap_id ? 1 : 0);
+                return tm_sort_desc_ ? (d > 0) : (d < 0);
+            };
+            for (int32_t i = 1; i < ntasks; ++i) {
+                int32_t v = order[i], j = i;
+                while (j > 0 && tcmp(v, order[j - 1])) { order[j] = order[j - 1]; --j; }
+                order[j] = v;
+            }
         }
+        int32_t sel_rank = 0;
+        for (int32_t k = 0; k < ntasks; ++k) if (order[k] == tm_sel_) { sel_rank = k; break; }
         if (sel_rank < tm_scroll_) tm_scroll_ = sel_rank;
         if (sel_rank >= tm_scroll_ + visible_n) tm_scroll_ = sel_rank - visible_n + 1;
-        tm_scroll_ = kstd::clamp_i32(tm_scroll_, 0, kstd::max_i32(0, rank - visible_n));
+        tm_scroll_ = kstd::clamp_i32(tm_scroll_, 0, kstd::max_i32(0, ntasks - visible_n));
         Rect saved = g.clip();
         g.set_clip(rows.intersect(saved));
-        rank = 0;
-        for (size_t i = 0; i < TaskScheduler::MAX_TASKS; ++i) {
-            if (tk[i].state == TaskState::UNUSED) continue;
-            int32_t r = rank++ - tm_scroll_;
-            if (r < 0 || r >= visible_n) continue;
+        for (int32_t k = tm_scroll_; k < ntasks && k < tm_scroll_ + visible_n; ++k) {
+            int32_t i = order[k];
+            int32_t r = k - tm_scroll_;
             Rect row = {rows.x, rows.y + r * rh, rows.w, rh - px(2)};
-            bool sel = static_cast<int32_t>(i) == tm_sel_;
-            bool hv = ui_.hot(row, Hit::TM_ROW, static_cast<int32_t>(i));
+            bool sel = i == tm_sel_;
+            bool hv = ui_.hot(row, Hit::TM_ROW, i);
             ui_.row_bg(row, sel, hv, focus);
             int32_t y = g.vcenter(row, bf);
             char num[40];
@@ -749,16 +867,18 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         };
         chart({area.x, area.y, area.w, gh}, stats_->cpu_history, kt::available() ? "Processador (média das CPUs)" : "Processador", stats_->cpu_pct_x10, t.accent);
         if (kt::available()) {
-            // uso de cada CPU na ultima janela de 1 s (barras no canto do cartao)
+            // uso de cada CPU na ultima janela de 1 s (ajusta largura dinamicamente para >4 CPUs sem cortar)
             const kt::System& ks = kt::sys();
-            int32_t bw = px(54), bh = px(8), gap = px(8);
-            int32_t n = static_cast<int32_t>(ks.ncpu);
+            int32_t n = kstd::min_i32(static_cast<int32_t>(ks.ncpu), 16);
+            int32_t avail_w = kstd::max_i32(px(80), area.w / 2 - px(20));
+            int32_t gap = n > 8 ? px(4) : px(6);
+            int32_t bw = kstd::clamp_i32((avail_w - (n - 1) * gap) / kstd::max_i32(1, n), px(22), px(54));
+            int32_t bh = px(8);
             int32_t x0 = area.right() - px(14) - n * (bw + gap) + gap;
             for (int32_t c = 0; c < n; ++c) {
                 const kt::Cpu& kc = ks.cpu[c];
                 int32_t x = x0 + c * (bw + gap);
-                if (x < area.x + area.w / 2) continue;
-                char lb[16] = "CPU";
+                char lb[16] = "C";
                 kstd::cat_u64(lb, static_cast<uint64_t>(c), sizeof(lb));
                 g.text(x, area.y + px(8), lb, t.text2, cf, bw);
                 Rect bar = {x, area.y + px(26), bw, bh};
@@ -770,28 +890,35 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         uint64_t cap = kheap().capacity();
         uint32_t mp = cap ? static_cast<uint32_t>(kheap().used() * 1000 / cap) : 0;
         chart({area.x, area.y + gh + px(10), area.w, gh}, mem_history_, "Memória (heap do kernel)", mp, t.purple);
-        // indicadores
+        // indicadores (inclui perfil de energia / bateria)
         Rect kp = {area.x, area.y + 2 * gh + px(20), area.w, area.bottom() - (area.y + 2 * gh + px(20))};
         int32_t cw = (kp.w - 3 * px(10)) / 4;
         struct KPI { const char* label; char value[32]; };
-        KPI k[4] = {{"Quadros/s", ""}, {"Tempo de quadro", ""}, {"Tempo ligado", ""}, {"Eventos", ""}};
-        kstd::cat_u64(k[0].value, stats_->fps, 32);
+        const auto& ps = power::manager().snapshot();
+        KPI k[4] = {{"Quadros/s", ""}, {"Tempo de quadro", ""}, {"Energia", ""}, {"Tempo ligado", ""}};
+        kstd::cat_u64(k[0].value, stats_->fps, 32); kstd::strcat_safe(k[0].value, "/", 32); kstd::cat_u64(k[0].value, ps.target_hz, 32);
         kstd::cat_u64(k[1].value, stats_->frame_us / 1000, 32); kstd::strcat_safe(k[1].value, ",", 32); kstd::cat_u64(k[1].value, (stats_->frame_us % 1000) / 100, 32); kstd::strcat_safe(k[1].value, " ms", 32);
+        if (ps.has_battery && ps.pct >= 0) {
+            kstd::cat_u64(k[2].value, static_cast<uint64_t>(ps.pct), 32); kstd::strcat_safe(k[2].value, "%", 32);
+        } else if (ps.has_thermal && ps.cpu_temp_c >= 0) {
+            kstd::cat_u64(k[2].value, static_cast<uint64_t>(ps.cpu_temp_c), 32); kstd::strcat_safe(k[2].value, " °C", 32);
+        } else {
+            kstd::strcpy_safe(k[2].value, power::profile_short(ps.profile), 32);
+        }
         uint64_t up = stats_->uptime_sec;
-        kstd::cat_u64(k[2].value, up / 3600, 32); kstd::strcat_safe(k[2].value, "h ", 32); kstd::cat_u64_pad(k[2].value, (up / 60) % 60, 2, 32); kstd::strcat_safe(k[2].value, "m", 32);
-        kstd::cat_u64(k[3].value, stats_->events_total, 32);
+        kstd::cat_u64(k[3].value, up / 3600, 32); kstd::strcat_safe(k[3].value, "h ", 32); kstd::cat_u64_pad(k[3].value, (up / 60) % 60, 2, 32); kstd::strcat_safe(k[3].value, "m", 32);
         for (int i = 0; i < 4; ++i) {
             Rect c = {kp.x + i * (cw + px(10)), kp.y, cw, kp.h};
             if (c.h < px(40)) break;
             ui_.card(c);
             g.text(c.x + px(12), c.y + px(8), k[i].label, t.text2, cf, c.w - px(16));
-            g.text(c.x + px(12), c.y + px(24), k[i].value, t.text, F(Font{20, Weight::SEMIBOLD, false}), c.w - px(16));
+            g.text(c.x + px(12), c.y + px(24), k[i].value, t.text, F(Font{18, Weight::SEMIBOLD, false}), c.w - px(16));
         }
     } else {
         // informacoes do sistema
         ui_.card(area);
         struct KV { const char* k; char v[120]; };
-        KV kv[12];
+        KV kv[13];
         kv[0].k = "Sistema"; kstd::strcpy_safe(kv[0].v, GIRAOS_NOME " (bare-metal, UEFI)", 120);
         kv[1].k = "Arquitetura"; kstd::strcpy_safe(kv[1].v, hal::arch_name(), 120);
         kv[2].k = "Processador"; kstd::strcpy_safe(kv[2].v, info_->cpu_vendor, 120);
@@ -807,6 +934,8 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         kv[9].k = "Entrada"; kstd::strcpy_safe(kv[9].v, hal::hw_bus_info(), 120);
         kv[10].k = "Áudio"; kstd::strcpy_safe(kv[10].v, hal::audio_status(), 120);
         kv[11].k = "Núcleo do SO"; kstd::strcpy_safe(kv[11].v, hal::kernel_status(), 120);
+        kv[12].k = "Energia"; kstd::strcpy_safe(kv[12].v, power::manager().snapshot().status_text, 120);
+        kstd::strcat_safe(kv[12].v, " · ", 120); kstd::strcat_safe(kv[12].v, power::profile_short(power::manager().profile()), 120);
         int32_t y = area.y + px(12);
         int32_t kw = kstd::min_i32(px(130), area.w / 3);
         for (const KV& e : kv) {
@@ -925,14 +1054,16 @@ inline void DesktopEnvironment::render_menu(Compositor& g, int32_t x, int32_t y)
     }
 }
 
-inline void DesktopEnvironment::render_search_results(Compositor& g, Rect area, const char* q, int32_t sel) {
+inline void DesktopEnvironment::render_search_results(Compositor& g, Rect area, const char* q, int32_t sel, int32_t tab) {
     SearchHit hits[12];
-    int32_t n = search(q, hits, 12);
+    int32_t n = tab >= 0 ? search_filtered(q, tab, hits, 12) : search(q, hits, 12);
     int32_t rh = px(44);
     int32_t maxr = kstd::max_i32(1, area.h / rh);
     if (n == 0) { g.text_center({area.x, area.y + px(10), area.w, px(24)}, "Nenhum resultado", theme_.text3, F(Type::body)); return; }
     sel = kstd::clamp_i32(sel, 0, n - 1);
-    if (popup_ == Popup::SPOTLIGHT) spot_sel_ = sel; else start_sel_ = sel;
+    if (popup_ == Popup::SPOTLIGHT) spot_sel_ = sel;
+    else if (popup_ == Popup::DOCK_SEARCH) dock_sel_ = sel;
+    else start_sel_ = sel;
     for (int32_t i = 0; i < n && i < maxr; ++i) {
         const SearchHit& h = hits[i];
         Rect row = {area.x, area.y + i * rh, area.w, rh - px(4)};
@@ -946,9 +1077,10 @@ inline void DesktopEnvironment::render_search_results(Compositor& g, Rect area, 
         if (h.kind == 0) { const AppInfo& ai = app_info(h.id); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
         else if (h.kind == 1) { const OmniNode& nd = fs_->node(h.id); archive::TypeInfo ti = nd.is_dir ? archive::TypeInfo{archive::Kind::UNKNOWN, "Pasta", "pasta"} : apps::type_of(*fs_, h.id); g.icon(ir.x + px(4), ir.y + px(4), is - px(8), category_icon(ti.category, nd.is_dir), s ? fg : category_color(ti.category)); }
         else if (h.kind == 2) { const AppInfo& ai = app_info(WIN_CALC); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
+        else if (h.kind == 4) { const AppInfo& ai = app_info(WIN_BROWSER); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
         else g.icon(ir.x + px(4), ir.y + px(4), is - px(8), gfont::ICON_RUN, s ? fg : theme_.accent);
         Font lf = h.kind == 2 ? F(Type::subtitle) : F(Type::body_med);
-        g.text(ir.right() + px(12), g.vcenter(row, lf), h.label, fg, lf, row.w / 2);
+        g.text(ir.right() + px(12), g.vcenter(row, lf), h.label, fg, lf, row.w * 58 / 100);
         g.text_right(row.right() - px(12), g.vcenter(row, F(Type::caption)), h.detail, fg2, F(Type::caption));
     }
 }
@@ -1057,6 +1189,91 @@ inline void DesktopEnvironment::render_spotlight(Compositor& g) {
     }
 }
 
+// Painel flutuante da aba de pesquisa da pilula inferior (v1.4).
+inline void DesktopEnvironment::render_dock_search(Compositor& g) {
+    float t = dk::ease_out(kstd::min_i32(static_cast<int32_t>(now_ms_ - popup_t0_), static_cast<int32_t>(ANIM_MS)) / static_cast<float>(ANIM_MS));
+    int32_t w = kstd::min_i32(px(620), sw() - px(24));
+    int32_t h = kstd::min_i32(px(500), sh() - MB() - DOCK_H() - px(36));
+    Rect r = {(sw() - w) / 2, sh() - DOCK_H() - px(22) - h + static_cast<int32_t>((1 - t) * px(32)), w, h};
+    ui_.hot(g.screen(), Hit::MENU_BG);
+    g.shadow(r, px(16), px(36), 140, px(12));
+    if (settings_->transparency) g.acrylic(r, px(16), theme_.menu_tint); else g.fill_round(r, px(16), theme_.card);
+    g.stroke_round(r, px(16), theme_.border_strong);
+    ui_.hot(r, Hit::SPOT_BOX);
+
+    int32_t pad = px(20);
+    Rect sr = {r.x + pad, r.y + px(18), r.w - 2 * pad, px(40)};
+    ui_.text_field(sr, dock_q_, "Pesquisar apps, arquivos, cálculos ou na web…", true, gfont::ICON_SEARCH, !caret_phase_);
+
+    // Abas de filtro (Tab alterna pelo teclado)
+    static constexpr const char* TABS[5] = {"Tudo", "Apps", "Arquivos", "Ações", "Web"};
+    int32_t ty = sr.bottom() + px(12);
+    int32_t tx = r.x + pad;
+    Font tf = F(Type::caption);
+    for (int i = 0; i < 5; ++i) {
+        int32_t tw = g.text_width(TABS[i], tf) + px(22);
+        Rect tb = {tx, ty, tw, px(28)};
+        bool hv = ui_.hot(tb, Hit::DOCK_SEARCH_TAB, i);
+        bool on = dock_tab_ == i;
+        if (on) g.fill_round(tb, px(14), theme_.accent);
+        else if (hv) g.fill_round(tb, px(14), theme_.hover);
+        else g.fill_round(tb, px(14), theme_.dark ? rgba(255, 255, 255, 14) : rgba(0, 0, 0, 10));
+        g.text_center(tb, TABS[i], on ? theme_.on_accent : theme_.text2, tf);
+        tx += tw + px(6);
+    }
+
+    int32_t sep_y = ty + px(36);
+    g.hline(r.x + pad, r.right() - pad, sep_y, theme_.divider);
+    Rect body = {r.x + pad, sep_y + px(10), r.w - 2 * pad, r.bottom() - sep_y - px(24)};
+
+    if (dock_q_[0]) {
+        render_search_results(g, body, dock_q_, dock_sel_, dock_tab_);
+    } else if (dock_tab_ == 4) {
+        g.text(body.x + px(4), body.y + px(6), "Busca rápida na web", theme_.text, F(Type::body_bold));
+        char hint[96] = "Digite qualquer assunto e pressione Enter para buscar no ";
+        kstd::strcat_safe(hint, BrowserApp::ENGINE_NAMES[browser_app_.search_engine()], sizeof(hint));
+        kstd::strcat_safe(hint, ".", sizeof(hint));
+        g.text(body.x + px(4), body.y + px(30), hint, theme_.text2, F(Type::body), body.w - px(8));
+        ui_.button({body.x + px(4), body.y + px(66), px(210), px(34)}, "Abrir Navegador Gira", Hit::DOCK_SEARCH_WEB, 0, Ui::Btn::PRIMARY, gfont::ICON_GLOBE);
+    } else {
+        g.text(body.x + px(4), body.y, "Acesso rápido", theme_.text, F(Type::body_bold));
+        static constexpr uint8_t QUICK[6] = {WIN_BROWSER, WIN_SETTINGS, WIN_TERMINAL, WIN_IDE, WIN_LUME, WIN_REVELA};
+        int32_t cols = kstd::max_i32(3, kstd::min_i32(6, body.w / px(90)));
+        int32_t cw = body.w / cols, ch = px(82);
+        int32_t gy = body.y + px(28);
+        for (int i = 0; i < 6 && i < cols; ++i) {
+            int id = QUICK[i];
+            const AppInfo& ai = app_info(id);
+            Rect cell = {body.x + i * cw, gy, cw, ch};
+            bool hv = ui_.hot(cell, Hit::START_APP, id);
+            if (hv) g.fill_round(cell.inset(px(2)), px(8), theme_.hover);
+            int32_t is = px(40);
+            ui_.app_icon({cell.x + (cell.w - is) / 2, cell.y + px(6), is, is}, ai.icon, ai.top, ai.bottom);
+            g.text_center({cell.x + px(2), cell.y + px(52), cell.w - px(4), px(18)}, ai.name, theme_.text, F(Type::caption));
+        }
+        int32_t ry = gy + ch + px(14);
+        if (ry + px(40) < body.bottom()) {
+            g.text(body.x + px(4), ry, "Recentes", theme_.text, F(Type::body_bold));
+            ry += px(26);
+            int shown = 0;
+            for (int i = 0; i < recent_n_ && shown < 4; ++i) {
+                if (!fs_->is_valid(recent_[i])) continue;
+                const OmniNode& nd = fs_->node(recent_[i]);
+                Rect cell = {body.x, ry + shown * px(36), body.w, px(32)};
+                if (cell.bottom() > body.bottom()) break;
+                bool hv = ui_.hot(cell, Hit::START_FILE, recent_[i]);
+                if (hv) g.fill_round(cell, px(6), theme_.hover);
+                archive::TypeInfo ti = apps::type_of(*fs_, recent_[i]);
+                g.icon(cell.x + px(8), cell.y + (cell.h - px(18)) / 2, px(18), category_icon(ti.category, nd.is_dir), category_color(ti.category));
+                g.text(cell.x + px(34), g.vcenter(cell, F(Type::body)), nd.name, theme_.text, F(Type::body), cell.w * 60 / 100);
+                g.text_right(cell.right() - px(8), g.vcenter(cell, F(Type::caption)), ti.label, theme_.text3, F(Type::caption));
+                ++shown;
+            }
+            if (!shown) g.text(body.x + px(4), ry, "Digite para buscar apps, arquivos, cálculos (ex.: 2+2*10) ou pesquisar na web.", theme_.text3, F(Type::caption), body.w - px(8));
+        }
+    }
+}
+
 inline void DesktopEnvironment::render_control(Compositor& g) {
     int32_t w = kstd::min_i32(px(350), sw() - px(16));
     Rect r = {sw() - w - px(10), MB() + px(6), w, 0};
@@ -1064,8 +1281,11 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
     int32_t tile_h = px(56), cols = 2, cw = (w - 2 * pad - px(8)) / cols;
     struct Tile { const char* name; const char* sub; uint16_t icon; bool on; };
     char net[48] = "Sem rede";
+    bool net_on = net::stack().up();
+    if (net_on) net::format_ip(net::stack().ip(), net, sizeof(net));
+    else if (net::stack().has_nic() && net::stack().link()) kstd::strcpy_safe(net, "Obtendo IP…", sizeof(net));
     Tile tiles[8] = {
-        {"Rede", net, gfont::ICON_WIFI, false},
+        {"Rede", net, gfont::ICON_WIFI, net_on},
         {"Modo escuro", settings_->theme == 1 ? "Desligado" : "Ligado", gfont::ICON_MOON, settings_->theme != 1},
         {"Transparência", settings_->transparency ? "Mica + Acrylic" : "Desligada", gfont::ICON_SNAP, settings_->transparency},
         {"Animações", settings_->animations ? "Ligadas" : "Desligadas", gfont::ICON_STAR, settings_->animations},
@@ -1076,11 +1296,11 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
     };
     int32_t rows = 4;
     bool playing = player_ && player_->queue().size > 0;
-    r.h = pad + rows * (tile_h + px(8)) + px(58) * 2 + px(44) + px(70) + (playing ? px(70) : 0) + pad;
+    r.h = pad + rows * (tile_h + px(8)) + px(60) + px(58) * 2 + px(44) + px(70) + (playing ? px(70) : 0) + pad;
     r.h = kstd::min_i32(r.h, sh() - r.y - px(10));
     ui_.hot(g.screen(), Hit::MENU_BG);
     g.shadow(r, px(16), px(30), 130, px(10));
-    if (settings_->transparency) g.acrylic(r, px(16), theme_.menu_tint); else g.fill_round(r, px(16), theme_.card);
+    if (settings_->transparency && !power::manager().saver_mode()) g.acrylic(r, px(16), theme_.menu_tint); else g.fill_round(r, px(16), theme_.card);
     g.stroke_round(r, px(16), theme_.border_strong);
     ui_.hot(r, Hit::SPOT_BOX);
     Font nf = F(Type::body_med), sf = F(Type::caption);
@@ -1096,6 +1316,17 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
         g.text(tr.x + px(50), tr.y + px(30), tiles[i].sub, theme_.text2, sf, tr.w - px(56));
     }
     int32_t y = r.y + pad + rows * (tile_h + px(8));
+    // Cartao de Energia e Bateria (v1.5): perfil funcional em 3 modos
+    {
+        const auto& ps = power::manager().snapshot();
+        Rect pc = {r.x + pad, y, w - 2 * pad, px(54)};
+        g.fill_round(pc, px(12), theme_.dark ? rgba(255, 255, 255, 16) : rgba(255, 255, 255, 170));
+        g.stroke_round(pc, px(12), theme_.border);
+        g.text(pc.x + px(12), pc.y + px(5), ps.status_text, theme_.text2, sf, pc.w - px(24));
+        static constexpr const char* PN[3] = {"Equilibrado", "Economia", "Desempenho"};
+        ui_.segmented({pc.x + px(8), pc.y + px(24), pc.w - px(16), px(24)}, PN, 3, static_cast<int32_t>(ps.profile), Hit::CC_POWER);
+        y += px(60);
+    }
     auto slider_card = [&](const char* label, int32_t value, int32_t id, uint16_t icon) {
         Rect c = {r.x + pad, y, w - 2 * pad, px(52)};
         g.fill_round(c, px(12), theme_.dark ? rgba(255, 255, 255, 16) : rgba(255, 255, 255, 170));
@@ -1295,6 +1526,7 @@ inline void DesktopEnvironment::render_popup(Compositor& g) {
     switch (popup_) {
         case Popup::START: render_start(g); break;
         case Popup::SPOTLIGHT: render_spotlight(g); break;
+        case Popup::DOCK_SEARCH: render_dock_search(g); break;
         case Popup::CONTROL: render_control(g); break;
         case Popup::CALENDAR: render_calendar_flyout(g); break;
         case Popup::SNAP: render_snap_flyout(g); break;
