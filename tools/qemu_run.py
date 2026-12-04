@@ -296,8 +296,15 @@ def main():
             cmd += ["-drive", "format=raw,file=fat:rw:" + esp]
     qmp_sock = os.path.join(work, "qmp.sock")
     cmd += ["-display", "none", "-monitor", "unix:%s,server,nowait" % mon, "-qmp", "unix:%s,server,nowait" % qmp_sock]
-    ser_sock = os.path.join(work, "ser.sock")
-    cmd += ["-chardev", "socket,id=ser0,path=%s,server=on,wait=off,logfile=%s" % (ser_sock, serial), "-serial", "chardev:ser0"]
+    # Serial: saida direto no arquivo (chardev "file"), entrada por uma FIFO. Antes era um
+    # socket com logfile=: quando o socket enchia (cada byte do UART e uma mensagem, e a thread
+    # que o esvaziava podia ficar sem CPU com -smp 4), o QEMU gravava no logfile o byte cuja
+    # escrita falhou (EAGAIN) e de novo quando o UART o reenviava: letras duplicadas so no
+    # registro ("GiraShelll", "88730" no lugar de "8730"), e a saida chegava a parar.
+    ser_fifo = os.path.join(work, "serial_entrada.fifo")
+    os.mkfifo(ser_fifo)
+    ser = os.open(ser_fifo, os.O_RDWR)          # aberta para escrita o tempo todo: o QEMU nunca ve EOF
+    cmd += ["-chardev", "file,id=ser0,path=%s,input-path=%s" % (serial, ser_fifo), "-serial", "chardev:ser0"]
     if a.net:
         cmd += ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
     else:
@@ -312,26 +319,6 @@ def main():
     try:
         hmp = Hmp(mon)
         qmp = None
-        ser = None
-        for _ in range(100):
-            try:
-                ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                ser.connect(ser_sock)
-                break
-            except OSError:
-                ser = None
-                time.sleep(0.05)
-        if ser:
-            # O QEMU para de emitir (e de gravar o logfile) se o cliente do socket
-            # nao le: uma thread esvazia o socket; o texto fica no logfile.
-            import threading
-            def drain(sock):
-                try:
-                    while sock.recv(65536):
-                        pass
-                except OSError:
-                    pass
-            threading.Thread(target=drain, args=(ser,), daemon=True).start()
         t0 = time.time()
         lines = open(a.script).read().splitlines() if a.script else ["wait 20", "shot final", "quit"]
         for ln in lines:
@@ -395,11 +382,11 @@ def main():
                 if not ok:
                     rc = 2
             elif op == "send":
-                if ser:
+                if ser is not None:
                     for ch in arg:                                     # devagar: o kernel le a serial por polling
-                        ser.sendall(ch.encode())
+                        os.write(ser, ch.encode())
                         time.sleep(0.01)
-                    ser.sendall(b"\r")
+                    os.write(ser, b"\r")
                     time.sleep(0.2)
             elif op == "quit":
                 break
@@ -421,6 +408,7 @@ def main():
             print("[qemu stdout]", out[-2000:])
         if esp_img:
             report_esp(esp_img, esp_before)
+        os.close(ser)
         shutil.rmtree(work, ignore_errors=True)
     print("[qemu] serial:", serial)
     sys.exit(rc)
