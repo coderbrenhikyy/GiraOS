@@ -249,14 +249,24 @@ hardware real os valores absolutos serão outros.
 
 | Medida | x86_64 | ARM64 |
 |---|---|---|
-| Lume revelado em série × paralelo, 4 CPUs (`paralelo teste`), saída idêntica bit a bit | 9 895 ms → 4 062 ms (**2,43×**; em rodadas anteriores 2,18× a 2,78×) | 6 274 ms → 2 600 ms (**2,41×**; antes 2,07×) |
-| 3 threads de hash × 1 thread (trabalho por tempo) | 2,70× (antes 2,78×) | três CPUs entre 95,7 % e 99,2 % |
-| Leitura NVMe sequencial (32 MiB, `nvme montar`) | 183–283 MiB/s conforme a rodada (283 na final) | 144–200 MiB/s (159 na final) |
-| Divisão da CPU com 1 núcleo, dois laços que não cedem | 34,2 % / 34,3 % (sem a thread de entrada eram 39,1 % / 38,9 %) | 37,5 % / 37,1 % (antes 40,8 % / 40,7 %) |
+| Lume revelado em série × paralelo, 4 CPUs (`paralelo teste`), saída idêntica bit a bit | 12 048 ms → 5 333 ms (**2,25×** na rodada final; de 2,18× a 2,87× entre as rodadas da v1.3) | 10 467 ms → 3 815 ms (**2,74×**; de 2,07× a 2,95× entre rodadas) |
+| 3 threads de hash × 1 thread (trabalho por tempo) | 3,16× na final (3,30×, 2,78× e 2,70× em rodadas anteriores) | três CPUs a 100 % |
+| Leitura NVMe sequencial (32 MiB, `nvme montar`) | 157–283 MiB/s conforme a rodada (157 na final) | 101–200 MiB/s (136 na final) |
+| Divisão da CPU com 1 núcleo, dois laços que não cedem | 31,3 % / 31,1 % na final; de 30,9 % a 34,3 % entre rodadas | 39,8 % / 39,6 % na final; de 37,1 % a 39,8 % |
 
-A queda de ~5 pontos na divisão com 1 núcleo é o custo da thread de entrada: ela lê o 8042, a serial,
-o virtio-input e o xHCI a cada 2 ms, e cada acesso de E/S é caro no TCG. É o preço de não perder
-teclas sem interrupções de dispositivo; com MSI/IRQ por dispositivo (não feito) ele sumiria.
+As medidas variam bastante de uma rodada para outra porque o hospedeiro é compartilhado e o QEMU emula
+cada vCPU sem KVM. Três leituras ajudam:
+- **Hash acima de 3×.** Um ganho maior que 3× com 3 threads não é paralelismo acima do linear: a thread
+  sozinha foi medida alguns segundos antes, e a velocidade de uma vCPU emulada muda nesse intervalo. O que a
+  medida garante é que as três andam ao mesmo tempo, cada uma perto da velocidade de uma sozinha.
+- **Divisão com 1 núcleo.** A igualdade entre os dois laços, que é o que o escalonador promete, se manteve
+  em todas as rodadas, com diferença de no máximo 0,4 ponto. A fatia de cada um variou com o hospedeiro.
+  Antes da thread de entrada, as duas rodadas medidas deram 39,1 % / 38,9 % e 40,8 % / 40,7 %. Com ela, a
+  thread consulta o 8042, a serial, o virtio-input e o xHCI a cada 2 ms, e cada acesso de E/S é caro no
+  TCG. Ela custa alguns pontos, mas a variação entre rodadas é do mesmo tamanho, então não dá para dizer
+  quantos. Com MSI/IRQ por dispositivo (não feito), esse custo sumiria.
+- **Lume.** Com o ganho entre 2,18× e 2,87× no x86_64, a fração paralela efetiva pela lei de Amdahl fica
+  entre 0,72 e 0,87; vale como faixa do conjunto convidado + emulador, não como número do algoritmo.
 
 AVX2 × SSE2 no simulador (CPU do hospedeiro, 1920×1080 × 40, ciclos por pixel medidos por RDTSC):
 15 execuções seguidas com a máquina livre: mistura com cor constante **mediana 1,34×** (1,02× a 2,34×),
