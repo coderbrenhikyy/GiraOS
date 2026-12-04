@@ -18,7 +18,7 @@ repetido aqui; esta rodada mexeu no **núcleo**, nos **drivers nativos**, no **c
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários no simulador (ASan + UBSan) | **1005 aprovados, 0 falhas** (eram 649 na v1.2; os novos cobrem threads preemptivas, `par::rows` com threads POSIX reais, teclado USB boot, PRP do NVMe, AVX2 × escalar, rotação, categoria do dispositivo e a fila da thread de entrada com produtor e consumidor reais) |
+| Testes unitários no simulador (ASan + UBSan) | **1006 aprovados, 0 falhas** (eram 649 na v1.2; os novos cobrem threads preemptivas, `par::rows` com threads POSIX reais, teclado USB boot, PRP do NVMe, AVX2 × escalar, rotação, categoria do dispositivo e a fila da thread de entrada com produtor e consumidor reais) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 + arquivos exportados conferidos por Pillow, `wave` e ffmpeg | 233 aprovadas |
@@ -196,6 +196,19 @@ Em `docs/capturas/qemu/` (todas tiradas do QEMU, nenhuma de hardware físico):
 | `v13_x86_64_usb_xhci.png`, `v13_arm64_usb_xhci.png` | `usb` com os dispositivos HID do driver xHCI |
 | `v13_x86_64_rotacao_90.png`, `v13_arm64_rotacao_180.png` | rotação pela VRAM linear e pelo GOP.Blt |
 
+### 2.11 Registro da serial nos testes QEMU (bytes duplicados)
+**Achado:** numa rodada da suíte com o hospedeiro carregado, o registro serial do ARM64 trazia "88730"
+onde o sistema tinha escrito "8730", e o texto do terminal aparecia como "GiraShelll". O defeito não era
+do GiraOS: o roteiro `tools/qemu_run.py` gravava a serial pelo `logfile=` de um chardev *socket* e tinha
+uma thread esvaziando o socket. Cada byte do UART vira uma mensagem no socket; quando ele enchia (a thread
+ficava sem CPU com `-smp 4`), o QEMU gravava no registro o byte cuja escrita falhou com EAGAIN e de novo
+quando o UART o reenviava. Reproduzi isso à parte, com um leitor lento: as duplicatas aparecem só no
+registro, nunca na tela. O efeito prático foi um número errado de aceleração do hash lido da serial.
+
+Correção: a saída vai direto para o arquivo (chardev `file`) e a entrada chega por uma FIFO aberta antes
+do QEMU, sem socket no caminho. A suíte inteira foi refeita com o roteiro corrigido; os números da
+seção 4 são dessa rodada.
+
 ## 3. Relatório de segurança
 
 Auditoria **do próprio projeto**, em ambiente controlado (simulador e QEMU locais). Nenhum sistema externo
@@ -266,6 +279,7 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
   celular e alvos de toque maiores.
 - **Thread de entrada** a cada 2 ms, fixa na CPU da interface (teclas não se perdem com a interface ocupada, e os workers das outras CPUs não são preemptados por ela); `EventQueue` segura entre threads.
 - **BARs PCI acima da faixa mapeada** entram no mapa de identidade (pânico na i440FX com CPU sem páginas de 1 GiB).
+- Roteiro de testes QEMU: serial gravada por chardev `file` (o `logfile=` do socket duplicava bytes quando o socket enchia).
 - Terminal: `cpus`, `ps`, `spawn`, `falha`, `paralelo teste`, `usb`, `nvme`, `sha256`, `tela`.
 - `giraos.cfg`: `rotacao=0|90|180|270`.
 - Testes: `tests/qemu_kernel_test.py` (56 + 4 da thread de entrada), `tests/qemu_usb_test.py` (20), `tests/qemu_nvme_test.py` (20),
