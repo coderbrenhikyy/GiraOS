@@ -269,15 +269,19 @@ private:
         acct_ = AcctMode::VIEW; dragging_ = false; pics_.clear();
     }
 
-    bool load_video_preview_frame() {
+    bool load_video_preview_frame(int start_s = -1) {
+        int s = start_s >= 0 ? start_s : vid_start_s_;
         double rf = vsrc_.fps() > 0.5 ? vsrc_.fps() : 24.0;
-        int32_t fidx = static_cast<int32_t>(vid_start_s_ * rf);
+        int32_t fidx = static_cast<int32_t>(s * rf);
         if (fidx >= vsrc_.frames) fidx = vsrc_.frames > 0 ? vsrc_.frames - 1 : 0;
         const img::Image* fr = vsrc_.proxy(fidx);
         if (!fr || !fr->px || fr->w < 16 || fr->h < 16) return false;
+        img::Image tmp{};
+        if (!img::alloc(tmp, fr->w, fr->h, nullptr)) return false;
+        memcpy(tmp.px, fr->px, static_cast<size_t>(fr->w) * static_cast<size_t>(fr->h) * 4);
         src_.release();
-        if (!img::alloc(src_, fr->w, fr->h, nullptr)) return false;
-        memcpy(src_.px, fr->px, static_cast<size_t>(fr->w) * static_cast<size_t>(fr->h) * 4);
+        src_ = tmp;
+        vid_start_s_ = s;
         preview_key_[0] = preview_key_[1] = preview_key_[2] = -1;
         return true;
     }
@@ -414,10 +418,18 @@ private:
                 case 314: crop_cy_ += step; break;
                 case 315: zoom_ = kstd::max_i32(100, zoom_ - 25); break;
                 case 316: zoom_ = kstd::min_i32(400, zoom_ + 25); break;
-                case 340: if (vid_start_s_ > 0) { --vid_start_s_; load_video_preview_frame(); clamp_crop(); } break;
+                case 340:
+                    if (vid_start_s_ > 0) {
+                        if (load_video_preview_frame(vid_start_s_ - 1)) clamp_crop();
+                        else if (env_.desk) env_.desk->notify("Conta", "Não foi possível carregar o quadro anterior", Tone::WARN);
+                    }
+                    break;
                 case 341: {
                     int max_s = vsrc_.fps() > 0.5 ? static_cast<int>(vsrc_.frames / vsrc_.fps()) - 1 : 0;
-                    if (vid_start_s_ < max_s) { ++vid_start_s_; load_video_preview_frame(); clamp_crop(); }
+                    if (vid_start_s_ < max_s) {
+                        if (load_video_preview_frame(vid_start_s_ + 1)) clamp_crop();
+                        else if (env_.desk) env_.desk->notify("Conta", "Não foi possível carregar o próximo quadro", Tone::WARN);
+                    }
                     break;
                 }
                 case 342: vid_dur_s_ = kstd::max_i32(1, vid_dur_s_ - 1); break;
@@ -680,8 +692,10 @@ private:
                 kstd::strcpy_safe(desc, pk.hw_id, sizeof(desc));
                 kstd::strcat_safe(desc, " · v", sizeof(desc));
                 kstd::strcat_safe(desc, pk.version, sizeof(desc));
-                if (pk.state == drvmgr::PkgState::INSTALLED) kstd::strcat_safe(desc, " · SHA-256 verificado", sizeof(desc));
-                else if (pk.state == drvmgr::PkgState::FAILED && pk.err[0]) { kstd::strcat_safe(desc, " · ", sizeof(desc)); kstd::strcat_safe(desc, pk.err, sizeof(desc)); }
+                if (pk.state == drvmgr::PkgState::INSTALLED) {
+                    kstd::strcat_safe(desc, " · SHA-256 verificado", sizeof(desc));
+                    if (!pk.persistent && pk.err[0]) { kstd::strcat_safe(desc, " · ", sizeof(desc)); kstd::strcat_safe(desc, pk.err, sizeof(desc)); }
+                } else if (pk.state == drvmgr::PkgState::FAILED && pk.err[0]) { kstd::strcat_safe(desc, " · ", sizeof(desc)); kstd::strcat_safe(desc, pk.err, sizeof(desc)); }
                 Rect r = row(ui, pk.name, desc, gfont::ICON_PACKAGE, ui.px(58));
                 const char* bl = pk.state == drvmgr::PkgState::INSTALLED ? "Instalado" : (pk.state == drvmgr::PkgState::DOWNLOADING ? "Baixando…" : "Instalar");
                 ui.button({r.right() - ui.px(124), r.y + (r.h - ui.px(28)) / 2, ui.px(108), ui.px(28)}, bl,

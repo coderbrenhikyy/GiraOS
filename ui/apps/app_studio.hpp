@@ -133,10 +133,35 @@ private:
     void redraw() { if (env_.desk) env_.desk->request_redraw(); }
     void notify(const char* m, Tone t = Tone::NORMAL) { if (env_.desk) env_.desk->notify("Estúdio", m, t); }
     static void safe(const char* in, char* out, size_t n) {
+        if (!out || n == 0) return;
         size_t k = 0;
-        for (size_t i = 0; in[i] && k + 1 < n; ++i) { char c = in[i]; if (static_cast<uint8_t>(c) < 32 || c == '/' || c == '\\' || c == ':') c = '_'; out[k++] = c; }
-        while (k > 0 && (static_cast<uint8_t>(out[k - 1]) & 0xC0) == 0x80) --k;
-        if (k > 0 && (static_cast<uint8_t>(out[k - 1]) & 0xC0) == 0xC0) --k;
+        size_t i = 0;
+        for (; in && in[i] && k + 1 < n; ++i) {
+            char c = in[i];
+            if (static_cast<uint8_t>(c) < 32 || c == '/' || c == '\\' || c == ':') c = '_';
+            out[k++] = c;
+        }
+        // So remove sequencia UTF-8 final se o corte deixou o ultimo caractere incompleto.
+        if (k > 0) {
+            size_t start = k;
+            while (start > 0 && (static_cast<uint8_t>(out[start - 1]) & 0xC0) == 0x80) --start;
+            if (start > 0) {
+                uint8_t lead = static_cast<uint8_t>(out[start - 1]);
+                size_t need = 1;
+                if ((lead & 0xE0) == 0xC0) need = 2;
+                else if ((lead & 0xF0) == 0xE0) need = 3;
+                else if ((lead & 0xF8) == 0xF0) need = 4;
+                if (need > 1) {
+                    size_t have = k - (start - 1);
+                    if (have < need) k = start - 1;
+                } else if (start < k) {
+                    // Bytes de continuacao soltos sem byte inicial valido
+                    k = start;
+                }
+            } else {
+                k = 0;
+            }
+        }
         out[k] = 0;
     }
     bool render_wav(int repeat, kbuf& out) {

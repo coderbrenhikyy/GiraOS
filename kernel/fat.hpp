@@ -73,7 +73,11 @@ public:
     void import_into(OmniFS& fs, int dest, MountResult& r) {
         r.fat_bits = bits_;
         uint32_t seen[34]{};
-        walk(fs, dest, bits_ == 32 ? root_cluster_ : 0, 0, seen, r);
+        // Tabela hash aberta global para impedir grafos DAG exponenciais (ex.: 16^32 visitas em 33 clusters).
+        uint32_t* visited = static_cast<uint32_t*>(kmalloc(VISIT_BUCKETS * sizeof(uint32_t)));
+        if (visited) memset(visited, 0, VISIT_BUCKETS * sizeof(uint32_t));
+        walk(fs, dest, bits_ == 32 ? root_cluster_ : 0, 0, seen, visited, r);
+        kfree(visited);
     }
 
 private:
@@ -139,10 +143,27 @@ private:
         return buf;
     }
 
-    void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, uint32_t* seen, MountResult& r) {
+    static constexpr uint32_t MAX_DIRS = 16384;
+    static constexpr uint32_t VISIT_BUCKETS = 32768; // potencia de 2 >= 2 * MAX_DIRS
+
+    static bool mark_visited_global(uint32_t* visited, uint32_t cluster) {
+        if (!visited || cluster < 2) return true;
+        uint32_t mask = VISIT_BUCKETS - 1;
+        uint32_t h = (cluster * 2654435761u) & mask;
+        for (uint32_t step = 0; step < VISIT_BUCKETS; ++step) {
+            uint32_t slot = visited[(h + step) & mask];
+            if (slot == cluster) return false; // ja visitado por outro pai (DAG)
+            if (slot == 0) { visited[(h + step) & mask] = cluster; return true; }
+        }
+        return false;
+    }
+
+    void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, uint32_t* seen, uint32_t* visited, MountResult& r) {
         if (depth > 32) return;
+        if (r.dirs >= MAX_DIRS) return;
         if (cluster != 0) {
-            for (int i = 0; i < depth; ++i) if (seen[i] == cluster) return; // impede ciclo exponencial 2^32
+            for (int i = 0; i < depth; ++i) if (seen[i] == cluster) return; // impede ciclo de ancestrais
+            if (!mark_visited_global(visited, cluster)) return;             // impede grafo DAG exponencial
             seen[depth] = cluster;
         }
         uint8_t* dir = nullptr;
@@ -200,11 +221,12 @@ private:
             uint32_t first = static_cast<uint32_t>(e[26] | (e[27] << 8)) | (static_cast<uint32_t>(e[20] | (e[21] << 8)) << 16);
             uint32_t fsize = static_cast<uint32_t>(e[28] | (e[29] << 8) | (e[30] << 16)) | (static_cast<uint32_t>(e[31]) << 24);
             if (attr & 0x10) {
+                if (r.dirs >= MAX_DIRS) continue;
                 int d = fs.find_child(dest, name);
                 if (d < 0) d = fs.create(dest, name, true);
                 if (d < 0) continue;
                 ++r.dirs;
-                if (valid_cluster(first)) walk(fs, d, first, depth + 1, seen, r);
+                if (valid_cluster(first)) walk(fs, d, first, depth + 1, seen, visited, r);
             } else {
                 uint64_t got = 0;
                 uint8_t* data = nullptr;

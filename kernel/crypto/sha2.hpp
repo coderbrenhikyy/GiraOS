@@ -43,7 +43,7 @@ struct Sha256 {
             0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
             0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
         uint32_t w[64];
-        for (int i = 0; i < 16; ++i) w[i] = static_cast<uint32_t>(p[4 * i]) << 24 | static_cast<uint32_t>(p[4 * i + 1]) << 16 | static_cast<uint32_t>(p[4 * i + 2]) << 8 | p[4 * i + 3];
+        for (int i = 0; i < 16; ++i) { uint32_t v; memcpy(&v, p + 4 * i, 4); w[i] = __builtin_bswap32(v); }
         for (int i = 16; i < 64; ++i) {
             uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
             uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
@@ -70,14 +70,19 @@ struct Sha256 {
     }
     void final(uint8_t* out) {
         uint64_t bits = len * 8;
-        uint8_t pad = 0x80;
-        update(&pad, 1);
-        uint8_t z = 0;
-        while (n != 56) update(&z, 1);
-        uint8_t l[8];
-        for (int i = 0; i < 8; ++i) l[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
-        update(l, 8);
-        for (int i = 0; i < 8; ++i) { out[4 * i] = static_cast<uint8_t>(h[i] >> 24); out[4 * i + 1] = static_cast<uint8_t>(h[i] >> 16); out[4 * i + 2] = static_cast<uint8_t>(h[i] >> 8); out[4 * i + 3] = static_cast<uint8_t>(h[i]); }
+        buf[n++] = 0x80;
+        if (n > 56) {
+            memset(buf + n, 0, 64 - n);
+            block(buf);
+            n = 0;
+        }
+        memset(buf + n, 0, 56 - n);
+        uint64_t be_bits = __builtin_bswap64(bits);
+        memcpy(buf + 56, &be_bits, 8);
+        block(buf);
+        n = 0;
+        for (int i = 0; i < 8; ++i) { uint32_t v = __builtin_bswap32(h[i]); memcpy(out + 4 * i, &v, 4); }
+        wipe(buf, sizeof(buf));
     }
     static void hash(const void* d, size_t n, uint8_t* out) { Sha256 s; s.update(d, n); s.final(out); }
 };
@@ -115,7 +120,7 @@ struct Sha512 {
             0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL, 0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL,
             0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL};
         uint64_t w[80];
-        for (int i = 0; i < 16; ++i) { w[i] = 0; for (int k = 0; k < 8; ++k) w[i] = (w[i] << 8) | p[8 * i + k]; }
+        for (int i = 0; i < 16; ++i) { uint64_t v; memcpy(&v, p + 8 * i, 8); w[i] = __builtin_bswap64(v); }
         for (int i = 16; i < 80; ++i) {
             uint64_t s0 = ror(w[i - 15], 1) ^ ror(w[i - 15], 8) ^ (w[i - 15] >> 7);
             uint64_t s1 = ror(w[i - 2], 19) ^ ror(w[i - 2], 61) ^ (w[i - 2] >> 6);
@@ -142,14 +147,19 @@ struct Sha512 {
     }
     void final(uint8_t* out) {
         uint64_t bits = len * 8;                       // mensagens < 2^61 bytes: a metade alta e zero
-        uint8_t pad = 0x80;
-        update(&pad, 1);
-        uint8_t z = 0;
-        while (n != 112) update(&z, 1);
-        uint8_t l[16] = {};
-        for (int i = 0; i < 8; ++i) l[8 + i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
-        update(l, 16);
+        buf[n++] = 0x80;
+        if (n > 112) {
+            memset(buf + n, 0, 128 - n);
+            block(buf);
+            n = 0;
+        }
+        memset(buf + n, 0, 120 - n);
+        uint64_t be_bits = __builtin_bswap64(bits);
+        memcpy(buf + 120, &be_bits, 8);
+        block(buf);
+        n = 0;
         for (size_t i = 0; i < out_len; ++i) out[i] = static_cast<uint8_t>(h[i / 8] >> (56 - 8 * (i % 8)));
+        wipe(buf, sizeof(buf));
     }
     static void hash(const void* d, size_t n, uint8_t* out) { Sha512 s; s.update(d, n); s.final(out); }
 };

@@ -154,10 +154,18 @@ public:
     void vline(int32_t x, int32_t y0, int32_t y1, Color c) { if (y1 > y0) fill_rect(x, y0, 1, y1 - y0, c); }
 
     void vgradient(Rect r, Color top, Color bottom) {
-        if (r.h <= 0) return;
-        for (int32_t i = 0; i < r.h; ++i) {
-            uint32_t t = static_cast<uint32_t>((i * 255) / kstd::max_i32(1, r.h - 1));
-            fill_rect(r.x, r.y + i, r.w, 1, mix(top, bottom, t));
+        if (!target_ || r.w <= 0 || r.h <= 0) return;
+        Rect vis = r.intersect(clip_);
+        if (vis.empty()) return;
+        int32_t denom = kstd::max_i32(1, r.h - 1);
+        for (int32_t py = vis.y; py < vis.bottom(); ++py) {
+            uint32_t t = static_cast<uint32_t>(((py - r.y) * 255) / denom);
+            Color c = mix(top, bottom, t);
+            if (c.a == 0) continue;
+            uint32_t* row = target_ + static_cast<size_t>(py) * stride_ + vis.x;
+            uint32_t px = pack(c);
+            if (c.a == 255) pix::fill(row, px, static_cast<size_t>(vis.w));
+            else pix::blend_span(row, px, c.a, static_cast<size_t>(vis.w));
         }
     }
     void hgradient(Rect r, Color left, Color right) {
@@ -499,11 +507,13 @@ public:
         if (!str || !target_) return x;
         gfont::Metrics m = metrics(f);
         int32_t base = y + m.ascent;
+        bool y_vis = (y + m.line + m.descent > clip_.y) && (y - m.descent < clip_.bottom()) && c.a > 0;
         auto& e = gfont::engine();
         bool clip_dots = max_w > 0 && text_width(str, f) > max_w;
         int32_t ell = clip_dots ? e.advance_q(0x2026, f) : 0;
         int32_t limit = clip_dots ? (x + max_w) * 64 - ell : 0x7FFFFFFF;
         int32_t pen = x * 64;
+        int32_t clip_r_q = (clip_.right() + 2) * 64;
         uint32_t prev = 0;
         const char* p = str;
         while (*p) {
@@ -511,8 +521,11 @@ public:
             if (cp == '\n') break;
             if (prev) pen += e.kern_q(prev, cp, f);
             int32_t adv = e.advance_q(cp, f);
-            if (clip_dots && pen + adv > limit) { draw_glyph_q(pen, base, 0x2026, c, f); return (pen + ell + 32) >> 6; }
-            if (cp != ' ') draw_glyph_q(pen, base, cp, c, f);
+            if (clip_dots && pen + adv > limit) {
+                if (y_vis && pen < clip_r_q) draw_glyph_q(pen, base, 0x2026, c, f);
+                return (pen + ell + 32) >> 6;
+            }
+            if (y_vis && cp != ' ' && pen < clip_r_q) draw_glyph_q(pen, base, cp, c, f);
             pen += adv;
             prev = cp;
         }

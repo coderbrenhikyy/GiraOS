@@ -43,6 +43,7 @@ struct Package {
     char     sha256[65] = "";
     char     opts[128] = "";      // ex.: "prefetch=384;rep_min=64;transp=1"
     PkgState state = PkgState::AVAILABLE;
+    bool     persistent = false;
     uint32_t bytes = 0;
     char     err[80] = "";
 };
@@ -193,9 +194,31 @@ public:
         opt_ = o;
     }
 
+    // Verifica politica de transporte do catalogo/pacotes (CWE-345):
+    // HTTPS autenticado e obrigatorio para repositorios remotos; HTTP e aceito apenas
+    // em hosts locais de loopback/QEMU-SLIRP (127.0.0.1, localhost, 10.0.2.2, [::1]) ou
+    // quando explicitamente destravado por allow_insecure_http(true).
+    bool is_trusted_url(const char* url) const {
+        if (!url || !*url) return false;
+        if (kstd::starts_with(url, "https://")) return true;
+        if (!kstd::starts_with(url, "http://")) return false;
+        if (allow_insecure_http_) return true;
+        const char* host = url + 7;
+        auto match_local = [&](const char* prefix) {
+            size_t pl = kstd::strlen(prefix);
+            if (memcmp(host, prefix, pl) != 0) return false;
+            char c = host[pl];
+            return c == 0 || c == ':' || c == '/';
+        };
+        return match_local("127.0.0.1") || match_local("localhost") ||
+               match_local("10.0.2.2") || match_local("[::1]");
+    }
+    void allow_insecure_http(bool on) { allow_insecure_http_ = on; }
+
     // Inicia deteccao + busca online do catalogo de drivers e instalacao automatica.
     // auto_install = true baixa e instala automaticamente todos os pacotes compativeis.
     bool start_sync(bool auto_install = true) {
+        if (busy()) return false;
         apply_local_optimizations(true);
         auto_install_ = auto_install;
         if (!net::stack().up()) {
@@ -208,6 +231,12 @@ public:
         size_t len = kstd::strlen(url);
         if (len && url[len - 1] != '/') kstd::strcat_safe(url, "/", sizeof(url));
         kstd::strcat_safe(url, "manifest.gdrv", sizeof(url));
+
+        if (!is_trusted_url(url)) {
+            phase_ = Phase::ERROR;
+            kstd::strcpy_safe(status_, "Catálogo rejeitado: exija HTTPS autenticado para repositórios remotos.", sizeof(status_));
+            return false;
+        }
 
         client_.start(net::stack(), url);
         phase_ = Phase::FETCH_MANIFEST;
@@ -224,6 +253,12 @@ public:
             return false;
         }
         if (!pkgs_[i].url[0]) return false;
+        if (!is_trusted_url(pkgs_[i].url)) {
+            pkgs_[i].state = PkgState::FAILED;
+            kstd::strcpy_safe(pkgs_[i].err, "URL HTTP remota bloqueada (use HTTPS)", sizeof(pkgs_[i].err));
+            kstd::strcpy_safe(status_, "Download bloqueado: pacote exige HTTPS.", sizeof(status_));
+            return false;
+        }
         dl_idx_ = static_cast<int>(i);
         pkgs_[i].state = PkgState::DOWNLOADING;
         pkgs_[i].err[0] = 0;
@@ -254,7 +289,7 @@ public:
                 if (parse_pkg_line(line + 4, pkg)) {
                     bool arch_ok = kstd::streq(pkg.arch, "any") || kstd::streq(pkg.arch, cur_arch);
                     bool hw_ok = inv.matches_hw_id(pkg.hw_id);
-                    if (is_installed_on_fs(pkg.id)) pkg.state = PkgState::INSTALLED;
+                    if (is_installed_on_fs(pkg.id, pkg.sha256)) pkg.state = PkgState::INSTALLED;
                     else pkg.state = (arch_ok && hw_ok) ? PkgState::AVAILABLE : PkgState::INCOMPATIBLE;
                     pkgs_[npkgs_++] = pkg;
                 }
@@ -333,30 +368,51 @@ public:
             }
         }
         // Salva no OmniFS (/disco/drivers/<id>.gdrv) e tenta persistir no volume de boot
+        bool persisted = false;
+        bool boot_write_failed = false;
         if (fs_) {
             int dir = fs_->mkdirs(OmniFS::ROOT, DRIVERS_DIR);
-            if (dir >= 0) {
-                char fname[48];
-                kstd::strcpy_safe(fname, pk.id, sizeof(fname));
-                kstd::strcat_safe(fname, ".gdrv", sizeof(fname));
-                int nd = fs_->find_child(dir, fname);
-                if (nd < 0) nd = fs_->create_bin(dir, fname, false, data, len);
-                else fs_->write_bin(nd, data, len, false);
-                if (nd >= 0 && bi_ && hal::can_write_boot_volume()) {
-                    char rel[96];
-                    kstd::strcpy_safe(rel, bi_->disk_from_subdir ? "giraos_disk/drivers/" : "drivers/", sizeof(rel));
-                    kstd::strcat_safe(rel, fname, sizeof(rel));
-                    hal::write_boot_file(rel, data, len);
-                }
+            if (dir < 0) {
+                pk.state = PkgState::FAILED;
+                kstd::strcpy_safe(pk.err, "falha ao criar /disco/drivers no OmniFS", sizeof(pk.err));
+                return false;
+            }
+            char fname[48];
+            kstd::strcpy_safe(fname, pk.id, sizeof(fname));
+            kstd::strcat_safe(fname, ".gdrv", sizeof(fname));
+            int nd = fs_->find_child(dir, fname);
+            bool fs_ok = false;
+            if (nd < 0) {
+                nd = fs_->create_bin(dir, fname, false, data, len);
+                fs_ok = (nd >= 0);
+            } else {
+                fs_ok = (fs_->write_bin(nd, data, len, false) == FsError::OK);
+            }
+            if (!fs_ok) {
+                pk.state = PkgState::FAILED;
+                kstd::strcpy_safe(pk.err, "falha ao gravar pacote no OmniFS", sizeof(pk.err));
+                return false;
+            }
+            if (bi_ && hal::can_write_boot_volume()) {
+                char rel[96];
+                kstd::strcpy_safe(rel, bi_->disk_from_subdir ? "giraos_disk/drivers/" : "drivers/", sizeof(rel));
+                kstd::strcat_safe(rel, fname, sizeof(rel));
+                persisted = hal::write_boot_file(rel, data, len);
+                boot_write_failed = !persisted;
             }
         }
-        // Aplica diretivas do pacote e do manifesto
+        // Aplica diretivas do pacote e do manifesto somente apos gravacao bem-sucedida
         apply_directives(pk.opts);
         apply_directives_buf(reinterpret_cast<const char*>(data), len);
         hw::inventory().mark_package_installed(pk.hw_id, pk.name);
         pk.bytes = static_cast<uint32_t>(len);
+        pk.persistent = persisted;
         pk.state = PkgState::INSTALLED;
-        pk.err[0] = 0;
+        if (boot_write_failed) {
+            kstd::strcpy_safe(pk.err, "em RAM (não persistido no volume de boot)", sizeof(pk.err));
+        } else {
+            pk.err[0] = 0;
+        }
         return true;
     }
 
@@ -420,14 +476,24 @@ private:
         return is_safe_id(pk.id) && pk.name[0] != 0 && kstd::strlen(pk.sha256) == 64;
     }
 
-    bool is_installed_on_fs(const char* id) const {
-        if (!fs_ || !id || !*id) return false;
+    // Verifica se o arquivo local existe E se o SHA-256 real do conteudo confere com o catalogo.
+    // Se o catalogo oferecer versao mais nova (SHA-256 diferente), retorna false para permitir atualizacao.
+    bool is_installed_on_fs(const char* id, const char* expected_sha256) const {
+        if (!fs_ || !id || !*id || !expected_sha256 || kstd::strlen(expected_sha256) != 64) return false;
         int dir = fs_->resolve(DRIVERS_DIR, OmniFS::ROOT);
         if (dir < 0) return false;
         char fn[48];
         kstd::strcpy_safe(fn, id, sizeof(fn));
         kstd::strcat_safe(fn, ".gdrv", sizeof(fn));
-        return fs_->find_child(dir, fn) >= 0;
+        int nd = fs_->find_child(dir, fn);
+        if (nd < 0) return false;
+        const OmniNode& node = fs_->node(nd);
+        if (node.is_dir || !node.content || node.size_bytes == 0) return false;
+        uint8_t dig[32];
+        crypto::Sha256::hash(node.content, static_cast<size_t>(node.size_bytes), dig);
+        char hex[65];
+        format_hex(dig, 32, hex);
+        return streq_ci(hex, expected_sha256);
     }
 
     void load_installed_from_fs() {
@@ -496,6 +562,11 @@ private:
     bool start_next_download() {
         for (size_t i = 0; i < npkgs_; ++i) {
             if (pkgs_[i].state == PkgState::AVAILABLE && pkgs_[i].url[0]) {
+                if (!is_trusted_url(pkgs_[i].url)) {
+                    pkgs_[i].state = PkgState::FAILED;
+                    kstd::strcpy_safe(pkgs_[i].err, "URL HTTP remota bloqueada (use HTTPS)", sizeof(pkgs_[i].err));
+                    continue;
+                }
                 dl_idx_ = static_cast<int>(i);
                 pkgs_[i].state = PkgState::DOWNLOADING;
                 client_.start(net::stack(), pkgs_[i].url);
@@ -523,11 +594,12 @@ private:
     OmniFS*          fs_ = nullptr;
     Settings*        settings_ = nullptr;
     net::http::Client client_{};
-    char             repo_url_[200] = "https://drivers.giraos.local/v1.4";
+    char             repo_url_[200] = "https://drivers.giraos.local/v1.6";
     Package          pkgs_[MAX_PKGS]{};
     size_t           npkgs_ = 0;
     int              dl_idx_ = -1;
     bool             auto_install_ = false;
+    bool             allow_insecure_http_ = false;
     Phase            phase_ = Phase::IDLE;
     OptSummary       opt_{};
     char             status_[140] = "Aguardando detecção";

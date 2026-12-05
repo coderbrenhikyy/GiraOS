@@ -312,9 +312,19 @@ private:
             if (fs.find_child(dir, name) < 0) break;
         }
         int n = fs.create_bin(dir, name, false, out.data, out.size);
+        bool persisted = false;
+        if (n >= 0) {
+            persisted = persist_bytes_to_boot_volume(env_.info, "imagens", name, out.data, out.size);
+        }
         out.release();
-        if (n >= 0) persist_to_boot_volume(fs, env_.info, n);
-        if (env_.desk) env_.desk->notify("Desenho", n >= 0 ? (as_png ? "PNG salvo em /usuarios/admin/Imagens" : "BMP salvo em /usuarios/admin/Imagens") : "Falha ao salvar", n >= 0 ? Tone::OK : Tone::ERR);
+        if (env_.desk) {
+            const char* msg = "Falha ao salvar";
+            if (n >= 0) {
+                if (persisted) msg = as_png ? "PNG salvo em Imagens (persistido no disco)" : "BMP salvo em Imagens (persistido no disco)";
+                else msg = as_png ? "PNG salvo em /usuarios/admin/Imagens (em RAM)" : "BMP salvo em /usuarios/admin/Imagens (em RAM)";
+            }
+            env_.desk->notify("Desenho", msg, n >= 0 ? Tone::OK : Tone::ERR);
+        }
     }
     static float kmin(float a, float b) { return a < b ? a : b; }
     static float kmax(float a, float b) { return a > b ? a : b; }

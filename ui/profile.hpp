@@ -244,16 +244,28 @@ struct UserProfile {
         if (dir < 0) return false;
         int nb = fs.find_child(dir, FILE);
         int ng = fs.find_child(dir, GIF_FILE);
+        auto delete_boot_avatar = [&](const char* fname) {
+            char vpath[128];
+            kstd::strcpy_safe(vpath, DIR, sizeof(vpath));
+            kstd::strcat_safe(vpath, "/", sizeof(vpath));
+            kstd::strcat_safe(vpath, fname, sizeof(vpath));
+            delete_from_boot_volume(info, vpath);
+        };
         if (!photo_) {
             if (nb >= 0) fs.remove(nb);
             if (ng >= 0) fs.remove(ng);
+            delete_boot_avatar(FILE);
+            delete_boot_avatar(GIF_FILE);
             return true;
         }
         if (is_animated() && gif_bytes_.size > 0) {
             if (nb >= 0) fs.remove(nb);
             if (ng < 0) ng = fs.create(dir, GIF_FILE, false, "");
             bool ok = ng >= 0 && fs.write_bin(ng, gif_bytes_.data, gif_bytes_.size, false) == FsError::OK;
-            if (ok) persist_to_boot_volume(fs, info, ng);
+            if (ok) {
+                persist_to_boot_volume(fs, info, ng);
+                delete_boot_avatar(FILE);
+            }
             return ok;
         }
         if (ng >= 0) fs.remove(ng);
@@ -262,7 +274,10 @@ struct UserProfile {
         if (ok) {
             if (nb < 0) nb = fs.create(dir, FILE, false, "");
             ok = nb >= 0 && fs.write_bin(nb, bmp.data, bmp.size, false) == FsError::OK;
-            if (ok) persist_to_boot_volume(fs, info, nb);
+            if (ok) {
+                persist_to_boot_volume(fs, info, nb);
+                delete_boot_avatar(GIF_FILE);
+            }
         }
         bmp.release();
         return ok;

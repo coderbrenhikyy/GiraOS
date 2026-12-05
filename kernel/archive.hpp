@@ -743,6 +743,47 @@ inline bool is_safe_archive_path(const char* p) {
     return true;
 }
 
+// Normaliza segmentos "." (ex.: "./arq.txt" -> "arq.txt", "./" -> ""), rejeitando caminhos absolutos, "\\" e "..".
+// Retorna true se seguro; is_root_self=true quando o caminho resolve para o proprio diretorio destino ("./").
+inline bool normalize_archive_relpath(const char* raw, char* out, size_t cap, bool& is_root_self) {
+    is_root_self = false;
+    if (!raw || !*raw || raw[0] == '/' || raw[0] == '\\') return false;
+    size_t o = 0;
+    const char* s = raw;
+    bool saw_dot = false;
+    while (*s) {
+        while (*s == '/') ++s;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && *e != '/') {
+            if (*e == '\\' || static_cast<uint8_t>(*e) < 0x20) return false;
+            ++e;
+        }
+        size_t len = static_cast<size_t>(e - s);
+        if (len == 1 && s[0] == '.') { saw_dot = true; s = *e ? e + 1 : e; continue; }
+        if (len == 2 && s[0] == '.' && s[1] == '.') return false;
+        if (len == 0 || len >= 64) return false;
+        char seg[64];
+        memcpy(seg, s, len);
+        seg[len] = 0;
+        if (!OmniFS::valid_name(seg)) return false;
+        if (o > 0) {
+            if (o + 1 >= cap) return false;
+            out[o++] = '/';
+        }
+        if (o + len >= cap) return false;
+        memcpy(out + o, seg, len);
+        o += len;
+        s = *e ? e + 1 : e;
+    }
+    out[o] = 0;
+    if (o == 0) {
+        if (saw_dot) { is_root_self = true; return true; }
+        return false;
+    }
+    return is_safe_archive_path(out);
+}
+
 // Extrai tudo para `dest` no OmniFS, recriando a hierarquia sem permitir escapes.
 inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const uint8_t* d, size_t n) {
     ExtractResult r;
@@ -755,12 +796,16 @@ inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const u
     for (size_t i = 0; i < L.entries.size; ++i) {
         const Entry& e = L.entries[i];
         char dir[256], leaf[64];
-        const char* ename = e.name;
-        while (*ename == '/') ++ename;
-        kstd::strcpy_safe(dir, ename, sizeof(dir));
-        size_t dl = kstd::strlen(dir);
-        while (dl && dir[dl - 1] == '/') dir[--dl] = 0;
-        if (e.name[0] == '/' || !is_safe_archive_path(dir)) { ++r.failed; r.last_error = "caminho invalido/traversal bloqueado"; continue; }
+        bool is_root_self = false;
+        if (!normalize_archive_relpath(e.name, dir, sizeof(dir), is_root_self)) {
+            ++r.failed;
+            r.last_error = "caminho invalido/traversal bloqueado";
+            continue;
+        }
+        if (is_root_self) {
+            // Entrada "./" refere-se ao proprio diretorio destino: no-op valido.
+            continue;
+        }
         char* slash = nullptr;
         for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
         int parent = dest;

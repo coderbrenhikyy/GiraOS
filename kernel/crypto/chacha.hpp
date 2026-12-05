@@ -31,14 +31,41 @@ inline void chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_
 }
 
 inline void chacha20_xor(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12], const uint8_t* in, uint8_t* out, size_t n) {
-    uint8_t ks[64];
+    uint32_t s[16] = {0x61707865, 0x3320646e, 0x79622d32, 0x6b206574};
+    for (int i = 0; i < 8; ++i) s[4 + i] = le32(key + 4 * i);
+    for (int i = 0; i < 3; ++i) s[13 + i] = le32(nonce + 4 * i);
+    uint32_t x[16], ks_w[16];
+    auto rotl = [](uint32_t v, int r) { return (v << r) | (v >> (32 - r)); };
+    auto qr = [&](int a, int b, int c, int d) {
+        x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);
+        x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);
+        x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 8);
+        x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 7);
+    };
     while (n) {
-        chacha20_block(key, counter++, nonce, ks);
-        size_t take = n < 64 ? n : 64;
-        for (size_t i = 0; i < take; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
-        in += take; out += take; n -= take;
+        s[12] = counter++;
+        for (int i = 0; i < 16; ++i) x[i] = s[i];
+        for (int i = 0; i < 10; ++i) {
+            qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+            qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+        }
+        for (int i = 0; i < 16; ++i) ks_w[i] = x[i] + s[i];
+        const auto* ks = reinterpret_cast<const uint8_t*>(ks_w);
+        if (n >= 64) {
+            for (int i = 0; i < 8; ++i) {
+                uint64_t a, b;
+                memcpy(&a, in + 8 * i, 8);
+                memcpy(&b, ks + 8 * i, 8);
+                uint64_t r = a ^ b;
+                memcpy(out + 8 * i, &r, 8);
+            }
+            in += 64; out += 64; n -= 64;
+        } else {
+            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
+            n = 0;
+        }
     }
-    wipe(ks, sizeof(ks));
+    wipe(ks_w, sizeof(ks_w)); wipe(x, sizeof(x)); wipe(s, sizeof(s));
 }
 
 // Poly1305 (versao "donna" de 32 bits).

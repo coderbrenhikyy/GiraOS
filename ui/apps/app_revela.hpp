@@ -1215,8 +1215,15 @@ inline void RevelaApp::tick(uint64_t now_ms) {
     int32_t f = play_from_ + static_cast<int32_t>(delta);
     int32_t total = total_frames();
     if (in_mark_ >= 0 && out_mark_ > in_mark_ && out_mark_ < total) {
-        if (sp > 0 && f > out_mark_) { head_ = in_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true; return; }
-        if (sp < 0 && f < in_mark_) { head_ = out_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true; return; }
+        if (sp > 0 && f > out_mark_) {
+            head_ = in_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true;
+            if (sp == 1) { restart_audio(); play_t0_ = now_ms; }
+            return;
+        }
+        if (sp < 0 && f < in_mark_) {
+            head_ = out_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true;
+            return;
+        }
     }
     if (sp > 0 && f >= total) { head_ = kstd::max_i32(0, total - 1); stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }
     if (sp < 0 && f <= 0) { head_ = 0; stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }

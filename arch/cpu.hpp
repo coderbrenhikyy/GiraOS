@@ -12,7 +12,7 @@ namespace cpu {
 struct Features {
     // x86_64
     bool sse2 = false, sse3 = false, ssse3 = false, sse41 = false, sse42 = false;
-    bool popcnt = false, aes = false, avx = false, avx2 = false, avx512f = false;
+    bool popcnt = false, aes = false, pclmul = false, avx = false, avx2 = false, avx512f = false;
     bool bmi2 = false, erms = false, fsrm = false, sha = false, rdrand = false, rdseed = false;
     // ARM
     bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_sha2 = false;
@@ -46,7 +46,7 @@ inline void detect(bool enable_avx) {
     cpuid(0, 0, maxl, b, c, d);
     cpuid(1, 0, a, b, c, d);
     f.sse2 = d & (1u << 26);
-    f.sse3 = c & 1u; f.ssse3 = c & (1u << 9); f.sse41 = c & (1u << 19); f.sse42 = c & (1u << 20);
+    f.sse3 = c & 1u; f.pclmul = c & (1u << 1); f.ssse3 = c & (1u << 9); f.sse41 = c & (1u << 19); f.sse42 = c & (1u << 20);
     f.popcnt = c & (1u << 23); f.aes = c & (1u << 25); f.rdrand = c & (1u << 30);
     bool has_xsave = c & (1u << 26), has_avx_hw = c & (1u << 28);
     bool osxsave = c & (1u << 27);
@@ -83,6 +83,7 @@ inline void detect(bool enable_avx) {
     add(s, sizeof(f.summary), f.sse42, "SSE4.2");
     add(s, sizeof(f.summary), f.popcnt, "POPCNT");
     add(s, sizeof(f.summary), f.aes, "AES-NI");
+    add(s, sizeof(f.summary), f.pclmul, "PCLMULQDQ");
     add(s, sizeof(f.summary), f.avx, "AVX");
     add(s, sizeof(f.summary), f.avx2, "AVX2");
     add(s, sizeof(f.summary), f.bmi2, "BMI2");

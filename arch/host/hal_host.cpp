@@ -11,8 +11,16 @@ KbLayout   g_layout = KbLayout::ABNT2;
 uint64_t   g_serial_bytes = 0;
 uint32_t   g_reboots = 0;
 uint64_t   g_boot_writes = 0;
+uint32_t   g_boot_deletes = 0;
+char       g_last_boot_write[256] = "";
+char       g_last_boot_delete[256] = "";
+bool       g_boot_write_fail = false;
 }
 uint64_t host_boot_writes() { return g_boot_writes; }
+uint32_t host_boot_deletes() { return g_boot_deletes; }
+const char* host_last_boot_write() { return g_last_boot_write; }
+const char* host_last_boot_delete() { return g_last_boot_delete; }
+void     host_set_boot_write_fail(bool fail) { g_boot_write_fail = fail; }
 
 namespace {
 uint32_t* g_blt_dst = nullptr;
@@ -47,7 +55,18 @@ namespace hal {
 void        init(const BootInfo&) { cpu::detect(false); }
 const char* boot_mode_name() { return "simulado"; }
 bool        can_write_boot_volume() { return true; }
-bool        write_boot_file(const char*, const void*, size_t size) { g_boot_writes += size; return true; }
+bool        write_boot_file(const char* path, const void*, size_t size) {
+    if (g_boot_write_fail || !path || !*path) return false;
+    kstd::strcpy_safe(g_last_boot_write, path, sizeof(g_last_boot_write));
+    g_boot_writes += size;
+    return true;
+}
+bool        delete_boot_file(const char* path) {
+    if (!path || !*path) return false;
+    kstd::strcpy_safe(g_last_boot_delete, path, sizeof(g_last_boot_delete));
+    ++g_boot_deletes;
+    return true;
+}
 const char* cpu_features() { return cpu::features().summary; }
 
 // v1.3: multitarefa preemptiva ainda nao existe aqui (laco cooperativo).

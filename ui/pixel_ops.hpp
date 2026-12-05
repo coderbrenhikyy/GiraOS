@@ -183,20 +183,34 @@ inline void blend_span(uint32_t* d, uint32_t src, uint32_t a, size_t n) {
 inline void blend_mask(uint32_t* d, const uint8_t* m, uint32_t src, uint32_t alpha, size_t n) {
     if (alpha == 0) return;
     const uint32_t solid = src | 0xFF000000u;
+    size_t i = 0;
     if (alpha >= 255) {
-        for (size_t i = 0; i < n; ++i) {
+        while (i < n) {
+            if (i + 4 <= n) {
+                uint32_t m4;
+                memcpy(&m4, m + i, 4);
+                if (m4 == 0) { i += 4; continue; }
+                if (m4 == 0xFFFFFFFFu) { d[i] = solid; d[i + 1] = solid; d[i + 2] = solid; d[i + 3] = solid; i += 4; continue; }
+            }
             uint32_t cov = m[i];
-            if (!cov) continue;
-            d[i] = cov >= 255 ? solid : blend(d[i], src, cov);
+            if (cov) d[i] = cov >= 255 ? solid : blend(d[i], src, cov);
+            ++i;
         }
         return;
     }
-    for (size_t i = 0; i < n; ++i) {
+    while (i < n) {
+        if (i + 4 <= n) {
+            uint32_t m4;
+            memcpy(&m4, m + i, 4);
+            if (m4 == 0) { i += 4; continue; }
+        }
         uint32_t cov = m[i];
-        if (!cov) continue;
-        uint32_t t = cov * alpha + 128;
-        uint32_t a = (t + (t >> 8)) >> 8;
-        if (a) d[i] = a >= 255 ? solid : blend(d[i], src, a);
+        if (cov) {
+            uint32_t t = cov * alpha + 128;
+            uint32_t a = (t + (t >> 8)) >> 8;
+            if (a) d[i] = a >= 255 ? solid : blend(d[i], src, a);
+        }
+        ++i;
     }
 }
 

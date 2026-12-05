@@ -95,6 +95,15 @@ public:
         }
         kfree(lut);
 
+        // Salva o tamanho antes de gravar o quadro para rollback atomico em caso de falha/OOM.
+        size_t mark = out_.size;
+        auto rollback = [&]() -> bool {
+            out_.size = mark;
+            if (out_.data) out_.data[mark] = 0;
+            kfree(idx);
+            return false;
+        };
+
         // Graphic Control Extension: disposal = 1 (keep), sem transparencia
         uint8_t gce[8] = {
             0x21, 0xF9, 0x04,
@@ -102,7 +111,7 @@ public:
             static_cast<uint8_t>(cs & 0xFF), static_cast<uint8_t>((cs >> 8) & 0xFF),
             0x00, 0x00
         };
-        if (!out_.append(gce, sizeof(gce))) { kfree(idx); return false; }
+        if (!out_.append(gce, sizeof(gce))) return rollback();
 
         // Image Descriptor com Local Color Table de 256 entradas (0x87)
         uint8_t desc[10] = {
@@ -112,11 +121,11 @@ public:
             static_cast<uint8_t>(h_ & 0xFF), static_cast<uint8_t>((h_ >> 8) & 0xFF),
             0x87 // LCT=1, interlaced=0, sort=0, size=7 (2^(7+1) = 256)
         };
-        if (!out_.append(desc, sizeof(desc)) || !out_.append(pal, sizeof(pal))) { kfree(idx); return false; }
+        if (!out_.append(desc, sizeof(desc)) || !out_.append(pal, sizeof(pal))) return rollback();
 
         bool ok = lzw_encode(idx, static_cast<size_t>(w_) * static_cast<size_t>(h_));
+        if (!ok) return rollback();
         kfree(idx);
-        if (!ok) return false;
         ++frame_count_;
         return true;
     }

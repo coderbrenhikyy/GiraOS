@@ -649,11 +649,14 @@ private:
     void reverse_search_history() {
         if (hist_count_ <= 0) return;
         const char* q = input_;
+        int32_t floor = hist_count_ > HIST ? hist_count_ - HIST : 0;
         int32_t start = rsearch_pos_ >= 0 ? rsearch_pos_ - 1 : hist_count_ - 1;
-        for (int32_t i = start; i >= 0; --i) {
-            if (!*q || contains_ci(history_[i], q)) {
+        if (start >= hist_count_) start = hist_count_ - 1;
+        for (int32_t i = start; i >= floor; --i) {
+            const char* entry = history_[i % HIST];
+            if (!*q || contains_ci(entry, q)) {
                 rsearch_pos_ = i;
-                set_input(history_[i]);
+                set_input(entry);
                 return;
             }
         }
@@ -944,7 +947,11 @@ private:
                           : "NAO SEMEADO (TLS bloqueado)";
         kv("CSPRNG", rng_s, str == RStr::NONE ? Tone::WARN : Tone::OK);
         kv("TLS 1.3", "X25519 + ChaCha20-Poly1305/AES-GCM · zeroizacao de chaves ativa · EKU intermediario verificado", Tone::OK);
-        kv("HTTP/Net", "bloqueio downgrade HTTPS->HTTP · porta efemera RFC 6056 · NDP hop=255 · chunk estrito", Tone::OK);
+        const char* aes_mode = crypto::Aes::use_aesni()
+            ? (crypto::Aes::use_pclmul() ? "AES-NI + PCLMULQDQ (hardware) · S-box CT GF(2^8)" : "AES-NI (hardware) + GHASH Shoup 4-bit CT")
+            : "S-box algebrica GF(2^8) 100% tempo constante + GHASH Shoup 4-bit CT";
+        kv("Cripto AES", aes_mode, Tone::OK);
+        kv("HTTP/Net", "bloqueio downgrade HTTPS->HTTP · catalogo drivers HTTPS · porta efemera RFC 6056 · NDP hop=255", Tone::OK);
         int certs = ctx_.fs->resolve("/disco/certificados", OmniFS::ROOT);
         int drvs = ctx_.fs->resolve("/disco/drivers", OmniFS::ROOT);
         bool prot_ok = (certs < 0 || ctx_.fs->is_valid(certs)) && (drvs < 0 || ctx_.fs->is_valid(drvs));

@@ -20,6 +20,8 @@ uint64_t current_stack_pointer() {
     asm volatile("mov %%rsp, %0" : "=r"(sp));
 #elif defined(__aarch64__) || defined(__arm__)
     asm volatile("mov %0, sp" : "=r"(sp));
+#elif defined(__riscv)
+    asm volatile("mv %0, sp" : "=r"(sp));
 #endif
     return sp;
 }
@@ -174,6 +176,9 @@ void detect_cpu_identity(BootInfo& info) {
     const char* name = arm_part_name((midr >> 24) & 0xFF, (midr >> 4) & 0xFFF);
     kstd::strcpy_safe(info.cpu_vendor, name ? name : "ARMv7-A", sizeof(info.cpu_vendor));
     kstd::strcat_safe(info.cpu_vendor, " [AArch32]", sizeof(info.cpu_vendor));
+#elif defined(__riscv)
+    info.arch = CpuArch::RISCV64;
+    kstd::strcpy_safe(info.cpu_vendor, "RISC-V 64 (RV64GC)", sizeof(info.cpu_vendor));
 #else
     info.arch = CpuArch::UNKNOWN;
     kstd::strcpy_safe(info.cpu_vendor, "ISA desconhecida", sizeof(info.cpu_vendor));

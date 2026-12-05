@@ -449,7 +449,11 @@ private:
             case '+': prog_val_ = static_cast<int64_t>(a + b); break;
             case '-': prog_val_ = static_cast<int64_t>(a - b); break;
             case '*': prog_val_ = static_cast<int64_t>(a * b); break;
-            case '/': prog_val_ = prog_val_ ? prog_acc_ / prog_val_ : 0; break;
+            case '/':
+                if (prog_val_ == 0) prog_val_ = 0;
+                else if (prog_acc_ == (-9223372036854775807LL - 1LL) && prog_val_ == -1) prog_val_ = prog_acc_;
+                else prog_val_ = prog_acc_ / prog_val_;
+                break;
             case '&': prog_val_ = static_cast<int64_t>(a & b); break;
             case '|': prog_val_ = static_cast<int64_t>(a | b); break;
             case '^': prog_val_ = static_cast<int64_t>(a ^ b); break;

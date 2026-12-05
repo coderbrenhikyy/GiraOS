@@ -285,6 +285,7 @@ nvme::Bus* nvme_bus() { return (!g_fw_mode && g_nvme.n) ? &g_nvme : nullptr; }
 const char* nvme_status() { return g_fw_mode ? "modo firmware: o disco NVMe e do driver do UEFI" : g_nvme.desc; }
 bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
 bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
+bool delete_boot_file(const char* path) { return can_write_boot_volume() && fw::delete_file(path); }
 const char* cpu_features()    { return cpu::features().summary; }
 
 const char* arch_name()    { return "x86_64 (AMD64)"; }

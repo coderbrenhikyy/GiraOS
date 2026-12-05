@@ -57,6 +57,7 @@ bool        save_settings(const BootInfo& info, const PersistedSettings& s);
 const char* boot_mode_name();                    // "nativo" / "firmware UEFI"
 bool        can_write_boot_volume();             // gravacao persistente disponivel?
 bool        write_boot_file(const char* path, const void* data, size_t size); // caminho relativo a raiz do volume
+bool        delete_boot_file(const char* path);  // remove arquivo relativo a raiz do volume de boot
 const char* cpu_features();                      // extensoes detectadas (SSE4.2/AVX2/NEON/SVE2/...)
 } // namespace hal
 

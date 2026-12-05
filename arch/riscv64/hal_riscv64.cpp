@@ -86,6 +86,7 @@ const char* timer_source()   { return "RISC-V CSR rdtime (10 MHz)"; }
 const char* boot_mode_name() { return g_fw_mode ? "firmware UEFI" : "nativo"; }
 bool        can_write_boot_volume() { return g_fw_mode && fw::can_write(); }
 bool        write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
+bool        delete_boot_file(const char* path) { return can_write_boot_volume() && fw::delete_file(path); }
 const char* cpu_features()   { return "RV64GC (IMAFDC)"; }
 
 uint64_t read_ticks() {
