@@ -154,17 +154,52 @@ public:
     void vline(int32_t x, int32_t y0, int32_t y1, Color c) { if (y1 > y0) fill_rect(x, y0, 1, y1 - y0, c); }
 
     void vgradient(Rect r, Color top, Color bottom) {
-        if (r.h <= 0) return;
-        for (int32_t i = 0; i < r.h; ++i) {
-            uint32_t t = static_cast<uint32_t>((i * 255) / kstd::max_i32(1, r.h - 1));
-            fill_rect(r.x, r.y + i, r.w, 1, mix(top, bottom, t));
+        if (!target_ || r.w <= 0 || r.h <= 0) return;
+        Rect vis = r.intersect(clip_);
+        if (vis.empty()) return;
+        int32_t denom = kstd::max_i32(1, r.h - 1);
+        for (int32_t py = vis.y; py < vis.bottom(); ++py) {
+            uint32_t t = static_cast<uint32_t>(((py - r.y) * 255) / denom);
+            Color c = mix(top, bottom, t);
+            if (c.a == 0) continue;
+            uint32_t* row = target_ + static_cast<size_t>(py) * stride_ + vis.x;
+            uint32_t px = pack(c);
+            if (c.a == 255) pix::fill(row, px, static_cast<size_t>(vis.w));
+            else pix::blend_span(row, px, c.a, static_cast<size_t>(vis.w));
         }
     }
     void hgradient(Rect r, Color left, Color right) {
-        if (r.w <= 0) return;
-        for (int32_t i = 0; i < r.w; ++i) {
-            uint32_t t = static_cast<uint32_t>((i * 255) / kstd::max_i32(1, r.w - 1));
-            fill_rect(r.x + i, r.y, 1, r.h, mix(left, right, t));
+        if (!target_ || r.w <= 0 || r.h <= 0 || (left.a == 0 && right.a == 0)) return;
+        Rect vis = r.intersect(clip_);
+        if (vis.empty()) return;
+        int32_t denom = kstd::max_i32(1, r.w - 1);
+        if (left.a == 255 && right.a == 255) {
+            uint32_t strip[256];
+            for (int32_t ox = vis.x; ox < vis.right(); ox += 256) {
+                int32_t cw = kstd::min_i32(256, vis.right() - ox);
+                for (int32_t k = 0; k < cw; ++k) {
+                    uint32_t t = static_cast<uint32_t>(((ox + k - r.x) * 255) / denom);
+                    strip[k] = pack(mix(left, right, t));
+                }
+                for (int32_t py = vis.y; py < vis.bottom(); ++py)
+                    memcpy(target_ + static_cast<size_t>(py) * stride_ + ox, strip, static_cast<size_t>(cw) * 4);
+            }
+            return;
+        }
+        Color cols[256];
+        for (int32_t ox = vis.x; ox < vis.right(); ox += 256) {
+            int32_t cw = kstd::min_i32(256, vis.right() - ox);
+            for (int32_t k = 0; k < cw; ++k) {
+                uint32_t t = static_cast<uint32_t>(((ox + k - r.x) * 255) / denom);
+                cols[k] = mix(left, right, t);
+            }
+            for (int32_t py = vis.y; py < vis.bottom(); ++py) {
+                uint32_t* row = target_ + static_cast<size_t>(py) * stride_ + ox;
+                for (int32_t k = 0; k < cw; ++k) {
+                    if (cols[k].a == 255) row[k] = pack(cols[k]);
+                    else if (cols[k].a) row[k] = pix::blend(row[k], pack(cols[k]), cols[k].a);
+                }
+            }
         }
     }
 
@@ -192,21 +227,45 @@ public:
         Rect s = {r.x - blur, r.y - blur + dy, r.w + 2 * blur, r.h + 2 * blur};
         Rect vis = s.intersect(clip_);
         if (vis.empty()) return;
+        int32_t rad_i = kstd::min_i32(radius, kstd::min_i32(r.w, r.h) / 2);
         float hw = r.w * 0.5f, hh = r.h * 0.5f;
         float cxf = r.x + hw, cyf = r.y + hh + static_cast<float>(dy);
-        float rad = static_cast<float>(kstd::min_i32(radius, kstd::min_i32(r.w, r.h) / 2));
-        float inv_blur = 1.0f / static_cast<float>(blur);
+        float rad = static_cast<float>(rad_i);
+        float blur_f = static_cast<float>(blur);
+        float inv_blur = 1.0f / blur_f;
+        int32_t mid_x0 = kstd::max_i32(vis.x, r.x + rad_i);
+        int32_t mid_x1 = kstd::min_i32(vis.right(), r.right() - rad_i);
+        auto eval_a = [&](float d) -> uint32_t {
+            if (d >= blur_f) return 0;
+            float t = d <= 0.0f ? 0.0f : d * inv_blur;
+            float f = 1.0f - t;
+            f = f * f * (d <= 0.0f ? 1.0f : (1.0f - 0.3f * t));
+            return static_cast<uint32_t>(f * alpha);
+        };
         for (int32_t y = vis.y; y < vis.bottom(); ++y) {
             uint32_t* row = target_ + static_cast<size_t>(y) * stride_;
             bool row_inside = y >= r.y + radius && y < r.bottom() - radius;
+            float dyf = y + 0.5f - cyf;
+            float ay = gfont::fabsf_(dyf);
+            bool flat_v = (ay <= hh - rad);
+            if (!row_inside && mid_x1 > mid_x0 && !flat_v) {
+                // Topo ou base da sombra: o miolo horizontal tem distancia constante -> blend_span vetorial.
+                for (int32_t x = vis.x; x < mid_x0; ++x) {
+                    uint32_t a = eval_a(rr_sdf(x + 0.5f - cxf, dyf, hw, hh, rad));
+                    if (a) row[x] = pix::blend(row[x], 0xFF000000u, a);
+                }
+                uint32_t ma = eval_a(ay - hh);
+                if (ma) pix::blend_span(row + mid_x0, 0xFF000000u, ma, static_cast<size_t>(mid_x1 - mid_x0));
+                for (int32_t x = mid_x1; x < vis.right(); ++x) {
+                    uint32_t a = eval_a(rr_sdf(x + 0.5f - cxf, dyf, hw, hh, rad));
+                    if (a) row[x] = pix::blend(row[x], 0xFF000000u, a);
+                }
+                continue;
+            }
             for (int32_t x = vis.x; x < vis.right(); ++x) {
                 if (row_inside && x >= r.x && x < r.right()) { x = r.right() - 1; continue; } // miolo coberto pela janela
-                float d = rr_sdf(x + 0.5f - cxf, y + 0.5f - cyf, hw, hh, rad);
-                if (d >= static_cast<float>(blur)) continue;
-                float t = d <= 0 ? 0.0f : d * inv_blur;
-                float f = (1.0f - t);
-                f = f * f * (d <= 0 ? 1.0f : (1.0f - 0.3f * t));
-                uint32_t a = static_cast<uint32_t>(f * alpha);
+                float d = flat_v ? (gfont::fabsf_(x + 0.5f - cxf) - hw) : rr_sdf(x + 0.5f - cxf, dyf, hw, hh, rad);
+                uint32_t a = eval_a(d);
                 if (a) row[x] = pix::blend(row[x], 0xFF000000u, a);
             }
         }
@@ -357,15 +416,25 @@ public:
         // 3. amplia (bilinear) + tinta + saturacao leve, mascarado pelo retangulo arredondado
         float hw = r.w * 0.5f, hh = r.h * 0.5f, cxf = r.x + hw, cyf = r.y + hh;
         float rad = static_cast<float>(kstd::min_i32(radius, kstd::min_i32(r.w, r.h) / 2));
+        uint32_t tp = pack(tint);
         uint32_t ta = tint.a;
         for (int32_t y = vis.y; y < vis.bottom(); ++y) {
             uint32_t* row = target_ + static_cast<size_t>(y) * stride_;
             int32_t fyq = ((y - gy0 * F) * 256 - 128 * (F - 1)) / F;
             int32_t j0 = kstd::clamp_i32(fyq >> 8, 0, gh - 2), fy = kstd::clamp_i32(fyq - j0 * 256, 0, 255);
             bool edge_row = y < r.y + radius || y >= r.bottom() - radius;
+            if (!edge_row || radius == 0) {
+                for (int32_t x = vis.x; x < vis.right(); ++x) {
+                    int32_t fxq = ((x - gx0 * F) * 256 - 128 * (F - 1)) / F;
+                    int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, gw - 2), fx = kstd::clamp_i32(fxq - i0 * 256, 0, 255);
+                    uint32_t p = bilinear(small_a_, gw, i0, j0, static_cast<uint32_t>(fx), static_cast<uint32_t>(fy));
+                    row[x] = pix::blend(p, tp, ta);
+                }
+                continue;
+            }
             for (int32_t x = vis.x; x < vis.right(); ++x) {
                 uint32_t cov = 256;
-                if (edge_row && (x < r.x + radius || x >= r.right() - radius) && has_corner(corners, x, y, r)) {
+                if ((x < r.x + radius || x >= r.right() - radius) && has_corner(corners, x, y, r)) {
                     float d = rr_sdf(x + 0.5f - cxf, y + 0.5f - cyf, hw, hh, rad);
                     float cf = 0.5f - d;
                     if (cf <= 0) continue;
@@ -374,8 +443,7 @@ public:
                 int32_t fxq = ((x - gx0 * F) * 256 - 128 * (F - 1)) / F;
                 int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, gw - 2), fx = kstd::clamp_i32(fxq - i0 * 256, 0, 255);
                 uint32_t p = bilinear(small_a_, gw, i0, j0, static_cast<uint32_t>(fx), static_cast<uint32_t>(fy));
-                // tinta + "luminosidade" (mistura com a cor da tinta)
-                uint32_t out = pix::blend(p, pack(tint), ta);
+                uint32_t out = pix::blend(p, tp, ta);
                 row[x] = cov >= 256 ? out : pix::blend(row[x], out, cov > 255 ? 255 : cov);
             }
         }
@@ -439,11 +507,13 @@ public:
         if (!str || !target_) return x;
         gfont::Metrics m = metrics(f);
         int32_t base = y + m.ascent;
+        bool y_vis = (y + m.line + m.descent > clip_.y) && (y - m.descent < clip_.bottom()) && c.a > 0;
         auto& e = gfont::engine();
         bool clip_dots = max_w > 0 && text_width(str, f) > max_w;
         int32_t ell = clip_dots ? e.advance_q(0x2026, f) : 0;
         int32_t limit = clip_dots ? (x + max_w) * 64 - ell : 0x7FFFFFFF;
         int32_t pen = x * 64;
+        int32_t clip_r_q = (clip_.right() + 2) * 64;
         uint32_t prev = 0;
         const char* p = str;
         while (*p) {
@@ -451,8 +521,11 @@ public:
             if (cp == '\n') break;
             if (prev) pen += e.kern_q(prev, cp, f);
             int32_t adv = e.advance_q(cp, f);
-            if (clip_dots && pen + adv > limit) { draw_glyph_q(pen, base, 0x2026, c, f); return (pen + ell + 32) >> 6; }
-            if (cp != ' ') draw_glyph_q(pen, base, cp, c, f);
+            if (clip_dots && pen + adv > limit) {
+                if (y_vis && pen < clip_r_q) draw_glyph_q(pen, base, 0x2026, c, f);
+                return (pen + ell + 32) >> 6;
+            }
+            if (y_vis && cp != ' ' && pen < clip_r_q) draw_glyph_q(pen, base, cp, c, f);
             pen += adv;
             prev = cp;
         }
@@ -568,17 +641,22 @@ public:
     // Escala bilinear de uma imagem 0xAARRGGBB para dst (alfa respeitado).
     void blit_scaled(Rect dst, const uint32_t* src, int32_t sw, int32_t sh, int32_t stride, bool use_alpha = false) {
         Rect vis = dst.intersect(clip_);
-        if (vis.empty() || !target_ || sw <= 0 || sh <= 0) return;
+        if (vis.empty() || !target_ || sw <= 0 || sh <= 0 || dst.w <= 0 || dst.h <= 0) return;
+        const int64_t step_x = (static_cast<int64_t>(sw) << 16) / dst.w;
+        const int64_t x_start = ((static_cast<int64_t>(vis.x - dst.x) * 2 + 1) * (static_cast<int64_t>(sw) << 15)) / dst.w - 32768;
+        const int32_t max_i0 = kstd::max_i32(0, sw - 2);
+        const int32_t max_j0 = kstd::max_i32(0, sh - 2);
+        const bool nx = sw > 1, ny = sh > 1;
         for (int32_t y = vis.y; y < vis.bottom(); ++y) {
             int32_t fyq = static_cast<int32_t>((static_cast<int64_t>(y - dst.y) * 2 + 1) * sh * 128 / dst.h) - 128;
-            int32_t j0 = kstd::clamp_i32(fyq >> 8, 0, kstd::max_i32(0, sh - 2)), fy = kstd::clamp_i32(fyq - j0 * 256, 0, 255);
-            if (sh == 1) fy = 0;
+            int32_t j0 = kstd::clamp_i32(fyq >> 8, 0, max_j0), fy = ny ? kstd::clamp_i32(fyq - j0 * 256, 0, 255) : 0;
             uint32_t* row = target_ + static_cast<size_t>(y) * stride_;
-            for (int32_t x = vis.x; x < vis.right(); ++x) {
-                int32_t fxq = static_cast<int32_t>((static_cast<int64_t>(x - dst.x) * 2 + 1) * sw * 128 / dst.w) - 128;
-                int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, kstd::max_i32(0, sw - 2)), fx = kstd::clamp_i32(fxq - i0 * 256, 0, 255);
-                if (sw == 1) fx = 0;
-                uint32_t p = bilinear_argb(src, stride, i0, j0, sw > 1, sh > 1, static_cast<uint32_t>(fx), static_cast<uint32_t>(fy));
+            int64_t fx16 = x_start;
+            for (int32_t x = vis.x; x < vis.right(); ++x, fx16 += step_x) {
+                int32_t fxq = static_cast<int32_t>(fx16 >> 8);
+                int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, max_i0);
+                uint32_t fx = nx ? static_cast<uint32_t>(kstd::clamp_i32(fxq - i0 * 256, 0, 255)) : 0u;
+                uint32_t p = bilinear_argb(src, stride, i0, j0, nx, ny, fx, static_cast<uint32_t>(fy));
                 uint32_t a = use_alpha ? (p >> 24) : 255;
                 if (a >= 255) row[x] = p | 0xFF000000u;
                 else if (a) row[x] = pix::blend(row[x], p, a);
@@ -735,11 +813,12 @@ private:
             uint32_t* row = target_ + static_cast<size_t>(y) * stride_;
             bool edge_row = y < r.y + radius || y >= r.bottom() - radius;
             if (stroke > 0) {
-                bool tb = y < r.y + band || y >= r.bottom() - band || edge_row;
+                bool tb = y < r.y + band || y >= r.bottom() - band;
                 if (tb) {
                     for (int32_t x = vis.x; x < vis.right(); ++x) stroke_px(row, x, y, r, corners, cxf, cyf, hw, hh, rad, stroke, px, c.a);
                 } else {
-                    int32_t lx1 = kstd::min_i32(vis.right(), r.x + band), rx0 = kstd::max_i32(vis.x, r.right() - band);
+                    int32_t side = edge_row ? (radius + band) : band;
+                    int32_t lx1 = kstd::min_i32(vis.right(), r.x + side), rx0 = kstd::max_i32(vis.x, r.right() - side);
                     for (int32_t x = vis.x; x < lx1; ++x) stroke_px(row, x, y, r, corners, cxf, cyf, hw, hh, rad, stroke, px, c.a);
                     for (int32_t x = kstd::max_i32(rx0, lx1); x < vis.right(); ++x) stroke_px(row, x, y, r, corners, cxf, cyf, hw, hh, rad, stroke, px, c.a);
                 }
@@ -790,25 +869,67 @@ private:
     }
 
     static void box_blur(uint32_t* a, uint32_t* tmp, int32_t w, int32_t h, int32_t rad) {
-        int32_t div = rad * 2 + 1;
+        if (w <= 0 || h <= 0) return;
+        const uint32_t div = static_cast<uint32_t>(rad * 2 + 1);
+        const uint32_t inv = (65536u + div / 2) / div;
         for (int32_t y = 0; y < h; ++y) { // horizontal a -> tmp
-            uint32_t* s = a + y * w; uint32_t* d = tmp + y * w;
+            const uint32_t* s = a + static_cast<size_t>(y) * w;
+            uint32_t* d = tmp + static_cast<size_t>(y) * w;
             int32_t sr = 0, sg = 0, sb = 0;
-            for (int32_t i = -rad; i <= rad; ++i) { uint32_t p = s[kstd::clamp_i32(i, 0, w - 1)]; sr += (p >> 16) & 255; sg += (p >> 8) & 255; sb += p & 255; }
+            for (int32_t i = -rad; i <= rad; ++i) {
+                uint32_t p = s[kstd::clamp_i32(i, 0, w - 1)];
+                sr += (p >> 16) & 255; sg += (p >> 8) & 255; sb += p & 255;
+            }
             for (int32_t x = 0; x < w; ++x) {
-                d[x] = (static_cast<uint32_t>(sr / div) << 16) | (static_cast<uint32_t>(sg / div) << 8) | static_cast<uint32_t>(sb / div);
-                uint32_t po = s[kstd::clamp_i32(x - rad, 0, w - 1)], pn = s[kstd::clamp_i32(x + rad + 1, 0, w - 1)];
+                d[x] = (((static_cast<uint32_t>(sr) * inv) >> 16) << 16) |
+                       (((static_cast<uint32_t>(sg) * inv) >> 16) << 8)  |
+                        ((static_cast<uint32_t>(sb) * inv) >> 16);
+                uint32_t po = s[kstd::clamp_i32(x - rad, 0, w - 1)];
+                uint32_t pn = s[kstd::clamp_i32(x + rad + 1, 0, w - 1)];
                 sr += static_cast<int32_t>((pn >> 16) & 255) - static_cast<int32_t>((po >> 16) & 255);
                 sg += static_cast<int32_t>((pn >> 8) & 255) - static_cast<int32_t>((po >> 8) & 255);
                 sb += static_cast<int32_t>(pn & 255) - static_cast<int32_t>(po & 255);
             }
         }
-        for (int32_t x = 0; x < w; ++x) { // vertical tmp -> a
-            int32_t sr = 0, sg = 0, sb = 0;
-            for (int32_t i = -rad; i <= rad; ++i) { uint32_t p = tmp[kstd::clamp_i32(i, 0, h - 1) * w + x]; sr += (p >> 16) & 255; sg += (p >> 8) & 255; sb += p & 255; }
+        if (w <= 512) {
+            // Passo vertical por linhas (cache-friendly): le tmp e escreve a sequencialmente.
+            int32_t sr[512], sg[512], sb[512];
+            for (int32_t x = 0; x < w; ++x) sr[x] = sg[x] = sb[x] = 0;
+            for (int32_t i = -rad; i <= rad; ++i) {
+                const uint32_t* row = tmp + static_cast<size_t>(kstd::clamp_i32(i, 0, h - 1)) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    uint32_t p = row[x];
+                    sr[x] += (p >> 16) & 255; sg[x] += (p >> 8) & 255; sb[x] += p & 255;
+                }
+            }
             for (int32_t y = 0; y < h; ++y) {
-                a[y * w + x] = (static_cast<uint32_t>(sr / div) << 16) | (static_cast<uint32_t>(sg / div) << 8) | static_cast<uint32_t>(sb / div);
-                uint32_t po = tmp[kstd::clamp_i32(y - rad, 0, h - 1) * w + x], pn = tmp[kstd::clamp_i32(y + rad + 1, 0, h - 1) * w + x];
+                uint32_t* dst = a + static_cast<size_t>(y) * w;
+                const uint32_t* ro = tmp + static_cast<size_t>(kstd::clamp_i32(y - rad, 0, h - 1)) * w;
+                const uint32_t* rn = tmp + static_cast<size_t>(kstd::clamp_i32(y + rad + 1, 0, h - 1)) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    dst[x] = (((static_cast<uint32_t>(sr[x]) * inv) >> 16) << 16) |
+                             (((static_cast<uint32_t>(sg[x]) * inv) >> 16) << 8)  |
+                              ((static_cast<uint32_t>(sb[x]) * inv) >> 16);
+                    uint32_t po = ro[x], pn = rn[x];
+                    sr[x] += static_cast<int32_t>((pn >> 16) & 255) - static_cast<int32_t>((po >> 16) & 255);
+                    sg[x] += static_cast<int32_t>((pn >> 8) & 255) - static_cast<int32_t>((po >> 8) & 255);
+                    sb[x] += static_cast<int32_t>(pn & 255) - static_cast<int32_t>(po & 255);
+                }
+            }
+            return;
+        }
+        for (int32_t x = 0; x < w; ++x) { // fallback para larguras > 512
+            int32_t sr = 0, sg = 0, sb = 0;
+            for (int32_t i = -rad; i <= rad; ++i) {
+                uint32_t p = tmp[static_cast<size_t>(kstd::clamp_i32(i, 0, h - 1)) * w + x];
+                sr += (p >> 16) & 255; sg += (p >> 8) & 255; sb += p & 255;
+            }
+            for (int32_t y = 0; y < h; ++y) {
+                a[static_cast<size_t>(y) * w + x] = (((static_cast<uint32_t>(sr) * inv) >> 16) << 16) |
+                                                    (((static_cast<uint32_t>(sg) * inv) >> 16) << 8)  |
+                                                     ((static_cast<uint32_t>(sb) * inv) >> 16);
+                uint32_t po = tmp[static_cast<size_t>(kstd::clamp_i32(y - rad, 0, h - 1)) * w + x];
+                uint32_t pn = tmp[static_cast<size_t>(kstd::clamp_i32(y + rad + 1, 0, h - 1)) * w + x];
                 sr += static_cast<int32_t>((pn >> 16) & 255) - static_cast<int32_t>((po >> 16) & 255);
                 sg += static_cast<int32_t>((pn >> 8) & 255) - static_cast<int32_t>((po >> 8) & 255);
                 sb += static_cast<int32_t>(pn & 255) - static_cast<int32_t>(po & 255);

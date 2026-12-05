@@ -610,7 +610,7 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
             e.crc = fcrc;
             e.method = static_cast<uint16_t>((comp >> 7) & 7);
             e.data_off = hend;
-            e.supported = e.is_dir || (e.method == 0 && !(comp & 0x40) && dsize <= n - hend);
+            e.supported = e.is_dir || (e.method == 0 && !(comp & 0x40) && e.size == e.packed && dsize <= n - hend);
             L.entries.push(e);
         } else if (type == 5) {
             return true;
@@ -649,8 +649,8 @@ inline bool list_rar4(const uint8_t* d, size_t n, Listing& L) {
             e.is_dir = (flags & 0xE0) == 0xE0;
             e.method = method == 0x30 ? 0 : method;
             e.data_off = p + hsize;
-            e.supported = e.is_dir || (method == 0x30 && !(flags & 0x04) && e.data_off + e.packed <= n);
             if (e.is_dir) e.size = 0;
+            e.supported = e.is_dir || (method == 0x30 && !(flags & 0x04) && e.size == e.packed && e.data_off <= n && e.packed <= n - e.data_off);
             L.entries.push(e);
         } else if (type == 0x7B) {
             return true;
@@ -673,7 +673,7 @@ inline bool extract_entry(const uint8_t* d, size_t n, Kind kind, const Entry& e,
     auto fail = [&](const char* m) { if (err) *err = m; return false; };
     if (e.is_dir) return true;
     if (!e.supported) return fail(kind == Kind::RAR ? "metodo RAR comprimido nao suportado (somente blocos armazenados)" : "metodo nao suportado");
-    if (e.data_off + e.packed > n) return fail("dados truncados");
+    if (e.data_off > n || e.packed > n - e.data_off) return fail("dados truncados");
     if (kind == Kind::ZIP || kind == Kind::APK || kind == Kind::GAPP) {
         if (e.method == 0) { if (!out.append(d + e.data_off, e.packed)) return fail("sem memoria"); }
         else {
@@ -684,6 +684,7 @@ inline bool extract_entry(const uint8_t* d, size_t n, Kind kind, const Entry& e,
         if (crc32(out.data, out.size) != e.crc) return fail("CRC32 invalido");
         return true;
     }
+    if (e.size > n - e.data_off) return fail("tamanho fora dos limites");
     if (!out.append(d + e.data_off, e.size)) return fail("sem memoria");
     if (kind == Kind::RAR && crc32(out.data, out.size) != e.crc) return fail("CRC32 invalido");
     return true;
@@ -712,6 +713,7 @@ inline bool list_any(const char* name, const uint8_t* d, size_t n, Listing& L, k
                 size_t l = kstd::strlen(e.name);
                 if (l > 3 && ends_with_ci(e.name, ".gz")) e.name[l - 3] = 0;
             }
+            normalize_name(e.name);
             e.size = e.packed = base_len;
             e.supported = true;
             L.entries.push(e);
@@ -723,7 +725,66 @@ inline bool list_any(const char* name, const uint8_t* d, size_t n, Listing& L, k
 
 struct ExtractResult { uint32_t files = 0, dirs = 0, failed = 0; uint64_t bytes = 0; const char* last_error = nullptr; };
 
-// Extrai tudo para `dest` no OmniFS, recriando a hierarquia.
+// Verifica que o caminho da entrada e estritamente relativo e sem ".." ou barras iniciais (anti Zip-Slip).
+inline bool is_safe_archive_path(const char* p) {
+    if (!p || !*p || p[0] == '/' || p[0] == '\\') return false;
+    const char* s = p;
+    while (*s) {
+        const char* e = s;
+        while (*e && *e != '/') ++e;
+        size_t len = static_cast<size_t>(e - s);
+        if (len == 0 || len >= 64) return false;
+        char seg[64];
+        memcpy(seg, s, len);
+        seg[len] = 0;
+        if (!OmniFS::valid_name(seg)) return false;
+        s = *e ? e + 1 : e;
+    }
+    return true;
+}
+
+// Normaliza segmentos "." (ex.: "./arq.txt" -> "arq.txt", "./" -> ""), rejeitando caminhos absolutos, "\\" e "..".
+// Retorna true se seguro; is_root_self=true quando o caminho resolve para o proprio diretorio destino ("./").
+inline bool normalize_archive_relpath(const char* raw, char* out, size_t cap, bool& is_root_self) {
+    is_root_self = false;
+    if (!raw || !*raw || raw[0] == '/' || raw[0] == '\\') return false;
+    size_t o = 0;
+    const char* s = raw;
+    bool saw_dot = false;
+    while (*s) {
+        while (*s == '/') ++s;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && *e != '/') {
+            if (*e == '\\' || static_cast<uint8_t>(*e) < 0x20) return false;
+            ++e;
+        }
+        size_t len = static_cast<size_t>(e - s);
+        if (len == 1 && s[0] == '.') { saw_dot = true; s = *e ? e + 1 : e; continue; }
+        if (len == 2 && s[0] == '.' && s[1] == '.') return false;
+        if (len == 0 || len >= 64) return false;
+        char seg[64];
+        memcpy(seg, s, len);
+        seg[len] = 0;
+        if (!OmniFS::valid_name(seg)) return false;
+        if (o > 0) {
+            if (o + 1 >= cap) return false;
+            out[o++] = '/';
+        }
+        if (o + len >= cap) return false;
+        memcpy(out + o, seg, len);
+        o += len;
+        s = *e ? e + 1 : e;
+    }
+    out[o] = 0;
+    if (o == 0) {
+        if (saw_dot) { is_root_self = true; return true; }
+        return false;
+    }
+    return is_safe_archive_path(out);
+}
+
+// Extrai tudo para `dest` no OmniFS, recriando a hierarquia sem permitir escapes.
 inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const uint8_t* d, size_t n) {
     ExtractResult r;
     Listing L;
@@ -735,14 +796,22 @@ inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const u
     for (size_t i = 0; i < L.entries.size; ++i) {
         const Entry& e = L.entries[i];
         char dir[256], leaf[64];
-        kstd::strcpy_safe(dir, e.name, sizeof(dir));
-        // impede escapes com "..": componentes sao validados por mkdirs/valid_name
+        bool is_root_self = false;
+        if (!normalize_archive_relpath(e.name, dir, sizeof(dir), is_root_self)) {
+            ++r.failed;
+            r.last_error = "caminho invalido/traversal bloqueado";
+            continue;
+        }
+        if (is_root_self) {
+            // Entrada "./" refere-se ao proprio diretorio destino: no-op valido.
+            continue;
+        }
         char* slash = nullptr;
         for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
         int parent = dest;
-        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs(dest, dir); }
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs_rel(dest, dir); }
         else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
-        if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.failed; continue; }
+        if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.failed; r.last_error = "nome invalido"; continue; }
         if (e.is_dir) {
             if (fs.find_child(parent, leaf) < 0) fs.create(parent, leaf, true);
             ++r.dirs;

@@ -1,0 +1,180 @@
+name: GiraOS Elite CI & Release Artifacts
+
+on:
+  push:
+    branches:
+      - main
+      - ccr-1980f371-zt7ee6
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-artifacts:
+    name: Build 4 Archs (-Werror) & Bootable Images
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation & image toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm xorriso mtools dosfstools python3
+
+      - name: Cross-compile x86_64, ARM64, ARMv7-A and RISC-V 64 (-Werror)
+        run: ./build.sh
+
+      - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
+        run: |
+          VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
+          echo "GIRAOS_VER=$VER" >> "$GITHUB_ENV"
+          mkdir -p dist/EFI/x86_64 dist/EFI/arm64 dist/EFI/armv7
+
+          cp build/x86_64/EFI/BOOT/BOOTX64.EFI dist/EFI/x86_64/BOOTX64.EFI
+          cp build/arm64/EFI/BOOT/BOOTAA64.EFI dist/EFI/arm64/BOOTAA64.EFI
+          cp build/armv7/EFI/BOOT/BOOTARM.EFI  dist/EFI/armv7/BOOTARM.EFI
+          tar -czf "dist/giraos-v${VER}-riscv64-objs.tar.gz" -C build/riscv64 .
+
+          python3 tools/make_iso.py --arch x86_64 --out "dist/giraos-v${VER}-x86_64.iso"
+          python3 tools/make_iso.py --arch arm64  --out "dist/giraos-v${VER}-arm64.iso"
+
+          python3 tools/make_sd_image.py --out "dist/giraos-v${VER}-rpi-arm64.img"
+          python3 tools/make_sd_image.py --verify "dist/giraos-v${VER}-rpi-arm64.img"
+          gzip -k -9 "dist/giraos-v${VER}-rpi-arm64.img"
+          rm -f "dist/giraos-v${VER}-rpi-arm64.img"
+
+          (cd dist && find . -type f ! -name SHA256SUMS.txt | sort | xargs sha256sum > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - name: Upload downloadable binaries & bootable images
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
+          path: dist/
+          retention-days: 90
+
+      - name: Upload raw EFI build tree for QEMU verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: |
+            build/x86_64/EFI/BOOT/BOOTX64.EFI
+            build/arm64/EFI/BOOT/BOOTAA64.EFI
+            build/armv7/EFI/BOOT/BOOTARM.EFI
+          retention-days: 7
+
+  simulator-asan-ubsan:
+    name: Host Simulator (ASan + UBSan + Native ELFs + Exports)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install simulator & fixture dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs
+
+      - name: Generate real media, binary & reference fixtures
+        run: python3 tests/make_fixtures.py build/fixtures
+
+      - name: Compile host simulator with ASan + UBSan (parallel)
+        run: |
+          mkdir -p build/host build/screens build/forge build/vitrine
+          FLAGS="-std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+          printf '%s\n' kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp tests/sock_bridge.cpp \
+            | xargs -P "$(nproc)" -I{} bash -c "g++ $FLAGS -c '{}' -o build/host/\$(basename '{}' .cpp).o"
+          g++ $FLAGS build/host/main.o build/host/hal_host.o build/host/host_sim.o build/host/sock_bridge.o \
+            -o build/host/giraos_sim
+
+      - name: Run unit tests, native ELFs, scenarios, showcase & export verification
+        run: |
+          FIX=build/fixtures
+          rm -f "$FIX/tls/portas.txt"
+          python3 tests/tls_server.py "$FIX/tls" &
+          TLS_PID=$!
+          trap 'kill $TLS_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 100); do [[ -f "$FIX/tls/portas.txt" ]] && break; sleep 0.1; done
+
+          echo "=== Unit tests (ASan + UBSan) ==="
+          ./build/host/giraos_sim unit "$FIX"
+
+          echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
+          for app in c_app c_torture conta_cpp; do
+            set +e
+            ./build/forge/$app.x64.elf > "build/forge/$app.native.out"
+            rc=$?
+            set -e
+            if ! cmp -s "build/forge/$app.native.out" "$FIX/ref/repo_$app.out" || [[ "$rc" != "$(cat "$FIX/ref/repo_$app.rc")" ]]; then
+              echo "  [FALHA] $app: saida nativa difere do gcc/g++"
+              exit 1
+            fi
+            echo "  [OK] $app: saida e codigo de saida ($rc) identicos ao gcc/g++"
+          done
+
+          echo "=== Multi-resolution scenarios ==="
+          ./build/host/giraos_sim scenario build/screens 640 480 640 1 "$FIX"
+          ./build/host/giraos_sim scenario build/screens 1366 768 1376 0 "$FIX"
+          ./build/host/giraos_sim scenario build/screens 1920 1080 1920 1 "$FIX"
+          ./build/host/giraos_sim scenario build/screens 3840 2160 3840 1 "$FIX"
+
+          echo "=== Full 21-app Showcase (1280x720) ==="
+          ./build/host/giraos_sim showcase build/vitrine 1280 720 "$FIX"
+
+          echo "=== Independent export verification (Pillow, wave, ffmpeg) ==="
+          python3 tests/check_exports.py \
+            build/vitrine/lume_exportado.jpg \
+            build/vitrine/lume_exportado.png \
+            build/vitrine/estudio_exportado.wav \
+            --revela build/vitrine/revela_exportado.mp4 build/vitrine/revela_exportado.yuv build/vitrine/revela_trilha.wav \
+            --gif build/vitrine/v14_perfil_video.gif
+
+  qemu-hardware-verify:
+    name: QEMU Real UEFI Hardware Boot (v1.4 + v1.5 + v1.7 x86_64/ARM64/ARMv7)
+    needs: build-artifacts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled EFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: build/
+
+      - name: Install QEMU & UEFI firmware (OVMF / AAVMF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 qemu-efi-arm \
+            dosfstools mtools python3 python3-pil
+
+      - name: Run QEMU v1.7 verification (x86_64 AES-NI+PCLMULQDQ+SHA-NI & ARM64 ARMv8-AES+PMULL+SHA2 + bench + pipes)
+        run: python3 -u tests/qemu_v17_test.py build/qemu/v17
+
+      - name: Run QEMU v1.5 verification (x86_64 ACPI/SMBIOS power + 30/60Hz + audit)
+        run: python3 -u tests/qemu_v15_test.py build/qemu/v15
+
+      - name: Run QEMU v1.4 verification (x86_64 e1000 + IPv6 + HTTP auto-driver + ARMv7 UEFI)
+        run: python3 -u tests/qemu_v14_test.py build/qemu/v14
+
+      - name: Upload QEMU logs & screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-qemu-verification
+          path: build/qemu/
+          retention-days: 14

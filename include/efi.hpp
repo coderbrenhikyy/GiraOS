@@ -402,6 +402,17 @@ struct EFI_SIMPLE_NETWORK_PROTOCOL {
 };
 constexpr uint32_t SNP_RX_UNICAST = 0x01, SNP_RX_MULTICAST = 0x02, SNP_RX_BROADCAST = 0x04;
 
+struct EFI_BATTERY_CHARGING_PROTOCOL {
+    EFI_STATUS (*GetBatteryStatus)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t* StateOfCharge,
+                                   uint32_t* RatedCapacity, int32_t* ChargeCurrent);
+    EFI_STATUS (*ChargeBattery)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t MaximumCurrent,
+                                uint32_t TargetStateOfCharge, void* CompletionToken);
+    EFI_STATUS (*GetBatteryInformation)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t* StateOfCharge,
+                                        int32_t* CurrentIntoBattery, uint32_t* BatteryTerminalVoltage,
+                                        int32_t* BatteryTemperature, uint32_t* USBCableVoltage,
+                                        uint32_t* USBCableCurrent);
+};
+
 namespace EfiGuid {
 constexpr EFI_GUID RNG            = {0x3152bca5, 0xeade, 0x433d, {0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44}};
 constexpr EFI_GUID GOP            = {0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
@@ -419,6 +430,7 @@ constexpr EFI_GUID DTB            = {0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0x
 constexpr EFI_GUID SMBIOS3        = {0xf2fd1544, 0x9794, 0x4a2c, {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94}};
 constexpr EFI_GUID SMBIOS         = {0xeb9d2d31, 0x2d88, 0x11d3, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 constexpr EFI_GUID DEVICE_PATH    = {0x09576E91, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+constexpr EFI_GUID BATTERY_CHARGING = {0x840cb643, 0x8198, 0x428a, {0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9}};
 } // namespace EfiGuid
 
 // GUID proprio do GiraOS Elite para variaveis NVRAM.

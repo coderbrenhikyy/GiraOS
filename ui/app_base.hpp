@@ -29,6 +29,29 @@ inline bool persist_to_boot_volume(OmniFS& fs, const BootInfo* info, int node) {
     return hal::write_boot_file(rel, n.content, static_cast<size_t>(n.size_bytes));
 }
 
+// Persiste bytes diretamente sob o diretorio relativo do volume de boot (ex.: "imagens", "desenho_1.png").
+inline bool persist_bytes_to_boot_volume(const BootInfo* info, const char* subdir, const char* name, const void* data, size_t size) {
+    if (!info || !hal::can_write_boot_volume() || !name || !*name) return false;
+    char rel[300];
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
+    if (subdir && *subdir) {
+        kstd::strcat_safe(rel, subdir, sizeof(rel));
+        size_t rl = kstd::strlen(rel);
+        if (rl && rel[rl - 1] != '/') kstd::strcat_safe(rel, "/", sizeof(rel));
+    }
+    kstd::strcat_safe(rel, name, sizeof(rel));
+    return hal::write_boot_file(rel, data, size);
+}
+
+// Remove um arquivo correspondente sob /disco/... no volume de boot quando gravavel.
+inline bool delete_from_boot_volume(const BootInfo* info, const char* vfs_path) {
+    if (!info || !hal::can_write_boot_volume() || !vfs_path || !kstd::starts_with(vfs_path, "/disco/")) return false;
+    char rel[300];
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
+    kstd::strcat_safe(rel, vfs_path + 7, sizeof(rel));
+    return hal::delete_boot_file(rel);
+}
+
 enum WinId : uint8_t {
     WIN_EXPLORER = 0, WIN_TASKS = 1, WIN_TERMINAL = 2, WIN_IDE = 3, WIN_PLAYER = 4,
     WIN_SETTINGS = 5, WIN_CALC = 6, WIN_NOTES = 7, WIN_CALENDAR = 8, WIN_PAINT = 9,

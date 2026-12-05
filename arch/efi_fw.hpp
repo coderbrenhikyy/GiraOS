@@ -551,4 +551,36 @@ inline bool write_file(const char* path, const void* data, size_t size) {
     root->Close(root);
     return ok;
 }
+
+inline bool is_safe_boot_relpath(const char* path) {
+    if (!path || !*path || path[0] == '/' || path[0] == '\\') return false;
+    const char* p = path;
+    while (*p) {
+        const char* seg = p;
+        while (*p && *p != '/' && *p != '\\') {
+            if (static_cast<uint8_t>(*p) < 0x20) return false;
+            ++p;
+        }
+        size_t slen = static_cast<size_t>(p - seg);
+        if (slen == 0 || (slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) return false;
+        if (*p) ++p;
+    }
+    return true;
+}
+
+// Remove um arquivo existente no volume de boot (sem permitir traversal).
+inline bool delete_file(const char* path) {
+    if (!is_safe_boot_relpath(path)) return false;
+    EFI_FILE_PROTOCOL* root = open_root();
+    if (!root) return false;
+    uint16_t p16[260];
+    if (!utf8_to_utf16_path(path, p16, 260)) { root->Close(root); return false; }
+    EFI_FILE_PROTOCOL* f = nullptr;
+    bool ok = false;
+    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && f) {
+        ok = (f->Delete(f) == EFI_SUCCESS);
+    }
+    root->Close(root);
+    return ok;
+}
 } // namespace fw

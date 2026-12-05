@@ -227,6 +227,7 @@ inline Thread* schedule(uint32_t c, uint64_t saved_ctx, Why why) {
             else if (cur->pause_req) cur->st = St::PAUSED;
             else cur->st = St::READY;
         }
+        else if (cur->st == St::SLEEPING && cur->kill_req) cur->st = St::DEAD;
         if (cur == cpu.idle && cur->st != St::FAULTED) cur->st = St::READY;   // a ociosa nunca morre
     }
     Thread* next = pick_locked(c, cur, now);

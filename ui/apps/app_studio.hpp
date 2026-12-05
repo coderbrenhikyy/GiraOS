@@ -10,7 +10,7 @@ class StudioApp final : public App {
 public:
     enum Tab : uint8_t { T_INST = 0, T_MIXER, T_FX, TABS };
     enum : int32_t {
-        C_PLAY = 1, C_LOOP, C_EXPORT, C_SAVE, C_DEMO, C_ADD, C_DEL, C_OCT_UP, C_OCT_DN, C_BPM, C_BARS = 20, C_LEN = 30, C_TAB = 40,
+        C_PLAY = 1, C_LOOP, C_EXPORT, C_SAVE, C_DEMO, C_ADD, C_DEL, C_OCT_UP, C_OCT_DN, C_BPM, C_TAP, C_SCALE, C_BARS = 20, C_LEN = 30, C_TAB = 40,
         C_TRACK = 50, C_MUTE = 60, C_SOLO = 70, C_GRID = 80, C_WAVE = 90, C_P = 100, C_MIX = 200, C_FXP = 300
     };
     static constexpr const char* DIR = "/usuarios/admin/Estudio";
@@ -24,6 +24,15 @@ public:
     int  last_frames() const { return static_cast<int>(frames_); }
     float last_peak() const { return peak_; }
     void set_tab(Tab t) { tab_ = t; redraw(); }
+    int  scale_mode() const { return scale_mode_; }
+    void tap_tempo() {
+        if (last_tap_ms_ && now_ > last_tap_ms_ && now_ - last_tap_ms_ < 2000) {
+            float b = 60000.0f / static_cast<float>(now_ - last_tap_ms_);
+            if (b >= 60.0f && b <= 180.0f) song_.bpm = static_cast<float>(static_cast<int>(b + 0.5f));
+        }
+        last_tap_ms_ = now_;
+        redraw();
+    }
 
     void on_open() override { if (!song_.ntracks) { studio::demo(song_); sel_ = 3; base_ = 64; } }
 
@@ -79,6 +88,7 @@ public:
     bool key(const InputEvent& ev) override {
         if (ev.type != InputEvent::Type::KEY || ev.released) return false;
         if (ev.key == Key::CHAR && ev.cp == ' ') { if (playing_) stop(); else play(); return true; }
+        if (ev.key == Key::CHAR && (ev.cp | 0x20) == 't') { tap_tempo(); return true; }
         if (ev.key == Key::UP && sel_ > 0) { --sel_; redraw(); return true; }
         if (ev.key == Key::DOWN && sel_ + 1 < song_.ntracks) { ++sel_; redraw(); return true; }
         return false;
@@ -100,25 +110,58 @@ public:
 private:
     studio::Song  song_{};
     audio::Player* pl_ = nullptr;
-    int      sel_ = 0, base_ = 60, new_len_ = 2, held_ = -1;
+    int      sel_ = 0, base_ = 60, new_len_ = 2, held_ = -1, scale_mode_ = 0; // 0=Livre, 1=C Maior, 2=A Menor, 3=Pentatonica
     Tab      tab_ = T_INST;
     bool     loop_ = false, playing_ = false;
-    uint64_t now_ = 0, play_t0_ = 0, play_ms_ = 0;
+    uint64_t now_ = 0, play_t0_ = 0, play_ms_ = 0, last_tap_ms_ = 0;
     int32_t  pct_ = 100;
     Rect     grid_r_{0, 0, 0, 0};
     int32_t  grid_rows_ = 0, grid_cols_ = 0;
-    Rect     sl_[24] = {};
+    Rect     sl_[32] = {};
     Rect     bpm_r_{0, 0, 0, 0};
     char     export_path_[160] = "";
     size_t   frames_ = 0;
     float    peak_ = 0;
 
+    static bool in_scale(int pitch, int mode) {
+        if (mode == 0) return true;
+        int n = pitch % 12;
+        if (mode == 1 || mode == 2) return n == 0 || n == 2 || n == 4 || n == 5 || n == 7 || n == 9 || n == 11;
+        return n == 0 || n == 2 || n == 4 || n == 7 || n == 9; // pentatonica C
+    }
+
     void redraw() { if (env_.desk) env_.desk->request_redraw(); }
     void notify(const char* m, Tone t = Tone::NORMAL) { if (env_.desk) env_.desk->notify("Estúdio", m, t); }
     static void safe(const char* in, char* out, size_t n) {
+        if (!out || n == 0) return;
         size_t k = 0;
-        for (size_t i = 0; in[i] && k + 1 < n; ++i) { char c = in[i]; if (static_cast<uint8_t>(c) < 32 || c == '/' || c == '\\' || c == ':') c = '_'; out[k++] = c; }
-        while (k > 0 && (static_cast<uint8_t>(out[k - 1]) & 0xC0) == 0xC0) --k;   // nao deixa caractere UTF-8 pela metade
+        size_t i = 0;
+        for (; in && in[i] && k + 1 < n; ++i) {
+            char c = in[i];
+            if (static_cast<uint8_t>(c) < 32 || c == '/' || c == '\\' || c == ':') c = '_';
+            out[k++] = c;
+        }
+        // So remove sequencia UTF-8 final se o corte deixou o ultimo caractere incompleto.
+        if (k > 0) {
+            size_t start = k;
+            while (start > 0 && (static_cast<uint8_t>(out[start - 1]) & 0xC0) == 0x80) --start;
+            if (start > 0) {
+                uint8_t lead = static_cast<uint8_t>(out[start - 1]);
+                size_t need = 1;
+                if ((lead & 0xE0) == 0xC0) need = 2;
+                else if ((lead & 0xF0) == 0xE0) need = 3;
+                else if ((lead & 0xF8) == 0xF0) need = 4;
+                if (need > 1) {
+                    size_t have = k - (start - 1);
+                    if (have < need) k = start - 1;
+                } else if (start < k) {
+                    // Bytes de continuacao soltos sem byte inicial valido
+                    k = start;
+                }
+            } else {
+                k = 0;
+            }
+        }
         out[k] = 0;
     }
     bool render_wav(int repeat, kbuf& out) {
@@ -141,7 +184,6 @@ private:
         if (persist) persist_to_boot_volume(fs, env_.info, f);
         return f;
     }
-    // parametros do instrumento (ponteiros para membros da faixa)
     struct PDef { const char* label; float studio::Track::* f; float lo, hi; };
     static int params_for(studio::Inst i, const PDef*& out) {
         using T = studio::Track;
@@ -186,6 +228,8 @@ inline void StudioApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     auto sv = [&](Rect r) { return static_cast<float>(Ui::slider_value(r, mx, false, pct_)) / 1000.0f; };
     if (ctrl == C_PLAY) { if (playing_) stop(); else play(); }
     else if (ctrl == C_LOOP) loop_ = !loop_;
+    else if (ctrl == C_TAP) tap_tempo();
+    else if (ctrl == C_SCALE) scale_mode_ = (scale_mode_ + 1) % 4;
     else if (ctrl == C_EXPORT) export_wav();
     else if (ctrl == C_SAVE) save_project();
     else if (ctrl == C_DEMO) { studio::demo(song_); sel_ = 3; base_ = 64; }
@@ -217,10 +261,10 @@ inline void StudioApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         if (i < n) *pparam(*t, d[i], i) = d[i].lo + (d[i].hi - d[i].lo) * sv(sl_[i]);
     } else if (ctrl >= C_MIX && ctrl < C_MIX + 64) {
         int ti = (ctrl - C_MIX) / 4, k = (ctrl - C_MIX) % 4;
-        Rect r = sl_[kstd::min_i32(23, ti * 4 + k)];
-        if (ti < song_.ntracks && r.w > 0) {
+        int si = ti * 4 + k;
+        if (ti < song_.ntracks && si >= 0 && si < 32 && sl_[si].w > 0) {
             studio::Track& m = song_.tracks[ti];
-            float v = sv(r);
+            float v = sv(sl_[si]);
             if (k == 0) m.vol = v * 1.2f; else if (k == 1) m.pan = v * 2 - 1; else if (k == 2) m.rev = v; else m.dly = v;
         }
     } else if (ctrl >= C_FXP && ctrl < C_FXP + 4 && sl_[ctrl - C_FXP].w > 0) {
@@ -245,31 +289,33 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
     g.fill_rect(top, t.dark ? rgba(30, 30, 38) : rgba(246, 246, 250));
     g.hline(top.x, top.right(), top.bottom() - 1, t.divider);
     int32_t x = top.x + ui.px(12), by = top.y + ui.px(8), bh = ui.px(32);
-    ui.button({x, by, ui.px(104), bh}, playing_ ? "Parar" : "Tocar", Hit::APP, app_ctrl(WIN_STUDIO, C_PLAY), Ui::Btn::PRIMARY, playing_ ? gfont::ICON_STOP : gfont::ICON_PLAY);
-    x += ui.px(112);
-    ui.button({x, by, ui.px(96), bh}, loop_ ? "Repetir ×4" : "Uma vez", Hit::APP, app_ctrl(WIN_STUDIO, C_LOOP), loop_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, gfont::ICON_REPEAT);
-    x += ui.px(108);
+    ui.button({x, by, ui.px(96), bh}, playing_ ? "Parar" : "Tocar", Hit::APP, app_ctrl(WIN_STUDIO, C_PLAY), Ui::Btn::PRIMARY, playing_ ? gfont::ICON_STOP : gfont::ICON_PLAY);
+    x += ui.px(102);
+    ui.button({x, by, ui.px(88), bh}, loop_ ? "Loop ×4" : "Uma vez", Hit::APP, app_ctrl(WIN_STUDIO, C_LOOP), loop_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, gfont::ICON_REPEAT);
+    x += ui.px(94);
     char bpm[24] = "";
     kstd::cat_u64(bpm, static_cast<uint64_t>(song_.bpm), sizeof(bpm));
     kstd::strcat_safe(bpm, " BPM", sizeof(bpm));
     g.text(x, g.vcenter(top, ui.font(Type::body_bold)), bpm, t.text, ui.font(Type::body_bold));
-    bpm_r_ = {x + ui.px(76), by + ui.px(6), ui.px(130), ui.px(20)};
+    bpm_r_ = {x + ui.px(68), by + ui.px(6), ui.px(110), ui.px(20)};
     ui.slider(bpm_r_, static_cast<int32_t>((song_.bpm - 60) * 1000 / 120), Hit::APP, app_ctrl(WIN_STUDIO, C_BPM));
-    x = bpm_r_.right() + ui.px(16);
+    x = bpm_r_.right() + ui.px(8);
+    ui.button({x, by, ui.px(52), bh}, "Tap", Hit::APP, app_ctrl(WIN_STUDIO, C_TAP));
+    x += ui.px(60);
     static constexpr const char* BN[4] = {"1", "2", "4", "8"};
     static constexpr int BV[4] = {1, 2, 4, 8};
-    g.text(x, g.vcenter(top, ui.font(Type::caption)), "Compassos", t.text2, ui.font(Type::caption));
-    x += ui.px(70);
+    g.text(x, g.vcenter(top, ui.font(Type::caption)), "Comp.", t.text2, ui.font(Type::caption));
+    x += ui.px(44);
     for (int i = 0; i < 4; ++i) {
-        Rect r = {x + i * ui.px(30), by + ui.px(2), ui.px(28), ui.px(28)};
+        Rect r = {x + i * ui.px(28), by + ui.px(2), ui.px(26), ui.px(28)};
         bool hv = ui.hot(r, Hit::APP, app_ctrl(WIN_STUDIO, C_BARS + i));
         g.fill_round(r, ui.px(6), song_.bars == BV[i] ? t.accent : (hv ? t.hover : t.card));
         g.text_center(r, BN[i], song_.bars == BV[i] ? t.on_accent : t.text, ui.font(Type::body_med));
     }
     int32_t rx = top.right() - ui.px(12);
-    rx -= ui.px(130); ui.button({rx, by, ui.px(130), bh}, "Exportar WAV", Hit::APP, app_ctrl(WIN_STUDIO, C_EXPORT), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
-    rx -= ui.px(96); ui.button({rx, by, ui.px(90), bh}, "Salvar", Hit::APP, app_ctrl(WIN_STUDIO, C_SAVE), Ui::Btn::SECONDARY, gfont::ICON_SAVE);
-    rx -= ui.px(96); ui.button({rx, by, ui.px(90), bh}, "Demo", Hit::APP, app_ctrl(WIN_STUDIO, C_DEMO));
+    rx -= ui.px(124); ui.button({rx, by, ui.px(124), bh}, "Exportar WAV", Hit::APP, app_ctrl(WIN_STUDIO, C_EXPORT), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
+    rx -= ui.px(84); ui.button({rx, by, ui.px(78), bh}, "Salvar", Hit::APP, app_ctrl(WIN_STUDIO, C_SAVE), Ui::Btn::SECONDARY, gfont::ICON_SAVE);
+    rx -= ui.px(76); ui.button({rx, by, ui.px(70), bh}, "Demo", Hit::APP, app_ctrl(WIN_STUDIO, C_DEMO));
     // ---- faixas
     int32_t lw = ui.px(220), rw = ui.px(270);
     Rect left = {b.x, top.bottom(), lw, b.bottom() - top.bottom()};
@@ -307,16 +353,18 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
             int32_t hx = hd.right();
             hx -= ui.px(30); ui.icon_button({hx, hd.y, ui.px(28), ui.px(28)}, gfont::ICON_CHEV_UP, Hit::APP, app_ctrl(WIN_STUDIO, C_OCT_UP));
             hx -= ui.px(32); ui.icon_button({hx, hd.y, ui.px(28), ui.px(28)}, gfont::ICON_CHEV_DOWN, Hit::APP, app_ctrl(WIN_STUDIO, C_OCT_DN));
+            static constexpr const char* SCALES[4] = {"Livre", "C Maior", "A Menor", "Pentat."};
+            hx -= ui.px(74);
+            ui.button({hx, hd.y, ui.px(68), ui.px(28)}, SCALES[scale_mode_ % 4], Hit::APP, app_ctrl(WIN_STUDIO, C_SCALE), scale_mode_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
             static constexpr const char* LN[4] = {"1/16", "1/8", "1/4", "1/2"};
             static constexpr int LV[4] = {1, 2, 4, 8};
             for (int i = 3; i >= 0; --i) {
-                hx -= ui.px(46);
-                Rect r = {hx, hd.y, ui.px(42), ui.px(28)};
+                hx -= ui.px(44);
+                Rect r = {hx, hd.y, ui.px(40), ui.px(28)};
                 bool hv = ui.hot(r, Hit::APP, app_ctrl(WIN_STUDIO, C_LEN + i));
                 g.fill_round(r, ui.px(6), new_len_ == LV[i] ? t.accent : (hv ? t.hover : t.card));
                 g.text_center(r, LN[i], new_len_ == LV[i] ? t.on_accent : t.text, ui.font(Type::caption));
             }
-            g.text(hx - ui.px(64), g.vcenter(hd, ui.font(Type::caption)), "Duração", t.text2, ui.font(Type::caption));
         }
         int rows = drums ? studio::DRUM_VOICES : 24;
         int cols = song_.steps();
@@ -331,7 +379,10 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
             int32_t ry = gr.y + static_cast<int32_t>(static_cast<float>(r) * rh), rh2 = static_cast<int32_t>(static_cast<float>(r + 1) * rh) - static_cast<int32_t>(static_cast<float>(r) * rh);
             int pitch = drums ? r : base_ + (rows - 1 - r);
             bool blk = !drums && BLACK[pitch % 12];
-            g.fill_rect(gr.x, ry, gr.w, rh2, blk ? (t.dark ? rgba(30, 30, 36) : rgba(222, 222, 230)) : (t.dark ? rgba(38, 38, 46) : rgba(248, 248, 252)));
+            bool sc_hi = !drums && scale_mode_ != 0 && in_scale(pitch, scale_mode_);
+            Color rbg = sc_hi ? (t.dark ? rgba(42, 52, 66) : rgba(232, 242, 255))
+                      : (blk ? (t.dark ? rgba(28, 28, 34) : rgba(222, 222, 230)) : (t.dark ? rgba(36, 36, 44) : rgba(248, 248, 252)));
+            g.fill_rect(gr.x, ry, gr.w, rh2, rbg);
             Rect key = {gr.x - kw, ry, kw - ui.px(2), rh2 - 1};
             g.fill_rect(key, blk ? rgba(40, 40, 46) : rgba(236, 236, 240));
             char lab[24];
@@ -378,7 +429,7 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
         if (val) g.text_right(px0 + pw, y, val, t.accent, ui.font(Type::caption));
         Rect s = {px0, y + ui.px(16), pw, ui.px(20)};
         ui.slider(s, static_cast<int32_t>(v01 * 1000), Hit::APP, app_ctrl(WIN_STUDIO, ctrl));
-        if (idx >= 0 && idx < 24) sl_[idx] = s;
+        if (idx >= 0 && idx < 32) sl_[idx] = s;
         y += ui.px(42);
     };
     if (sel_ >= 0 && sel_ < song_.ntracks) {
@@ -402,7 +453,7 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
             int n = params_for(tr.inst, d);
             for (int i = 0; i < n; ++i) { float* pv = pparam(tr, d[i], i); slider(d[i].label, (*pv - d[i].lo) / (d[i].hi - d[i].lo), C_P + i, i, nullptr); }
         } else if (tab_ == T_MIXER) {
-            for (int i = 0; i < song_.ntracks && i < 6; ++i) {
+            for (int i = 0; i < song_.ntracks && i < 8; ++i) {
                 studio::Track& m = song_.tracks[i];
                 if (y + ui.px(60) > rp.bottom()) break;
                 g.text(px0, y, m.name, t.text, ui.font(Type::body_med), pw);
@@ -414,7 +465,7 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
                     Rect s = {px0 + k * (q + ui.px(6)), y + ui.px(14), q, ui.px(18)};
                     g.text(s.x, y, ML[k], t.text3, ui.font(Type::caption));
                     ui.slider(s, static_cast<int32_t>(vals[k] * 1000), Hit::APP, app_ctrl(WIN_STUDIO, C_MIX + i * 4 + k));
-                    sl_[kstd::min_i32(23, i * 4 + k)] = s;
+                    sl_[i * 4 + k] = s;
                 }
                 y += ui.px(42);
             }

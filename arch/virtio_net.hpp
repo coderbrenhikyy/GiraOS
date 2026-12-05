@@ -92,7 +92,7 @@ public:
 
     size_t recv(uint8_t* out, size_t cap) override {
         if (!ready_) return 0;
-        for (;;) {
+        for (uint32_t guard = 0; guard < virtio::QSIZE; ++guard) {
             uint16_t used = *reinterpret_cast<volatile uint16_t*>(&m_->rx.used_idx);
             if (used == rx_last_) return 0;
             virtio::mb();
@@ -113,6 +113,7 @@ public:
             if (ok) { ++stats_.rx; return len; }
             ++stats_.bad;
         }
+        return 0;
     }
 
     // ------------------------------------------------------------ diagnostico / simulador
@@ -169,7 +170,7 @@ private:
     }
 
     void reclaim_tx() {
-        for (;;) {
+        for (uint32_t guard = 0; guard < virtio::QSIZE; ++guard) {
             uint16_t used = *reinterpret_cast<volatile uint16_t*>(&m_->tx.used_idx);
             if (used == tx_last_) return;
             virtio::mb();

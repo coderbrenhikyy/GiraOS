@@ -152,7 +152,13 @@ public:
             if (!tb.used || !tb.fetching) continue;
             tb.fetch.poll(s);
             if (i != active_) {                                      // aba em segundo plano
-                if (!tb.fetch.busy()) { int keep = active_; save_view(); active_ = i; load_view(); T().fetching = false; finish_fetch(); save_view(); active_ = keep; load_view(); redraw(); }
+                if (!tb.fetch.busy()) {
+                    int keep = active_;
+                    bool keep_focus = addr_focus_;
+                    save_view(); active_ = i; load_view(); T().fetching = false; finish_fetch(); save_view();
+                    active_ = keep; load_view(); addr_focus_ = keep_focus;
+                    redraw();
+                }
                 continue;
             }
             if (F().busy()) {
@@ -167,6 +173,10 @@ public:
     const char* title() const { return title_; }
     int32_t link_count() const { return nlinks_; }
     const char* link(int32_t i) const { return (i >= 0 && i < nlinks_) ? links_[i] : ""; }
+    int  zoom_pct() const { return zoom_; }
+    bool find_open() const { return find_open_; }
+    int  find_matches() const { return find_hits_; }
+    bool source_open() const { return show_source_; }
 
     void navigate(const char* target, bool push) {
         char resolved[256];
@@ -185,18 +195,63 @@ public:
 
     bool key(const InputEvent& ev) override {
         bool ctrl = (ev.mods & Mod::CTRL) != 0;
-        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'l') { addr_focus_ = true; return true; }
-        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 't') { new_tab(); return true; }
+        if (ev.key == Key::F12) { show_source_ = !show_source_; src_scroll_ = 0; return true; }
+        if (ev.key == Key::CHAR && ctrl) {
+            uint32_t k = ev.cp | 0x20;
+            if (k == 'l') { addr_focus_ = true; find_open_ = false; return true; }
+            if (k == 't') { new_tab(); return true; }
+            if (k == 'w') { close_tab(active_); return true; }
+            if (k == 'r') { load(); return true; }
+            if (k == 'd') { toggle_favorite(); return true; }
+            if (k == 'h') { navigate("gira://historico", true); return true; }
+            if (k == 'b') { navigate("gira://favoritos", true); return true; }
+            if (k == 'f') { find_open_ = !find_open_; if (find_open_) { addr_focus_ = false; update_find_hits(); } return true; }
+            if (k == 'u') { show_source_ = !show_source_; src_scroll_ = 0; return true; }
+            if (ev.cp == '+' || ev.cp == '=') { zoom_ = kstd::min_i32(150, zoom_ + 10); return true; }
+            if (ev.cp == '-') { zoom_ = kstd::max_i32(75, zoom_ - 10); return true; }
+            if (ev.cp == '0') { zoom_ = 100; return true; }
+            if (addr_focus_) {
+                if (k == 'c') { kbuf& cb = clipboard(); cb.clear(); cb.append(addr_); return true; }
+                if (k == 'a') { addr_[0] = 0; return true; }
+                if (k == 'v') {
+                    const kbuf& cb = clipboard();
+                    for (size_t i = 0; i < cb.size && cb.data[i] != '\n' && cb.data[i] != '\r'; ++i) {
+                        char ch[2] = {cb.data[i], 0};
+                        kstd::strcat_safe(addr_, ch, sizeof(addr_));
+                    }
+                    return true;
+                }
+            }
+        }
         if (ev.key == Key::TAB && ctrl) { cycle_tab((ev.mods & Mod::SHIFT) ? -1 : 1); return true; }
-        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'd') { toggle_favorite(); return true; }
-        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'h') { navigate("gira://historico", true); return true; }
-        if (ev.key == Key::CHAR && ctrl && (ev.cp | 0x20) == 'b') { navigate("gira://favoritos", true); return true; }
+        if (find_open_) {
+            if (ev.key == Key::ESC) { find_open_ = false; return true; }
+            if (ev.key == Key::ENTER) { scroll_to_next_match(); return true; }
+            if (ev.key == Key::BACKSPACE) {
+                size_t n = kstd::strlen(find_q_);
+                while (n > 0) { --n; bool cont = (static_cast<uint8_t>(find_q_[n]) & 0xC0) == 0x80; find_q_[n] = 0; if (!cont) break; }
+                update_find_hits();
+                return true;
+            }
+            if (ev.key == Key::CHAR && !ctrl) {
+                char e[5]; int n = kstd::utf8_encode(ev.cp, e); e[n] = 0;
+                kstd::strcat_safe(find_q_, e, sizeof(find_q_));
+                update_find_hits();
+                return true;
+            }
+            return true;
+        }
         if (addr_focus_) {
             if (ev.key == Key::ENTER) { addr_focus_ = false; submit_address(); return true; }
             if (ev.key == Key::ESC) { addr_focus_ = false; kstd::strcpy_safe(addr_, url_, sizeof(addr_)); return true; }
             if (ev.key == Key::BACKSPACE) { size_t n = kstd::strlen(addr_); while (n > 0) { --n; bool cont = (static_cast<uint8_t>(addr_[n]) & 0xC0) == 0x80; addr_[n] = 0; if (!cont) break; } return true; }
             if (ev.key == Key::CHAR && !ctrl) { char e[5]; int n = kstd::utf8_encode(ev.cp, e); e[n] = 0; kstd::strcat_safe(addr_, e, sizeof(addr_)); return true; }
             return true;
+        }
+        if (show_source_) {
+            if (ev.key == Key::ESC) { show_source_ = false; return true; }
+            if (ev.key == Key::DOWN) { src_scroll_ += 3; return true; }
+            if (ev.key == Key::UP) { src_scroll_ = kstd::max_i32(0, src_scroll_ - 3); return true; }
         }
         if (ev.key == Key::DOWN) { scroll_ += 40; return true; }
         if (ev.key == Key::UP) { scroll_ = kstd::max_i32(0, scroll_ - 40); return true; }
@@ -208,17 +263,25 @@ public:
         if (ev.key == Key::F5) { load(); return true; }
         return false;
     }
-    void wheel(int32_t d) override { scroll_ = kstd::max_i32(0, scroll_ - d * 60); }
+    void wheel(int32_t d) override {
+        if (show_source_) src_scroll_ = kstd::max_i32(0, src_scroll_ - d * 3);
+        else scroll_ = kstd::max_i32(0, scroll_ - d * 60);
+    }
 
     void click(int32_t ctrl, int32_t, int32_t) override {
         if (ctrl == 1) go_back();
         else if (ctrl == 2) go_forward();
         else if (ctrl == 3) load();
         else if (ctrl == 4) navigate("gira://inicio", true);
-        else if (ctrl == 5) { addr_focus_ = true; }
+        else if (ctrl == 5) { addr_focus_ = true; find_open_ = false; }
         else if (ctrl == 7) toggle_favorite();
         else if (ctrl == 8) navigate("gira://favoritos", true);
         else if (ctrl == 9) navigate("gira://historico", true);
+        else if (ctrl == 10) { find_open_ = !find_open_; if (find_open_) { addr_focus_ = false; update_find_hits(); } }
+        else if (ctrl == 11) { show_source_ = !show_source_; src_scroll_ = 0; }
+        else if (ctrl == 12) { zoom_ = zoom_ >= 140 ? 80 : zoom_ + 15; }
+        else if (ctrl == 13) { find_open_ = false; }
+        else if (ctrl == 14) { scroll_to_next_match(); }
         else if (ctrl >= 2000 && ctrl < 2000 + MAX_TABS) { addr_focus_ = false; switch_tab(ctrl - 2000); }
         else if (ctrl >= 2100 && ctrl < 2100 + MAX_TABS) close_tab(ctrl - 2100);
         else if (ctrl == 2200) new_tab();
@@ -265,8 +328,8 @@ public:
         ui.icon_button({x, by, bs, bs}, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_BROWSER, 2)); x += bs + ui.px(2);
         ui.icon_button({x, by, bs, bs}, gfont::ICON_REFRESH, Hit::APP, app_ctrl(WIN_BROWSER, 3)); x += bs + ui.px(2);
         ui.icon_button({x, by, bs, bs}, gfont::ICON_HOME, Hit::APP, app_ctrl(WIN_BROWSER, 4)); x += bs + ui.px(8);
-        int32_t right_btns = 3 * (bs + ui.px(2)) + ui.px(8);
-        Rect addr = {x, by, bar.right() - x - right_btns - ui.px(10), bs};
+        int32_t right_btns = 5 * (bs + ui.px(2)) + ui.px(8);
+        Rect addr = {x, by, kstd::max_i32(ui.px(120), bar.right() - x - right_btns - ui.px(10)), bs};
         ui.hot(addr, Hit::APP, app_ctrl(WIN_BROWSER, 5));
         ui.text_field(addr, addr_, "Digite um endereço ou caminho de arquivo", addr_focus_ && focused,
                       kstd::starts_with(url_, "gira://") ? gfont::ICON_LOGO : (secure_ ? gfont::ICON_LOCK : (kstd::starts_with(url_, "http") ? gfont::ICON_GLOBE : gfont::ICON_FILE)),
@@ -276,18 +339,39 @@ public:
             bool fav = is_favorite();
             ui.icon_button({rx, by, bs, bs}, fav ? gfont::ICON_STAR_FILL : gfont::ICON_STAR, Hit::APP, app_ctrl(WIN_BROWSER, 7), fav, fav ? t.yellow : Color{0, 0, 0, 0});
             rx += bs + ui.px(2);
+            ui.icon_button({rx, by, bs, bs}, gfont::ICON_SEARCH, Hit::APP, app_ctrl(WIN_BROWSER, 10), find_open_);
+            rx += bs + ui.px(2);
+            ui.icon_button({rx, by, bs, bs}, gfont::ICON_CODE, Hit::APP, app_ctrl(WIN_BROWSER, 11), show_source_);
+            rx += bs + ui.px(2);
             ui.icon_button({rx, by, bs, bs}, gfont::ICON_LAYERS, Hit::APP, app_ctrl(WIN_BROWSER, 8));
             rx += bs + ui.px(2);
             ui.icon_button({rx, by, bs, bs}, gfont::ICON_CLOCK, Hit::APP, app_ctrl(WIN_BROWSER, 9));
         }
-        // pagina
-        Rect page = {b.x, bar.bottom(), b.w, b.bottom() - bar.bottom()};
+
+        int32_t top_y = bar.bottom();
+        if (find_open_) {
+            Rect fb = {b.x, top_y, b.w, ui.px(38)};
+            g.fill_rect(fb, t.window_alt);
+            g.hline(fb.x, fb.right(), fb.bottom() - 1, t.divider);
+            Rect ffield = {fb.x + ui.px(12), fb.y + ui.px(5), kstd::min_i32(ui.px(280), fb.w - ui.px(220)), ui.px(28)};
+            ui.text_field(ffield, find_q_, "Buscar na página… (Enter)", focused, gfont::ICON_SEARCH, !((ui.now_ms / 530) & 1));
+            char info[48] = "";
+            if (find_q_[0]) { kstd::cat_u64(info, static_cast<uint64_t>(find_hits_), sizeof(info)); kstd::strcat_safe(info, " ocorr.", sizeof(info)); }
+            if (zoom_ != 100) { if (info[0]) kstd::strcat_safe(info, " · ", sizeof(info)); kstd::cat_u64(info, static_cast<uint64_t>(zoom_), sizeof(info)); kstd::strcat_safe(info, "%", sizeof(info)); }
+            g.text(ffield.right() + ui.px(10), g.vcenter(fb, ui.font(Type::caption)), info, t.text2, ui.font(Type::caption));
+            int32_t fbs = ui.px(26), fby = fb.y + ui.px(6);
+            ui.icon_button({fb.right() - ui.px(12) - fbs, fby, fbs, fbs}, gfont::ICON_CLOSE, Hit::APP, app_ctrl(WIN_BROWSER, 13));
+            ui.icon_button({fb.right() - ui.px(16) - 2 * fbs, fby, fbs, fbs}, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_BROWSER, 14));
+            top_y = fb.bottom();
+        }
+
+        // pagina (+ inspetor de codigo-fonte opcional a direita)
+        int32_t src_w = show_source_ ? kstd::min_i32(ui.px(380), b.w * 42 / 100) : 0;
+        Rect page = {b.x, top_y, b.w - src_w, b.bottom() - top_y};
         g.fill_rect(page, t.dark ? rgba(24, 24, 28) : rgba(255, 255, 255));
         ui.hot(page, Hit::APP, app_ctrl(WIN_BROWSER, 6));
         view_h_ = page.h;
         int32_t pad = kstd::max_i32(ui.px(24), (page.w - ui.px(900)) / 2);
-        // limita a rolagem ANTES do desenho (com a altura do quadro anterior) para
-        // que os links registrados correspondam ao que esta na tela
         scroll_ = kstd::clamp_i32(scroll_, 0, kstd::max_i32(0, content_h_ + ui.px(48) - page.h));
         Rect saved = g.clip();
         g.set_clip(page.intersect(saved));
@@ -296,6 +380,7 @@ public:
         if (h != content_h_) { content_h_ = h; if (env_.desk) env_.desk->request_redraw(); }
         scroll_ = kstd::clamp_i32(scroll_, 0, kstd::max_i32(0, h + ui.px(48) - page.h));
         ui.scrollbar({page.right() - ui.px(8), page.y + ui.px(4), ui.px(4), page.h - ui.px(8)}, h + ui.px(48), page.h, scroll_);
+        if (show_source_) render_source_inspector(ui, {page.right(), top_y, src_w, b.bottom() - top_y});
     }
 
 private:
@@ -716,8 +801,11 @@ private:
                 if (e < n && s[e] == ';') {
                     uint32_t cp = entity(s + i + 1, e - i - 1);
                     if (cp) {
-                        if (cp == ' ' && !pre) { flush_word(word); add(T_SPACE); }
-                        else { char enc[5]; int k = kstd::utf8_encode(cp, enc); word.append(enc, static_cast<size_t>(k)); }
+                        char enc[5]; int k = kstd::utf8_encode(cp, enc); enc[k] = 0;
+                        if (in_title) {
+                            kstd::strcat_safe(title_, enc, sizeof(title_));
+                        } else if (cp == ' ' && !pre) { flush_word(word); add(T_SPACE); }
+                        else { word.append(enc, static_cast<size_t>(k)); }
                         i = e + 1;
                         continue;
                     }
@@ -742,6 +830,7 @@ private:
         }
         flush_word(word);
         word.release();
+        if (find_open_) update_find_hits();
     }
 
     int16_t load_image(const char* src) {
@@ -757,6 +846,74 @@ private:
     }
 
     // ---------------------------------------------------------------- layout + desenho
+    static bool ci_contains(const char* hay, const char* needle) {
+        if (!needle || !*needle) return false;
+        size_t nl = kstd::strlen(needle);
+        for (const char* p = hay; *p; ++p) {
+            size_t i = 0;
+            while (i < nl && p[i] && kstd::to_lower(p[i]) == kstd::to_lower(needle[i])) ++i;
+            if (i == nl) return true;
+        }
+        return false;
+    }
+    void update_find_hits() {
+        find_hits_ = 0;
+        if (!find_q_[0]) return;
+        for (int i = 0; i < ntok_; ++i) {
+            if (toks_[i].type != T_WORD) continue;
+            char wbuf[256];
+            uint32_t len = toks_[i].len < sizeof(wbuf) - 1 ? toks_[i].len : static_cast<uint32_t>(sizeof(wbuf) - 1);
+            memcpy(wbuf, pool_.data + toks_[i].off, len);
+            wbuf[len] = 0;
+            if (ci_contains(wbuf, find_q_)) ++find_hits_;
+        }
+    }
+    void scroll_to_next_match() {
+        if (!find_q_[0] || !find_hits_) return;
+        find_idx_ = (find_idx_ + 1) % find_hits_;
+        int target_scroll = (content_h_ > view_h_ ? (content_h_ - view_h_) : 0) * find_idx_ / kstd::max_i32(1, find_hits_);
+        scroll_ = kstd::max_i32(0, target_scroll);
+    }
+    void render_source_inspector(Ui& ui, Rect r) {
+        Compositor& g = *ui.g;
+        const Theme& t = *ui.t;
+        g.fill_rect(r, t.window_alt);
+        g.vline(r.x, r.y, r.bottom(), t.divider);
+        Rect hdr = {r.x, r.y, r.w, ui.px(32)};
+        g.fill_rect(hdr, t.card);
+        g.hline(hdr.x, hdr.right(), hdr.bottom() - 1, t.divider);
+        char htxt[96] = "Código-fonte HTML · ";
+        kstd::cat_u64(htxt, T().src.size, sizeof(htxt));
+        kstd::strcat_safe(htxt, " B", sizeof(htxt));
+        g.text(hdr.x + ui.px(10), g.vcenter(hdr, ui.font(Type::caption)), htxt, t.text2, ui.font(Type::caption));
+        Rect body = {r.x + ui.px(6), hdr.bottom() + ui.px(4), r.w - ui.px(12), r.bottom() - hdr.bottom() - ui.px(8)};
+        Rect saved = g.clip();
+        g.set_clip(body.intersect(saved));
+        Font mf = ui.font(Font{12, Weight::REGULAR, true});
+        int32_t lh = g.line_height(mf) + ui.px(2);
+        const char* p = T().src.data ? T().src.data : "";
+        const char* end = p + T().src.size;
+        int32_t lno = 0;
+        int32_t y = body.y;
+        while (p < end && y < body.bottom()) {
+            const char* nl = p;
+            while (nl < end && *nl != '\n') ++nl;
+            if (lno >= src_scroll_) {
+                char num[12]; kstd::u64_to_str(static_cast<uint64_t>(lno + 1), num);
+                g.text_right(body.x + ui.px(28), y, num, t.text3, mf);
+                char ln[192];
+                size_t cp = static_cast<size_t>(nl - p);
+                if (cp >= sizeof(ln)) cp = sizeof(ln) - 1;
+                memcpy(ln, p, cp); ln[cp] = 0;
+                g.text(body.x + ui.px(34), y, ln, t.text, mf, body.w - ui.px(38));
+                y += lh;
+            }
+            p = (nl < end) ? nl + 1 : end;
+            ++lno;
+        }
+        g.set_clip(saved);
+    }
+
     Font font_for(Ui& ui, const Tok& t) const {
         static constexpr uint16_t HS[7] = {15, 30, 24, 20, 17, 15, 14};
         uint16_t size = HS[t.heading <= 6 ? t.heading : 0];
@@ -764,9 +921,9 @@ private:
         bool mono = (t.style & (S_CODE | S_PRE)) != 0;
         if (mono) size = 14;
         Weight w = (t.heading || (t.style & (S_BOLD | S_TH))) ? Weight::SEMIBOLD : Weight::REGULAR;
-        // Texto corrido em Source Serif 4 (leitura); titulos, tabelas e codigo em Inter/JetBrains Mono.
         bool serif = !mono && !t.heading && !(t.style & (S_TH | S_SMALL));
         if (serif) size = static_cast<uint16_t>(size + 2);
+        size = static_cast<uint16_t>(kstd::clamp_i32(static_cast<int32_t>(size) * zoom_ / 100, 10, 44));
         return ui.font(Font{size, w, mono, serif ? gfont::Family::SERIF : gfont::Family::UI});
     }
 
@@ -831,6 +988,8 @@ private:
                     if (vis) {
                         if (tk.style & S_QUOTE) g.fill_rect(x0 + cur_indent - ui.px(14), y, ui.px(3), lh, t.accent);
                         if ((tk.style & S_CODE) && !(tk.style & S_PRE)) g.fill_round({x - ui.px(2), y + ui.px(1), w + ui.px(4), lh - ui.px(2)}, ui.px(4), t.dark ? rgba(255, 255, 255, 18) : rgba(0, 0, 0, 10));
+                        if (find_open_ && find_q_[0] && ci_contains(wbuf, find_q_))
+                            g.fill_round({x - ui.px(2), y + ui.px(1), w + ui.px(4), lh - ui.px(2)}, ui.px(3), with_alpha(t.yellow, 110));
                         Color c = tk.link >= 0 ? link : ((tk.style & S_ITALIC) ? t.text2 : (tk.heading ? (t.dark ? rgba(250, 250, 255) : rgba(10, 10, 16)) : txt));
                         g.text(x, y, wbuf, c, f);
                         if (tk.link >= 0) {
@@ -840,9 +999,6 @@ private:
                     }
                     if (nboxes_ < MAX_BOXES) boxes_[nboxes_++] = {x, y, w};
                     x += w;
-                    // v1.2: a palavra que quebrou a linha ja ocupa o inicio dela. Sem
-                    // isto a PROXIMA palavra via line_start=true e voltava para a
-                    // margem, desenhando por cima ("relying" + "on it" no example.com).
                     line_start = false;
                     break;
                 }
@@ -864,6 +1020,13 @@ private:
     char    addr_[256]{};
     char    title_[96]{};
     bool    addr_focus_ = false;
+    bool    find_open_ = false;
+    char    find_q_[64]{};
+    int     find_hits_ = 0;
+    int     find_idx_ = 0;
+    bool    show_source_ = false;
+    int32_t src_scroll_ = 0;
+    int     zoom_ = 100;
     char    back_[HIST][256]{};
     char    fwd_[HIST][256]{};
     int     back_n_ = 0, fwd_n_ = 0;

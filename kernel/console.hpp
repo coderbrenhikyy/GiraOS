@@ -1,6 +1,7 @@
 #pragma once
 #include "../include/types.hpp"
 #include "../arch/hal.hpp"
+#include "heap.hpp"
 
 // Console de texto com rolagem (anel de linhas), espelhado na serial.
 enum class Tone : uint8_t { NORMAL = 0, ACCENT, OK, WARN, ERR, DIM };
@@ -15,7 +16,19 @@ public:
 
     void clear() { count_ = 0; head_ = 0; cur_len_ = 0; cur_cps_ = 0; pending_ = false; ++version_; }
 
+    // Captura bruta sem quebra de coluna nem truncamento de scrollback (redirecionamento > / >> e pipes |).
+    void set_capture(kbuf* cap, bool echo_to_screen = false) {
+        capture_ = cap;
+        capture_echo_ = echo_to_screen;
+    }
+    kbuf* capture() const { return capture_; }
+
     void write(const char* s, Tone tone = Tone::NORMAL) {
+        if (!s || !*s) return;
+        if (capture_) {
+            capture_->append(s);
+            if (!capture_echo_) return;
+        }
         if (mirror_serial_) hal::serial_write(s);
         const char* p = s;
         while (p && *p) {
@@ -82,4 +95,6 @@ private:
     int32_t  cols_ = 80;
     uint32_t version_ = 0;
     bool     mirror_serial_ = false;
+    kbuf*    capture_ = nullptr;
+    bool     capture_echo_ = false;
 };

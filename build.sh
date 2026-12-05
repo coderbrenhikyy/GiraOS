@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 CXX="${CXX:-clang++}"
 VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
-mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
+mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/riscv64
 
 # v0.3 nao linkava: faltava -nostdlib (o lld-link procurava libcmt.lib).
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
@@ -16,17 +16,29 @@ COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threa
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
 SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 
-echo "=== [1/2] GiraOS Elite v$VER — x86_64 ==="
+echo "=== [1/4] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp arch/x86_64/kernel_x86.cpp \
     -o build/x86_64/EFI/BOOT/BOOTX64.EFI
 
-echo "=== [2/2] GiraOS Elite v$VER — ARM64 (AArch64) ==="
+echo "=== [2/4] GiraOS Elite v$VER — ARM64 (AArch64) ==="
 $CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/kernel_arm64.cpp arch/arm64/audio_arm64.cpp \
     -o build/arm64/EFI/BOOT/BOOTAA64.EFI
 
-ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
+echo "=== [3/4] GiraOS Elite v$VER — ARMv7-A (32 bits UEFI) ==="
+$CXX -target thumbv7-unknown-windows-msvc $COMMON_FLAGS $LINK_FLAGS \
+    $SOURCES_COMMON arch/armv7/hal_arm32.cpp \
+    -o build/armv7/EFI/BOOT/BOOTARM.EFI
+python3 -c 'import struct; p="build/armv7/EFI/BOOT/BOOTARM.EFI"; b=bytearray(open(p,"rb").read()); pe=struct.unpack_from("<I",b,0x3C)[0]; struct.pack_into("<H",b,pe+4,0x01C2); open(p,"wb").write(b)'
+
+echo "=== [4/4] GiraOS Elite v$VER — RISC-V 64 (RV64GC objetos ELF) ==="
+RV_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+for f in $SOURCES_COMMON arch/riscv64/hal_riscv64.cpp; do
+    $CXX -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d $RV_FLAGS -c "$f" -o "build/riscv64/$(basename "$f" .cpp).o"
+done
+
+ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI build/armv7/EFI/BOOT/BOOTARM.EFI build/riscv64/hal_riscv64.o
 echo "=== Compilacao concluida sem avisos (-Werror) ==="
 
 if [[ "${1:-}" == "qemu" ]]; then
@@ -47,6 +59,10 @@ if [[ "${1:-}" == "qemu" ]]; then
     python3 tests/qemu_usb_test.py
     echo "=== QEMU: NVMe nativo em x86_64 e ARM64 (leitura, FAT, escrita com restauracao) ==="
     python3 tests/qemu_nvme_test.py
+    if [[ -f tests/qemu_v14_test.py ]]; then
+        echo "=== QEMU v1.4: Intel e1000, IPv6, auto-drivers HTTP+SHA256 e ARMv7 ==="
+        python3 tests/qemu_v14_test.py
+    fi
     exit 0
 fi
 
@@ -90,6 +106,7 @@ if [[ "${1:-}" == "test" ]]; then
     ./build/host/giraos_sim showcase build/vitrine 1280 720 $FIX
     echo "=== Arquivos exportados conferidos por decodificadores independentes (Pillow, wave, ffmpeg) ==="
     python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png build/vitrine/estudio_exportado.wav \
-        --revela build/vitrine/revela_exportado.mp4 build/vitrine/revela_exportado.yuv build/vitrine/revela_trilha.wav
+        --revela build/vitrine/revela_exportado.mp4 build/vitrine/revela_exportado.yuv build/vitrine/revela_trilha.wav \
+        --gif build/vitrine/v14_perfil_video.gif
     echo "=== Todos os testes aprovados ==="
 fi

@@ -12,10 +12,10 @@ namespace cpu {
 struct Features {
     // x86_64
     bool sse2 = false, sse3 = false, ssse3 = false, sse41 = false, sse42 = false;
-    bool popcnt = false, aes = false, avx = false, avx2 = false, avx512f = false;
+    bool popcnt = false, aes = false, pclmul = false, avx = false, avx2 = false, avx512f = false;
     bool bmi2 = false, erms = false, fsrm = false, sha = false, rdrand = false, rdseed = false;
     // ARM
-    bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_sha2 = false;
+    bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_pmull = false, arm_sha2 = false;
     bool dotprod = false, sve = false, sve2 = false, mops = false, bf16 = false, i8mm = false;
     bool sme = false, mte = false, bti = false, rndr = false;
     uint8_t arm_arch = 0;  // 8 = ARMv8-A, 9 = ARMv9-A (inferido por SVE2/recursos v9)
@@ -46,7 +46,7 @@ inline void detect(bool enable_avx) {
     cpuid(0, 0, maxl, b, c, d);
     cpuid(1, 0, a, b, c, d);
     f.sse2 = d & (1u << 26);
-    f.sse3 = c & 1u; f.ssse3 = c & (1u << 9); f.sse41 = c & (1u << 19); f.sse42 = c & (1u << 20);
+    f.sse3 = c & 1u; f.pclmul = c & (1u << 1); f.ssse3 = c & (1u << 9); f.sse41 = c & (1u << 19); f.sse42 = c & (1u << 20);
     f.popcnt = c & (1u << 23); f.aes = c & (1u << 25); f.rdrand = c & (1u << 30);
     bool has_xsave = c & (1u << 26), has_avx_hw = c & (1u << 28);
     bool osxsave = c & (1u << 27);
@@ -83,6 +83,7 @@ inline void detect(bool enable_avx) {
     add(s, sizeof(f.summary), f.sse42, "SSE4.2");
     add(s, sizeof(f.summary), f.popcnt, "POPCNT");
     add(s, sizeof(f.summary), f.aes, "AES-NI");
+    add(s, sizeof(f.summary), f.pclmul, "PCLMULQDQ");
     add(s, sizeof(f.summary), f.avx, "AVX");
     add(s, sizeof(f.summary), f.avx2, "AVX2");
     add(s, sizeof(f.summary), f.bmi2, "BMI2");
@@ -108,8 +109,9 @@ inline void detect(bool) {
     f.neon = fld(pfr0, 20) != 0xF;
     f.sve  = fld(pfr0, 32) >= 1;
     f.sve2 = f.sve && fld(zfr0, 0) >= 1;
-    f.arm_aes  = fld(isar0, 4) >= 1;
-    f.arm_sha2 = fld(isar0, 12) >= 1;
+    f.arm_aes   = fld(isar0, 4) >= 1;
+    f.arm_pmull = fld(isar0, 4) >= 2;
+    f.arm_sha2  = fld(isar0, 12) >= 1;
     f.crc32    = fld(isar0, 16) >= 1;
     f.lse      = fld(isar0, 20) >= 2;
     f.dotprod  = fld(isar0, 44) >= 1;
@@ -141,6 +143,7 @@ inline void detect(bool) {
     add(s, sizeof(f.summary), f.lse, "LSE");
     add(s, sizeof(f.summary), f.crc32, "CRC32");
     add(s, sizeof(f.summary), f.arm_aes, "AES");
+    add(s, sizeof(f.summary), f.arm_pmull, "PMULL");
     add(s, sizeof(f.summary), f.arm_sha2, "SHA2");
     add(s, sizeof(f.summary), f.dotprod, "DotProd");
     add(s, sizeof(f.summary), f.bf16, "BF16");

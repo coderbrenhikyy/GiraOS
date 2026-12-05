@@ -42,7 +42,8 @@ public:
         size_t usable = (bytes - (b - reinterpret_cast<uintptr_t>(base))) & ~static_cast<size_t>(15);
         base_ = reinterpret_cast<uint8_t*>(b);
         end_ = base_ + usable;
-        free_head_ = nullptr;
+        for (int i = 0; i < NBINS; ++i) bins_[i] = nullptr;
+        bin_mask_ = 0;
         used_ = peak_ = 0;
         allocs_ = 0;
         if (usable < 64) { base_ = end_ = nullptr; return; }
@@ -64,34 +65,32 @@ public:
         return p;
     }
     KHEAP_NOASAN void* alloc_once(size_t n, bool zero) {
-        if (!base_ || n == 0 || n > (1ULL << 40)) return nullptr;
+        if (!base_ || n == 0 || static_cast<uint64_t>(n) > MAX_ALLOC) return nullptr;
         size_t need = (n + HDR + FTR + 15) & ~static_cast<size_t>(15);
         if (need < MIN_BLOCK) need = MIN_BLOCK;
-        for (Block* b = free_head_; b; b = b->next) {
-            size_t sz = size_of(b);
-            if (sz < need) continue;
-            remove_free(b);
-            if (sz - need >= MIN_BLOCK) {
-                Block* rest = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) + need);
-                set_size(rest, sz - need, false);
-                push_free(rest);
-                sz = need;
-            }
-            set_size(b, sz, true);
-            b->pad = n | LIVE;                            // tamanho pedido (realloc e ASan) + bloco vivo
-            used_ += sz;
-            if (used_ > peak_) peak_ = used_;
-            ++allocs_;
-            void* p = reinterpret_cast<uint8_t*>(b) + HDR;
-#if KHEAP_ASAN
-            __asan_unpoison_memory_region(p, n);          // so os bytes pedidos ficam acessiveis
-            if (zero) memset(p, 0, n);
-#else
-            if (zero) memset(p, 0, sz - HDR - FTR);
-#endif
-            return p;
+        Block* b = find_free(need);
+        if (!b) return nullptr;
+        size_t sz = size_of(b);
+        remove_free(b);
+        if (sz - need >= MIN_BLOCK) {
+            Block* rest = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) + need);
+            set_size(rest, sz - need, false);
+            push_free(rest);
+            sz = need;
         }
-        return nullptr;
+        set_size(b, sz, true);
+        b->pad = n | LIVE;                            // tamanho pedido (realloc e ASan) + bloco vivo
+        used_ += sz;
+        if (used_ > peak_) peak_ = used_;
+        ++allocs_;
+        void* p = reinterpret_cast<uint8_t*>(b) + HDR;
+#if KHEAP_ASAN
+        __asan_unpoison_memory_region(p, n);          // so os bytes pedidos ficam acessiveis
+        if (zero) memset(p, 0, n);
+#else
+        if (zero) memset(p, 0, sz - HDR - FTR);
+#endif
+        return p;
     }
 
     KHEAP_NOASAN void free(void* p) {
@@ -145,21 +144,50 @@ public:
     KHEAP_NOASAN void* realloc(void* p, size_t n) {
         if (!p) return alloc(n);
         if (n == 0) { free(p); return nullptr; }
+        if (static_cast<uint64_t>(n) > MAX_ALLOC) return nullptr;
         size_t cur = usable_size(p);
+        Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
+        if (n <= cur) return p;
+        size_t cur_sz = size_of(b);
+        size_t room = cur_sz - HDR - FTR;
+        if (n <= room) {
 #if KHEAP_ASAN
-        {   // cresce no lugar quando cabe na folga: libera e zera so a parte nova
-            Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
-            size_t room = size_of(b) - HDR - FTR;
-            if (n <= cur) return p;
-            if (n <= room) {
-                __asan_unpoison_memory_region(static_cast<uint8_t*>(p) + cur, n - cur);
-                memset(static_cast<uint8_t*>(p) + cur, 0, n - cur);
-                b->pad = n | LIVE;
-                return p;
+            __asan_unpoison_memory_region(static_cast<uint8_t*>(p) + cur, n - cur);
+            memset(static_cast<uint8_t*>(p) + cur, 0, n - cur);
+            b->pad = n | LIVE;
+#endif
+            return p;
+        }
+        // Expansao no lugar: absorve o bloco vizinho direito se estiver livre (evita memcpy).
+        size_t need = (n + HDR + FTR + 15) & ~static_cast<size_t>(15);
+        if (need < MIN_BLOCK) need = MIN_BLOCK;
+        uint8_t* next_addr = reinterpret_cast<uint8_t*>(b) + cur_sz;
+        if (next_addr < end_) {
+            Block* nb = reinterpret_cast<Block*>(next_addr);
+            if (!is_used(nb)) {
+                size_t total_sz = cur_sz + size_of(nb);
+                if (total_sz >= need) {
+                    remove_free(nb);
+                    if (total_sz - need >= MIN_BLOCK) {
+                        Block* rest = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) + need);
+                        set_size(rest, total_sz - need, false);
+                        push_free(rest);
+                        total_sz = need;
+                    }
+                    set_size(b, total_sz, true);
+                    b->pad = n | LIVE;
+                    used_ += (total_sz - cur_sz);
+                    if (used_ > peak_) peak_ = used_;
+#if KHEAP_ASAN
+                    __asan_unpoison_memory_region(static_cast<uint8_t*>(p) + cur, n - cur);
+                    memset(static_cast<uint8_t*>(p) + cur, 0, n - cur);
+#else
+                    memset(static_cast<uint8_t*>(p) + cur, 0, (total_sz - HDR - FTR) - cur);
+#endif
+                    return p;
+                }
             }
         }
-#endif
-        if (n <= cur) return p;
         void* q = alloc(n, false);
         if (!q) return nullptr;
         memcpy(q, p, cur);
@@ -220,7 +248,9 @@ private:
     struct Block { uint64_t size_flags; uint64_t pad; Block* next; Block* prev; };
     // campo 'pad' do cabecalho: tamanho pedido + marcas (vivo / em quarentena, so com ASan)
     static constexpr uint64_t QBIT = 1ULL << 63, LIVE = 1ULL << 62, SIZE_MASK = (1ULL << 48) - 1;
+    static constexpr uint64_t MAX_ALLOC = 1ULL << 40;
     static constexpr size_t HDR = 16, FTR = 8, MIN_BLOCK = 48;
+    static constexpr int NBINS = 32;
 
     KHEAP_NOASAN static size_t size_of(const Block* b) { return b->size_flags & ~1ULL; }
     KHEAP_NOASAN static bool is_used(const Block* b) { return b->size_flags & 1ULL; }
@@ -228,20 +258,58 @@ private:
         b->size_flags = sz | (used ? 1ULL : 0ULL);
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) + sz - FTR) = sz | (used ? 1ULL : 0ULL);
     }
+    KHEAP_NOASAN static int bin_for(size_t sz) {
+        // Bins 0..15: tamanhos exatos de 48 a 288 em passo de 16 bytes (O(1) exact-fit).
+        if (sz <= 288) {
+            int b = static_cast<int>((sz - MIN_BLOCK) >> 4);
+            return b < 0 ? 0 : b;
+        }
+        // Bins 16..31: faixas logaritmicas em potencia de 2 (304..511 -> 16, 512..1023 -> 17, ..., >=8 MiB -> 31).
+        int msb = 63 - __builtin_clzll(static_cast<unsigned long long>(sz));
+        int b = 16 + (msb - 8);
+        return b > 31 ? 31 : (b < 16 ? 16 : b);
+    }
     KHEAP_NOASAN void push_free(Block* b) {
+        int bi = bin_for(size_of(b));
         b->prev = nullptr;
-        b->next = free_head_;
-        if (free_head_) free_head_->prev = b;
-        free_head_ = b;
+        b->next = bins_[bi];
+        if (bins_[bi]) bins_[bi]->prev = b;
+        bins_[bi] = b;
+        bin_mask_ |= (1u << bi);
     }
     KHEAP_NOASAN void remove_free(Block* b) {
-        if (b->prev) b->prev->next = b->next; else free_head_ = b->next;
+        int bi = bin_for(size_of(b));
+        if (b->prev) b->prev->next = b->next;
+        else bins_[bi] = b->next;
         if (b->next) b->next->prev = b->prev;
+        if (!bins_[bi]) bin_mask_ &= ~(1u << bi);
+    }
+    KHEAP_NOASAN Block* find_free(size_t need) const {
+        int bi = bin_for(need);
+        if (bi < 16) {
+            // Exact-fit ou qualquer bin maior >= bi (todos tem sz >= need).
+            uint32_t m = bin_mask_ & (~0u << bi);
+            if (!m) return nullptr;
+            return bins_[__builtin_ctz(m)];
+        }
+        // Primeiro tenta o bin da mesma potencia de 2 (first-fit dentro do bin).
+        if (bin_mask_ & (1u << bi)) {
+            for (Block* b = bins_[bi]; b; b = b->next) {
+                if (size_of(b) >= need) return b;
+            }
+        }
+        // Qualquer bin estritamente maior tem bloco garantidamente >= need em O(1).
+        if (bi < 31) {
+            uint32_t m = bin_mask_ & (~0u << (bi + 1));
+            if (m) return bins_[__builtin_ctz(m)];
+        }
+        return nullptr;
     }
 
     uint8_t* base_ = nullptr;
     uint8_t* end_ = nullptr;
-    Block*   free_head_ = nullptr;
+    Block*   bins_[NBINS] = {};
+    uint32_t bin_mask_ = 0;
     uint64_t used_ = 0, peak_ = 0, allocs_ = 0;
 #if KHEAP_ASAN
     static constexpr int QUAR = 512;
@@ -281,10 +349,17 @@ struct kvec {
     size_t size = 0;
     size_t cap = 0;
 
+    static constexpr size_t MAX_CAP_BYTES = sizeof(size_t) >= 8 ? static_cast<size_t>(1ULL << 36) : static_cast<size_t>(1U << 30);
+    static constexpr size_t MAX_ELEMS = MAX_CAP_BYTES / sizeof(T);
+
     bool reserve(size_t n) {
         if (n <= cap) return true;
+        if (n > MAX_ELEMS) return false;
         size_t nc = cap ? cap : 8;
-        while (nc < n) nc *= 2;
+        while (nc < n) {
+            if (nc > MAX_ELEMS / 2) { nc = n; break; }
+            nc *= 2;
+        }
         T* nd = static_cast<T*>(g_kheap.realloc(data, nc * sizeof(T)));
         if (!nd) return false;
         data = nd;
@@ -295,7 +370,7 @@ struct kvec {
         // v pode apontar para dentro deste vetor (ex.: push(data[i])): copia antes de
         // realocar, senao a copia leria o buffer antigo, ja liberado
         T tmp = v;
-        if (!reserve(size + 1)) return false;
+        if (size >= MAX_ELEMS || !reserve(size + 1)) return false;
         data[size++] = tmp;
         return true;
     }
@@ -306,9 +381,11 @@ struct kvec {
         return true;
     }
     bool insert(size_t i, const T& v) {
-        if (i > size || !reserve(size + 1)) return false;
+        if (i > size || size >= MAX_ELEMS) return false;
+        T tmp = v; // copia antes de reserve()/memmove para evitar UAF se v vier de data[]
+        if (!reserve(size + 1)) return false;
         memmove(static_cast<void*>(data + i + 1), data + i, (size - i) * sizeof(T));
-        data[i] = v;
+        data[i] = tmp;
         ++size;
         return true;
     }
@@ -330,10 +407,17 @@ struct kbuf {
     size_t size = 0;
     size_t cap = 0;
 
+    static constexpr size_t MAX_BYTES = sizeof(size_t) >= 8 ? static_cast<size_t>(1ULL << 36) : static_cast<size_t>(1U << 30);
+
     bool reserve(size_t n) {
+        if (n >= MAX_BYTES) return false;
         if (n + 1 <= cap) return true;
+        size_t need = n + 1;
         size_t nc = cap ? cap : 64;
-        while (nc < n + 1) nc *= 2;
+        while (nc < need) {
+            if (nc > MAX_BYTES / 2) { nc = need; break; }
+            nc *= 2;
+        }
         char* nd = static_cast<char*>(g_kheap.realloc(data, nc));
         if (!nd) return false;
         data = nd;
@@ -341,6 +425,7 @@ struct kbuf {
         return true;
     }
     bool append(const void* p, size_t n) {
+        if (n > MAX_BYTES || size > MAX_BYTES - n) return false;
         const char* src = static_cast<const char*>(p);
         if (data && src >= data && src < data + cap) {      // pedaco de si mesmo: reancora apos realocar
             size_t off = static_cast<size_t>(src - data);

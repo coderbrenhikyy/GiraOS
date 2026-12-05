@@ -270,14 +270,21 @@ public:
     // Le os eventos pendentes e transforma relatorios HID em eventos de entrada.
     void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now_ms) {
         Trb e{};
-        while (next_event(e)) {
+        for (int budget = 0; budget < 64 && next_event(e); ++budget) {
             if (trb_type(e) != EV_TRANSFER) continue;
+            if (e.ctrl & 4u) continue;                       // Event Data: p0/p1 nao e ponteiro de TRB
             uint32_t slot = e.ctrl >> 24, dci = (e.ctrl >> 16) & 31, cc = e.status >> 24;
             Hid* h = find_hid(slot, dci);
             if (!h || h->dead) continue;
-            const Trb* t = reinterpret_cast<const Trb*>(static_cast<uintptr_t>(static_cast<uint64_t>(e.p0) | (static_cast<uint64_t>(e.p1) << 32)));
+            uint64_t tp = static_cast<uint64_t>(e.p0) | (static_cast<uint64_t>(e.p1) << 32);
             if (cc != CC_SUCCESS && cc != CC_SHORT) { h->dead = true; ++errors; continue; }   // STALL/erro: interface sai de cena
-            uint8_t* data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(t->p0) | (static_cast<uint64_t>(t->p1) << 32)));
+            uint64_t rlo = reinterpret_cast<uintptr_t>(h->ring.t);
+            if (!h->ring.t || h->ring.n < 2 || (tp & 15u) || tp < rlo || tp >= rlo + static_cast<uint64_t>(h->ring.n - 1) * sizeof(Trb)) { ++errors; continue; }
+            const Trb* t = reinterpret_cast<const Trb*>(static_cast<uintptr_t>(tp));
+            uint64_t dp = static_cast<uint64_t>(t->p0) | (static_cast<uint64_t>(t->p1) << 32);
+            uint64_t blo = reinterpret_cast<uintptr_t>(h->buf);
+            if (!h->buf || dp < blo || dp >= blo + static_cast<uint64_t>(NBUF) * BUFSZ) { ++errors; continue; }
+            uint8_t* data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dp));
             uint32_t req = t->status & 0x1FFFF, resid = e.status & 0xFFFFFF;
             size_t len = resid <= req ? req - resid : 0;
             deliver(*h, data, len, now_ms, kbd, q);
@@ -518,10 +525,10 @@ private:
         sl[3] = 0;
         uint32_t* epc = ictx(d, 1 + h.dci);
         epc[0] = interval << 16;
-        epc[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(mps) << 16);
+        epc[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(h.mps) << 16);
         uint64_t r = phys(h.ring.t) | 1u;
         epc[2] = static_cast<uint32_t>(r); epc[3] = static_cast<uint32_t>(r >> 32);
-        epc[4] = static_cast<uint32_t>(mps) | (static_cast<uint32_t>(mps) << 16);
+        epc[4] = static_cast<uint32_t>(h.mps) | (static_cast<uint32_t>(h.mps) << 16);
         uint64_t ia = phys(d.in);
         uint32_t cc = 0, slot = 0;
         if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_CONFIG_EP << 10) | (d.slot << 24), cc, slot) || cc != CC_SUCCESS) return;

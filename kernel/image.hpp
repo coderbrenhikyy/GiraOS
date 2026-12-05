@@ -113,12 +113,12 @@ inline bool decode_png(const uint8_t* d, size_t n, Image& im, const char** err) 
         if (memcmp(type, "IHDR", 4) == 0 && len >= 13) {
             in.w = static_cast<int32_t>(be32(body)); in.h = static_cast<int32_t>(be32(body + 4));
             in.depth = body[8]; in.ctype = body[9]; interlace = body[12];
-            if (body[10] != 0 || body[11] != 0) { if (err) *err = "metodo PNG desconhecido"; return false; }
+            if (body[10] != 0 || body[11] != 0) { if (err) *err = "metodo PNG desconhecido"; idat.release(); return false; }
             static constexpr int CH[7] = {1, 0, 3, 1, 2, 0, 4};
-            if (in.ctype > 6 || CH[in.ctype] == 0) { if (err) *err = "tipo de cor PNG invalido"; return false; }
+            if (in.ctype > 6 || CH[in.ctype] == 0) { if (err) *err = "tipo de cor PNG invalido"; idat.release(); return false; }
             in.channels = CH[in.ctype];
             bool okd = in.depth == 8 || in.depth == 16 || ((in.ctype == 0 || in.ctype == 3) && (in.depth == 1 || in.depth == 2 || in.depth == 4));
-            if (!okd || (in.ctype == 3 && in.depth == 16)) { if (err) *err = "profundidade PNG invalida"; return false; }
+            if (!okd || (in.ctype == 3 && in.depth == 16)) { if (err) *err = "profundidade PNG invalida"; idat.release(); return false; }
             have_hdr = true;
         } else if (memcmp(type, "PLTE", 4) == 0) {
             in.npal = static_cast<int32_t>(kstd::min_u64(256, len / 3));
@@ -271,6 +271,7 @@ inline bool decode_qoi(const uint8_t* d, size_t n, Image& im, const char** err) 
 } // namespace img
 #include "jpeg_decode.hpp"
 #include "gif.hpp"
+#include "gif_enc.hpp"
 namespace img {
 
 inline bool is_image_name(const char* name) {
@@ -299,6 +300,7 @@ inline bool decode(const uint8_t* d, size_t n, Image& im, const char** err) {
 
 // BMP 24 bits (gravacao do app Desenho).
 inline bool encode_bmp(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
     size_t stride = ((static_cast<size_t>(w) * 3 + 3) / 4) * 4;
     size_t size = 54 + stride * static_cast<size_t>(h);
     out.clear();

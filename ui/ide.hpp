@@ -317,14 +317,18 @@ struct Tab {
     Undo undo[24]{};
     int undo_count = 0;
     int undo_kind = 0;        // agrupa digitacao continua
+    Undo redo[24]{};
+    int redo_count = 0;
     void release() {
         text.release(); lines.release(); states.release();
         for (int i = 0; i < undo_count; ++i) undo[i].text.release();
+        for (int i = 0; i < redo_count; ++i) redo[i].text.release();
         undo_count = 0;
+        redo_count = 0;
     }
 };
 
-enum class Focus : uint8_t { EDITOR, TREE, TERMINAL, FIND, REPLACE, RENAME, ASK };
+enum class Focus : uint8_t { EDITOR, TREE, TERMINAL, FIND, REPLACE, RENAME, ASK, GOTO };
 enum class Bottom : uint8_t { OUTPUT, PROBLEMS, TERMINAL };
 enum class H : uint8_t { NONE, PROFILE, SAVE, RUN, CHECK, ASSIST, TREE_ROW, TAB, TAB_CLOSE, EDITOR, BOTTOM_TAB, BOTTOM, PROBLEM, ASSIST_ITEM, COMPLETE_ITEM, NEWFILE };
 
@@ -340,7 +344,7 @@ public:
         term_con_.clear();
         term_.init(ctx, &term_con_);
         out_con_.clear();
-        out_con_.line("GiraStudio pronto. F5 compila e executa · Ctrl+S salva · F1 na IDE: atalhos", Tone::ACCENT);
+        out_con_.line("GiraStudio pronto. F5 compila e executa · Ctrl+S salva · Ctrl+G ir p/ linha · Ctrl+Y refaz", Tone::ACCENT);
         workspace_ = fs_->resolve("/disco/repos", OmniFS::ROOT);
         if (workspace_ < 0) workspace_ = fs_->resolve("/usuarios/admin", OmniFS::ROOT);
         if (workspace_ < 0) workspace_ = OmniFS::ROOT;
@@ -411,7 +415,8 @@ public:
         if (ev.key == Key::F12) { goto_definition(); return true; }
         if (ev.key == Key::F2 && focus_ == Focus::EDITOR) { begin_rename(); return true; }
         if (ctrl && ev.key == Key::CHAR) {
-            switch (ev.cp) {
+            uint32_t k = (ev.cp >= 'A' && ev.cp <= 'Z') ? (ev.cp | 0x20) : ev.cp;
+            switch (k) {
                 case 's': save_all(); return true;
                 case 'b': build_only(); return true;
                 case 'f': begin_find(false); return true;
@@ -431,7 +436,7 @@ public:
                 term_.handle_key(ev);
                 return true;
             case Focus::TREE: return tree_key(ev);
-            case Focus::FIND: case Focus::REPLACE: case Focus::RENAME: case Focus::ASK: return input_key(ev);
+            case Focus::FIND: case Focus::REPLACE: case Focus::RENAME: case Focus::ASK: case Focus::GOTO: return input_key(ev);
             default: return editor_key(ev);
         }
     }
@@ -667,7 +672,7 @@ private:
     kbuf clipboard_{};
     kvec<Symbol> symbols_{};
     kvec<Problem> problems_{};
-    char find_[96] = {0}, replace_[96] = {0}, rename_[64] = {0}, ask_[64] = {0};
+    char find_[96] = {0}, replace_[96] = {0}, rename_[64] = {0}, ask_[64] = {0}, goto_[16] = {0};
     char status_[128] = {0};
     bool completing_ = false;
     kvec<int> completions_{};   // indices em symbols_ (>=0) ou -(1+k) palavras-chave
@@ -699,7 +704,12 @@ private:
         --ntabs_;
         if (active_ >= ntabs_) active_ = ntabs_ - 1;
     }
-    void save_tab(Tab& t) { if (t.dirty && fs_->write_bin(t.node, t.text.c_str(), t.text.size, false) == FsError::OK) t.dirty = false; }
+    void save_tab(Tab& t) {
+        if (t.dirty && fs_->write_bin(t.node, t.text.c_str(), t.text.size, false) == FsError::OK) {
+            t.dirty = false;
+            persist_to_boot_volume(*fs_, ctx_.info, t.node);
+        }
+    }
 
     void new_file() {
         int dir = workspace_;
@@ -961,6 +971,8 @@ private:
     void push_undo(Tab& t, int kind) {
         if (kind != 0 && kind == t.undo_kind && t.undo_count) return; // agrupa digitacao continua
         t.undo_kind = kind;
+        for (int i = 0; i < t.redo_count; ++i) t.redo[i].text.release();
+        t.redo_count = 0;
         if (t.undo_count == 24) { t.undo[0].text.release(); for (int i = 0; i < 23; ++i) t.undo[i] = t.undo[i + 1]; t.undo[23] = Tab::Undo(); t.undo_count = 23; }
         Tab::Undo& u = t.undo[t.undo_count++];
         u.text = kbuf();
@@ -969,11 +981,33 @@ private:
     }
     void undo(Tab& t) {
         if (!t.undo_count) { status("nada para desfazer"); return; }
+        if (t.redo_count == 24) { t.redo[0].text.release(); for (int i = 0; i < 23; ++i) t.redo[i] = t.redo[i + 1]; t.redo[23] = Tab::Undo(); t.redo_count = 23; }
+        Tab::Undo& r = t.redo[t.redo_count++];
+        r.text = kbuf();
+        r.text.append(t.text.c_str(), t.text.size);
+        r.cursor = t.cursor;
         Tab::Undo& u = t.undo[--t.undo_count];
         t.text.release();
         t.text = u.text;
         u.text = kbuf();
         t.cursor = u.cursor < t.text.size ? u.cursor : t.text.size;
+        t.anchor = -1;
+        t.dirty = true;
+        t.layout_dirty = true;
+        t.undo_kind = 0;
+    }
+    void redo(Tab& t) {
+        if (!t.redo_count) { status("nada para refazer"); return; }
+        if (t.undo_count == 24) { t.undo[0].text.release(); for (int i = 0; i < 23; ++i) t.undo[i] = t.undo[i + 1]; t.undo[23] = Tab::Undo(); t.undo_count = 23; }
+        Tab::Undo& u = t.undo[t.undo_count++];
+        u.text = kbuf();
+        u.text.append(t.text.c_str(), t.text.size);
+        u.cursor = t.cursor;
+        Tab::Undo& r = t.redo[--t.redo_count];
+        t.text.release();
+        t.text = r.text;
+        r.text = kbuf();
+        t.cursor = r.cursor < t.text.size ? r.cursor : t.text.size;
         t.anchor = -1;
         t.dirty = true;
         t.layout_dirty = true;
@@ -1141,18 +1175,24 @@ private:
             case Key::ESC: t.anchor = -1; return true;
             case Key::CHAR: {
                 if (ctrl) {
-                    switch (ev.cp) {
+                    uint32_t k = (ev.cp >= 'A' && ev.cp <= 'Z') ? (ev.cp | 0x20) : ev.cp;
+                    switch (k) {
                         case 'a': t.anchor = 0; t.cursor = t.text.size; return true;
                         case 'c': copy_sel(t, false); return true;
                         case 'x': push_undo(t, 0); copy_sel(t, true); return true;
-                        case 'v': push_undo(t, 0); insert_text(t, clipboard_.c_str(), clipboard_.size); return true;
-                        case 'z': undo(t); return true;
+                        case 'v': {
+                            const kbuf& cb = ::clipboard();
+                            if (cb.size) { push_undo(t, 0); insert_text(t, cb.c_str(), cb.size); }
+                            return true;
+                        }
+                        case 'z': if (shift) redo(t); else undo(t); return true;
+                        case 'y': redo(t); return true;
                         case 'd': duplicate_line(t, line); return true;
                         case '/': toggle_comment(t, line); return true;
                         case ' ': begin_completion(t); return true;
                         case 'w': save_tab(t); close_tab(active_); return true;
                         case 'n': new_file(); return true;
-                        case 'g': if (t.lines.size) { jump_to(t.node, static_cast<int>(t.lines.size)); } return true;
+                        case 'g': goto_[0] = 0; focus_ = Focus::GOTO; return true;
                         default: return false;
                     }
                 }
@@ -1197,6 +1237,9 @@ private:
             a = t.lines[static_cast<size_t>(l)];
             b = line_end(t, l) < t.text.size ? line_end(t, l) + 1 : t.text.size;
         }
+        kbuf& cb = ::clipboard();
+        cb.clear();
+        cb.append(t.text.c_str() + a, b - a);
         clipboard_.clear();
         clipboard_.append(t.text.c_str() + a, b - a);
         if (cut) { t.anchor = -1; erase(t, a, b); t.cursor = a; }
@@ -1402,14 +1445,20 @@ private:
     }
 
     bool input_key(const InputEvent& ev) {
-        char* buf = focus_ == Focus::FIND ? find_ : focus_ == Focus::REPLACE ? replace_ : focus_ == Focus::RENAME ? rename_ : ask_;
-        size_t cap = focus_ == Focus::RENAME ? sizeof(rename_) : focus_ == Focus::ASK ? sizeof(ask_) : sizeof(find_);
+        char* buf = focus_ == Focus::FIND ? find_ : focus_ == Focus::REPLACE ? replace_ : focus_ == Focus::RENAME ? rename_ : focus_ == Focus::GOTO ? goto_ : ask_;
+        size_t cap = focus_ == Focus::RENAME ? sizeof(rename_) : focus_ == Focus::ASK ? sizeof(ask_) : focus_ == Focus::GOTO ? sizeof(goto_) : sizeof(find_);
         if (ev.key == Key::ESC) { focus_ = Focus::EDITOR; return true; }
         if (ev.key == Key::BACKSPACE) { size_t l = kstd::strlen(buf); if (l) { --l; while (l > 0 && (static_cast<uint8_t>(buf[l]) & 0xC0) == 0x80) --l; buf[l] = 0; } return true; }
         if (ev.key == Key::ENTER) {
             if (focus_ == Focus::FIND) { if (replace_mode_) { focus_ = Focus::REPLACE; return true; } find_next(); return true; }
             if (focus_ == Focus::REPLACE) { replace_all(); focus_ = Focus::EDITOR; return true; }
             if (focus_ == Focus::RENAME) { if (rename_[0] && !kstd::streq(rename_, rename_from_)) rename_symbol(rename_from_, rename_); focus_ = Focus::EDITOR; return true; }
+            if (focus_ == Focus::GOTO) {
+                int64_t ln = 0;
+                if (goto_[0] && kstd::parse_i64(goto_, ln) && ln > 0 && cur()) jump_to(cur()->node, static_cast<int>(ln));
+                focus_ = Focus::EDITOR;
+                return true;
+            }
             if (focus_ == Focus::ASK) { focus_ = Focus::EDITOR; return true; }
         }
         if (ev.key == Key::CHAR && !(ev.mods & Mod::CTRL) && ev.cp >= 0x20) {
@@ -1417,6 +1466,7 @@ private:
             int n = kstd::utf8_encode(ev.cp, enc);
             size_t l = kstd::strlen(buf);
             if (focus_ == Focus::RENAME && !ident_char(static_cast<char>(ev.cp))) return true;
+            if (focus_ == Focus::GOTO && !(ev.cp >= '0' && ev.cp <= '9')) return true;
             if (l + static_cast<size_t>(n) < cap) { memcpy(buf + l, enc, static_cast<size_t>(n)); buf[l + static_cast<size_t>(n)] = 0; }
             return true;
         }
@@ -1573,8 +1623,8 @@ private:
             x += w;
         }
         Rect body = {r.x, tabs.bottom(), r.w, r.h - tabs.h};
-        // barra de busca/renomear
-        if (focus_ == Focus::FIND || focus_ == Focus::REPLACE || focus_ == Focus::RENAME || focus_ == Focus::ASK) {
+        // barra de busca/renomear/ir para linha
+        if (focus_ == Focus::FIND || focus_ == Focus::REPLACE || focus_ == Focus::RENAME || focus_ == Focus::ASK || focus_ == Focus::GOTO) {
             Rect fb = {body.x, body.y, body.w, 36 * s};
             g.fill_rect(fb, th.window_alt);
             g.hline(fb.x, fb.right(), fb.bottom() - 1, th.divider);
@@ -1582,6 +1632,7 @@ private:
             uint16_t ic = gfont::ICON_SEARCH;
             if (focus_ == Focus::RENAME) { ic = gfont::ICON_EDIT; kstd::strcpy_safe(l, "Renomear '", sizeof(l)); kstd::strcat_safe(l, rename_from_, sizeof(l)); kstd::strcat_safe(l, "' para: ", sizeof(l)); kstd::strcat_safe(l, rename_, sizeof(l)); }
             else if (focus_ == Focus::ASK) { ic = gfont::ICON_SPLIT; kstd::strcpy_safe(l, "Assistente — símbolo: ", sizeof(l)); kstd::strcat_safe(l, ask_, sizeof(l)); }
+            else if (focus_ == Focus::GOTO) { ic = gfont::ICON_CODE; kstd::strcpy_safe(l, "Ir para a linha: ", sizeof(l)); kstd::strcat_safe(l, goto_, sizeof(l)); }
             else { kstd::strcpy_safe(l, "Buscar: ", sizeof(l)); kstd::strcat_safe(l, find_, sizeof(l)); if (replace_mode_) { kstd::strcat_safe(l, "   Substituir por: ", sizeof(l)); kstd::strcat_safe(l, replace_, sizeof(l)); } }
             Rect field = {fb.x + 10 * s, fb.y + 6 * s, kstd::min_i32(fb.w - 20 * s, 560 * s), fb.h - 12 * s};
             g.fill_round(field, 7 * s, th.input);

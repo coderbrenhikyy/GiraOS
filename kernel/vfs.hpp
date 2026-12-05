@@ -13,6 +13,9 @@ struct OmniNode {
     bool     is_dir;
     bool     system_protected;
     int32_t  parent_idx;
+    int32_t  first_child;
+    int32_t  next_sibling;
+    int32_t  prev_sibling;
     char     name[64];
     char*    content;       // sempre terminado em NUL (texto pode ser lido como C string)
     uint64_t size_bytes;
@@ -45,6 +48,7 @@ class OmniFS {
 public:
     static constexpr int ROOT = 0;
     static constexpr size_t CHUNK = 256;
+    static constexpr uint64_t MAX_FILE_BYTES = 48ULL << 20; // limite maximo de arquivo: 48 MiB
 
     void init(const BootInfo& info, const char* arch_str, const char* bus_str) {
         reset();
@@ -105,11 +109,23 @@ public:
         n.is_dir = is_dir;
         n.system_protected = sys_prot;
         n.parent_idx = parent;
+        n.first_child = -1;
+        n.next_sibling = -1;
+        n.prev_sibling = -1;
         kstd::strcpy_safe(n.name, name, sizeof(n.name));
         n.content = empty_buf();
         n.mtime = now_;
         if (!is_dir && len > 0 && !set_content(n, data, len, false)) { n.used = false; return -1; }
+        if (parent >= 0 && parent != idx && is_valid(parent)) {
+            OmniNode& p = at(parent);
+            int32_t old_first = p.first_child;
+            n.next_sibling = old_first;
+            n.prev_sibling = -1;
+            if (old_first >= 0) at(old_first).prev_sibling = idx;
+            p.first_child = idx;
+        }
         ++used_count_;
+        ++version_;
         return idx;
     }
 
@@ -125,10 +141,11 @@ public:
     }
 
     int find_child(int parent, const char* name) const {
-        for (size_t i = 0; i < count_; ++i) {
-            const OmniNode& n = at(static_cast<int>(i));
-            if (n.used && n.parent_idx == parent && static_cast<int>(i) != parent && kstd::streq(n.name, name))
-                return static_cast<int>(i);
+        if (!is_valid(parent) || !name) return -1;
+        for (int cur = at(parent).first_child; cur >= 0; ) {
+            const OmniNode& n = at(cur);
+            if (n.used && kstd::streq(n.name, name)) return cur;
+            cur = n.next_sibling;
         }
         return -1;
     }
@@ -141,13 +158,17 @@ public:
         if (!is_valid(parent) || !at(parent).is_dir) return static_cast<int>(FsError::NOT_DIR);
         if (!valid_name(name)) return static_cast<int>(FsError::INVALID_NAME);
         if (find_child(parent, name) >= 0) return static_cast<int>(FsError::EXISTS);
+        if (!is_dir && len > MAX_FILE_BYTES) return static_cast<int>(FsError::TOO_LARGE);
         int id = add_node_bin(parent, name, is_dir, false, data, len);
         return id >= 0 ? id : static_cast<int>(FsError::FULL);
     }
 
-    // Cria (se preciso) todas as pastas de um caminho relativo a `base`; retorna a ultima.
+    // Cria (se preciso) todas as pastas de um caminho (absoluto ou relativo a `base`);
+    // valida cada segmento com valid_name() (rejeita `..`, caracteres de controle, etc.).
     int mkdirs(int base, const char* path) {
-        int cur = path[0] == '/' ? 0 : base;
+        if (!path) return -1;
+        int cur = path[0] == '/' ? ROOT : base;
+        if (!is_valid(cur) || !at(cur).is_dir) return -1;
         char part[64];
         const char* p = path;
         while (*p) {
@@ -159,6 +180,34 @@ public:
             memcpy(part, p, len);
             part[len] = '\0';
             p += len;
+            if (kstd::streq(part, ".")) continue;
+            if (!valid_name(part)) return -1;
+            int nx = find_child(cur, part);
+            if (nx < 0) nx = add_node(cur, part, true, false, "");
+            if (nx < 0 || !at(nx).is_dir) return -1;
+            cur = nx;
+        }
+        return cur;
+    }
+
+    // Versao estritamente relativa (para extracao de arquivos compactados): nunca escapa
+    // de `base`, rejeita barra inicial, barra invertida, `..` e nomes invalidos.
+    int mkdirs_rel(int base, const char* path) {
+        if (!path || !is_valid(base) || !at(base).is_dir) return -1;
+        if (path[0] == '/' || path[0] == '\\') return -1;
+        int cur = base;
+        char part[64];
+        const char* p = path;
+        while (*p) {
+            while (*p == '/') ++p;
+            if (!*p) break;
+            size_t len = 0;
+            while (p[len] && p[len] != '/') ++len;
+            if (len >= sizeof(part)) return -1;
+            memcpy(part, p, len);
+            part[len] = '\0';
+            p += len;
+            if (!valid_name(part)) return -1;
             int nx = find_child(cur, part);
             if (nx < 0) nx = add_node(cur, part, true, false, "");
             if (nx < 0 || !at(nx).is_dir) return -1;
@@ -174,27 +223,42 @@ public:
         OmniNode& n = at(idx);
         if (n.is_dir) return FsError::IS_DIR;
         if (n.system_protected) return FsError::PROTECTED;
+        if (len > MAX_FILE_BYTES) return FsError::TOO_LARGE;
+        uint64_t total = (append ? n.size_bytes : 0) + len;
+        if (total > MAX_FILE_BYTES) return FsError::TOO_LARGE;
         if (!set_content(n, data, len, append)) return FsError::FULL;
         n.mtime = now_;
+        ++version_;
         return FsError::OK;
     }
 
     // Escrita interna que ignora a protecao (importacao do volume de boot, extracao).
     FsError write_system(int idx, const void* data, size_t len) {
         if (!is_valid(idx) || at(idx).is_dir) return FsError::NOT_FOUND;
-        return set_content(at(idx), data, len, false) ? FsError::OK : FsError::FULL;
+        if (!set_content(at(idx), data, len, false)) return FsError::FULL;
+        ++version_;
+        return FsError::OK;
     }
 
     FsError remove(int idx) {
         if (!is_valid(idx) || idx == ROOT) return FsError::NOT_FOUND;
         OmniNode& n = at(idx);
         if (n.system_protected) return FsError::PROTECTED;
-        if (n.is_dir && child_count(idx) > 0) return FsError::NOT_EMPTY;
+        if (n.is_dir && n.first_child >= 0) return FsError::NOT_EMPTY;
+        if (n.parent_idx >= 0 && is_valid(n.parent_idx)) {
+            if (n.prev_sibling >= 0) at(n.prev_sibling).next_sibling = n.next_sibling;
+            else at(n.parent_idx).first_child = n.next_sibling;
+            if (n.next_sibling >= 0) at(n.next_sibling).prev_sibling = n.prev_sibling;
+        }
+        used_bytes_ -= n.size_bytes;
         if (n.cap) kfree(n.content);
         n.content = empty_buf();
+        n.size_bytes = 0;
         n.cap = 0;
+        n.first_child = n.next_sibling = n.prev_sibling = -1;
         n.used = false;
         --used_count_;
+        ++version_;
         if (static_cast<size_t>(idx) < free_hint_) free_hint_ = static_cast<size_t>(idx);
         return FsError::OK;
     }
@@ -223,6 +287,7 @@ public:
         if (other >= 0 && other != idx) return FsError::EXISTS;
         kstd::strcpy_safe(at(idx).name, new_name, sizeof(at(idx).name));
         at(idx).mtime = now_;
+        ++version_;
         return FsError::OK;
     }
 
@@ -272,7 +337,7 @@ public:
     bool is_valid(int idx) const { return idx >= 0 && static_cast<size_t>(idx) < count_ && at(idx).used; }
 
     const OmniNode& node(int idx) const {
-        static const OmniNode EMPTY{false, false, false, -1, {0}, const_cast<char*>(""), 0, 0, 0};
+        static const OmniNode EMPTY{false, false, false, -1, -1, -1, -1, {0}, const_cast<char*>(""), 0, 0, 0};
         return is_valid(idx) ? at(idx) : EMPTY;
     }
 
@@ -283,10 +348,10 @@ public:
     }
 
     size_t child_count(int parent) const {
+        if (!is_valid(parent)) return 0;
         size_t c = 0;
-        for (size_t i = 0; i < count_; ++i) {
-            const OmniNode& n = at(static_cast<int>(i));
-            if (n.used && n.parent_idx == parent && static_cast<int>(i) != parent) ++c;
+        for (int cur = at(parent).first_child; cur >= 0; cur = at(cur).next_sibling) {
+            if (at(cur).used) ++c;
         }
         return c;
     }
@@ -294,9 +359,9 @@ public:
     // Lista ordenada: pastas primeiro, depois ordem alfabetica (sem limite).
     void children_of(int parent, kvec<int>& out) const {
         out.clear();
-        for (size_t i = 0; i < count_; ++i) {
-            const OmniNode& n = at(static_cast<int>(i));
-            if (n.used && n.parent_idx == parent && static_cast<int>(i) != parent) out.push(static_cast<int>(i));
+        if (!is_valid(parent)) return;
+        for (int cur = at(parent).first_child; cur >= 0; cur = at(cur).next_sibling) {
+            if (at(cur).used) out.push(cur);
         }
         for (size_t i = 1; i < out.size; ++i) {
             int v = out[i];
@@ -326,11 +391,8 @@ public:
 
     size_t used_nodes() const { return used_count_; }
     size_t node_capacity() const { return count_; }
-    uint64_t used_bytes() const {
-        uint64_t s = 0;
-        for (size_t i = 0; i < count_; ++i) if (at(static_cast<int>(i)).used) s += at(static_cast<int>(i)).size_bytes;
-        return s;
-    }
+    uint64_t used_bytes() const { return used_bytes_; }
+    uint32_t version() const { return version_; }
 
     struct StressResult { bool ok = false; bool skipped = false; uint32_t ops = 0; };
 
@@ -381,21 +443,26 @@ private:
         }
         if (count_ % CHUNK == 0) {
             auto* c = static_cast<OmniNode*>(kmalloc(sizeof(OmniNode) * CHUNK));
-            if (!c || !chunks_.push(c)) return -1;
+            if (!c || !chunks_.push(c)) { if (c) kfree(c); return -1; }
         }
         free_hint_ = count_ + 1;
         return static_cast<int>(count_++);
     }
 
     bool set_content(OmniNode& n, const void* data, size_t len, bool append) {
-        size_t base = append ? n.size_bytes : 0;
-        size_t total = base + len;
+        uint64_t old_sz = n.size_bytes;
+        uint64_t base = append ? old_sz : 0;
+        if (static_cast<uint64_t>(len) > (1ULL << 30) || base > (1ULL << 30)) return false;
+        uint64_t total = base + static_cast<uint64_t>(len);
         if (total + 1 > n.cap) {
-            size_t nc = n.cap ? n.cap : 32;
-            while (nc < total + 1) nc *= 2;
-            char* nb = static_cast<char*>(kmalloc(nc));
+            uint64_t nc = n.cap ? n.cap : 32;
+            while (nc < total + 1) {
+                if (nc > (1ULL << 30)) { nc = total + 1; break; }
+                nc *= 2;
+            }
+            char* nb = static_cast<char*>(kmalloc(static_cast<size_t>(nc)));
             if (!nb) return false;
-            if (base) memcpy(nb, n.content, base);
+            if (base) memcpy(nb, n.content, static_cast<size_t>(base));
             if (n.cap) kfree(n.content);
             n.content = nb;
             n.cap = nc;
@@ -403,6 +470,7 @@ private:
         if (len) memmove(n.content + base, data, len);
         n.content[total] = '\0';
         n.size_bytes = total;
+        used_bytes_ = used_bytes_ - old_sz + total;
         return true;
     }
 
@@ -411,6 +479,8 @@ private:
         for (size_t i = 0; i < chunks_.size; ++i) kfree(chunks_[i]);
         chunks_.release();
         count_ = used_count_ = free_hint_ = 0;
+        used_bytes_ = 0;
+        ++version_;
     }
 
     bool before(int a, int b) const {
@@ -420,5 +490,7 @@ private:
 
     kvec<OmniNode*> chunks_{};
     size_t   count_ = 0, used_count_ = 0, free_hint_ = 0;
+    uint64_t used_bytes_ = 0;
+    uint32_t version_ = 0;
     uint64_t now_ = 0;
 };

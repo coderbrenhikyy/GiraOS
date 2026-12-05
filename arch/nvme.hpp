@@ -126,8 +126,8 @@ public:
         if (!wait_rdy(false)) return fail("nao desligou (CSTS.RDY)");
         // fila de administracao
         zero(dma_, sizeof(Dma));
-        adm_ = Queue{reinterpret_cast<Sqe*>(dma_->asq), reinterpret_cast<Cqe*>(dma_->acq), static_cast<uint16_t>(qn_), 0, 0, 1, 0, 0};
-        io_  = Queue{reinterpret_cast<Sqe*>(dma_->iosq), reinterpret_cast<Cqe*>(dma_->iocq), static_cast<uint16_t>(qn_), 0, 0, 1, 1, 0};
+        adm_ = Queue{reinterpret_cast<Sqe*>(dma_->asq), reinterpret_cast<Cqe*>(dma_->acq), static_cast<uint16_t>(qn_), 0, 0, 1, 0, 0, 0};
+        io_  = Queue{reinterpret_cast<Sqe*>(dma_->iosq), reinterpret_cast<Cqe*>(dma_->iocq), static_cast<uint16_t>(qn_), 0, 0, 1, 1, 0, 0};
         w32(bar_ + 0x24, ((qn_ - 1) << 16) | (qn_ - 1));                         // AQA
         w64(bar_ + 0x28, phys(dma_->asq));                                       // ASQ
         w64(bar_ + 0x30, phys(dma_->acq));                                       // ACQ
@@ -146,6 +146,7 @@ public:
         uint8_t mdts = id[77];
         nn = static_cast<uint32_t>(id[516] | (id[517] << 8) | (id[518] << 16)) | (static_cast<uint32_t>(id[519]) << 24);
         if (mdts) {
+            if (mdts > 16) mdts = 16;
             uint64_t m = static_cast<uint64_t>(PAGE) << mdts;
             if (m < max_xfer) max_xfer = static_cast<uint32_t>(m);
         }
@@ -212,7 +213,7 @@ public:
 
 private:
     struct Queue {
-        Sqe* sq; Cqe* cq; uint16_t n, tail, head; uint8_t phase; uint16_t qid; uint16_t cid;
+        Sqe* sq; Cqe* cq; uint16_t n, tail, head; uint8_t phase; uint16_t qid; uint16_t cid; uint16_t pending;
     };
 
     uintptr_t bar_ = 0;
@@ -248,8 +249,10 @@ private:
 
     // Envia um comando e espera o completamento dele (bit de fase).
     bool submit(Queue& q, Sqe c, uint32_t ms) {
+        if (q.n < 2 || q.pending + 1u >= q.n) { ++errors; last_status = 0xFFFF; return false; }   // SQ cheia
         c.cdw0 = (c.cdw0 & 0xFFFF) | (static_cast<uint32_t>(q.cid) << 16);
         uint16_t cid = q.cid++;
+        ++q.pending;
         q.sq[q.tail] = c;
         q.tail = static_cast<uint16_t>((q.tail + 1) % q.n);
         mb();
@@ -264,6 +267,7 @@ private:
                 last_status = static_cast<uint16_t>(st >> 1);
                 q.head = static_cast<uint16_t>((q.head + 1) % q.n);
                 if (!q.head) q.phase ^= 1;
+                if (q.pending) --q.pending;
                 w32(cq_db(q.qid), q.head);
                 if (ecid != cid) { ++errors; continue; }          // completamento atrasado de outro comando
                 if (last_status) { ++errors; return false; }

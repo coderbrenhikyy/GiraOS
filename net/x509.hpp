@@ -330,6 +330,7 @@ inline const char* validate(const Der* chain, int count, const char* host, int64
             if (used[i] || !same_der(c[i].subject, cur->issuer) || !signed_by(*cur, c[i])) continue;
             if (!c[i].is_ca) return "intermediario sem permissao de autoridade (basicConstraints)";
             if (c[i].has_ku && !c[i].ku_cert_sign) return "intermediario sem permissao de assinar certificados";
+            if (c[i].has_eku && !c[i].eku_server) return "intermediario nao autorizado para servidores web (EKU)";
             if (now < c[i].not_before || now > c[i].not_after) return "certificado intermediario fora da validade";
             if (c[i].path_len >= 0 && depth > c[i].path_len) return "cadeia mais longa que o permitido (pathLen)";
             used[i] = true;

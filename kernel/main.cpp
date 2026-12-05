@@ -118,6 +118,12 @@ void kernel_init(BootInfo* bi) {
     char num[24];
     kstd::u64_to_str(g_disk.files, num); hal::serial_write(num); hal::serial_write(" arquivos, ");
     kstd::u64_to_str(g_disk.bytes >> 10, num); hal::serial_write(num); hal::serial_write(" KiB importados do volume de boot\n");
+    power::manager().init(*bi, &g_settings);
+    hal::serial_write("[GiraOS Elite] Energia: ");
+    hal::serial_write(power::manager().snapshot().status_text);
+    hal::serial_write(" · perfil ");
+    hal::serial_write(power::profile_name(power::manager().profile()));
+    hal::serial_write("\n");
     g_console.set_mirror_serial(true);
     g_desktop.init(*bi, g_mm, g_sched, g_fs, g_settings, g_stats, g_console, g_gfx, &g_player);
 
@@ -125,7 +131,8 @@ void kernel_init(BootInfo* bi) {
     g_loop.freq = hal::ticks_per_second();
     if (g_loop.freq == 0) g_loop.freq = 1;
     g_loop.start = hal::read_ticks();
-    g_loop.frame_interval = g_loop.freq >= 60 ? g_loop.freq / 60 : 1;
+    uint32_t hz = power::manager().target_frame_hz();
+    g_loop.frame_interval = g_loop.freq >= hz ? g_loop.freq / hz : 1;
     g_loop.next_frame = g_loop.start;
     g_loop.window_start = g_loop.start;
 
@@ -212,7 +219,11 @@ void kernel_step() {
         if (net::stack().poll(now_us)) { L.busy += hal::read_ticks() - t1; worked = true; }
     }
 
-    // 2. Quadro a 60 Hz: workers cooperativos + composicao sob demanda.
+    // 2. Quadro a 60 Hz (ou 30 Hz em Economia de Energia): workers cooperativos + composicao sob demanda.
+    {
+        uint32_t hz = power::manager().target_frame_hz();
+        L.frame_interval = L.freq >= hz ? L.freq / hz : 1;
+    }
     if (t1 >= L.next_frame) {
         L.next_frame += L.frame_interval;
         if (L.next_frame <= t1) L.next_frame = t1 + L.frame_interval; // sem rajadas apos atrasos
@@ -282,6 +293,7 @@ void kernel_step() {
         g_stats.frame_us = L.frames ? static_cast<uint32_t>((L.render_ticks * 1000000ULL / L.freq) / L.frames) : 0;
         g_sched.account(TaskScheduler::SVC_IDLE, idle_ticks);
         g_sched.roll_window(elapsed);
+        power::manager().poll_second();
         g_desktop.on_second();
         L.window_start = now;
         L.busy = 0;

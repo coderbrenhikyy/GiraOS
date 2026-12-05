@@ -141,9 +141,33 @@ public:
                     px = 0xFF000000u | (r << 16) | (g << 8) | b;
                 }
         }
+        if (ok && show_clipping_) {
+            for (int32_t i = 0; i < vw_ * vh_; ++i) {
+                uint32_t px = view_[i];
+                uint32_t r = (px >> 16) & 255, g = (px >> 8) & 255, b = px & 255;
+                if (r >= 253 && g >= 253 && b >= 253) view_[i] = 0xFFFF2A2Au;
+                else if (r <= 2 && g <= 2 && b <= 2) view_[i] = 0xFF2A70FFu;
+            }
+        }
         dirty_ = false;
         return ok;
     }
+    bool clipping_on() const { return show_clipping_; }
+    void set_clipping(bool on) { show_clipping_ = on; dirty_ = true; redraw(); }
+    void auto_tone() {
+        uint64_t total = 0, sum = 0;
+        for (int i = 0; i < 256; ++i) { total += histo_.l[i]; sum += static_cast<uint64_t>(i) * histo_.l[i]; }
+        if (!total) return;
+        float mean = static_cast<float>(sum) / static_cast<float>(total * 255ULL);
+        p_.exposure = lume::clampf((0.46f - mean) * 2.2f, -2.0f, 2.0f);
+        p_.contrast = 16.0f;
+        p_.highlights = -18.0f;
+        p_.shadows = 22.0f;
+        p_.vibrance = 14.0f;
+        commit("Auto Tom", -1);
+    }
+    void copy_develop() { copied_p_ = p_; has_copied_ = true; notify("Ajustes de revelação copiados", Tone::OK); }
+    void paste_develop() { if (!has_copied_) { notify("Nenhum ajuste copiado", Tone::WARN); return; } p_ = copied_p_; commit("Colar ajustes", -1); }
 
     // ---------------------------------------------------------------- historico
     bool undo() { if (hpos_ <= 1) return false; --hpos_; p_ = hist_[hpos_ - 1].p; after_jump(); return true; }
@@ -325,13 +349,17 @@ public:
             return true;
         }
         bool ctrl = ev.mods & Mod::CTRL;
+        bool shift = ev.mods & Mod::SHIFT;
         if (ctrl && ev.key == Key::CHAR) {
             uint32_t c = ev.cp | 0x20;
-            if (c == 'z' && (ev.mods & Mod::SHIFT)) { redo(); return true; }
+            if (c == 'z' && shift) { redo(); return true; }
             if (c == 'z') { undo(); return true; }
             if (c == 'y') { redo(); return true; }
             if (c == 'e') { export_photo(); return true; }
+            if (c == 'c' && shift) { copy_develop(); return true; }
+            if (c == 'v' && shift) { paste_develop(); return true; }
         }
+        if (ev.key == Key::CHAR && !ctrl && (ev.cp | 0x20) == 'j') { set_clipping(!show_clipping_); return true; }
         if (ev.key == Key::CHAR && ev.cp == '\\') { set_compare(!compare_); return true; }
         if (ev.key == Key::LEFT && cur_ > 0) { select_photo(cur_ - 1); return true; }
         if (ev.key == Key::RIGHT && cur_ + 1 < nlib_) { select_photo(cur_ + 1); return true; }
@@ -359,6 +387,7 @@ public:
         C_TAB = 1, C_COMPARE = 20, C_UNDO, C_REDO, C_RESET, C_AUTO_BLUR, C_AUTO_DEPTH, C_OVERLAY, C_CURVE, C_CURVE_DEL, C_CURVE_RESET,
         C_VIEW, C_MASK_RADIAL, C_MASK_LINEAR, C_MASK_SUBJECT, C_MASK_DEL, C_MASK_INV, C_PRESET_SAVE, C_PRESET_IMPORT, C_PRESET_SHARE,
         C_NAME_OK, C_NAME_CANCEL, C_EXPORT, C_EXP_Q, C_LENS_B_PREV, C_LENS_B_NEXT, C_LPANEL, C_RPANEL, C_STRIP,
+        C_AUTO_TONE, C_CLIPPING, C_COPY_DEV, C_PASTE_DEV,
         C_SL = 100, C_SLR = 200, C_MSL = 300, C_MSLR = 310, C_LENS = 320, C_FILM = 340, C_MASK_SEL = 360, C_EXP_FMT = 370, C_EXP_SIZE = 380,
         C_THUMB = 400, C_PRESET = 500, C_HIST = 600
     };
@@ -424,7 +453,8 @@ private:
     Hist*       hist_ = nullptr;
     int         nhist_ = 0, hpos_ = 0, open_ctrl_ = -1;
     Tab         tab_ = T_BASIC;
-    bool        compare_ = false, show_overlay_ = false;
+    bool        compare_ = false, show_overlay_ = false, show_clipping_ = false, has_copied_ = false;
+    lume::Params copied_p_{};
     float       split_ = 0.5f;
     Drag        drag_ = D_NONE;
     int         held_ = -1, curve_sel_ = -1, sel_mask_ = -1, sel_preset_ = -1;
@@ -803,7 +833,11 @@ inline void LumeApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         case C_COMPARE: compare_ = !compare_; break;
         case C_UNDO: undo(); break;
         case C_REDO: redo(); break;
-        case C_RESET: { p_ = lume::Params{}; sel_mask_ = -1; curve_sel_ = -1; commit("Redefinir tudo", -1); break; }
+        case C_RESET: { p_ = lume::Params{}; sel_mask_ = -1; curve_sel_ = -1; sel_preset_ = -1; commit("Redefinir tudo", -1); break; }
+        case C_AUTO_TONE: auto_tone(); break;
+        case C_CLIPPING: show_clipping_ = !show_clipping_; dirty_ = true; break;
+        case C_COPY_DEV: copy_develop(); break;
+        case C_PASTE_DEV: paste_develop(); break;
         case C_AUTO_BLUR: auto_blur(); break;
         case C_AUTO_DEPTH:
             p_.auto_depth = !p_.auto_depth;
@@ -921,10 +955,10 @@ inline void LumeApp::render_toolbar(Ui& ui, Rect r) {
     }
     int32_t bx = r.right() - ui.px(8);
     struct B { const char* l; int32_t c; int32_t w; bool on; };
-    const B bs[4] = {{"Redefinir", C_RESET, 92, false}, {"Refazer", C_REDO, 84, false}, {"Desfazer", C_UNDO, 88, false}, {"Antes / depois", C_COMPARE, 124, compare_}};
+    const B bs[6] = {{"Redefinir", C_RESET, 84, false}, {"Refazer", C_REDO, 74, false}, {"Desfazer", C_UNDO, 80, false}, {"Corte", C_CLIPPING, 64, show_clipping_}, {"Auto Tom", C_AUTO_TONE, 84, false}, {"Antes/depois", C_COMPARE, 108, compare_}};
     for (const B& bb : bs) {
         int32_t w = ui.px(bb.w);
-        bx -= w + ui.px(6);
+        bx -= w + ui.px(5);
         bool en = bb.c == C_UNDO ? hpos_ > 1 : bb.c == C_REDO ? hpos_ < nhist_ : true;
         ui.button({bx, r.y + ui.px(6), w, r.h - ui.px(12)}, bb.l, Hit::APP, app_ctrl(WIN_LUME, bb.c), bb.on ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, 0xFFFF, en);
     }
