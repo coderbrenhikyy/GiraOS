@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Teste do USB nativo v1.3 (arch/xhci.hpp) no QEMU com firmware UEFI real.
 
-Cinco rodadas:
+Seis rodadas:
 
   1. x86_64 q35, so USB (qemu-xhci + usb-kbd + usb-tablet), sem giraos.cfg:
      a escolha automatica vai para o modo nativo (maquina virtual, HID USB em
@@ -9,8 +9,9 @@ Cinco rodadas:
      simbolos) e o tablet entrega a posicao absoluta exata.
   2. x86_64 pc (i440FX) com UHCI (-usb): nao e xHCI, entao a entrada fica
      com o firmware (modo firmware, motivo 9).
-  3. x86_64 q35 com o teclado atras de um hub USB: o driver nativo nao cobre
-     hubs, entao a escolha automatica fica no modo firmware.
+  3. x86_64 q35 com um hub USB na porta raiz e o teclado atras dele (porta 1.1),
+     mais o tablet na porta raiz 2: o driver nativo enumera o hub e o teclado.
+  3b. dois hubs em cascata (teclado em 1.1.1): o driver nativo chega ao terceiro nivel.
   4. ARM64 virt, modo nativo forcado e sem virtio-input: teclado e mouse
      relativo so pelo xHCI nativo.
   5. x86_64 pc (i440FX) com CPU qemu64 (sem paginas de 1 GiB) e xHCI: o OVMF
@@ -82,13 +83,36 @@ check("UHCI (nao xHCI): entrada pelo firmware",
       "Modo: firmware UEFI (teclado/mouse/toque USB sem virtio: entrada pelo firmware)" in log)
 check("QEMU chegou ao fim do roteiro (UHCI)", r.returncode == 0)
 
-# ------------------------------------------------------------------ 3. teclado atras de hub: firmware
-r, log = run("x86_hub", "x86_64", ["send usb", "wait 2"],
-             devices=VGA + " -device qemu-xhci,id=xh -device usb-hub,bus=xh.0,port=1"
-                           " -device usb-kbd,bus=xh.0,port=1.1 -device usb-tablet,bus=xh.0,port=2", wait_for="Entrada:")
-check("HID atras de hub USB: entrada pelo firmware",
-      "Modo: firmware UEFI (teclado/mouse/toque USB sem virtio: entrada pelo firmware)" in log)
+# ------------------------------------------------------------------ 3. teclado atras de hub: nativo
+# Hub na porta raiz 1, teclado na porta 1.1 e tablet direto na porta raiz 2: os tres sao
+# enumerados pelo driver nativo, e o teclado digita pelo hub.
+r, log = run("x86_hub", "x86_64", [
+    "type echo", "key spc", "type hub-ok", "key ret", "wait 2",
+    "toque 0.25 0.75", "wait 1",
+    "type usb", "key ret", "wait 2",
+], devices=VGA + " -device qemu-xhci,id=xh -device usb-hub,bus=xh.0,port=1"
+               " -device usb-kbd,bus=xh.0,port=1.1 -device usb-tablet,bus=xh.0,port=2", cfg="teclado=us")
+check("hub USB em VM: modo automatico nativo",
+      "Modo: nativo (maquina virtual com HID USB em xHCI: driver xHCI nativo)" in log)
+check("xHCI nativo enumera hub, teclado atras dele e tablet",
+      "xHCI nativo: 8 portas, 3 dispositivos, 1 hub, 1 teclado, 1 tablet" in log)
+check("teclado atras de hub digita pelo driver nativo", re.search(r"^hub-ok\s*$", log, re.M) is not None)
+m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+), outros \d+, ultima posicao absoluta (\d+),(\d+)", log)
+check("tablet na porta raiz 2 continua entregando a posicao absoluta",
+      m is not None and abs(int(m.group(3)) - 16384) <= 2 and abs(int(m.group(4)) - 49150) <= 2,
+      m.group(0) if m else "sem relatorio")
 check("QEMU chegou ao fim do roteiro (hub)", r.returncode == 0)
+
+# ------------------------------------------------------------------ 3b. hub atras de hub: nativo
+r, log = run("x86_hub2", "x86_64", [
+    "type echo", "key spc", "type dois-hubs", "key ret", "wait 2",
+], devices=VGA + " -device qemu-xhci,id=xh -device usb-hub,bus=xh.0,port=1"
+               " -device usb-hub,bus=xh.0,port=1.1 -device usb-kbd,bus=xh.0,port=1.1.1", cfg="teclado=us")
+check("dois niveis de hub: teclado no terceiro nivel digita",
+      re.search(r"^dois-hubs\s*$", log, re.M) is not None)
+check("dois niveis de hub: driver conta os dois hubs",
+      "xHCI nativo: 8 portas, 3 dispositivos, 2 hubs, 1 teclado" in log, re.search(r"xHCI nativo: [^\n]*", log).group(0) if re.search(r"xHCI nativo: [^\n]*", log) else "sem linha")
+check("QEMU chegou ao fim do roteiro (dois hubs)", r.returncode == 0)
 
 # ------------------------------------------------------------------ 4. ARM64 nativo so USB
 r, log = run("arm64_usb", "arm64", [

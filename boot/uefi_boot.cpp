@@ -323,9 +323,8 @@ bool has_virtio_input(EFI_BOOT_SERVICES* bs) {
 
 // Ha teclado, mouse ou toque USB (classe HID)? Antes, conecta os controladores USB do PCI
 // (classe 0x0C03) para o firmware enumerar os dispositivos. Tambem diz se todos os
-// controladores USB sao xHCI (interface 0x30) e se algum HID esta atras de um hub
-// (mais de um no USB no caminho do dispositivo): o driver nativo so cobre portas raiz de xHCI.
-struct UsbScan { bool hid = false, all_xhci = true, behind_hub = false; };
+// controladores USB sao xHCI (interface 0x30). O driver nativo cobre hubs USB 2.0 (v1.3+).
+struct UsbScan { bool hid = false, all_xhci = true; };
 UsbScan scan_usb(EFI_BOOT_SERVICES* bs) {
     UsbScan u;
     uintptr_t n = 0;
@@ -351,19 +350,6 @@ UsbScan scan_usb(EFI_BOOT_SERVICES* bs) {
         if (bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, reinterpret_cast<void**>(&io)) != EFI_SUCCESS || !io ||
             io->UsbGetInterfaceDescriptor(io, &ifd) != EFI_SUCCESS || ifd.InterfaceClass != 3) continue;
         u.hid = true;
-        const uint8_t* dp = nullptr;
-        if (bs->HandleProtocol(hs[i], &EfiGuid::DEVICE_PATH, reinterpret_cast<void**>(const_cast<uint8_t**>(&dp))) == EFI_SUCCESS && dp) {
-            int usb_nodes = 0;
-            for (int guard = 0; guard < 32 && dp[0] != 0x7F; ++guard) {    // 0x7F = fim do caminho
-                if (dp[0] == 3 && dp[1] == 5) ++usb_nodes;                   // Messaging / USB
-                uint16_t len = static_cast<uint16_t>(dp[2] | (dp[3] << 8));
-                if (len < 4) break;
-                dp += len;
-            }
-            if (usb_nodes > 1) u.behind_hub = true;
-        } else {
-            u.behind_hub = true;                                             // sem caminho: nao arrisca
-        }
     }
     bs->FreePool(hs);
     return u;
@@ -380,9 +366,9 @@ bool under_hypervisor() {
 
 // Modo de operacao: nativo (ExitBootServices) ou firmware (Boot Services ativos).
 // O modo nativo le PS/2, virtio-input e (v1.3) USB HID em portas raiz de xHCI direto do
-// hardware. O driver xHCI nativo foi validado so no QEMU; por isso, com entrada apenas
-// USB, o modo nativo automatico vale so em maquina virtual x86_64 (CPUID hypervisor),
-// com todos os controladores USB xHCI e nenhum HID atras de hub. Em hardware fisico a
+// hardware, inclusive atras de hubs USB 2.0. O driver xHCI nativo foi validado so no QEMU;
+// por isso, com entrada apenas USB, o modo nativo automatico vale so em maquina virtual
+// x86_64 (CPUID hypervisor) e com todos os controladores USB xHCI. Em hardware fisico a
 // entrada USB continua pelo firmware (modo=nativo no giraos.cfg forca o driver proprio).
 // Video so por Blt (virtio-gpu) exige o modo firmware.
 BootMode choose_mode(EFI_BOOT_SERVICES* bs, const BootCfg& cfg, bool blt_only, uint32_t& reason) {
@@ -396,7 +382,7 @@ BootMode choose_mode(EFI_BOOT_SERVICES* bs, const BootCfg& cfg, bool blt_only, u
         UsbScan u = scan_usb(bs);
         if (u.hid) {
 #if defined(__x86_64__)
-            if (u.all_xhci && !u.behind_hub && under_hypervisor()) { reason = 10; return BootMode::NATIVE; }
+            if (u.all_xhci && under_hypervisor()) { reason = 10; return BootMode::NATIVE; }
 #endif
             reason = 9;
             return BootMode::FIRMWARE;

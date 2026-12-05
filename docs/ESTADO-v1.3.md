@@ -18,13 +18,13 @@ repetido aqui; esta rodada mexeu no **núcleo**, nos **drivers nativos**, no **c
 | Verificação | Resultado |
 |---|---|
 | Compilação UEFI x86_64 e ARM64, `-Werror` | OK |
-| Testes unitários no simulador (ASan + UBSan) | **1006 aprovados, 0 falhas** (eram 649 na v1.2; os novos cobrem threads preemptivas, `par::rows` com threads POSIX reais, teclado USB boot, PRP do NVMe, AVX2 × escalar, rotação, categoria do dispositivo e a fila da thread de entrada com produtor e consumidor reais) |
+| Testes unitários no simulador (ASan + UBSan) | **1012 aprovados, 0 falhas** (1006 antes do adendo de hubs; eram 649 na v1.2; os novos cobrem threads preemptivas, `par::rows` com threads POSIX reais, teclado USB boot, PRP do NVMe, AVX2 × escalar, rotação, categoria do dispositivo e a fila da thread de entrada com produtor e consumidor reais) |
 | Cenários de desktop em 640×480, 1366×768, 1920×1080, 3840×2160 | 4 × 53 aprovados |
 | ELF x86_64 do GiraForge CC executados nativamente | 3/3 idênticos ao gcc/g++ |
 | Vitrine 1280×720 + arquivos exportados conferidos por Pillow, `wave` e ffmpeg | 233 aprovadas |
 | QEMU: rede de ponta a ponta (x86_64 e ARM64, modos nativo e firmware) | mesmas 2 × 10 + 2 × 11 verificações da v1.2 (`tests/qemu_net_test.py`), agora com o núcleo preemptivo ativo no modo nativo |
 | QEMU: núcleo preemptivo, SMP, falhas isoladas e pânico (`tests/qemu_kernel_test.py`) | **60/60** — x86_64 com `-smp 1`, `-smp 4`, falhas (`-smp 2`) e modo firmware; ARM64 com 1 CPU (GICv2), 4 CPUs (GICv3) e falhas; inclui a frase digitada com a interface presa (2.8) |
-| QEMU: USB nativo xHCI (`tests/qemu_usb_test.py`) | **20/20** — teclado, mouse, tablet, escolha automática do modo, UHCI e hub ficam no firmware, BAR do xHCI acima de 512 GiB numa CPU sem páginas de 1 GiB (2.9) |
+| QEMU: USB nativo xHCI (`tests/qemu_usb_test.py`) | **26/26** (20/20 antes do adendo de hubs) — teclado, mouse, tablet, escolha automática do modo, UHCI fica no firmware, hubs em um e dois níveis com teclado atrás, BAR do xHCI acima de 512 GiB numa CPU sem páginas de 1 GiB (2.9) |
 | QEMU: NVMe nativo (`tests/qemu_nvme_test.py`) | **20/20** — leitura, FAT16 de 32 MiB importado, SHA-256 igual ao do hospedeiro, teste de escrita com o disco intacto depois, modo firmware sem tocar o NVMe |
 | QEMU: rotação da tela | x86_64 nativo (VRAM linear, `rotacao=90` no `giraos.cfg`) e ARM64 firmware (virtio-gpu, só GOP.Blt) giram e voltam; conferido nas capturas |
 | Hardware físico | **não testado** |
@@ -91,9 +91,9 @@ reset de porta USB 2, Enable Slot, Address Device, Evaluate Context (EP0 full sp
 scancode → decodificador ABNT2/US, com repetição por software); mouse, tablet, toque e controle pelo
 descritor de relatório (`hid::parse`), como no modo firmware. x86_64 e ARM64, por consulta (sem MSI).
 
-Escolha automática: só USB em máquina virtual x86_64 (bit *hypervisor* do CPUID), todos os controladores
-xHCI e nenhum HID atrás de hub → modo nativo. Fora disso a entrada USB continua pelo firmware, porque o
-driver **só foi validado no QEMU**. Diagnóstico: comando `usb` e linha `Modo:` na serial.
+Escolha automática: só USB em máquina virtual x86_64 (bit *hypervisor* do CPUID) e todos os controladores
+xHCI → modo nativo (hubs USB 2.0 incluídos desde o adendo abaixo). Fora disso a entrada USB continua pelo
+firmware, porque o driver **só foi validado no QEMU**. Diagnóstico: comando `usb` e linha `Modo:` na serial.
 
 ### 2.5 NVMe nativo (`arch/nvme.hpp`)
 Só no modo nativo (no modo firmware o controlador é do UEFI e não é tocado):
@@ -321,7 +321,7 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 | Núcleo ARM64 | — | vetores, GICv2/v3, timer, PSCI | QEMU GICv2/GICv3, 1–4 CPUs | só QEMU | GIC, timer genérico, PSCI | EL1; tabelas do firmware; sem guardas de pilha |
 | Entrada (8042, serial, virtio-input, xHCI) | teclas perdidas com a interface ocupada; a primeira versão da thread preemptava workers em outras CPUs | thread "Entrada" a cada 2 ms, fixa na CPU 0, fila entre threads | QEMU x86_64/ARM64 (frase com a interface presa) + 300 000 eventos no simulador | só QEMU e simulador | — | sem interrupções de dispositivo (a leitura é por consulta a cada 2 ms) |
 | Paralelismo | — | `par::rows`, Lume paralelo | unitários (threads POSIX) + QEMU bit a bit | só QEMU | SMP | só o Lume/Câmera usam por enquanto |
-| xHCI | — | driver HID completo por consulta | QEMU 20/20, 23 verificações do teclado | só QEMU | controlador xHCI | sem hubs, bulk, isócrono, MSI; o caminho SuperSpeed existe no código, mas os dispositivos testados eram full/high speed |
+| xHCI | hubs USB 2.0 (adendo) | driver HID completo por consulta, com hubs em até 5 níveis | QEMU 26/26 (8 verificações de hub, incluindo dois níveis em cascata) | só QEMU | controlador xHCI | sem reconexão a quente em hubs, sem hubs SuperSpeed, sem TT testado em hub de alta velocidade real, bulk, isócrono, MSI; o caminho SuperSpeed existe no código, mas os dispositivos testados eram full/high speed |
 | NVMe | — | driver por consulta, leitura/escrita/flush | QEMU 20/20 | só QEMU | controlador NVMe | um *namespace*, uma fila, sem MSI-X; FAT só em RAM |
 | Compositor SIMD | promessa falsa de AVX2 no comentário | AVX2 real em duas rotinas | equivalência bit a bit + medição | simulador (CPU real do hospedeiro) | CPU com AVX2 | demais rotinas seguem em SSE2 |
 | Rotação | — | 4 orientações, entrada girada, cfg | 18 verificações + QEMU x86/ARM | só QEMU | GOP / VRAM | sem sensor; sem rotação automática |
@@ -335,7 +335,8 @@ Não há promessa de compatibilidade universal: cada linha "testado" acima se re
 - **Processos isolados em ring 3/EL0, IPC, MMU por processo:** não feitos; o isolamento atual é de falhas
   entre threads de núcleo.
 - **Rotação automática por sensor:** sem driver de acelerômetro. **EDID e bateria:** não lidos.
-- **USB:** sem hubs, armazenamento em massa, isócrono (áudio/câmera UVC) e MSI-X. A Câmera continua
+- **USB:** hubs USB 2.0 já são enumerados (adendo abaixo), mas sem reconexão a quente, sem hubs
+  SuperSpeed, sem armazenamento em massa, isócrono (áudio/câmera UVC) e MSI-X. A Câmera continua
   dependendo de um driver UVC/CSI que não existe.
 - **NVMe:** sem gravação de arquivos (só o teste de escrita controlado), sem várias filas.
 - **ARM64 com tabelas de página próprias** (guardas de pilha, W^X): não feito.
@@ -349,3 +350,26 @@ partir das especificações públicas (Intel SDM, ARM ARM, GIC, PSCI, xHCI 1.2, 
 OFL (Inter, JetBrains Mono, Source Serif 4) e a GiraSans seguem com as licenças em `docs/licencas/`. A
 legenda do vídeo foi desenhada pelo ffmpeg com a DejaVu Sans do sistema (licença permissiva Bitstream Vera);
 o arquivo da fonte não é distribuído.
+
+## Adendo: hubs USB 2.0 no xHCI nativo
+
+Item da seção 8 que saiu da lista de "não feitos". Mudanças em `arch/xhci.hpp`, `boot/uefi_boot.cpp`
+e nos testes:
+
+- **Enumeração recursiva:** `enumerate()` serve tanto para dispositivos ligados à porta raiz quanto para os
+  atrás de um hub. Cada dispositivo leva a route string do USB (um nibble por nível de hub), a porta raiz
+  do xHCI e o hub pai. Até 5 níveis de hub (`MAX_HUB_LEVEL`), 15 portas por hub e 16 slots.
+- **Hub configurado:** a interface de classe 9 (ou a classe do dispositivo) faz o driver ler o descritor de
+  hub (`GET_DESCRIPTOR` 0x29), marcar o bit Hub e o número de portas no contexto de slot (Evaluate Context),
+  ligar cada porta (`SET_FEATURE PORT_POWER`), resetar as portas com dispositivo e enumerar o que respondeu.
+- **TT:** dispositivo LS/FS atrás de hub de alta velocidade recebe os campos de Transaction Translator no
+  contexto de slot. Não testado no QEMU (o hub de teste é de plena velocidade).
+- **Bootloader:** a escolha automática de modo deixou de recusar o nativo quando há HID atrás de hub. A
+  condição que sobrou é a de sempre: máquina virtual x86_64 e controladores todos xHCI.
+
+Testes: `tests/qemu_usb_test.py` tem agora 26 verificações (antes 20), com um hub com teclado atrás (porta
+1.1) e outro cenário com dois hubs em cascata (teclado em 1.1.1). Os testes de unidade cobrem a route string
+e a velocidade pelo `wPortStatus` (`tests/xhci_tests.hpp`).
+
+Limites que continuam: sem reconexão a quente (as portas são sondadas uma vez, na inicialização), sem hubs
+SuperSpeed (o hub SuperSpeed é ignorado), e tudo validado só no QEMU.

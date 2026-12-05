@@ -35,6 +35,15 @@ void test_xhci() {
     for (int u = 0x04; u <= 0x65; ++u) if (u != 0x48 && !xhci::usage_to_set1(static_cast<uint8_t>(u))) all = false;
     CHECK(all, "xhci: bloco 0x04..0x65 inteiro mapeado (exceto Pause)");
 
+    // Hubs: route string (um nibble por nivel) e velocidade pelo wPortStatus.
+    CHECK(xhci::child_route(0, 0, 3) == 0x3, "hub: porta 3 de hub raiz -> route 3");
+    CHECK(xhci::child_route(0x3, 1, 2) == 0x23, "hub: porta 2 de hub de nivel 1 (route 3) -> route 0x23");
+    CHECK(xhci::child_route(0x23, 2, 4) == 0x423, "hub: porta 4 de hub de nivel 2 -> route 0x423");
+    CHECK(xhci::child_route(0xFFFFF, 0, 1) == 0xFFFFF, "hub: route string nao passa de 20 bits");
+    CHECK(xhci::hub_port_speed(1u << 10) == 3 && xhci::hub_port_speed(1u << 9) == 2 && xhci::hub_port_speed(1u) == 1,
+          "hub: velocidade alta, baixa e plena pelo wPortStatus");
+    CHECK(xhci::hub_port_speed((1u << 10) | (1u << 9)) == 3, "hub: alta tem prioridade sobre baixa (bits invalidos)");
+
     Ps2KeyboardDecoder k;
     k.set_layout(KbLayout::US);
     EventQueue q;

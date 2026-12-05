@@ -12,9 +12,16 @@
 // do PS/2); os demais usam o descritor de relatorio (hid::parse), como o modo
 // firmware: mouse relativo, tablet absoluto, toque e controle.
 //
+// Hubs USB 2.0 (ate 5 niveis, portas 1..15 por hub): o hub e configurado (contexto
+// de slot com o bit Hub e o numero de portas), suas portas recebem energia, reset
+// e leitura de estado, e cada dispositivo conectado e enumerado com a route string
+// do USB e, para LS/FS atras de hub de alta velocidade, com os campos de TT.
+// Hubs de alta velocidade sao sondados uma vez na enumeracao (sem reconexao a
+// quente, como as portas raiz). Hubs SuperSpeed ficam de fora.
+//
 // Por consulta (polling): sem MSI/MSI-X nem IRQ; o anel de eventos e lido a
-// cada quadro. Limites (documentados em docs/ESTADO-v1.3.md): sem hubs USB
-// (so portas raiz), sem isocrono/bulk (audio, camera UVC e disco USB nao),
+// cada quadro. Limites (documentados em docs/ESTADO-v1.3.md): sem reconexao a
+// quente em hubs, sem hubs SuperSpeed, sem isocrono/bulk (audio, camera UVC e disco USB nao),
 // sem recuperacao de endpoint travado (STALL desliga aquela interface), e
 // memoria DMA estatica com endereco fisico = virtual (mapa identidade) e
 // coerente (QEMU; PCIe nao coerente, como no Raspberry Pi 4, exigiria
@@ -168,10 +175,33 @@ struct BootKeyboard {
     }
 };
 
+// ------------------------------------------------------------------ hubs: roteamento
+// Route string do USB: um nibble por nivel de hub (bits 0..19). O hub de nivel L (o
+// que esta ligado a porta raiz tem L = 0) usa o nibble L para numerar as suas portas.
+constexpr uint32_t MAX_HUB_LEVEL = 4;      // cinco niveis de hub: hubs de nivel 0..4
+constexpr uint32_t ROUTE_MASK = 0xFFFFF;
+// Route string do filho na porta p de um hub com route string hub_route e nivel hub_level.
+inline uint32_t child_route(uint32_t hub_route, uint32_t hub_level, uint32_t p) {
+    return (hub_route | (p << (4 * hub_level))) & ROUTE_MASK;
+}
+// Velocidade (campo do xHCI: 1 = plena, 2 = baixa, 3 = alta) a partir do wPortStatus
+// de um hub USB 2.0 (bit 9 = baixa, bit 10 = alta).
+inline uint32_t hub_port_speed(uint32_t st) {
+    if (st & (1u << 10)) return 3;
+    if (st & (1u << 9)) return 2;
+    return 1;
+}
+
 // ------------------------------------------------------------------ controlador
 class Controller {
 public:
-    static constexpr int MAX_DEVS = 8, MAX_HID = 8, NBUF = 4, BUFSZ = 64;
+    static constexpr int MAX_DEVS = 16, MAX_HID = 8, NBUF = 4, BUFSZ = 64;
+    // Dispositivo na arvore: a porta raiz por onde se chega, a route string, o nivel
+    // (hubs acima), e o hub pai (slot e porta dele, e a velocidade dele).
+    struct Route {
+        uint32_t root_port = 0, route = 0, level = 0;
+        uint32_t hub_slot = 0, hub_port = 0, hub_speed = 0;
+    };
 
     struct Hid {
         uint8_t  slot = 0, dci = 0, iface = 0, speed = 0;
@@ -188,7 +218,7 @@ public:
         BootKeyboard kb{};
     };
 
-    int keyboards = 0, mice = 0, tablets = 0, pads = 0, touches = 0, devices = 0;
+    int keyboards = 0, mice = 0, tablets = 0, pads = 0, touches = 0, devices = 0, hubs = 0;
     uint32_t rep_kbd = 0, rep_ptr = 0, rep_other = 0, errors = 0;    // relatorios recebidos (diagnostico)
     int32_t  last_x = -1, last_y = -1;                               // ultima posicao absoluta (0..65535)
     uint16_t vendor = 0, device_id = 0;
@@ -418,53 +448,65 @@ private:
         set_portsc(port, (v & PORT_KEEP) | (0x7Fu << 17));  // limpa os bits de mudanca
         v = portsc(port);
         if (!(v & 1u) || !(v & 2u)) return;
-        uint32_t speed = (v >> 10) & 0xF;
+        Route r;
+        r.root_port = port;
+        enumerate(r, (v >> 10) & 0xF);
+    }
+
+    // Enumera um dispositivo (ligado a porta raiz ou a um hub): slot, endereco, descritores,
+    // configuracao, interfaces HID e, se for hub, as portas dele. False se algo falhar.
+    bool enumerate(const Route& r, uint32_t speed) {
+        if (devices >= MAX_DEVS) return false;
         uint32_t cc = 0, slot = 0;
-        if (!command(0, 0, 0, TRB_ENABLE_SLOT << 10, cc, slot) || cc != CC_SUCCESS || !slot || slot > max_slots_) return;
+        if (!command(0, 0, 0, TRB_ENABLE_SLOT << 10, cc, slot) || cc != CC_SUCCESS || !slot || slot > max_slots_) return false;
         Dev& d = dev_[devices];
-        d.slot = slot; d.port = port; d.speed = speed;
+        d.slot = slot; d.port = r.root_port; d.speed = speed;
         d.out = static_cast<uint8_t*>(dma_alloc(32 * ctx_, 4096));
         d.in = static_cast<uint8_t*>(dma_alloc(33 * ctx_, 4096));
-        if (!d.out || !d.in || !d.ep0.alloc(32)) return;
+        if (!d.out || !d.in || !d.ep0.alloc(32)) return false;
         dcbaa_[slot] = phys(d.out);
         uint32_t mps0 = speed >= 4 ? 512 : (speed == 3 ? 64 : 8);
         clear_in(d);
         ictx(d, 0)[1] = 3;                                   // adiciona slot (A0) e EP0 (A1)
-        ictx(d, 1)[0] = (speed << 20) | (1u << 27);
-        ictx(d, 1)[1] = port << 16;
+        ictx(d, 1)[0] = (speed << 20) | (1u << 27) | (r.route & ROUTE_MASK);
+        ictx(d, 1)[1] = r.root_port << 16;
+        // LS/FS atras de um hub de alta velocidade: o hub pai faz a traducao (TT)
+        if (r.hub_slot && speed <= 2 && r.hub_speed == 3) ictx(d, 1)[2] = r.hub_slot | (r.hub_port << 8);
         uint32_t* ep0 = ictx(d, 2);
         ep0[1] = (3u << 1) | (4u << 3) | (mps0 << 16);       // CErr 3, controle
-        uint64_t r = phys(d.ep0.t) | 1u;
-        ep0[2] = static_cast<uint32_t>(r); ep0[3] = static_cast<uint32_t>(r >> 32);
+        uint64_t rg = phys(d.ep0.t) | 1u;
+        ep0[2] = static_cast<uint32_t>(rg); ep0[3] = static_cast<uint32_t>(rg >> 32);
         ep0[4] = 8;
         uint64_t ia = phys(d.in);
-        if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_ADDRESS << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return;
+        if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_ADDRESS << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return false;
         alignas(64) static uint8_t desc[512];
-        if (!control(d, 0x80, 6, 0x0100, 0, 8, desc)) return;
+        if (!control(d, 0x80, 6, 0x0100, 0, 8, desc)) return false;
+        uint8_t dev_class = desc[4];                         // bDeviceClass (9 = hub)
         if (desc[7] && desc[7] != mps0 && speed <= 2) {      // full speed: tamanho real do EP0
             clear_in(d);
             ictx(d, 0)[1] = 2;
             ep0[1] = (3u << 1) | (4u << 3) | (static_cast<uint32_t>(desc[7]) << 16);
-            ep0[2] = static_cast<uint32_t>(r); ep0[3] = static_cast<uint32_t>(r >> 32); ep0[4] = 8;
-            if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_EVAL_CTX << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return;
+            ep0[2] = static_cast<uint32_t>(rg); ep0[3] = static_cast<uint32_t>(rg >> 32); ep0[4] = 8;
+            if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_EVAL_CTX << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return false;
         }
         ++devices;
-        if (!control(d, 0x80, 6, 0x0200, 0, 9, desc)) return;
+        if (!control(d, 0x80, 6, 0x0200, 0, 9, desc)) return false;
         uint32_t total = desc[2] | (static_cast<uint32_t>(desc[3]) << 8);
         if (total > sizeof(desc)) total = sizeof(desc);
-        if (total < 9 || !control(d, 0x80, 6, 0x0200, 0, static_cast<uint16_t>(total), desc)) return;
+        if (total < 9 || !control(d, 0x80, 6, 0x0200, 0, static_cast<uint16_t>(total), desc)) return false;
         uint8_t cfg_value = desc[5];
-        if (!control(d, 0x00, 9, cfg_value, 0, 0, nullptr)) return;
-        // interfaces HID (alternativa 0) com endpoint de interrupcao IN
+        if (!control(d, 0x00, 9, cfg_value, 0, 0, nullptr)) return false;
+        // interfaces HID (alternativa 0) com endpoint de interrupcao IN; interface de hub (classe 9)
         struct If { uint8_t num, sub, proto, ep, interval; uint16_t mps, rlen; bool ok; };
         If cur{};
-        bool in_alt0 = false;
+        bool in_alt0 = false, is_hub = dev_class == 9;
         for (uint32_t i = 0; i + 2 <= total && desc[i] >= 2; i += desc[i]) {
             uint8_t len = desc[i], type = desc[i + 1];
             if (i + len > total) break;
             if (type == 4 && len >= 9) {
                 if (cur.ok) add_hid(d, cur.num, cur.sub, cur.proto, cur.ep, cur.mps, cur.interval, cur.rlen);
                 cur = If{};
+                if (desc[i + 5] == 9) is_hub = true;
                 in_alt0 = desc[i + 3] == 0 && desc[i + 5] == 3;
                 if (in_alt0) { cur.num = desc[i + 2]; cur.sub = desc[i + 6]; cur.proto = desc[i + 7]; }
             } else if (type == 0x21 && len >= 9 && in_alt0) {
@@ -477,6 +519,62 @@ private:
             }
         }
         if (cur.ok) add_hid(d, cur.num, cur.sub, cur.proto, cur.ep, cur.mps, cur.interval, cur.rlen);
+        // o buffer `desc` e estatico: so e lido ate aqui, porque a recursao para os filhos o reescreve
+        if (is_hub) hub_setup(d, r);
+        return true;
+    }
+
+    // ------------------------------------------------------------ hubs
+    // Le as portas do hub: energia, reset de cada porta com dispositivo, e enumera o que
+    // respondeu. O buffer de DMA vem do arena (o hub recursivo nao reusa buffers).
+    void hub_setup(Dev& d, const Route& r) {
+        if (d.speed >= 4 || r.level > MAX_HUB_LEVEL) return;   // SuperSpeed e nivel 6 ou mais: fora do escopo
+        uint8_t* buf = static_cast<uint8_t*>(dma_alloc(64, 64));
+        if (!buf) return;
+        if (!control(d, 0xA0, 6, 0x2900, 0, 16, buf) || buf[1] != 0x29) return;   // GET_DESCRIPTOR(hub)
+        uint32_t nports = buf[2] > 15 ? 15 : buf[2];          // a route string guarda a porta em um nibble
+        uint32_t pwr_ms = 2u * buf[5];                        // bPwrOn2PwrGood, em unidades de 2 ms
+        if (!nports || !hub_configure(d, nports)) return;
+        ++hubs;
+        for (uint32_t p = 1; p <= nports; ++p) control(d, 0x23, 3, 8, static_cast<uint16_t>(p), 0, nullptr);   // SET_FEATURE PORT_POWER
+        delay_ms(pwr_ms + 20);
+        for (uint32_t p = 1; p <= nports && devices < MAX_DEVS; ++p) {
+            uint32_t st = hub_status(d, p, buf);
+            if (!(st & 1u)) continue;                         // sem dispositivo na porta
+            control(d, 0x23, 3, 4, static_cast<uint16_t>(p), 0, nullptr);                          // SET_FEATURE PORT_RESET
+            uint64_t end = hal::read_ticks() + hal::ticks_per_second() / 10;                       // ate 100 ms
+            do { st = hub_status(d, p, buf); } while (!((st >> 16) & 0x10) && hal::read_ticks() < end);
+            control(d, 0x23, 1, 20, static_cast<uint16_t>(p), 0, nullptr);                         // CLEAR_FEATURE C_PORT_RESET
+            control(d, 0x23, 1, 16, static_cast<uint16_t>(p), 0, nullptr);                         // CLEAR_FEATURE C_PORT_CONNECTION
+            st = hub_status(d, p, buf);
+            if (!(st & 2u)) continue;                         // reset nao habilitou a porta
+            Route c;
+            c.root_port = r.root_port;
+            c.route = child_route(r.route, r.level, p);
+            c.level = r.level + 1;
+            c.hub_slot = d.slot; c.hub_port = p; c.hub_speed = d.speed;
+            enumerate(c, hub_port_speed(st));
+        }
+    }
+
+    // Evaluate Context com o bit Hub e o numero de portas no contexto de slot.
+    bool hub_configure(Dev& d, uint32_t nports) {
+        clear_in(d);
+        ictx(d, 0)[1] = 1;                                    // so o slot (A0)
+        const uint32_t* out_slot = reinterpret_cast<const uint32_t*>(d.out);
+        uint32_t* sl = ictx(d, 1);
+        for (int k = 0; k < 4; ++k) sl[k] = out_slot[k];
+        sl[0] |= 1u << 26;                                    // Hub
+        sl[1] = (sl[1] & 0x00FFFFFFu) | (nports << 24);       // Number of Ports
+        uint64_t ia = phys(d.in);
+        uint32_t cc = 0, slot = 0;
+        return command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_EVAL_CTX << 10) | (d.slot << 24), cc, slot) && cc == CC_SUCCESS;
+    }
+
+    // GET_STATUS da porta p: wPortStatus na metade baixa e wPortChange na alta. 0 se falhar.
+    uint32_t hub_status(Dev& d, uint32_t p, uint8_t* buf) {
+        if (!control(d, 0xA3, 0, 0, static_cast<uint16_t>(p), 4, buf)) return 0;
+        return buf[0] | (static_cast<uint32_t>(buf[1]) << 8) | (static_cast<uint32_t>(buf[2]) << 16) | (static_cast<uint32_t>(buf[3]) << 24);
     }
 
     void add_hid(Dev& d, uint8_t iface, uint8_t sub, uint8_t proto, uint8_t ep, uint16_t mps, uint8_t binterval, uint16_t rlen) {
@@ -582,6 +680,7 @@ private:
             kstd::strcat_safe(log, " ", sizeof(log));
             kstd::strcat_safe(log, n == 1 ? one : many, sizeof(log));
         };
+        part(hubs, "hub", "hubs");
         part(keyboards, "teclado", "teclados");
         part(mice, "mouse", "mouses");
         part(tablets, "tablet", "tablets");
