@@ -302,6 +302,7 @@ private:
         OmniFS& fs = *env_.fs;
         int dir = fs.mkdirs(OmniFS::ROOT, "/usuarios/admin/Imagens");
         if (dir < 0) return;
+        int disk_dir = fs.mkdirs(OmniFS::ROOT, "/disco/imagens");
         kbuf out;
         bool ok_enc = as_png ? img::encode_png(canvas_, CW, CH, out) : img::encode_bmp(canvas_, CW, CH, out);
         if (!ok_enc) { out.release(); return; }
@@ -309,18 +310,23 @@ private:
         for (uint32_t i = 1; i < 1000; ++i) {
             kstd::strcpy_safe(name, "desenho_", sizeof(name)); kstd::cat_u64(name, i, sizeof(name));
             kstd::strcat_safe(name, as_png ? ".png" : ".bmp", sizeof(name));
-            if (fs.find_child(dir, name) < 0) break;
+            if (fs.find_child(dir, name) < 0 && (disk_dir < 0 || fs.find_child(disk_dir, name) < 0)) break;
         }
         int n = fs.create_bin(dir, name, false, out.data, out.size);
         bool persisted = false;
         if (n >= 0) {
-            persisted = persist_bytes_to_boot_volume(env_.info, "imagens", name, out.data, out.size);
+            if (disk_dir >= 0) {
+                int dn = fs.create_bin(disk_dir, name, false, out.data, out.size);
+                if (dn >= 0) persisted = persist_to_boot_volume(fs, env_.info, dn);
+            } else {
+                persisted = persist_bytes_to_boot_volume(env_.info, "imagens", name, out.data, out.size);
+            }
         }
         out.release();
         if (env_.desk) {
             const char* msg = "Falha ao salvar";
             if (n >= 0) {
-                if (persisted) msg = as_png ? "PNG salvo em Imagens (persistido no disco)" : "BMP salvo em Imagens (persistido no disco)";
+                if (persisted) msg = as_png ? "PNG salvo em Imagens e /disco/imagens" : "BMP salvo em Imagens e /disco/imagens";
                 else msg = as_png ? "PNG salvo em /usuarios/admin/Imagens (em RAM)" : "BMP salvo em /usuarios/admin/Imagens (em RAM)";
             }
             env_.desk->notify("Desenho", msg, n >= 0 ? Tone::OK : Tone::ERR);

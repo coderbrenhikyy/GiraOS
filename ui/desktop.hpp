@@ -66,7 +66,9 @@ enum Act : int32_t {
     ACT_NONE = 0, ACT_NEW_FILE, ACT_NEW_FOLDER, ACT_OPEN_TERMINAL, ACT_NEXT_WALLPAPER, ACT_SETTINGS, ACT_REFRESH,
     ACT_OPEN, ACT_OPEN_IDE, ACT_RENAME, ACT_DELETE, ACT_PROPS, ACT_ABOUT, ACT_LOCK, ACT_REBOOT, ACT_SHUTDOWN,
     ACT_CLOSE_WIN, ACT_MINIMIZE, ACT_ZOOM, ACT_SNAP_LEFT, ACT_SNAP_RIGHT, ACT_HELP, ACT_STRESS, ACT_FORCE_QUIT,
-    ACT_SHOW_DESKTOP, ACT_TASKVIEW, ACT_NEW_DESKTOP, ACT_NEXT_WINDOW, ACT_KEY_BASE = 1000 // + caractere com Ctrl
+    ACT_SHOW_DESKTOP, ACT_TASKVIEW, ACT_NEW_DESKTOP, ACT_NEXT_WINDOW,
+    ACT_AUDIT, ACT_BENCH, ACT_THEME_TOGGLE, ACT_POWER_SAVER, ACT_POWER_PERF, ACT_ROTATE_90,
+    ACT_KEY_BASE = 1000 // + caractere com Ctrl
 };
 
 struct MenuItem { const char* label; uint16_t icon; int32_t action; const char* hint; bool sep_after; };
@@ -169,6 +171,7 @@ public:
         if (ev.key == Key::SUPER || (ev.key == Key::ESC && (ev.mods & Mod::CTRL))) { toggle_popup(Popup::START); return; }
         if (pet_.matches_hotkey(ev)) { toggle_pet(); return; }   // companheiro: Shift + tecla configuravel (padrao F11)
         if (ev.key == Key::CHAR && ev.cp == ' ' && (ctrl || alt || sup) && !(ctrl && alt)) { toggle_popup(Popup::SPOTLIGHT); return; }
+        if (ctrl && !alt && !sup && lc == 'k' && focused() != WIN_IDE) { toggle_popup(Popup::SPOTLIGHT); return; }
         if (ev.key == Key::TAB && alt) { alttab_step(); return; }
         if (sup && ev.key == Key::TAB) { toggle_popup(Popup::TASKVIEW); return; }
         if ((ctrl && alt) || (ctrl && sup)) {
@@ -873,11 +876,45 @@ private:
         return false;
     }
 
+    static bool ci_fuzzy(const char* hay, const char* needle) {
+        if (!needle || !*needle) return true;
+        if (!hay) return false;
+        const char* p = needle;
+        for (; *hay && *p; ++hay) {
+            if (fold(static_cast<uint8_t>(*hay)) == fold(static_cast<uint8_t>(*p))) ++p;
+        }
+        return *p == '\0';
+    }
+
     int32_t search(const char* q, SearchHit* out, int32_t cap) {
         int32_t n = 0;
         if (!q[0]) return 0;
+        // Paleta de comandos: "> <comando>" executa diretamente no Terminal GiraShell
+        if (q[0] == '>') {
+            const char* cmd = q + 1;
+            while (*cmd == ' ') ++cmd;
+            if (*cmd && n < cap) {
+                SearchHit& h = out[n++];
+                h.kind = 5; h.id = WIN_TERMINAL;
+                kstd::strcpy_safe(h.label, cmd, sizeof(h.label));
+                kstd::strcpy_safe(h.detail, "Executar no Terminal · Enter", sizeof(h.detail));
+            }
+            static constexpr const char* QUICK[] = {"audit", "bench", "bench crypto", "bateria", "ps", "sys"};
+            for (const char* qc : QUICK) {
+                if (n >= cap) break;
+                if (!*cmd || (ci_contains(qc, cmd) && !kstd::streq(qc, cmd))) {
+                    SearchHit& h = out[n++];
+                    h.kind = 5; h.id = WIN_TERMINAL;
+                    kstd::strcpy_safe(h.label, qc, sizeof(h.label));
+                    kstd::strcpy_safe(h.detail, "Comando GiraShell", sizeof(h.detail));
+                }
+            }
+            return n;
+        }
+        const char* math_q = q;
+        if (math_q[0] == '=') { ++math_q; while (*math_q == ' ') ++math_q; }
         double v;
-        if (CalcApp::eval_expr(q, v) && n < cap) {
+        if (*math_q && CalcApp::eval_expr(math_q, v) && n < cap) {
             SearchHit& h = out[n++];
             h.kind = 2; h.id = WIN_CALC;
             kstd::strcpy_safe(h.label, "= ", sizeof(h.label));
@@ -886,14 +923,18 @@ private:
             kstd::strcat_safe(h.label, num, sizeof(h.label));
             kstd::strcpy_safe(h.detail, "Calculadora · Enter abre", sizeof(h.detail));
         }
-        // apps em 3 passadas de relevancia: nome comeca com a busca > nome/titulo contem > palavra-chave
-        for (int pass = 0; pass < 3; ++pass) {
+        // apps em 4 passadas de relevancia: prefixo > nome/titulo > palavra-chave > fuzzy
+        for (int pass = 0; pass < 4; ++pass) {
             for (int id = 0; id < WIN_COUNT && n < cap; ++id) {
                 const AppInfo& ai = app_info(id);
                 bool starts = ci_contains(ai.name, q) && ci_starts(ai.name, q);
                 bool named = ci_contains(ai.name, q) || ci_contains(ai.title, q);
                 bool kw = ci_contains(ai.keywords, q);
-                bool take = pass == 0 ? starts : (pass == 1 ? (named && !starts) : (kw && !named));
+                bool fz = (kstd::strlen(q) >= 2) && ci_fuzzy(ai.name, q);
+                bool take = pass == 0 ? starts
+                          : pass == 1 ? (named && !starts)
+                          : pass == 2 ? (kw && !named)
+                          : (fz && !named && !kw);
                 if (!take) continue;
                 SearchHit& h = out[n++];
                 h.kind = 0; h.id = id;
@@ -903,9 +944,15 @@ private:
         }
         struct ActDef { const char* label; const char* kw; int32_t act; };
         static constexpr ActDef ACTS[] = {
+            {"Auditoria de segurança (audit)", "audit auditoria seguranca cripto sha aes", ACT_AUDIT},
+            {"Benchmark de hardware (bench)", "bench benchmark velocidade hardware desempenho", ACT_BENCH},
+            {"Alternar tema claro/escuro", "tema escuro claro dark light aparencia", ACT_THEME_TOGGLE},
+            {"Energia: modo desempenho", "energia bateria desempenho performance turbo", ACT_POWER_PERF},
+            {"Energia: modo economia", "energia bateria economia saver leve", ACT_POWER_SAVER},
+            {"Girar tela 90°", "girar rotacao tela orientacao portrait", ACT_ROTATE_90},
             {"Bloquear a tela", "bloquear lock sair", ACT_LOCK}, {"Reiniciar", "reiniciar reboot", ACT_REBOOT},
             {"Desligar", "desligar shutdown", ACT_SHUTDOWN}, {"Próximo papel de parede", "papel parede wallpaper fundo", ACT_NEXT_WALLPAPER},
-            {"Visão de tarefas", "tarefas desktops areas visao", ACT_TASKVIEW}, {"Suíte de estresse", "estresse benchmark stress teste", ACT_STRESS},
+            {"Visão de tarefas", "tarefas desktops areas visao", ACT_TASKVIEW}, {"Suíte de estresse", "estresse stress teste", ACT_STRESS},
             {"Atalhos do teclado", "ajuda atalhos teclado help", ACT_HELP},
         };
         for (const ActDef& a : ACTS) {
@@ -944,11 +991,11 @@ private:
             if (tab == 0) keep = true;
             else if (tab == 1) keep = (all[i].kind == 0 || all[i].kind == 2);
             else if (tab == 2) keep = (all[i].kind == 1);
-            else if (tab == 3) keep = (all[i].kind == 3);
+            else if (tab == 3) keep = (all[i].kind == 3 || all[i].kind == 5);
             if (keep) out[n++] = all[i];
         }
         // Aba Web (4) ou Tudo (0): oferece busca direta no Navegador (Google por padrao)
-        if ((tab == 4 || tab == 0) && n < cap) {
+        if ((tab == 4 || tab == 0) && q[0] != '>' && n < cap) {
             SearchHit& h = out[n++];
             h.kind = 4; h.id = WIN_BROWSER;
             kstd::strcpy_safe(h.label, "Pesquisar na web: ", sizeof(h.label));
@@ -969,8 +1016,15 @@ private:
         close_popups();
         if (h.kind == 0) focus_window(h.id);
         else if (h.kind == 1) open_node(h.id);
-        else if (h.kind == 2) { calc_app_.set_expression(qq); focus_window(WIN_CALC); }
-        else do_action(h.id);
+        else if (h.kind == 2) {
+            const char* mq = qq[0] == '=' ? qq + 1 : qq;
+            while (*mq == ' ') ++mq;
+            calc_app_.set_expression(mq);
+            focus_window(WIN_CALC);
+        } else if (h.kind == 5) {
+            focus_window(WIN_TERMINAL);
+            shell_.execute(h.label);
+        } else do_action(h.id);
     }
 
     void activate_dock_search(const char* q, int32_t tab, int32_t sel) {
@@ -983,8 +1037,15 @@ private:
         close_popups();
         if (h.kind == 0) focus_window(h.id);
         else if (h.kind == 1) open_node(h.id);
-        else if (h.kind == 2) { calc_app_.set_expression(qq); focus_window(WIN_CALC); }
-        else if (h.kind == 4) {
+        else if (h.kind == 2) {
+            const char* mq = qq[0] == '=' ? qq + 1 : qq;
+            while (*mq == ' ') ++mq;
+            calc_app_.set_expression(mq);
+            focus_window(WIN_CALC);
+        } else if (h.kind == 5) {
+            focus_window(WIN_TERMINAL);
+            shell_.execute(h.label);
+        } else if (h.kind == 4) {
             char url[320];
             browser_app_.search_url(qq, url, sizeof(url));
             focus_window(WIN_BROWSER);
@@ -1117,6 +1178,12 @@ private:
             case ACT_TASKVIEW: open_popup(Popup::TASKVIEW); break;
             case ACT_NEW_DESKTOP: add_desktop(); break;
             case ACT_NEXT_WINDOW: cycle_focus(); break;
+            case ACT_AUDIT: focus_window(WIN_TERMINAL); shell_.execute("audit"); break;
+            case ACT_BENCH: focus_window(WIN_TERMINAL); shell_.execute("bench"); break;
+            case ACT_THEME_TOGGLE: settings_->theme = settings_->theme == 1 ? 0 : 1; apply_appearance(); break;
+            case ACT_POWER_PERF: power::manager().set_profile(power::Profile::PERFORMANCE, settings_); toast("Energia: Desempenho", Tone::OK); break;
+            case ACT_POWER_SAVER: power::manager().set_profile(power::Profile::POWER_SAVER, settings_); toast("Energia: Economia", Tone::OK); break;
+            case ACT_ROTATE_90: rotate_screen((gfx_->rotation() + 1) & 3); break;
             default: break;
         }
         scene_dirty_ = true;

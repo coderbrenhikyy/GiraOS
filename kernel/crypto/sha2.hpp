@@ -3,6 +3,18 @@
 // Incrementais, sem alocacao. Usados pelo TLS 1.3, X.509 e pelo gerador
 // de numeros aleatorios do kernel.
 #include "../../include/types.hpp"
+#include "../../arch/cpu.hpp"
+
+#if defined(__x86_64__)
+#ifndef _MM_MALLOC_H_INCLUDED
+#define _MM_MALLOC_H_INCLUDED 1
+#endif
+#include <immintrin.h>
+#define GIRA_X86_SHANI 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define GIRA_ARM64_SHA2 1
+#endif
 
 namespace crypto {
 
@@ -22,11 +34,39 @@ inline void wipe(void* p, size_t n) {           // apaga segredos (volatile: o c
 
 struct Sha256 {
     static constexpr size_t SIZE = 32, BLOCK = 64;
+    static constexpr uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
     // valor inicial no proprio membro: construtor constante (objetos constinit do kernel)
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     uint64_t len = 0;
     uint8_t  buf[64] = {};
     size_t   n = 0;
+
+    static inline bool& hw_accel_enabled() { static bool on = true; return on; }
+    static inline bool use_hw() {
+#if defined(GIRA_X86_SHANI)
+        return hw_accel_enabled() && cpu::features().sha && cpu::features().sse41 && cpu::features().ssse3;
+#elif defined(GIRA_ARM64_SHA2)
+        return hw_accel_enabled() && cpu::features().arm_sha2;
+#else
+        return false;
+#endif
+    }
+
+    static inline const char* hw_sha_label() {
+#if defined(GIRA_X86_SHANI)
+        if (use_hw()) return "Intel SHA-NI (hardware)";
+#elif defined(GIRA_ARM64_SHA2)
+        if (use_hw()) return "ARMv8-SHA2 (hardware)";
+#endif
+        return "SHA-256 (software)";
+    }
 
     void init() {
         static constexpr uint32_t IV[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
@@ -34,14 +74,103 @@ struct Sha256 {
         len = 0; n = 0;
     }
     static uint32_t ror(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
-    void block(const uint8_t* p) {
-        static constexpr uint32_t K[64] = {
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-            0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-            0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+#if defined(GIRA_X86_SHANI)
+    __attribute__((target("sha,sse4.1,ssse3"))) void block_shani(const uint8_t* p) {
+        const __m128i mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+        __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h)), 0xB1);     // C D A B
+        __m128i st1 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h + 4)), 0x1B); // E F G H
+        __m128i st0 = _mm_alignr_epi8(tmp, st1, 8);                                                       // A B E F
+        st1 = _mm_blend_epi16(st1, tmp, 0xF0);                                                            // C D G H
+        __m128i abef_save = st0, cdgh_save = st1;
+
+        __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), mask);
+        __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), mask);
+        __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), mask);
+        __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), mask);
+
+#define GIRA_SHANI_RND4(M, IDX) do { \
+            __m128i msg = _mm_add_epi32((M), _mm_loadu_si128(reinterpret_cast<const __m128i*>(K + (IDX)))); \
+            st1 = _mm_sha256rnds2_epu32(st1, st0, msg); \
+            msg = _mm_shuffle_epi32(msg, 0x0E); \
+            st0 = _mm_sha256rnds2_epu32(st0, st1, msg); \
+        } while (0)
+#define GIRA_SHANI_SCHED(A, B, C, D) do { \
+            (A) = _mm_sha256msg1_epu32((A), (B)); \
+            (A) = _mm_add_epi32((A), _mm_alignr_epi8((D), (C), 4)); \
+            (A) = _mm_sha256msg2_epu32((A), (D)); \
+        } while (0)
+
+        GIRA_SHANI_RND4(m0, 0);  GIRA_SHANI_RND4(m1, 4);  GIRA_SHANI_RND4(m2, 8);  GIRA_SHANI_RND4(m3, 12);
+        GIRA_SHANI_SCHED(m0, m1, m2, m3); GIRA_SHANI_RND4(m0, 16);
+        GIRA_SHANI_SCHED(m1, m2, m3, m0); GIRA_SHANI_RND4(m1, 20);
+        GIRA_SHANI_SCHED(m2, m3, m0, m1); GIRA_SHANI_RND4(m2, 24);
+        GIRA_SHANI_SCHED(m3, m0, m1, m2); GIRA_SHANI_RND4(m3, 28);
+        GIRA_SHANI_SCHED(m0, m1, m2, m3); GIRA_SHANI_RND4(m0, 32);
+        GIRA_SHANI_SCHED(m1, m2, m3, m0); GIRA_SHANI_RND4(m1, 36);
+        GIRA_SHANI_SCHED(m2, m3, m0, m1); GIRA_SHANI_RND4(m2, 40);
+        GIRA_SHANI_SCHED(m3, m0, m1, m2); GIRA_SHANI_RND4(m3, 44);
+        GIRA_SHANI_SCHED(m0, m1, m2, m3); GIRA_SHANI_RND4(m0, 48);
+        GIRA_SHANI_SCHED(m1, m2, m3, m0); GIRA_SHANI_RND4(m1, 52);
+        GIRA_SHANI_SCHED(m2, m3, m0, m1); GIRA_SHANI_RND4(m2, 56);
+        GIRA_SHANI_SCHED(m3, m0, m1, m2); GIRA_SHANI_RND4(m3, 60);
+
+#undef GIRA_SHANI_SCHED
+#undef GIRA_SHANI_RND4
+
+        st0 = _mm_add_epi32(st0, abef_save);
+        st1 = _mm_add_epi32(st1, cdgh_save);
+
+        tmp = _mm_shuffle_epi32(st0, 0x1B); // A B E F
+        st1 = _mm_shuffle_epi32(st1, 0xB1); // G H C D
+        st0 = _mm_blend_epi16(tmp, st1, 0xF0); // A B C D
+        st1 = _mm_alignr_epi8(st1, tmp, 8);    // E F G H
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(h), st0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(h + 4), st1);
+    }
+#elif defined(GIRA_ARM64_SHA2)
+    __attribute__((target("sha2"))) void block_arm64_sha2(const uint8_t* p) {
+        uint32x4_t st0 = vld1q_u32(h);
+        uint32x4_t st1 = vld1q_u32(h + 4);
+        uint32x4_t abcd_save = st0, efgh_save = st1;
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+
+#define GIRA_ARM_RND4(M, IDX) do { \
+            uint32x4_t wk = vaddq_u32((M), vld1q_u32(K + (IDX))); \
+            uint32x4_t t0 = st0; \
+            st0 = vsha256hq_u32(st0, st1, wk); \
+            st1 = vsha256h2q_u32(st1, t0, wk); \
+        } while (0)
+#define GIRA_ARM_SCHED(A, B, C, D) do { \
+            (A) = vsha256su1q_u32(vsha256su0q_u32((A), (B)), (C), (D)); \
+        } while (0)
+
+        GIRA_ARM_RND4(m0, 0);  GIRA_ARM_RND4(m1, 4);  GIRA_ARM_RND4(m2, 8);  GIRA_ARM_RND4(m3, 12);
+        GIRA_ARM_SCHED(m0, m1, m2, m3); GIRA_ARM_RND4(m0, 16);
+        GIRA_ARM_SCHED(m1, m2, m3, m0); GIRA_ARM_RND4(m1, 20);
+        GIRA_ARM_SCHED(m2, m3, m0, m1); GIRA_ARM_RND4(m2, 24);
+        GIRA_ARM_SCHED(m3, m0, m1, m2); GIRA_ARM_RND4(m3, 28);
+        GIRA_ARM_SCHED(m0, m1, m2, m3); GIRA_ARM_RND4(m0, 32);
+        GIRA_ARM_SCHED(m1, m2, m3, m0); GIRA_ARM_RND4(m1, 36);
+        GIRA_ARM_SCHED(m2, m3, m0, m1); GIRA_ARM_RND4(m2, 40);
+        GIRA_ARM_SCHED(m3, m0, m1, m2); GIRA_ARM_RND4(m3, 44);
+        GIRA_ARM_SCHED(m0, m1, m2, m3); GIRA_ARM_RND4(m0, 48);
+        GIRA_ARM_SCHED(m1, m2, m3, m0); GIRA_ARM_RND4(m1, 52);
+        GIRA_ARM_SCHED(m2, m3, m0, m1); GIRA_ARM_RND4(m2, 56);
+        GIRA_ARM_SCHED(m3, m0, m1, m2); GIRA_ARM_RND4(m3, 60);
+
+#undef GIRA_ARM_SCHED
+#undef GIRA_ARM_RND4
+
+        vst1q_u32(h, vaddq_u32(st0, abcd_save));
+        vst1q_u32(h + 4, vaddq_u32(st1, efgh_save));
+    }
+#endif
+
+    void block_sw(const uint8_t* p) {
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) { uint32_t v; memcpy(&v, p + 4 * i, 4); w[i] = __builtin_bswap32(v); }
         for (int i = 16; i < 64; ++i) {
@@ -56,6 +185,15 @@ struct Sha256 {
             hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
         }
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void block(const uint8_t* p) {
+#if defined(GIRA_X86_SHANI)
+        if (use_hw()) { block_shani(p); return; }
+#elif defined(GIRA_ARM64_SHA2)
+        if (use_hw()) { block_arm64_sha2(p); return; }
+#endif
+        block_sw(p);
     }
     void update(const void* data, size_t len_in) {
         const uint8_t* p = static_cast<const uint8_t*>(data);

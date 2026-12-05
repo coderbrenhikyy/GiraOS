@@ -1,12 +1,12 @@
 #pragma once
 // AES-128/256 (FIPS 197) e AEAD AES-GCM (NIST SP 800-38D).
 //
-// v1.6 — Seguranca e desempenho de nivel producao:
+// v1.6/v1.7 — Seguranca e desempenho de nivel producao em x86_64 e ARM64:
 //  * S-box 100% tempo constante por inversao algebrica em GF(2^8) (x^254 + afim):
 //    zero leituras de tabela indexadas por segredos (elimina cache-timing).
-//  * Despacho em tempo de execucao para instrucoes de hardware x86_64:
-//    - AES-NI (aesenc / aesenclast) quando cpu::features().aes == true;
-//    - PCLMULQDQ (carry-less multiply em GF(2^128)) quando cpu::features().pclmul && ssse3.
+//  * Despacho em tempo de execucao para instrucoes de hardware:
+//    - x86_64: AES-NI (aesenc/aesenclast) e PCLMULQDQ (carry-less multiply GF(2^128));
+//    - ARM64 : ARMv8-AES (vaeseq_u8/vaesmcq_u8) e ARMv8-PMULL (vmull_p64).
 //  * Fallback GHASH em software: tabela Shoup de 4 bits com selecao em tempo constante
 //    por mascaras (32 passos em vez de 128, sem indexacao dependente de dados secretos).
 #include "sha2.hpp"
@@ -20,6 +20,9 @@
 #include <tmmintrin.h>
 #include <wmmintrin.h>
 #define GIRA_X86_CRYPTO 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define GIRA_ARM64_CRYPTO 1
 #endif
 
 namespace crypto {
@@ -171,12 +174,58 @@ struct Aes {
         wipe(ks, sizeof(ks));
         wipe(k, sizeof(k));
     }
+#elif defined(GIRA_ARM64_CRYPTO)
+    static inline uint8x16_t load_rk_arm64(const uint32_t* w) {
+        uint8_t b[16];
+        for (int i = 0; i < 4; ++i) {
+            b[4 * i + 0] = static_cast<uint8_t>(w[i] >> 24);
+            b[4 * i + 1] = static_cast<uint8_t>(w[i] >> 16);
+            b[4 * i + 2] = static_cast<uint8_t>(w[i] >> 8);
+            b[4 * i + 3] = static_cast<uint8_t>(w[i]);
+        }
+        return vld1q_u8(b);
+    }
+
+    __attribute__((target("aes"))) void encrypt_arm64(const uint8_t in[16], uint8_t out[16]) const {
+        uint8x16_t st = vld1q_u8(in);
+        for (int r = 0; r < rounds - 1; ++r) st = vaesmcq_u8(vaeseq_u8(st, load_rk_arm64(rk + 4 * r)));
+        st = vaeseq_u8(st, load_rk_arm64(rk + 4 * (rounds - 1)));
+        st = veorq_u8(st, load_rk_arm64(rk + 4 * rounds));
+        vst1q_u8(out, st);
+    }
+
+    __attribute__((target("aes"))) void ctr_arm64(const uint8_t j0[16], const uint8_t* in, uint8_t* out, size_t n) const {
+        uint8x16_t k[15];
+        for (int r = 0; r <= rounds; ++r) k[r] = load_rk_arm64(rk + 4 * r);
+        uint8_t cb[16], ks[16];
+        memcpy(cb, j0, 16);
+        while (n) {
+            for (int i = 15; i >= 12; --i) if (++cb[i]) break;
+            uint8x16_t st = vld1q_u8(cb);
+            for (int r = 0; r < rounds - 1; ++r) st = vaesmcq_u8(vaeseq_u8(st, k[r]));
+            st = vaeseq_u8(st, k[rounds - 1]);
+            st = veorq_u8(st, k[rounds]);
+            if (n >= 16) {
+                uint8x16_t pt = vld1q_u8(in);
+                vst1q_u8(out, veorq_u8(pt, st));
+                in += 16; out += 16; n -= 16;
+            } else {
+                vst1q_u8(ks, st);
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
+                n = 0;
+            }
+        }
+        wipe(ks, sizeof(ks));
+        wipe(k, sizeof(k));
+    }
 #endif
 
     static inline bool& hw_accel_enabled() { static bool on = true; return on; }
     static inline bool use_aesni() {
 #if defined(GIRA_X86_CRYPTO)
         return hw_accel_enabled() && cpu::features().aes;
+#elif defined(GIRA_ARM64_CRYPTO)
+        return hw_accel_enabled() && cpu::features().arm_aes;
 #else
         return false;
 #endif
@@ -184,14 +233,26 @@ struct Aes {
     static inline bool use_pclmul() {
 #if defined(GIRA_X86_CRYPTO)
         return hw_accel_enabled() && cpu::features().pclmul && cpu::features().ssse3;
+#elif defined(GIRA_ARM64_CRYPTO)
+        return hw_accel_enabled() && cpu::features().arm_pmull;
 #else
         return false;
 #endif
+    }
+    static inline const char* hw_aes_label() {
+#if defined(GIRA_X86_CRYPTO)
+        if (use_aesni()) return use_pclmul() ? "AES-NI + PCLMULQDQ (hardware)" : "AES-NI (hardware) + Shoup 4-bit CT";
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) return use_pclmul() ? "ARMv8-AES + PMULL (hardware)" : "ARMv8-AES (hardware) + Shoup 4-bit CT";
+#endif
+        return "CT GF(2^8) S-box + Shoup 4-bit CT (software)";
     }
 
     void encrypt(const uint8_t in[16], uint8_t out[16]) const {
 #if defined(GIRA_X86_CRYPTO)
         if (use_aesni()) { encrypt_ni(in, out); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) { encrypt_arm64(in, out); return; }
 #endif
         encrypt_sw(in, out);
     }
@@ -315,12 +376,56 @@ struct AesGcm {
 
         _mm_storeu_si128(reinterpret_cast<__m128i*>(x), _mm_shuffle_epi8(tmp6, bswap));
     }
+#elif defined(GIRA_ARM64_CRYPTO)
+    static inline uint8x16_t bswap128_arm64(uint8x16_t v) {
+        v = vrev64q_u8(v);
+        return vextq_u8(v, v, 8);
+    }
+
+    // Multiplicacao em GF(2^128) (GCM refletido) com instrucao de hardware ARMv8 PMULL (vmull_p64).
+    __attribute__((target("aes")))
+    static void gmul_arm64_pmull(uint8_t x[16], const uint8_t h[16]) {
+        uint64x2_t a64 = vreinterpretq_u64_u8(bswap128_arm64(vld1q_u8(x)));
+        uint64x2_t b64 = vreinterpretq_u64_u8(bswap128_arm64(vld1q_u8(h)));
+        poly64_t a_lo = static_cast<poly64_t>(vgetq_lane_u64(a64, 0));
+        poly64_t a_hi = static_cast<poly64_t>(vgetq_lane_u64(a64, 1));
+        poly64_t b_lo = static_cast<poly64_t>(vgetq_lane_u64(b64, 0));
+        poly64_t b_hi = static_cast<poly64_t>(vgetq_lane_u64(b64, 1));
+
+        uint64x2_t p00 = vreinterpretq_u64_p128(vmull_p64(a_lo, b_lo));
+        uint64x2_t p01 = vreinterpretq_u64_p128(vmull_p64(a_lo, b_hi));
+        uint64x2_t p10 = vreinterpretq_u64_p128(vmull_p64(a_hi, b_lo));
+        uint64x2_t p11 = vreinterpretq_u64_p128(vmull_p64(a_hi, b_hi));
+        uint64x2_t mid = veorq_u64(p01, p10);
+
+        uint64_t r0 = vgetq_lane_u64(p00, 0);
+        uint64_t r1 = vgetq_lane_u64(p00, 1) ^ vgetq_lane_u64(mid, 0);
+        uint64_t r2 = vgetq_lane_u64(p11, 0) ^ vgetq_lane_u64(mid, 1);
+        uint64_t r3 = vgetq_lane_u64(p11, 1);
+
+        // Desloca produto de 256 bits por 1 bit (convencao refletida do GCM)
+        r3 = (r3 << 1) | (r2 >> 63);
+        r2 = (r2 << 1) | (r1 >> 63);
+        r1 = (r1 << 1) | (r0 >> 63);
+        r0 = (r0 << 1);
+
+        // Reducao modular exata por x^128 + x^7 + x^2 + x + 1 (em 2 passos de 64 bits)
+        r1 ^= (r0 << 63) ^ (r0 << 62) ^ (r0 << 57);
+        r2 ^= r0 ^ (r0 >> 1) ^ (r0 >> 2) ^ (r0 >> 7);
+        r2 ^= (r1 << 63) ^ (r1 << 62) ^ (r1 << 57);
+        r3 ^= r1 ^ (r1 >> 1) ^ (r1 >> 2) ^ (r1 >> 7);
+
+        uint64x2_t out64 = vcombine_u64(vcreate_u64(r2), vcreate_u64(r3));
+        vst1q_u8(x, bswap128_arm64(vreinterpretq_u8_u64(out64)));
+    }
 #endif
 
     // Multiplicacao em GF(2^128) (interface compativel com chamadas diretas).
     static void gmul(uint8_t x[16], const uint8_t h[16]) {
 #if defined(GIRA_X86_CRYPTO)
         if (Aes::use_pclmul()) { gmul_pclmul(x, h); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_pclmul()) { gmul_arm64_pmull(x, h); return; }
 #endif
         GHashTable tab;
         tab.init(h);
@@ -339,6 +444,16 @@ struct AesGcm {
             }
             return;
         }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_pclmul()) {
+            while (n) {
+                size_t take = n < 16 ? n : 16;
+                for (size_t i = 0; i < take; ++i) y[i] ^= d[i];
+                gmul_arm64_pmull(y, h);
+                d += take; n -= take;
+            }
+            return;
+        }
 #endif
         (void)h;
         while (n) {
@@ -352,6 +467,8 @@ struct AesGcm {
     static void ctr(const Aes& a, const uint8_t j0[16], const uint8_t* in, uint8_t* out, size_t n) {
 #if defined(GIRA_X86_CRYPTO)
         if (Aes::use_aesni()) { a.ctr_ni(j0, in, out, n); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_aesni()) { a.ctr_arm64(j0, in, out, n); return; }
 #endif
         uint8_t cb[16], ks[16];
         memcpy(cb, j0, 16);

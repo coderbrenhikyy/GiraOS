@@ -304,7 +304,8 @@ private:
         int nframes = static_cast<int>(dur * fps + 0.5);
         if (nframes < 2) nframes = kstd::min_i32(ms.frames, 2);
         if (nframes > 48) nframes = 48;
-        int32_t delay_ms = 1000 / fps;
+        int32_t delay_ms = nframes > 0 ? static_cast<int32_t>((dur * 1000.0) / static_cast<double>(nframes) + 0.5) : (1000 / fps);
+        if (delay_ms < 20) delay_ms = 20;
 
         uint32_t* frames[48]{};
         int32_t   delays[48]{};
@@ -333,6 +334,7 @@ private:
 
         kbuf gif_bytes;
         bool ok = got >= 1 && enc.finish(gif_bytes);
+        enc.release();
         if (ok) {
             // Salva tambem uma copia acessivel em /usuarios/admin/perfil_video.gif
             int home = env_.fs->resolve("/usuarios/admin", OmniFS::ROOT);

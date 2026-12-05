@@ -312,6 +312,7 @@ public:
 
     // ---------------- acesso para testes / automacao ----------------
     int object_count() const { return count_; }
+    uint8_t light_preset() const { return light_preset_; }
     int selected() const { return sel_; }
     void select(int i) { sel_ = (i >= 0 && i < count_) ? i : -1; dirty_ = true; redraw(); }
     void set_shading(Shading s) { shading_ = s; final_shown_ = false; dirty_ = true; redraw(); }

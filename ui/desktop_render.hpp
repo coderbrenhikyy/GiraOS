@@ -1078,6 +1078,7 @@ inline void DesktopEnvironment::render_search_results(Compositor& g, Rect area, 
         else if (h.kind == 1) { const OmniNode& nd = fs_->node(h.id); archive::TypeInfo ti = nd.is_dir ? archive::TypeInfo{archive::Kind::UNKNOWN, "Pasta", "pasta"} : apps::type_of(*fs_, h.id); g.icon(ir.x + px(4), ir.y + px(4), is - px(8), category_icon(ti.category, nd.is_dir), s ? fg : category_color(ti.category)); }
         else if (h.kind == 2) { const AppInfo& ai = app_info(WIN_CALC); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
         else if (h.kind == 4) { const AppInfo& ai = app_info(WIN_BROWSER); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
+        else if (h.kind == 5) { const AppInfo& ai = app_info(WIN_TERMINAL); ui_.app_icon(ir, ai.icon, ai.top, ai.bottom, false); }
         else g.icon(ir.x + px(4), ir.y + px(4), is - px(8), gfont::ICON_RUN, s ? fg : theme_.accent);
         Font lf = h.kind == 2 ? F(Type::subtitle) : F(Type::body_med);
         g.text(ir.right() + px(12), g.vcenter(row, lf), h.label, fg, lf, row.w * 58 / 100);
@@ -1181,7 +1182,7 @@ inline void DesktopEnvironment::render_spotlight(Compositor& g) {
     int32_t ty = g.vcenter(field, qf);
     int32_t ex = tx;
     if (spot_q_[0]) ex = g.text(tx, ty, spot_q_, theme_.text, qf, field.w - px(80));
-    else g.text(tx, ty, "Busca Gira", theme_.text3, qf);
+    else g.text(tx, ty, "Busca Gira · > comando · = cálculo", theme_.text3, qf);
     if (!caret_phase_) g.fill_rect(ex + px(1), field.y + px(16), kstd::max_i32(2, px(2)), field.h - px(32), theme_.accent);
     if (spot_q_[0]) {
         g.hline(r.x + px(10), r.right() - px(10), field.bottom(), theme_.divider);

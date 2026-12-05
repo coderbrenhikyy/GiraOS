@@ -272,6 +272,9 @@ public:
 
     // Carrega um catalogo ja em memoria (util para testes e pacotes offline).
     size_t parse_manifest(const char* text, size_t len) {
+        Package prev[MAX_PKGS]{};
+        size_t prev_n = npkgs_;
+        for (size_t i = 0; i < prev_n; ++i) prev[i] = pkgs_[i];
         npkgs_ = 0;
         const char* cur_arch = current_arch_tag();
         const hw::Inventory& inv = hw::inventory();
@@ -289,8 +292,21 @@ public:
                 if (parse_pkg_line(line + 4, pkg)) {
                     bool arch_ok = kstd::streq(pkg.arch, "any") || kstd::streq(pkg.arch, cur_arch);
                     bool hw_ok = inv.matches_hw_id(pkg.hw_id);
-                    if (is_installed_on_fs(pkg.id, pkg.sha256)) pkg.state = PkgState::INSTALLED;
-                    else pkg.state = (arch_ok && hw_ok) ? PkgState::AVAILABLE : PkgState::INCOMPATIBLE;
+                    if (is_installed_on_fs(pkg.id, pkg.sha256)) {
+                        pkg.state = PkgState::INSTALLED;
+                        pkg.persistent = true;
+                        for (size_t k = 0; k < prev_n; ++k) {
+                            if (prev[k].state == PkgState::INSTALLED &&
+                                kstd::streq(prev[k].id, pkg.id) &&
+                                streq_ci(prev[k].sha256, pkg.sha256)) {
+                                pkg.persistent = prev[k].persistent;
+                                kstd::strcpy_safe(pkg.err, prev[k].err, sizeof(pkg.err));
+                                break;
+                            }
+                        }
+                    } else {
+                        pkg.state = (arch_ok && hw_ok) ? PkgState::AVAILABLE : PkgState::INCOMPATIBLE;
+                    }
                     pkgs_[npkgs_++] = pkg;
                 }
             }

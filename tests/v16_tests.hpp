@@ -124,11 +124,12 @@ void test_v16() {
         crypto::Aes::hw_accel_enabled() = false;
         crypto::AesGcm::seal(k256, 32, iv2, AAD, 20, big, sizeof(big), out_sw);
         crypto::Aes::hw_accel_enabled() = true;
+        bool full_eq = memcmp(out_hw, out_sw, sizeof(out_hw)) == 0;
         bool open_ok = crypto::AesGcm::open(k256, 32, iv2, AAD, 20, out_hw, sizeof(out_hw), back) && memcmp(back, big, sizeof(big)) == 0;
         out_hw[sizeof(out_hw) - 1] ^= 1;
         bool tamper_rej = !crypto::AesGcm::open(k256, 32, iv2, AAD, 20, out_hw, sizeof(out_hw), back);
-        CHECK(memcmp(out_hw, out_sw, sizeof(big) + 15) == 0 && open_ok && tamper_rej,
-              "v16 cripto: AES-256-GCM 4 KiB identico SW==HW e rejeita tag adulterado");
+        CHECK(full_eq && open_ok && tamper_rej,
+              "v16 cripto: AES-256-GCM 4 KiB identico SW==HW (todos os 4112 bytes) e rejeita tag adulterado");
 
         // ChaCha20-Poly1305 e SHA-256/512 otimizados
         uint8_t cc_out[4112], cc_back[4096];
@@ -207,21 +208,22 @@ void test_v16() {
               "v16 FAT: grafo DAG many-to-one (16^18 caminhos) limitado em O(clusters unicos) sem OOM");
     }
 
-    // 5. GIF encoder: rollback atomico de quadro incompleto preserva o 1o quadro valido
+    // 5. GIF encoder: rollback atomico de quadro incompleto (apos gravar cabecalho/paleta do 2o quadro) preserva o 1o quadro valido
     {
         img::GifEncoder enc;
         uint32_t px[16 * 16];
         for (int i = 0; i < 256; ++i) px[i] = 0xFF000000u | (static_cast<uint32_t>(i) << 8);
         bool b0 = enc.begin(16, 16, 0);
         bool f1 = enc.add_frame(px, 10);
-        bool f_bad = enc.add_frame(nullptr, 10); // rejeita sem corromper
+        enc.set_max_bytes(1100); // permite gravar cabecalho/paleta do 2o quadro e falha no meio, exercitando rollback()!
+        bool f_mid_fail = enc.add_frame(px, 10);
         kbuf gif;
         bool fin = enc.finish(gif);
         img::GifPlayer gp;
         bool dec_ok = fin && gp.open(reinterpret_cast<const uint8_t*>(gif.data), gif.size, nullptr) && gp.frame_count() == 1;
         gp.release(); gif.release();
-        CHECK(b0 && f1 && !f_bad && dec_ok,
-              "v16 GIF: encoder realiza rollback limpo em falha e finish() entrega GIF integro");
+        CHECK(b0 && f1 && !f_mid_fail && dec_ok,
+              "v16 GIF: encoder realiza rollback atomico no meio do 2o quadro e finish() entrega 1o quadro integro");
     }
 
     // 6. Archive: entradas './arq.txt' e './' extraem normalmente enquanto '../' continua bloqueado
@@ -399,10 +401,17 @@ void test_v16() {
         AppEnv env{}; env.fs = &fs;
         FormaApp fm;
         fm.attach(env);
+        fm.on_open();
+        int n0 = fm.object_count();
+        uint8_t lp0 = fm.light_preset();
         fm.click(1, 0, 0); // adiciona objeto (push_undo)
-        fm.click(43, 0, 0);
-        fm.click(44, 0, 0);
-        CHECK(true, "v16 Forma 3D: controles C_LIGHT (43) e C_UNDO (44) separados de C_TOOL (40..42)");
+        int n1 = fm.object_count();
+        fm.click(43, 0, 0); // C_LIGHT
+        uint8_t lp1 = fm.light_preset();
+        fm.click(44, 0, 0); // C_UNDO
+        int n2 = fm.object_count();
+        CHECK(n1 == n0 + 1 && lp1 != lp0 && n2 == n0,
+              "v16 Forma 3D: C_LIGHT (43) altera iluminacao e C_UNDO (44) desfaz objeto sem colidir com C_TOOL");
     }
 
     // 12. UserProfile: trocar avatar animado (foto.gif) por estatico (foto.bmp) remove foto.gif do volume de boot

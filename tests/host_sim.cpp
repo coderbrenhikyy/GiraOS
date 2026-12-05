@@ -2853,6 +2853,7 @@ int showcase(Sim& s) {
 #include "v14_tests.hpp"
 #include "v15_tests.hpp"
 #include "v16_tests.hpp"
+#include "v17_tests.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2904,6 +2905,7 @@ int main(int argc, char** argv) {
         if (want("v14")) test_v14();
         if (want("v15")) test_v15();
         if (want("v16")) test_v16();
+        if (want("v17")) test_v17();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

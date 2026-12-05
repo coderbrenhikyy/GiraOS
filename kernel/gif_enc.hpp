@@ -122,13 +122,17 @@ public:
             0x87 // LCT=1, interlaced=0, sort=0, size=7 (2^(7+1) = 256)
         };
         if (!out_.append(desc, sizeof(desc)) || !out_.append(pal, sizeof(pal))) return rollback();
+        if (max_bytes_ && out_.size > max_bytes_) return rollback();
 
         bool ok = lzw_encode(idx, static_cast<size_t>(w_) * static_cast<size_t>(h_));
-        if (!ok) return rollback();
+        if (!ok || (max_bytes_ && out_.size > max_bytes_)) return rollback();
         kfree(idx);
         ++frame_count_;
         return true;
     }
+
+    // Limite opcional de tamanho maximo em bytes (0 = ilimitado). Util para orcamentos e testes de rollback.
+    void set_max_bytes(size_t lim) { max_bytes_ = lim; }
 
     // Finaliza o GIF e transfere os bytes para `dst`.
     bool finish(kbuf& dst) {
@@ -391,6 +395,7 @@ private:
     kbuf    out_{};
     int32_t w_ = 0, h_ = 0;
     int     frame_count_ = 0;
+    size_t  max_bytes_ = 0;
     bool    active_ = false;
 };
 

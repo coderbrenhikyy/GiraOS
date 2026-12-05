@@ -15,7 +15,7 @@ struct Features {
     bool popcnt = false, aes = false, pclmul = false, avx = false, avx2 = false, avx512f = false;
     bool bmi2 = false, erms = false, fsrm = false, sha = false, rdrand = false, rdseed = false;
     // ARM
-    bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_sha2 = false;
+    bool neon = false, fp = false, lse = false, crc32 = false, arm_aes = false, arm_pmull = false, arm_sha2 = false;
     bool dotprod = false, sve = false, sve2 = false, mops = false, bf16 = false, i8mm = false;
     bool sme = false, mte = false, bti = false, rndr = false;
     uint8_t arm_arch = 0;  // 8 = ARMv8-A, 9 = ARMv9-A (inferido por SVE2/recursos v9)
@@ -109,8 +109,9 @@ inline void detect(bool) {
     f.neon = fld(pfr0, 20) != 0xF;
     f.sve  = fld(pfr0, 32) >= 1;
     f.sve2 = f.sve && fld(zfr0, 0) >= 1;
-    f.arm_aes  = fld(isar0, 4) >= 1;
-    f.arm_sha2 = fld(isar0, 12) >= 1;
+    f.arm_aes   = fld(isar0, 4) >= 1;
+    f.arm_pmull = fld(isar0, 4) >= 2;
+    f.arm_sha2  = fld(isar0, 12) >= 1;
     f.crc32    = fld(isar0, 16) >= 1;
     f.lse      = fld(isar0, 20) >= 2;
     f.dotprod  = fld(isar0, 44) >= 1;
@@ -142,6 +143,7 @@ inline void detect(bool) {
     add(s, sizeof(f.summary), f.lse, "LSE");
     add(s, sizeof(f.summary), f.crc32, "CRC32");
     add(s, sizeof(f.summary), f.arm_aes, "AES");
+    add(s, sizeof(f.summary), f.arm_pmull, "PMULL");
     add(s, sizeof(f.summary), f.arm_sha2, "SHA2");
     add(s, sizeof(f.summary), f.dotprod, "DotProd");
     add(s, sizeof(f.summary), f.bf16, "BF16");

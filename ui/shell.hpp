@@ -15,6 +15,7 @@
 #include "../kernel/crypto/sha2.hpp"
 #include "../kernel/driver_mgr.hpp"
 #include "../arch/power.hpp"
+#include "../kernel/bench.hpp"
 #include "app_base.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
@@ -40,6 +41,8 @@ public:
     static constexpr int32_t HIST = 24;
     static constexpr int32_t MAX_ALIASES = 12;
 
+    void release() { redir_buf_.release(); }
+
     void init(const ShellContext& ctx, Console* con) {
         ctx_ = ctx;
         con_ = con;
@@ -48,7 +51,10 @@ public:
         input_[0] = '\0';
         len_ = cursor_ = 0;
         rsearch_pos_ = -1;
-        con_->line("GiraShell " GIRAOS_VERSAO " — digite 'ajuda', 'bateria' ou 'audit'.", Tone::ACCENT);
+        rsearch_query_[0] = '\0';
+        redir_pending_ = false;
+        redir_buf_.release();
+        con_->line("GiraShell " GIRAOS_VERSAO " — digite 'ajuda', 'bench', 'bateria' ou 'audit'.", Tone::ACCENT);
     }
 
     // Avanca o comando de rede em andamento (ping/dns). A area de trabalho
@@ -126,9 +132,96 @@ public:
         }
     }
 
+    // Executa linha com encadeamento (';' e '&&'), pipelines Unix ('|') e redirecionamento sem perdas ('>' / '>>').
     void execute(const char* line) {
+        if (!line || !*line) return;
+        char full[INPUT_MAX + 1];
+        kstd::strcpy_safe(full, line, sizeof(full));
+        char* segs[8];
+        bool  is_and[8]{};
+        int   nseg = 0;
+        char* start = full;
+        bool  in_dq = false, in_sq = false;
+        for (char* p = full; *p && nseg < 7; ++p) {
+            if (*p == '"' && !in_sq) { in_dq = !in_dq; continue; }
+            if (*p == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+            if (in_dq || in_sq) continue;
+            if (*p == ';') {
+                *p = '\0';
+                segs[nseg] = start;
+                is_and[nseg++] = false;
+                start = p + 1;
+            } else if (p[0] == '&' && p[1] == '&') {
+                *p = '\0';
+                segs[nseg] = start;
+                is_and[nseg++] = true;
+                p += 1;
+                start = p + 1;
+            }
+        }
+        segs[nseg] = start;
+        is_and[nseg++] = false;
+
+        for (int i = 0; i < nseg; ++i) {
+            bool ok = execute_pipeline(segs[i]);
+            if (is_and[i] && !ok) break;
+            if (job_.kind != NetJob::NONE) break; // comando de rede assincrono em andamento
+        }
+    }
+
+private:
+    bool execute_pipeline(const char* raw_seg) {
+        char seg[INPUT_MAX + 1];
+        kstd::strcpy_safe(seg, raw_seg, sizeof(seg));
+        char* stages[8];
+        int nst = 0;
+        char* start = seg;
+        bool in_dq = false, in_sq = false;
+        for (char* p = seg; *p && nst < 7; ++p) {
+            if (*p == '"' && !in_sq) { in_dq = !in_dq; continue; }
+            if (*p == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+            if (!in_dq && !in_sq && *p == '|') {
+                *p = '\0';
+                stages[nst++] = start;
+                start = p + 1;
+            }
+        }
+        stages[nst++] = start;
+
+        if (nst == 1) {
+            pipe_in_ = nullptr;
+            pipe_in_len_ = 0;
+            return execute_stage(stages[0], false);
+        }
+
+        kbuf prev_out;
+        bool ok = true;
+        for (int i = 0; i < nst; ++i) {
+            bool last = (i == nst - 1);
+            pipe_in_ = i > 0 ? prev_out.c_str() : nullptr;
+            pipe_in_len_ = i > 0 ? prev_out.size : 0;
+
+            kbuf stage_out;
+            if (!last) con_->set_capture(&stage_out, false);
+            ok = execute_stage(stages[i], !last);
+            if (!last) con_->set_capture(nullptr);
+
+            prev_out.release();
+            if (!last) {
+                prev_out = stage_out;
+                stage_out.data = nullptr; stage_out.size = stage_out.cap = 0;
+            }
+            if (job_.kind != NetJob::NONE) break;
+        }
+        prev_out.release();
+        pipe_in_ = nullptr;
+        pipe_in_len_ = 0;
+        return ok;
+    }
+
+    bool execute_stage(const char* stage_line, bool in_pipe_mid) {
         char buf[INPUT_MAX + 1];
-        kstd::strcpy_safe(buf, line, sizeof(buf));
+        kstd::strcpy_safe(buf, stage_line, sizeof(buf));
         // Expande alias simples no primeiro token
         {
             const char* p = buf;
@@ -147,16 +240,17 @@ public:
                 }
             }
         }
-        // Redirecionamento universal: comando [args] > arq (ou >> arq)
+        // Redirecionamento universal sem perdas: comando [args] > arq (ou >> arq)
         char* redir = nullptr;
         bool append = false;
-        bool in_quote = false;
+        bool in_dq = false, in_sq = false;
         for (char* p = buf; *p; ++p) {
-            if (*p == '"') { in_quote = !in_quote; continue; }
-            if (!in_quote && *p == '>') { redir = p; append = (p[1] == '>'); break; }
+            if (*p == '"' && !in_sq) { in_dq = !in_dq; continue; }
+            if (*p == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+            if (!in_dq && !in_sq && *p == '>') { redir = p; append = (p[1] == '>'); break; }
         }
         char* target = nullptr;
-        if (redir) {
+        if (redir && !in_pipe_mid) {
             *redir = '\0';
             target = redir + (append ? 2 : 1);
             while (*target == ' ') ++target;
@@ -165,34 +259,37 @@ public:
 
         char* argv[12];
         int argc = tokenize(buf, argv, 12);
-        if (argc == 0) return;
+        if (argc == 0) return true;
         const char* c = argv[0];
         if (job_.kind != NetJob::NONE) {
             con_->line("aguarde o comando de rede terminar (Ctrl+C cancela)", Tone::WARN);
-            return;
+            return false;
         }
 
-        // Redirecionamento universal para qualquer comando sincrono (exceto echo que ja trata diretamente)
-        Console* saved_con = con_;
-        Console cap_con;
-        bool capture = (target && *target && !is(c, "echo"));
-        if (capture) {
-            cap_con.set_columns(200);
-            con_ = &cap_con;
-        }
+        // Captura bruta diretamente no Console (preserva linhas >160 cols e >400 linhas sem truncamento)
+        kbuf raw_cap;
+        kbuf* prev_cap = con_->capture();
+        bool capture = (!in_pipe_mid && target && *target && !is(c, "echo"));
+        if (capture) con_->set_capture(&raw_cap, false);
 
+        last_ok_ = true;
         if (is(c, "ajuda", "help")) cmd_help();
         else if (is(c, "limpar", "clear")) con_->clear();
         else if (is(c, "ls", "dir")) cmd_ls_args(argc, argv);
         else if (is(c, "cd")) cmd_cd(argc > 1 ? argv[1] : "/usuarios/admin");
         else if (is(c, "pwd")) { char p[128]; ctx_.fs->build_path(cwd_, p, sizeof(p)); con_->line(p); }
-        else if (is(c, "cat", "ler")) { if (need(argc, 2, "cat <arquivo>")) cmd_cat(argv[1]); }
+        else if (is(c, "cat", "ler")) cmd_cat(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "mkdir")) { if (need(argc, 2, "mkdir <pasta>")) cmd_create(argv[1], true); }
         else if (is(c, "touch")) { if (need(argc, 2, "touch <arquivo>")) cmd_create(argv[1], false); }
         else if (is(c, "rm", "del")) { if (need(argc, 2, "rm <caminho>")) cmd_rm(argv[1]); }
         else if (is(c, "mv", "ren")) { if (need(argc, 3, "mv <caminho> <novo_nome>")) cmd_mv(argv[1], argv[2]); }
         else if (is(c, "cp", "copiar")) { if (need(argc, 3, "cp <origem> <destino>")) cmd_cp(argv[1], argv[2]); }
-        else if (is(c, "grep", "buscar-texto")) { if (need(argc, 3, "grep <padrao> <arquivo>")) cmd_grep(argv[1], argv[2]); }
+        else if (is(c, "grep", "buscar-texto")) cmd_grep_args(argc, argv);
+        else if (is(c, "wc")) cmd_wc(argc, argv);
+        else if (is(c, "head", "topo")) cmd_head_tail(argc, argv, false);
+        else if (is(c, "tail", "cauda")) cmd_head_tail(argc, argv, true);
+        else if (is(c, "sort", "ordenar")) cmd_sort(argc, argv);
+        else if (is(c, "uniq", "unicos")) cmd_uniq(argc, argv);
         else if (is(c, "find", "procurar")) { if (need(argc, 2, "find <nome> [pasta]")) cmd_find(argv[1], argc > 2 ? argv[2] : nullptr); }
         else if (is(c, "hexdump", "hex")) { if (need(argc, 2, "hexdump <arquivo> [bytes]")) cmd_hexdump(argv[1], argc > 2 ? argv[2] : nullptr); }
         else if (is(c, "alias", "apelido")) cmd_alias(argc, argv);
@@ -224,7 +321,10 @@ public:
         else if (is(c, "salvar", "save")) cmd_save();
         else if (is(c, "historico", "history")) cmd_history();
         else if (is(c, "stress", "estresse")) action_ = ShellAction::STRESS;
-        else if (is(c, "bench")) action_ = ShellAction::BENCH;
+        else if (is(c, "bench")) {
+            if (argc > 1 && (is(argv[1], "gfx", "ui") || is(argv[1], "compositor"))) action_ = ShellAction::BENCH;
+            else bench::run(*con_, *ctx_.fs, argc > 1 ? argv[1] : "all");
+        }
         else if (is(c, "bloquear", "lock")) action_ = ShellAction::LOCK;
         else if (is(c, "arquivos", "files")) action_ = ShellAction::OPEN_EXPLORER;
         else if (is(c, "monitor", "top")) action_ = ShellAction::OPEN_TASKS;
@@ -246,22 +346,27 @@ public:
             kstd::strcat_safe(msg, c, sizeof(msg));
             kstd::strcat_safe(msg, " (tente 'ajuda')", sizeof(msg));
             con_->line(msg, Tone::ERR);
+            last_ok_ = false;
         }
 
         if (capture) {
-            con_ = saved_con;
-            kbuf out;
-            for (int32_t i = 0; i < cap_con.line_count(); ++i) {
-                Tone tn;
-                out.append(cap_con.text_at(i, tn));
-                out.push('\n');
+            if (job_.kind != NetJob::NONE) {
+                // Comando de rede assincrono: transfere captura para redir_buf_ ate concluir
+                redir_buf_.release();
+                redir_buf_ = raw_cap;
+                raw_cap.data = nullptr; raw_cap.size = raw_cap.cap = 0;
+                redir_pending_ = true;
+                redir_append_ = append;
+                kstd::strcpy_safe(redir_target_, target, sizeof(redir_target_));
+                con_->set_capture(&redir_buf_, false);
+            } else {
+                con_->set_capture(prev_cap);
+                write_redir_file(target, raw_cap.c_str(), raw_cap.size, append);
+                raw_cap.release();
             }
-            write_redir_file(target, out.c_str(), out.size, append);
-            out.release();
         }
+        return last_ok_;
     }
-
-private:
     // ---------- edicao da linha ----------
     void set_input(const char* s) {
         kstd::strcpy_safe(input_, s, sizeof(input_));
@@ -425,6 +530,7 @@ private:
         kstd::strcpy_safe(msg, "uso: ", sizeof(msg));
         kstd::strcat_safe(msg, usage, sizeof(msg));
         con_->line(msg, Tone::WARN);
+        last_ok_ = false;
         return false;
     }
 
@@ -434,6 +540,7 @@ private:
         kstd::strcat_safe(msg, ": ", sizeof(msg));
         kstd::strcat_safe(msg, fs_error_str(e), sizeof(msg));
         con_->line(msg, Tone::ERR);
+        last_ok_ = false;
     }
 
     void kv(const char* k, const char* v, Tone t = Tone::NORMAL) {
@@ -448,12 +555,13 @@ private:
     // ---------- comandos ----------
     void cmd_help() {
         con_->line("Arquivos : ls cd pwd cat mkdir touch rm mv cp grep find hexdump tree echo", Tone::NORMAL);
-        con_->line("Redirec. : qualquer comando > arq (sobrescreve) ou >> arq (anexa)   alias [nome=cmd]", Tone::NORMAL);
+        con_->line("Filtros  : wc [-l|-w|-c]  head [N]  tail [N]  sort [-r]  uniq [-c]  (aceitam pipe | ou arquivo)", Tone::NORMAL);
+        con_->line("Shell    : cmd1 | cmd2 > arq (ou >> arq)   cmd1 ; cmd2   cmd1 && cmd2   alias [nome=cmd]", Tone::NORMAL);
         con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb bateria audit", Tone::NORMAL);
         con_->line("Energia  : bateria [perfil equilibrado|economia|desempenho]   bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
-        con_->line("Testes   : stress bench falha <tipo> paralelo [teste]   drivers   tela [girar 0|90|180|270]", Tone::NORMAL);
+        con_->line("Testes   : bench [all|mem|heap|crypto|vfs|gfx]  stress  falha <tipo>  paralelo  drivers  tela", Tone::NORMAL);
         con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   sha256 <arquivo>", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema/energia na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
@@ -592,10 +700,17 @@ private:
     }
 
     void cmd_cat(const char* path) {
+        if (!path) {
+            if (pipe_in_) { con_->write(pipe_in_); return; }
+            need(0, 2, "cat <arquivo>");
+            return;
+        }
         int f = ctx_.fs->resolve(path, cwd_);
         if (f < 0) { err(path, FsError::NOT_FOUND); return; }
         if (ctx_.fs->node(f).is_dir) { err(path, FsError::IS_DIR); return; }
-        con_->line(ctx_.fs->node(f).content);
+        const OmniNode& nd = ctx_.fs->node(f);
+        if (nd.size_bytes > 0 && nd.content[nd.size_bytes - 1] == '\n') con_->write(nd.content);
+        else con_->line(nd.content);
     }
 
     void cmd_create(const char* path, bool dir) {
@@ -609,7 +724,7 @@ private:
     void cmd_rm(const char* path) {
         int f = ctx_.fs->resolve(path, cwd_);
         if (f < 0) { err(path, FsError::NOT_FOUND); return; }
-        if (f == cwd_) { con_->line("rm: nao e possivel remover a pasta atual", Tone::ERR); return; }
+        if (f == cwd_) { con_->line("rm: nao e possivel remover a pasta atual", Tone::ERR); last_ok_ = false; return; }
         FsError e = ctx_.fs->remove(f);
         if (e != FsError::OK) err(path, e);
     }
@@ -648,7 +763,10 @@ private:
 
     void reverse_search_history() {
         if (hist_count_ <= 0) return;
-        const char* q = input_;
+        // Preserva a consulta original no primeiro Ctrl+R para que pressionamentos repetidos
+        // percorram todas as entradas anteriores correspondentes.
+        if (rsearch_pos_ < 0) kstd::strcpy_safe(rsearch_query_, input_, sizeof(rsearch_query_));
+        const char* q = rsearch_query_;
         int32_t floor = hist_count_ > HIST ? hist_count_ - HIST : 0;
         int32_t start = rsearch_pos_ >= 0 ? rsearch_pos_ - 1 : hist_count_ - 1;
         if (start >= hist_count_) start = hist_count_ - 1;
@@ -675,6 +793,47 @@ private:
         return false;
     }
 
+    static bool contains_ci_range(const char* hay, size_t hlen, const char* needle) {
+        if (!needle || !*needle) return true;
+        if (!hay) return false;
+        size_t nl = kstd::strlen(needle);
+        if (nl > hlen) return false;
+        for (size_t off = 0; off + nl <= hlen; ++off) {
+            size_t i = 0;
+            while (i < nl && kstd::to_lower(hay[off + i]) == kstd::to_lower(needle[i])) ++i;
+            if (i == nl) return true;
+        }
+        return false;
+    }
+
+    bool resolve_stream(const char* path, const char*& data, size_t& len, const char* usage) {
+        if (path && *path) {
+            int f = ctx_.fs->resolve(path, cwd_);
+            if (f < 0) { err(path, FsError::NOT_FOUND); return false; }
+            if (ctx_.fs->node(f).is_dir) { err(path, FsError::IS_DIR); return false; }
+            const OmniNode& nd = ctx_.fs->node(f);
+            data = nd.content;
+            len = static_cast<size_t>(nd.size_bytes);
+            return true;
+        }
+        if (pipe_in_) { data = pipe_in_; len = pipe_in_len_; return true; }
+        need(0, 2, usage);
+        return false;
+    }
+
+    void write_line_slice(const char* p, size_t len, Tone t) {
+        if (con_->capture()) {
+            con_->capture()->append(p, len);
+            con_->capture()->push('\n');
+            return;
+        }
+        char tmp[240];
+        size_t cp = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+        memcpy(tmp, p, cp);
+        tmp[cp] = '\0';
+        con_->line(tmp, t);
+    }
+
     void write_redir_file(const char* target, const char* data, size_t n, bool append) {
         int f = ctx_.fs->resolve(target, cwd_);
         if (f < 0) {
@@ -692,7 +851,7 @@ private:
     void cmd_cp(const char* src_path, const char* dst_path) {
         int src = ctx_.fs->resolve(src_path, cwd_);
         if (src < 0) { err(src_path, FsError::NOT_FOUND); return; }
-        if (ctx_.fs->node(src).is_dir) { con_->line("cp: copia de pastas nao suportada (use um arquivo)", Tone::ERR); return; }
+        if (ctx_.fs->node(src).is_dir) { con_->line("cp: copia de pastas nao suportada (use um arquivo)", Tone::ERR); last_ok_ = false; return; }
         int dst = ctx_.fs->resolve(dst_path, cwd_);
         if (dst >= 0 && ctx_.fs->node(dst).is_dir) {
             const char* nm = ctx_.fs->node(src).name;
@@ -720,34 +879,253 @@ private:
         con_->line(msg, Tone::OK);
     }
 
-    void cmd_grep(const char* pat, const char* path) {
-        int f = ctx_.fs->resolve(path, cwd_);
-        if (f < 0) { err(path, FsError::NOT_FOUND); return; }
-        if (ctx_.fs->node(f).is_dir) { err(path, FsError::IS_DIR); return; }
-        const OmniNode& nd = ctx_.fs->node(f);
-        const char* p = nd.content;
-        const char* end = p + nd.size_bytes;
+    void cmd_grep_args(int argc, char** argv) {
+        bool invert = false, count_only = false, force_num = false, no_num = false;
+        const char* pat = nullptr;
+        const char* path = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i][0] == '-' && argv[i][1] && !pat) {
+                for (const char* f = argv[i] + 1; *f; ++f) {
+                    if (*f == 'v') invert = true;
+                    else if (*f == 'c') count_only = true;
+                    else if (*f == 'n') force_num = true;
+                    else if (*f == 'h') no_num = true;
+                }
+            } else if (!pat) pat = argv[i];
+            else if (!path) path = argv[i];
+        }
+        if (!pat) { need(0, 2, "grep [-v|-c|-n] <padrao> [arquivo]"); return; }
+        const char* data = nullptr;
+        size_t dlen = 0;
+        if (!resolve_stream(path, data, dlen, "grep [-v|-c|-n] <padrao> [arquivo]")) return;
+        bool show_num = force_num || (path != nullptr && !no_num);
+        const char* p = data;
+        const char* end = data + dlen;
         uint64_t lno = 1, hits = 0;
-        while (p < end && hits < 120) {
+        while (p < end) {
             const char* nl = p;
             while (nl < end && *nl != '\n') ++nl;
             size_t len = static_cast<size_t>(nl - p);
-            char ln[200];
-            size_t cp = len < sizeof(ln) - 1 ? len : sizeof(ln) - 1;
-            memcpy(ln, p, cp);
-            ln[cp] = 0;
-            if (contains_ci(ln, pat)) {
-                char out[240] = "";
-                kstd::cat_u64(out, lno, sizeof(out));
-                kstd::strcat_safe(out, ": ", sizeof(out));
-                kstd::strcat_safe(out, ln, sizeof(out));
-                con_->line(out, Tone::ACCENT);
+            if (len > 0 && p[len - 1] == '\r') --len;
+            // Compara contra a linha COMPLETA [p, p+len) sem truncar antes da busca.
+            bool matched = contains_ci_range(p, len, pat);
+            if (invert) matched = !matched;
+            if (matched) {
                 ++hits;
+                if (!count_only && (con_->capture() || hits <= 120)) {
+                    if (show_num) {
+                        char pre[32] = "";
+                        kstd::cat_u64(pre, lno, sizeof(pre));
+                        kstd::strcat_safe(pre, ": ", sizeof(pre));
+                        if (con_->capture()) {
+                            con_->capture()->append(pre);
+                            con_->capture()->append(p, len);
+                            con_->capture()->push('\n');
+                        } else {
+                            char out[240];
+                            kstd::strcpy_safe(out, pre, sizeof(out));
+                            size_t used = kstd::strlen(out);
+                            size_t avail = sizeof(out) - 1 - used;
+                            size_t cp = len < avail ? len : avail;
+                            memcpy(out + used, p, cp);
+                            out[used + cp] = '\0';
+                            con_->line(out, Tone::ACCENT);
+                        }
+                    } else {
+                        write_line_slice(p, len, Tone::ACCENT);
+                    }
+                }
             }
             p = (nl < end) ? nl + 1 : end;
             ++lno;
         }
-        if (!hits) con_->line("(nenhuma ocorrencia)", Tone::DIM);
+        if (count_only) {
+            char out[32] = "";
+            kstd::cat_u64(out, hits, sizeof(out));
+            con_->line(out, Tone::ACCENT);
+        } else if (!hits && !con_->capture()) {
+            con_->line("(nenhuma ocorrencia)", Tone::DIM);
+        }
+    }
+
+    void cmd_wc(int argc, char** argv) {
+        bool only_l = false, only_w = false, only_c = false;
+        const char* path = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i][0] == '-' && argv[i][1]) {
+                for (const char* f = argv[i] + 1; *f; ++f) {
+                    if (*f == 'l') only_l = true;
+                    else if (*f == 'w') only_w = true;
+                    else if (*f == 'c') only_c = true;
+                }
+            } else if (!path) path = argv[i];
+        }
+        const char* data = nullptr;
+        size_t len = 0;
+        if (!resolve_stream(path, data, len, "wc [-l|-w|-c] [arquivo]")) return;
+        uint64_t lines = 0, words = 0;
+        bool in_w = false;
+        for (size_t i = 0; i < len; ++i) {
+            char ch = data[i];
+            if (ch == '\n') ++lines;
+            bool sp = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r');
+            if (!sp && !in_w) { ++words; in_w = true; }
+            else if (sp) in_w = false;
+        }
+        if (len > 0 && data[len - 1] != '\n') ++lines;
+        if (!only_l && !only_w && !only_c) only_l = only_w = only_c = true;
+        char out[96] = "";
+        auto add_num = [&](uint64_t v) {
+            if (out[0]) kstd::strcat_safe(out, " ", sizeof(out));
+            kstd::cat_u64(out, v, sizeof(out));
+        };
+        if (only_l) add_num(lines);
+        if (only_w) add_num(words);
+        if (only_c) add_num(len);
+        if (path) { kstd::strcat_safe(out, " ", sizeof(out)); kstd::strcat_safe(out, path, sizeof(out)); }
+        con_->line(out, Tone::NORMAL);
+    }
+
+    void cmd_head_tail(int argc, char** argv, bool is_tail) {
+        int64_t n = 10;
+        const char* path = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (is(argv[i], "-n") && i + 1 < argc) { kstd::parse_i64(argv[++i], n); }
+            else if (argv[i][0] == '-' && argv[i][1] >= '0' && argv[i][1] <= '9') { kstd::parse_i64(argv[i] + 1, n); }
+            else if (!path && argv[i][0] >= '0' && argv[i][0] <= '9' && (i + 1 < argc || pipe_in_)) {
+                int64_t tmp = 0;
+                if (kstd::parse_i64(argv[i], tmp)) n = tmp;
+                else path = argv[i];
+            } else if (!path) path = argv[i];
+        }
+        if (n < 0) n = 0;
+        const char* data = nullptr;
+        size_t dlen = 0;
+        if (!resolve_stream(path, data, dlen, is_tail ? "tail [N] [arquivo]" : "head [N] [arquivo]")) return;
+        struct Slice { const char* p; size_t len; };
+        kvec<Slice> lines;
+        const char* p = data;
+        const char* end = data + dlen;
+        while (p < end) {
+            const char* nl = p;
+            while (nl < end && *nl != '\n') ++nl;
+            size_t len = static_cast<size_t>(nl - p);
+            if (len > 0 && p[len - 1] == '\r') --len;
+            lines.push({p, len});
+            p = (nl < end) ? nl + 1 : end;
+        }
+        size_t total = lines.size;
+        size_t take = static_cast<size_t>(n);
+        size_t beg = is_tail ? (total > take ? total - take : 0) : 0;
+        size_t lim = is_tail ? total : (take < total ? take : total);
+        for (size_t i = beg; i < lim; ++i) write_line_slice(lines[i].p, lines[i].len, Tone::NORMAL);
+        lines.release();
+    }
+
+    void cmd_sort(int argc, char** argv) {
+        bool rev = false;
+        const char* path = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (is(argv[i], "-r")) rev = true;
+            else if (!path) path = argv[i];
+        }
+        const char* data = nullptr;
+        size_t dlen = 0;
+        if (!resolve_stream(path, data, dlen, "sort [-r] [arquivo]")) return;
+        struct Slice { const char* p; size_t len; };
+        kvec<Slice> lines;
+        const char* p = data;
+        const char* end = data + dlen;
+        while (p < end) {
+            const char* nl = p;
+            while (nl < end && *nl != '\n') ++nl;
+            size_t len = static_cast<size_t>(nl - p);
+            if (len > 0 && p[len - 1] == '\r') --len;
+            lines.push({p, len});
+            p = (nl < end) ? nl + 1 : end;
+        }
+        auto less_s = [rev](const Slice& a, const Slice& b) -> bool {
+            size_t m = a.len < b.len ? a.len : b.len;
+            int cmp = m ? memcmp(a.p, b.p, m) : 0;
+            if (cmp == 0) cmp = (a.len < b.len) ? -1 : (a.len > b.len ? 1 : 0);
+            return rev ? (cmp > 0) : (cmp < 0);
+        };
+        // Heapsort iterativo O(N log N) sem recursao
+        size_t n = lines.size;
+        auto sift = [&](size_t root, size_t lim) {
+            while (2 * root + 1 < lim) {
+                size_t ch = 2 * root + 1;
+                if (ch + 1 < lim && less_s(lines[ch], lines[ch + 1])) ++ch;
+                if (less_s(lines[root], lines[ch])) {
+                    Slice tmp = lines[root]; lines[root] = lines[ch]; lines[ch] = tmp;
+                    root = ch;
+                } else break;
+            }
+        };
+        if (n > 1) {
+            for (size_t i = n / 2; i > 0; --i) sift(i - 1, n);
+            for (size_t i = n - 1; i > 0; --i) {
+                Slice tmp = lines[0]; lines[0] = lines[i]; lines[i] = tmp;
+                sift(0, i);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) write_line_slice(lines[i].p, lines[i].len, Tone::NORMAL);
+        lines.release();
+    }
+
+    void cmd_uniq(int argc, char** argv) {
+        bool with_count = false;
+        const char* path = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (is(argv[i], "-c")) with_count = true;
+            else if (!path) path = argv[i];
+        }
+        const char* data = nullptr;
+        size_t dlen = 0;
+        if (!resolve_stream(path, data, dlen, "uniq [-c] [arquivo]")) return;
+        const char* p = data;
+        const char* end = data + dlen;
+        const char* prev = nullptr;
+        size_t prev_len = 0;
+        uint64_t cnt = 0;
+        auto emit = [&]() {
+            if (!prev) return;
+            if (with_count) {
+                char pre[32] = "";
+                kstd::cat_u64(pre, cnt, sizeof(pre));
+                kstd::strcat_safe(pre, " ", sizeof(pre));
+                if (con_->capture()) {
+                    con_->capture()->append(pre);
+                    con_->capture()->append(prev, prev_len);
+                    con_->capture()->push('\n');
+                } else {
+                    char out[240];
+                    kstd::strcpy_safe(out, pre, sizeof(out));
+                    size_t used = kstd::strlen(out);
+                    size_t avail = sizeof(out) - 1 - used;
+                    size_t cp = prev_len < avail ? prev_len : avail;
+                    memcpy(out + used, prev, cp);
+                    out[used + cp] = '\0';
+                    con_->line(out, Tone::NORMAL);
+                }
+            } else {
+                write_line_slice(prev, prev_len, Tone::NORMAL);
+            }
+        };
+        while (p < end) {
+            const char* nl = p;
+            while (nl < end && *nl != '\n') ++nl;
+            size_t len = static_cast<size_t>(nl - p);
+            if (len > 0 && p[len - 1] == '\r') --len;
+            if (prev && len == prev_len && (len == 0 || memcmp(prev, p, len) == 0)) {
+                ++cnt;
+            } else {
+                emit();
+                prev = p; prev_len = len; cnt = 1;
+            }
+            p = (nl < end) ? nl + 1 : end;
+        }
+        emit();
     }
 
     void find_rec(int dir, const char* pat, int depth, int& hits) {
@@ -857,7 +1235,13 @@ private:
             con_->line("uso: alias nome=comando | alias -d nome", Tone::WARN);
             return;
         }
-        if (!name[0] || !cmd[0]) { con_->line("alias invalido", Tone::ERR); return; }
+        // Remove aspas envolventes ("..." ou '...') para suportar alias ll="ls -la"
+        size_t cl = kstd::strlen(cmd);
+        if (cl >= 2 && ((cmd[0] == '"' && cmd[cl - 1] == '"') || (cmd[0] == '\'' && cmd[cl - 1] == '\''))) {
+            memmove(cmd, cmd + 1, cl - 2);
+            cmd[cl - 2] = '\0';
+        }
+        if (!name[0] || !cmd[0]) { con_->line("alias invalido", Tone::ERR); last_ok_ = false; return; }
         for (int i = 0; i < alias_count_; ++i) {
             if (kstd::streq(aliases_[i].name, name)) {
                 kstd::strcpy_safe(aliases_[i].cmd, cmd, sizeof(aliases_[i].cmd));
@@ -865,7 +1249,7 @@ private:
                 return;
             }
         }
-        if (alias_count_ >= MAX_ALIASES) { con_->line("limite de aliases atingido", Tone::ERR); return; }
+        if (alias_count_ >= MAX_ALIASES) { con_->line("limite de aliases atingido", Tone::ERR); last_ok_ = false; return; }
         kstd::strcpy_safe(aliases_[alias_count_].name, name, sizeof(aliases_[alias_count_].name));
         kstd::strcpy_safe(aliases_[alias_count_].cmd, cmd, sizeof(aliases_[alias_count_].cmd));
         ++alias_count_;
@@ -947,10 +1331,8 @@ private:
                           : "NAO SEMEADO (TLS bloqueado)";
         kv("CSPRNG", rng_s, str == RStr::NONE ? Tone::WARN : Tone::OK);
         kv("TLS 1.3", "X25519 + ChaCha20-Poly1305/AES-GCM · zeroizacao de chaves ativa · EKU intermediario verificado", Tone::OK);
-        const char* aes_mode = crypto::Aes::use_aesni()
-            ? (crypto::Aes::use_pclmul() ? "AES-NI + PCLMULQDQ (hardware) · S-box CT GF(2^8)" : "AES-NI (hardware) + GHASH Shoup 4-bit CT")
-            : "S-box algebrica GF(2^8) 100% tempo constante + GHASH Shoup 4-bit CT";
-        kv("Cripto AES", aes_mode, Tone::OK);
+        kv("Cripto AES", crypto::Aes::hw_aes_label(), Tone::OK);
+        kv("Cripto SHA", crypto::Sha256::hw_sha_label(), Tone::OK);
         kv("HTTP/Net", "bloqueio downgrade HTTPS->HTTP · catalogo drivers HTTPS · porta efemera RFC 6056 · NDP hop=255", Tone::OK);
         int certs = ctx_.fs->resolve("/disco/certificados", OmniFS::ROOT);
         int drvs = ctx_.fs->resolve("/disco/drivers", OmniFS::ROOT);
@@ -1844,6 +2226,17 @@ private:
         job_step();
     }
 
+    void complete_net_job(bool cancelled = false) {
+        job_.kind = NetJob::NONE;
+        if (redir_pending_) {
+            if (con_ && con_->capture() == &redir_buf_) con_->set_capture(nullptr);
+            if (!cancelled) write_redir_file(redir_target_, redir_buf_.c_str(), redir_buf_.size, redir_append_);
+            redir_buf_.release();
+            redir_pending_ = false;
+            redir_target_[0] = '\0';
+        }
+    }
+
     // web <url>: baixa por HTTP/HTTPS e mostra estado, TLS e o comeco do corpo.
     net::http::Client web_{};
     void web_step(net::Stack& s) {
@@ -1853,7 +2246,7 @@ private:
         }
         web_.poll(s);
         if (web_.busy()) {
-            if (s.now_us() - job_.start_us > 90 * net::Stack::SEC) { web_.cancel(s); con_->line("web: tempo esgotado", Tone::ERR); job_.kind = NetJob::NONE; }
+            if (s.now_us() - job_.start_us > 90 * net::Stack::SEC) { web_.cancel(s); con_->line("web: tempo esgotado", Tone::ERR); complete_net_job(false); }
             return;
         }
         char l[220];
@@ -1898,7 +2291,7 @@ private:
             }
         }
         web_.release();
-        job_.kind = NetJob::NONE;
+        complete_net_job(false);
     }
 
     // Heuristica de binario: NUL, ou muitos bytes de controle / UTF-8 invalido no comeco.
@@ -1943,7 +2336,7 @@ private:
                 con_->line(l, Tone::DIM);
             }
         }
-        job_.kind = NetJob::NONE;
+        complete_net_job(cancelled);
     }
 
     void job_step() {
@@ -1963,7 +2356,7 @@ private:
                 kstd::strcpy_safe(l, who, sizeof(l)); kstd::strcat_safe(l, job_.host, sizeof(l));
                 kstd::strcat_safe(l, ": ", sizeof(l)); kstd::strcat_safe(l, err ? err : "falha", sizeof(l));
                 con_->line(l, Tone::ERR);
-                job_.kind = NetJob::NONE;
+                complete_net_job(false);
                 return;
             }
             job_.resolved = true;
@@ -1972,7 +2365,7 @@ private:
             if (job_.kind == NetJob::DNS) {
                 kstd::strcpy_safe(l, job_.host, sizeof(l)); kstd::strcat_safe(l, " -> ", sizeof(l)); kstd::strcat_safe(l, ip, sizeof(l));
                 con_->line(l, Tone::OK);
-                job_.kind = NetJob::NONE;
+                complete_net_job(false);
                 return;
             }
             kstd::strcpy_safe(l, "PING ", sizeof(l)); kstd::strcat_safe(l, job_.host, sizeof(l));
@@ -2042,6 +2435,14 @@ private:
     char         history_[HIST][INPUT_MAX + 1]{};
     int32_t      hist_count_ = 0, hist_pos_ = 0;
     int32_t      rsearch_pos_ = -1;
+    char         rsearch_query_[INPUT_MAX + 1]{};
+    const char*  pipe_in_ = nullptr;
+    size_t       pipe_in_len_ = 0;
+    bool         last_ok_ = true;
+    bool         redir_pending_ = false;
+    bool         redir_append_ = false;
+    char         redir_target_[128]{};
+    kbuf         redir_buf_{};
     struct Alias { char name[24]; char cmd[96]; };
     Alias        aliases_[MAX_ALIASES]{};
     int          alias_count_ = 0;

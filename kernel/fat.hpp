@@ -8,8 +8,9 @@ namespace fat {
 
 struct MountResult {
     bool     ok = false;
+    bool     truncated = false;
     uint32_t fat_bits = 0;
-    uint32_t files = 0, dirs = 0;
+    uint32_t files = 0, dirs = 0, skipped = 0;
     uint64_t bytes = 0;
     char     label[12] = {0};
     const char* error = nullptr;
@@ -159,8 +160,8 @@ private:
     }
 
     void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, uint32_t* seen, uint32_t* visited, MountResult& r) {
-        if (depth > 32) return;
-        if (r.dirs >= MAX_DIRS) return;
+        if (depth > 32) { r.truncated = true; return; }
+        if (r.dirs >= MAX_DIRS) { r.truncated = true; return; }
         if (cluster != 0) {
             for (int i = 0; i < depth; ++i) if (seen[i] == cluster) return; // impede ciclo de ancestrais
             if (!mark_visited_global(visited, cluster)) return;             // impede grafo DAG exponencial
@@ -221,13 +222,20 @@ private:
             uint32_t first = static_cast<uint32_t>(e[26] | (e[27] << 8)) | (static_cast<uint32_t>(e[20] | (e[21] << 8)) << 16);
             uint32_t fsize = static_cast<uint32_t>(e[28] | (e[29] << 8) | (e[30] << 16)) | (static_cast<uint32_t>(e[31]) << 24);
             if (attr & 0x10) {
-                if (r.dirs >= MAX_DIRS) continue;
+                if (r.dirs >= MAX_DIRS) { r.truncated = true; ++r.skipped; continue; }
                 int d = fs.find_child(dest, name);
                 if (d < 0) d = fs.create(dest, name, true);
-                if (d < 0) continue;
+                if (d < 0) { ++r.skipped; continue; }
                 ++r.dirs;
                 if (valid_cluster(first)) walk(fs, d, first, depth + 1, seen, visited, r);
             } else {
+                // Nunca importa silenciosamente uma copia parcial de arquivo > 48 MiB.
+                if (static_cast<uint64_t>(fsize) > OmniFS::MAX_FILE_BYTES) {
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "arquivo acima de 48 MiB ignorado";
+                    continue;
+                }
                 uint64_t got = 0;
                 uint8_t* data = nullptr;
                 if (fsize && valid_cluster(first)) data = read_chain(first, fsize, got);
@@ -236,6 +244,7 @@ private:
                 else fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false);
                 kfree(data);
                 if (f >= 0) { ++r.files; r.bytes += got; }
+                else ++r.skipped;
             }
         }
         kfree(dir);
