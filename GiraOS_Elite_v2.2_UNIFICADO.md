@@ -10,7 +10,7 @@
 - Arquivos no pacote: **453**
 - Arquivos textuais incorporados: **366**
 - Arquivos binários catalogados: **87**
-- Conteúdo textual incorporado: **9.267.595 bytes**
+- Conteúdo textual incorporado: **9.267.779 bytes**
 - Arquivos novos na v2.2 (em relação à v2.1): **30**; arquivos alterados: **35**
 
 ### Partes do documento
@@ -2134,12 +2134,14 @@ permissions:
   contents: read
 
 concurrency:
-  # Agrupa por branch real (head_ref no PR, ref_name no push): sem isso,
-  # push e PR do mesmo head caiam em grupos diferentes e rodavam em
-  # duplicata. So cancela runs em PR; um push na main nunca mata uma run
-  # em voo (ex.: a que gera os artefatos 4K).
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Push e PR do mesmo head rodam em grupos separados: existe a PR #1 aberta
+  # (main -> ccr-1980f371-zt7ee6), entao todo push na main dispara tambem uma
+  # run de PR com o mesmo head. Agrupar as duas no mesmo grupo fazia a run de
+  # PR cancelar a run de push 4 s depois de enfileirada (a run de push nunca
+  # chegava a rodar). Com grupos por evento, cada uma cancela so a anterior
+  # do mesmo tipo; um push novo nao mata a run em voo de outro evento.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   build-artifacts:
