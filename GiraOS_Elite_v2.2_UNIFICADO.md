@@ -10,7 +10,7 @@
 - Arquivos no pacote: **453**
 - Arquivos textuais incorporados: **366**
 - Arquivos binários catalogados: **87**
-- Conteúdo textual incorporado: **9.267.779 bytes**
+- Conteúdo textual incorporado: **9.276.707 bytes**
 - Arquivos novos na v2.2 (em relação à v2.1): **30**; arquivos alterados: **35**
 
 ### Partes do documento
@@ -2220,7 +2220,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs dosfstools
+            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs dosfstools fdisk
 
       - name: Generate real media, binary & reference fixtures
         run: |
@@ -2256,16 +2256,191 @@ jobs:
           echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
           g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
           mkdir -p audit_out && ./build/host/installer_audit
-          # Validacao independente das imagens FAT: falha de verdade se
-          # alguma imagem estiver corrompida (antes este laco so imprimia
-          # o nome do arquivo e nunca executava o fsck).
+          # Validacao independente das imagens FAT do installer_audit.
+          #
+          # POR QUE NAO `fsck.fat -n audit_out/*.img` DIRETO (bug da run 47710655782):
+          # os .img do installer_audit sao IMAGENS DE DISCO INTEIRO (GPT/MBR +
+          # particoes), nao volumes FAT. O fsck.fat le o setor 0 (MBR/GPT) como se
+          # fosse um boot sector FAT e falha com "Logical sector size is zero".
+          # O alvo do fsck tem que ser a PARTICAO, nao o disco.
+          #
+          # LOGICA (sem loop device; so sfdisk + dd + fsck.fat + python3):
+          #   - imagem com GPT (ou MBR com particoes): extrai cada particao com dd
+          #     (offset = setor inicial x tamanho do setor) e roda fsck.fat -n no
+          #     arquivo extraido, mas SOMENTE se a particao for FAT (BPB valido).
+          #   - imagem sem tabela de particoes mas com BPB FAT valido no setor 0
+          #     (volume FAT cru: T2/T4/T5/T5b/T5c/T6/T13/T14): fsck no arquivo inteiro.
+          #   - imagem sem GPT e sem BPB FAT: sem alvo FAT; pula com motivo impresso
+          #     (T1/T7/T8/T12 — ver lista abaixo). Nao e falha: esses cenarios nunca
+          #     escrevem um sistema de arquivos no disco.
+          #   - falha de verdade (exit 1) se: nao houver nenhuma imagem; nenhuma
+          #     particao/volume FAT for validado; ou qualquer alvo esperado-valido
+          #     reprovar no fsck.
+          #
+          # ALLOWLIST (imagens INTENCIONALMENTE inconsistentes — nao fingir que sao validas):
+          #   - t5_overwrite.img (T5): queda de energia simulada no meio de uma
+          #     sobrescrita (FlakyCtx corta as escritas apos 3 setores). O fsck
+          #     reprova com "Reclaimed 46 unused clusters": cadeias alocadas pela
+          #     escrita interrompida ficaram orfas. Isso e o estado esperado
+          #     pos-queda de um FAT sem journal — o proprio fsck as recuperaria —
+          #     e o criterio do T5 (o arquivo original sobrevive intacto) passa no
+          #     audit. O fsck continua sendo executado e o resultado impresso; so
+          #     nao reprova o job. Se o motivo da reprova mudar, revisar aqui.
+          #
+          # IMAGENS SEM ALVO FAT (puladas, com motivo; nao e falha):
+          #   - t1_stub.img / t1_omnifs.img (T1): instalacao recusada antes de gravar
+          #     (sem payload EFI valido); disco fica todo zero.
+          #   - t7_usb.img / t7_nvme.img (T7): discos criados so para scan_disks();
+          #     nunca formatados nem escritos.
+          #   - t8_4kn.img (T8): instalacao recusada (setor de 4096 B nao suportado);
+          #     disco fica todo zero.
+          #   - t12_cache.img (T12): so escritas cruas de setores (LBA 10 e 100);
+          #     nunca houve formatacao nem volume FAT.
+          #
+          set -u
+          DIR="audit_out"
+          FSCK="${FSCK:-fsck.fat}"
+          SFDISK="${SFDISK:-sfdisk}"
+
+          # --- helpers ---------------------------------------------------------------
+          # is_fat <arquivo>: exit 0 se o setor 0 tem BPB FAT valido (FAT12/16/32).
+          # (python3 -c com string multilinha: funciona tambem embutido no YAML do
+          # workflow, onde heredoc <<'EOF' quebraria por causa da indentacao.)
+          is_fat() {
+            python3 -c '
+          import struct, sys
+          try:
+              with open(sys.argv[1], "rb") as f: sec = f.read(512)
+          except OSError:
+              sys.exit(1)
+          if len(sec) < 512 or sec[510] != 0x55 or sec[511] != 0xAA: sys.exit(1)
+          if sec[0] not in (0xEB, 0xE9): sys.exit(1)
+          bps = struct.unpack_from("<H", sec, 11)[0]
+          if bps not in (512, 1024, 2048, 4096): sys.exit(1)
+          sys.exit(0 if (sec[82:90] == b"FAT32   " or sec[54:62] in (b"FAT16   ", b"FAT12   ")) else 1)
+          ' "$1"
+          }
+
+          # list_parts <imagem>: imprime "start size" por particao (uma por linha),
+          # usando sfdisk --json. Imprime nada e retorna 1 se nao houver tabela GPT/MBR.
+          list_parts() {
+            "$SFDISK" --json "$1" 2>/dev/null | python3 -c '
+          import json, sys
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              sys.exit(1)
+          pt = d.get("partitiontable", {})
+          parts = pt.get("partitions") or []
+          ss = pt.get("sectorsize") or 512
+          for p in parts:
+              print(p["start"], p["size"], ss)
+          ' || return 1
+          }
+
+          # --- corpo -----------------------------------------------------------------
           shopt -s nullglob
-          imgs=(audit_out/*.img)
-          if [[ ${#imgs[@]} -eq 0 ]]; then echo "nenhuma imagem .img em audit_out/" >&2; exit 1; fi
+          imgs=("$DIR"/*.img)
+          if [[ ${#imgs[@]} -eq 0 ]]; then
+            echo "ERRO: nenhuma imagem .img em $DIR/" >&2
+            exit 1
+          fi
+
+          # Allowlist de imagens intencionalmente inconsistentes (ver cabecalho).
+          allowlisted() { [[ "$1" == "t5_overwrite.img" ]]; }
+
+          # Imagens que NAO produzem alvo FAT por construcao (ver cabecalho). Qualquer
+          # OUTRA imagem que nao produza nenhum alvo FAT reprova o job: isso fecha a
+          # brecha de um formatador quebrado passar batido (ex.: BPB destruido faria
+          # o is_fat() falhar e a imagem seria "pulada" em silencio). Fail-closed.
+          known_nofs() {
+            case "$1" in
+              t1_stub.img|t1_omnifs.img|t7_usb.img|t7_nvme.img|t8_4kn.img|t12_cache.img) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          tmpdir="$(TMPDIR="${TMPDIR:-$DIR}" mktemp -d)"
+          # NOTA: a extracao NAO pode ir para /tmp do runner se ele for pequeno
+          # (particoes de ate ~200 MiB); por padrao extrai dentro de $DIR (que o
+          # trap abaixo remove) e respeita TMPDIR se o chamador o definir.
+          trap 'rm -rf "$tmpdir"' EXIT
+          validated=0
+          failed=0
+
           for img in "${imgs[@]}"; do
-            echo "fsck: $img"
-            fsck.fat -n "$img" || exit 1
+            base="$(basename "$img")"
+            echo "== $img =="
+            before=$validated
+            # 1) particoes (GPT ou MBR real). sfdisk --json numa FAT crua devolve
+            #    label "dos" SEM particoes; numa imagem em branco falha — ambos os
+            #    casos caem no passo 2.
+            nparts=0
+            while read -r start size ss; do
+              [[ -z "$start" ]] && continue
+              nparts=$((nparts + 1))
+              part="$tmpdir/part-$nparts.bin"
+              echo "  particao $nparts: LBA $start, $size setores de $ss bytes"
+              if ! dd "if=$img" "of=$part" "bs=$ss" "skip=$start" "count=$size" status=none; then
+                echo "  ERRO: dd falhou ao extrair a particao $nparts de $img" >&2
+                failed=1
+                continue
+              fi
+              if ! is_fat "$part"; then
+                echo "  particao $nparts nao e FAT (sem BPB valido); pulada"
+                rm -f "$part"
+                continue
+              fi
+              echo "  fsck.fat -n na particao $nparts (extraida)"
+              validated=$((validated + 1))
+              if "$FSCK" -n "$part"; then
+                echo "  [OK] $img particao $nparts"
+              elif allowlisted "$base"; then
+                echo "  [ALLOWLIST] $img particao $nparts reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
+              else
+                echo "  [FALHA] $img particao $nparts reprovou no fsck.fat" >&2
+                failed=1
+              fi
+              rm -f "$part"
+            done < <(list_parts "$img" || true)
+
+            # 2) sem particoes: volume FAT cru no arquivo inteiro, ou sem alvo FAT.
+            if [[ "$nparts" -eq 0 ]]; then
+              if is_fat "$img"; then
+                echo "  volume FAT cru (sem tabela de particoes); fsck.fat -n no arquivo inteiro"
+                validated=$((validated + 1))
+                if "$FSCK" -n "$img"; then
+                  echo "  [OK] $img"
+                elif allowlisted "$base"; then
+                  echo "  [ALLOWLIST] $img reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
+                else
+                  echo "  [FALHA] $img reprovou no fsck.fat" >&2
+                  failed=1
+                fi
+              else
+                echo "  sem tabela de particoes e sem BPB FAT no setor 0: sem alvo FAT; pulada (T1/T7/T8/T12 — cenarios que nunca escrevem um FS; ver cabecalho)"
+              fi
+            fi
+
+            # Fail-closed: imagem fora da lista de sem-FS conhecidos tem que produzir
+            # ao menos um alvo FAT; se nao produziu, algo regrediu (ex.: BPB destruido).
+            if [[ "$validated" -eq "$before" ]] && ! known_nofs "$base"; then
+              echo "  [FALHA] $img nao produziu nenhum alvo FAT e nao esta na lista de imagens sem-FS conhecidas (fail-closed: ver cabecalho)" >&2
+              failed=1
+            fi
           done
+
+          echo "----------------------------------------"
+          echo "imagens: ${#imgs[@]}; alvos FAT validados: $validated; falhas: $failed"
+          if [[ "$validated" -eq 0 ]]; then
+            echo "ERRO: nenhuma particao/volume FAT foi validado (todas as imagens sem alvo?)" >&2
+            exit 1
+          fi
+          if [[ "$failed" -ne 0 ]]; then
+            echo "ERRO: fsck.fat reprovou alvo(s) FAT esperado(s)-valido(s)" >&2
+            exit 1
+          fi
+          echo "VALIDACAO FAT: OK ($validated alvo(s))"
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -69438,7 +69613,7 @@ int _fltused = 0;
 // aleatorios + bordas). O teste no CI real (clang/lld, 4 alvos) fica para o
 // coordenador: este arquivo nunca foi compilado com clang neste ambiente.
 
-#include <cstdint>
+#include "../include/types.hpp"   // uint32_t/uint64_t/bool freestanding (sem <cstdint>: nao existe no alvo UEFI)
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -69451,8 +69626,8 @@ namespace {
 // Um __int128 decomposto em dois membros de 64 bits. A uniao abaixo converte
 // entre as duas representacoes sem nenhuma chamada de funcao.
 struct U128 {
-    std::uint64_t lo;
-    std::uint64_t hi;
+    uint64_t lo;
+    uint64_t hi;
 };
 
 union U128Bits {
@@ -69476,8 +69651,8 @@ unsigned __int128 from_u128(U128 w) {
 // -x = ~x + 1; o carry para o membro alto existe se e somente se lo era 0.
 U128 neg_u128(U128 a) {
     U128 r;
-    r.lo = static_cast<std::uint64_t>(0) - a.lo;
-    r.hi = ~a.hi + ((r.lo == 0) ? std::uint64_t{1} : std::uint64_t{0});
+    r.lo = static_cast<uint64_t>(0) - a.lo;
+    r.hi = ~a.hi + ((r.lo == 0) ? uint64_t{1} : uint64_t{0});
     return r;
 }
 
@@ -69485,7 +69660,7 @@ U128 neg_u128(U128 a) {
 U128 sub_u128(U128 a, U128 b) {
     U128 r;
     r.lo = a.lo - b.lo;
-    r.hi = a.hi - b.hi - ((a.lo < b.lo) ? std::uint64_t{1} : std::uint64_t{0});
+    r.hi = a.hi - b.hi - ((a.lo < b.lo) ? uint64_t{1} : uint64_t{0});
     return r;
 }
 
@@ -69503,7 +69678,7 @@ U128 sub_u128(U128 a, U128 b) {
 U128 udivmod128(U128 n, U128 d, U128* rem_out) {
     U128 q{0, 0};
     U128 rem{0, 0};
-    std::uint64_t rem_carry = 0;
+    uint64_t rem_carry = 0;
     if (d.lo == 0 && d.hi == 0) {
         if (rem_out != nullptr) {
             *rem_out = rem;
@@ -69513,11 +69688,11 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
     for (int i = 127; i >= 0; --i) {
         rem_carry = rem.hi >> 63;
         rem.hi = (rem.hi << 1) | (rem.lo >> 63);
-        std::uint64_t bit = 0;
+        uint64_t bit = 0;
         if (i >= 64) {
-            bit = (n.hi >> (i - 64)) & std::uint64_t{1};
+            bit = (n.hi >> (i - 64)) & uint64_t{1};
         } else {
-            bit = (n.lo >> i) & std::uint64_t{1};
+            bit = (n.lo >> i) & uint64_t{1};
         }
         rem.lo = (rem.lo << 1) | bit;
         bool ge = (rem_carry != 0) || (rem.hi > d.hi) ||
@@ -69526,9 +69701,9 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
             rem = sub_u128(rem, d);
             rem_carry = 0;
             if (i >= 64) {
-                q.hi |= (std::uint64_t{1} << (i - 64));
+                q.hi |= (uint64_t{1} << (i - 64));
             } else {
-                q.lo |= (std::uint64_t{1} << i);
+                q.lo |= (uint64_t{1} << i);
             }
         }
     }
@@ -69544,33 +69719,33 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
 //   carry = cur >> 32 <= 2^32 - 1. Logo nao ha overflow de uint64_t e o
 //   produto 32x32 -> 64 nunca vira uma multiplicacao 64x64.
 U128 mul128(U128 a, U128 b) {
-    std::uint32_t al[4] = {
-        static_cast<std::uint32_t>(a.lo),
-        static_cast<std::uint32_t>(a.lo >> 32),
-        static_cast<std::uint32_t>(a.hi),
-        static_cast<std::uint32_t>(a.hi >> 32),
+    uint32_t al[4] = {
+        static_cast<uint32_t>(a.lo),
+        static_cast<uint32_t>(a.lo >> 32),
+        static_cast<uint32_t>(a.hi),
+        static_cast<uint32_t>(a.hi >> 32),
     };
-    std::uint32_t bl[4] = {
-        static_cast<std::uint32_t>(b.lo),
-        static_cast<std::uint32_t>(b.lo >> 32),
-        static_cast<std::uint32_t>(b.hi),
-        static_cast<std::uint32_t>(b.hi >> 32),
+    uint32_t bl[4] = {
+        static_cast<uint32_t>(b.lo),
+        static_cast<uint32_t>(b.lo >> 32),
+        static_cast<uint32_t>(b.hi),
+        static_cast<uint32_t>(b.hi >> 32),
     };
-    std::uint32_t r[4] = {0, 0, 0, 0};
+    uint32_t r[4] = {0, 0, 0, 0};
     for (int i = 0; i < 4; ++i) {
-        std::uint64_t carry = 0;
+        uint64_t carry = 0;
         for (int j = 0; j < 4 - i; ++j) {
-            std::uint64_t cur = static_cast<std::uint64_t>(r[i + j]) +
-                                static_cast<std::uint64_t>(al[i]) * bl[j] + carry;
-            r[i + j] = static_cast<std::uint32_t>(cur);
+            uint64_t cur = static_cast<uint64_t>(r[i + j]) +
+                                static_cast<uint64_t>(al[i]) * bl[j] + carry;
+            r[i + j] = static_cast<uint32_t>(cur);
             carry = cur >> 32;
         }
     }
     U128 out;
-    out.lo = static_cast<std::uint64_t>(r[0]) |
-             (static_cast<std::uint64_t>(r[1]) << 32);
-    out.hi = static_cast<std::uint64_t>(r[2]) |
-             (static_cast<std::uint64_t>(r[3]) << 32);
+    out.lo = static_cast<uint64_t>(r[0]) |
+             (static_cast<uint64_t>(r[1]) << 32);
+    out.hi = static_cast<uint64_t>(r[2]) |
+             (static_cast<uint64_t>(r[3]) << 32);
     return out;
 }
 
@@ -69735,14 +69910,14 @@ __int128 __ashrti3(__int128 a, int b) {
     if (b < 64) {
         r.lo = (u.lo >> b) | (u.hi << (64 - b));
         r.hi = (u.hi >> b) |
-               (neg ? (~std::uint64_t{0} << (64 - b)) : std::uint64_t{0});
+               (neg ? (~uint64_t{0} << (64 - b)) : uint64_t{0});
     } else if (b == 64) {
         r.lo = u.hi;
-        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+        r.hi = neg ? ~uint64_t{0} : uint64_t{0};
     } else {
         r.lo = (u.hi >> (b - 64)) |
-               (neg ? (~std::uint64_t{0} << (128 - b)) : std::uint64_t{0});
-        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+               (neg ? (~uint64_t{0} << (128 - b)) : uint64_t{0});
+        r.hi = neg ? ~uint64_t{0} : uint64_t{0};
     }
     return static_cast<__int128>(from_u128(r));
 }

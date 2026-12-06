@@ -55,7 +55,7 @@
 // aleatorios + bordas). O teste no CI real (clang/lld, 4 alvos) fica para o
 // coordenador: este arquivo nunca foi compilado com clang neste ambiente.
 
-#include <cstdint>
+#include "../include/types.hpp"   // uint32_t/uint64_t/bool freestanding (sem <cstdint>: nao existe no alvo UEFI)
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -68,8 +68,8 @@ namespace {
 // Um __int128 decomposto em dois membros de 64 bits. A uniao abaixo converte
 // entre as duas representacoes sem nenhuma chamada de funcao.
 struct U128 {
-    std::uint64_t lo;
-    std::uint64_t hi;
+    uint64_t lo;
+    uint64_t hi;
 };
 
 union U128Bits {
@@ -93,8 +93,8 @@ unsigned __int128 from_u128(U128 w) {
 // -x = ~x + 1; o carry para o membro alto existe se e somente se lo era 0.
 U128 neg_u128(U128 a) {
     U128 r;
-    r.lo = static_cast<std::uint64_t>(0) - a.lo;
-    r.hi = ~a.hi + ((r.lo == 0) ? std::uint64_t{1} : std::uint64_t{0});
+    r.lo = static_cast<uint64_t>(0) - a.lo;
+    r.hi = ~a.hi + ((r.lo == 0) ? uint64_t{1} : uint64_t{0});
     return r;
 }
 
@@ -102,7 +102,7 @@ U128 neg_u128(U128 a) {
 U128 sub_u128(U128 a, U128 b) {
     U128 r;
     r.lo = a.lo - b.lo;
-    r.hi = a.hi - b.hi - ((a.lo < b.lo) ? std::uint64_t{1} : std::uint64_t{0});
+    r.hi = a.hi - b.hi - ((a.lo < b.lo) ? uint64_t{1} : uint64_t{0});
     return r;
 }
 
@@ -120,7 +120,7 @@ U128 sub_u128(U128 a, U128 b) {
 U128 udivmod128(U128 n, U128 d, U128* rem_out) {
     U128 q{0, 0};
     U128 rem{0, 0};
-    std::uint64_t rem_carry = 0;
+    uint64_t rem_carry = 0;
     if (d.lo == 0 && d.hi == 0) {
         if (rem_out != nullptr) {
             *rem_out = rem;
@@ -130,11 +130,11 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
     for (int i = 127; i >= 0; --i) {
         rem_carry = rem.hi >> 63;
         rem.hi = (rem.hi << 1) | (rem.lo >> 63);
-        std::uint64_t bit = 0;
+        uint64_t bit = 0;
         if (i >= 64) {
-            bit = (n.hi >> (i - 64)) & std::uint64_t{1};
+            bit = (n.hi >> (i - 64)) & uint64_t{1};
         } else {
-            bit = (n.lo >> i) & std::uint64_t{1};
+            bit = (n.lo >> i) & uint64_t{1};
         }
         rem.lo = (rem.lo << 1) | bit;
         bool ge = (rem_carry != 0) || (rem.hi > d.hi) ||
@@ -143,9 +143,9 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
             rem = sub_u128(rem, d);
             rem_carry = 0;
             if (i >= 64) {
-                q.hi |= (std::uint64_t{1} << (i - 64));
+                q.hi |= (uint64_t{1} << (i - 64));
             } else {
-                q.lo |= (std::uint64_t{1} << i);
+                q.lo |= (uint64_t{1} << i);
             }
         }
     }
@@ -161,33 +161,33 @@ U128 udivmod128(U128 n, U128 d, U128* rem_out) {
 //   carry = cur >> 32 <= 2^32 - 1. Logo nao ha overflow de uint64_t e o
 //   produto 32x32 -> 64 nunca vira uma multiplicacao 64x64.
 U128 mul128(U128 a, U128 b) {
-    std::uint32_t al[4] = {
-        static_cast<std::uint32_t>(a.lo),
-        static_cast<std::uint32_t>(a.lo >> 32),
-        static_cast<std::uint32_t>(a.hi),
-        static_cast<std::uint32_t>(a.hi >> 32),
+    uint32_t al[4] = {
+        static_cast<uint32_t>(a.lo),
+        static_cast<uint32_t>(a.lo >> 32),
+        static_cast<uint32_t>(a.hi),
+        static_cast<uint32_t>(a.hi >> 32),
     };
-    std::uint32_t bl[4] = {
-        static_cast<std::uint32_t>(b.lo),
-        static_cast<std::uint32_t>(b.lo >> 32),
-        static_cast<std::uint32_t>(b.hi),
-        static_cast<std::uint32_t>(b.hi >> 32),
+    uint32_t bl[4] = {
+        static_cast<uint32_t>(b.lo),
+        static_cast<uint32_t>(b.lo >> 32),
+        static_cast<uint32_t>(b.hi),
+        static_cast<uint32_t>(b.hi >> 32),
     };
-    std::uint32_t r[4] = {0, 0, 0, 0};
+    uint32_t r[4] = {0, 0, 0, 0};
     for (int i = 0; i < 4; ++i) {
-        std::uint64_t carry = 0;
+        uint64_t carry = 0;
         for (int j = 0; j < 4 - i; ++j) {
-            std::uint64_t cur = static_cast<std::uint64_t>(r[i + j]) +
-                                static_cast<std::uint64_t>(al[i]) * bl[j] + carry;
-            r[i + j] = static_cast<std::uint32_t>(cur);
+            uint64_t cur = static_cast<uint64_t>(r[i + j]) +
+                                static_cast<uint64_t>(al[i]) * bl[j] + carry;
+            r[i + j] = static_cast<uint32_t>(cur);
             carry = cur >> 32;
         }
     }
     U128 out;
-    out.lo = static_cast<std::uint64_t>(r[0]) |
-             (static_cast<std::uint64_t>(r[1]) << 32);
-    out.hi = static_cast<std::uint64_t>(r[2]) |
-             (static_cast<std::uint64_t>(r[3]) << 32);
+    out.lo = static_cast<uint64_t>(r[0]) |
+             (static_cast<uint64_t>(r[1]) << 32);
+    out.hi = static_cast<uint64_t>(r[2]) |
+             (static_cast<uint64_t>(r[3]) << 32);
     return out;
 }
 
@@ -352,14 +352,14 @@ __int128 __ashrti3(__int128 a, int b) {
     if (b < 64) {
         r.lo = (u.lo >> b) | (u.hi << (64 - b));
         r.hi = (u.hi >> b) |
-               (neg ? (~std::uint64_t{0} << (64 - b)) : std::uint64_t{0});
+               (neg ? (~uint64_t{0} << (64 - b)) : uint64_t{0});
     } else if (b == 64) {
         r.lo = u.hi;
-        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+        r.hi = neg ? ~uint64_t{0} : uint64_t{0};
     } else {
         r.lo = (u.hi >> (b - 64)) |
-               (neg ? (~std::uint64_t{0} << (128 - b)) : std::uint64_t{0});
-        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+               (neg ? (~uint64_t{0} << (128 - b)) : uint64_t{0});
+        r.hi = neg ? ~uint64_t{0} : uint64_t{0};
     }
     return static_cast<__int128>(from_u128(r));
 }
