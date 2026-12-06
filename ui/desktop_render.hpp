@@ -202,6 +202,44 @@ inline void DesktopEnvironment::render_desktop(Compositor& g) {
     if (overlay_ != Overlay::NONE) render_overlay(g);
 }
 
+// [v2.2 fix] Teclado virtual ABNT2 como overlay na parte inferior da tela.
+// Desenha as 6 fileiras de vkeyboard::row() com os rotulos do layout;
+// Shift/Caps/AltGr ativos usam a cor de destaque e o acento morto
+// pendente ganha borda de destaque. A geometria vem de
+// vkeyboard_key_rect() — a mesma do hit-test — entao o que se ve e o
+// que se toca. O dock fica coberto pelo teclado enquanto ele esta
+// visivel (comportamento padrao de teclado virtual).
+inline void DesktopEnvironment::render_vkeyboard(Compositor& g) {
+    Rect kb = vkeyboard_rect();
+    vkbd_rect_ = kb;
+    g.fill_rect(kb, with_alpha(theme_.window_alt, 245));
+    g.hline(kb.x, kb.right(), kb.y, theme_.divider);
+    Font lf = F(Type::body);
+    for (int r = 0; r < vkeyboard::ROW_COUNT; ++r) {
+        int n = 0;
+        const vkeyboard::KeyDef* keys = vkeyboard::row(vkbd_.layer(), r, n);
+        for (int c = 0; c < n; ++c) {
+            Rect kr;
+            if (!vkeyboard_key_rect(kb, r, c, kr)) continue;
+            const vkeyboard::KeyDef& k = keys[c];
+            bool active = (k.special == vkeyboard::Special::SHIFT && vkbd_.shift()) ||
+                          (k.special == vkeyboard::Special::CAPS && vkbd_.caps()) ||
+                          (k.special == vkeyboard::Special::ALTGR && vkbd_.altgr());
+            bool dead = (k.special == vkeyboard::Special::DEAD_ACUTE && vkbd_.dead_pending() == vkeyboard::DEAD_ACUTE) ||
+                        (k.special == vkeyboard::Special::DEAD_GRAVE && vkbd_.dead_pending() == vkeyboard::DEAD_GRAVE) ||
+                        (k.special == vkeyboard::Special::DEAD_CIRC && vkbd_.dead_pending() == vkeyboard::DEAD_CIRC) ||
+                        (k.special == vkeyboard::Special::DEAD_TILDE && vkbd_.dead_pending() == vkeyboard::DEAD_TILDE) ||
+                        (k.special == vkeyboard::Special::DEAD_DIAERESIS && vkbd_.dead_pending() == vkeyboard::DEAD_DIAERESIS);
+            Color fill = active ? theme_.accent : (k.special == vkeyboard::Special::SPACE ? theme_.input : theme_.card);
+            g.fill_round(kr, px(6), fill);
+            if (dead) g.stroke_round(kr, px(6), theme_.accent, 2.0f);
+            else g.stroke_round(kr, px(6), theme_.border, 1.0f);
+            Color fg = active ? theme_.on_accent : theme_.text;
+            g.text_center(kr, k.label, fg, lf);
+        }
+    }
+}
+
 inline void DesktopEnvironment::render_desktop_icons(Compositor& g) {
     int dir = fs_->resolve("/apps", OmniFS::ROOT);
     if (dir < 0) return;
@@ -310,6 +348,19 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
         g.fill_circle(p1.x + ph * 0.5f, p1.y + ph * 0.5f, ph * 0.38f, fg);
         g.fill_circle(p2.right() - ph * 0.5f, p2.y + ph * 0.5f, ph * 0.38f, fg);
         rx = r.x;
+    }
+    if (rec_.active()) {   // v1.12: indicador de gravacao (clique para parar), como no macOS
+        uint64_t sec = rec_.elapsed_ms(now_ms_) / 1000;
+        char t[16] = "";
+        kstd::cat_u64(t, sec / 60, sizeof(t)); kstd::strcat_safe(t, ":", sizeof(t)); kstd::cat_u64_pad(t, sec % 60, 2, sizeof(t));
+        Font cf = F(Type::caption);
+        int32_t tw2 = g.text_width(t, cf);
+        Rect r = {rx - (tw2 + px(30)), px(4), tw2 + px(26), MB() - px(8)};
+        ui_.hot(r, Hit::STATUS_REC);
+        g.fill_round(r, r.h / 2, rgba(220, 38, 38, 230));
+        g.fill_circle(static_cast<float>(r.x + px(10)), static_cast<float>(r.y + r.h / 2), static_cast<float>(px(3)), rgba(255, 255, 255, 255));
+        g.text(r.x + px(18), g.vcenter(r, cf), t, rgba(255, 255, 255, 255), cf);
+        rx = r.x - px(4);
     }
     status_icon(gfont::ICON_SEARCH, Hit::STATUS_SEARCH);
     status_icon(gfont::ICON_VOLUME, Hit::STATUS_VOL);
@@ -1111,7 +1162,7 @@ inline void DesktopEnvironment::render_start(Compositor& g) {
         int32_t cols = kstd::max_i32(3, kstd::min_i32(6, body.w / px(96)));
         int32_t cw = body.w / cols, ch = px(88);
         static constexpr uint8_t PIN[] = {WIN_EXPLORER, WIN_BROWSER, WIN_TERMINAL, WIN_IDE, WIN_SETTINGS, WIN_NOTES, WIN_CALC, WIN_CALENDAR,
-                                          WIN_PAINT, WIN_IMAGES, WIN_LUME, WIN_CAMERA, WIN_STUDIO, WIN_PLATFORM, WIN_USAGE, WIN_PLAYER, WIN_TASKS, WIN_GAME, WIN_ABOUT};
+                                          WIN_PAINT, WIN_IMAGES, WIN_LUME, WIN_CAMERA, WIN_STUDIO, WIN_PLATFORM, WIN_USAGE, WIN_CONNECT, WIN_INSTALLER, WIN_PLAYER, WIN_TASKS, WIN_GAME, WIN_ABOUT};
         int32_t gy = body.y + px(34);
         int32_t rows_avail = kstd::max_i32(1, (start_all_ ? body.bottom() : body.y + body.h * 52 / 100) - gy) / ch;
         int nshow = kstd::min_i32(static_cast<int32_t>(sizeof(PIN)), rows_avail * cols);
@@ -1279,25 +1330,45 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
     int32_t w = kstd::min_i32(px(350), sw() - px(16));
     Rect r = {sw() - w - px(10), MB() + px(6), w, 0};
     int32_t pad = px(12);
-    int32_t tile_h = px(56), cols = 2, cw = (w - 2 * pad - px(8)) / cols;
+    // v1.12: 12 mosaicos (+2 da v2.0 = 14); em telas baixas (ex.: 768 px) ficam compactos para o cartao caber inteiro
+    int32_t tile_h = sh() < px(900) ? px(46) : px(56), tgap = sh() < px(900) ? px(6) : px(8), cols = 2, cw = (w - 2 * pad - px(8)) / cols;
     struct Tile { const char* name; const char* sub; uint16_t icon; bool on; };
     char net[48] = "Sem rede";
     bool net_on = net::stack().up();
     if (net_on) net::format_ip(net::stack().ip(), net, sizeof(net));
     else if (net::stack().has_nic() && net::stack().link()) kstd::strcpy_safe(net, "Obtendo IP…", sizeof(net));
-    Tile tiles[8] = {
+    char nl[40] = "Desligada", zm[16] = "Desligada", rec[24] = "Win+Alt+R";
+    if (night_eff_) { nl[0] = 0; kstd::cat_u64(nl, static_cast<uint64_t>(dfx::night_kelvin(night_eff_)), sizeof(nl)); kstd::strcat_safe(nl, " K", sizeof(nl)); }
+    if (settings_->night_mode != nsched::MANUAL) {   // v1.12: agendada
+        int32_t a = 0, b = 0;
+        if (!night_eff_ && nsched::window_of(*settings_, local_now(), a, b)) { char t[8]; nsched::fmt_hm(a, t, sizeof(t)); kstd::strcpy_safe(nl, "Liga às ", sizeof(nl)); kstd::strcat_safe(nl, t, sizeof(nl)); }
+        kstd::strcat_safe(nl, settings_->night_mode == nsched::SUN ? " · sol" : " · agenda", sizeof(nl));
+    }
+    if (rec_.active()) {
+        uint64_t sec = rec_.elapsed_ms(now_ms_) / 1000;
+        kstd::strcpy_safe(rec, "Gravando ", sizeof(rec)); kstd::cat_u64(rec, sec / 60, sizeof(rec)); kstd::strcat_safe(rec, ":", sizeof(rec)); kstd::cat_u64_pad(rec, sec % 60, 2, sizeof(rec));
+    }
+    if (zoom_q8_ > 256) { zm[0] = 0; kstd::cat_u64(zm, static_cast<uint64_t>(zoom_q8_ / 256), sizeof(zm)); if (zoom_q8_ % 256) kstd::strcat_safe(zm, ",5", sizeof(zm)); kstd::strcat_safe(zm, "x", sizeof(zm)); }
+    constexpr int NT = CC_TILES;
+    Tile tiles[NT] = {
         {"Rede", net, gfont::ICON_WIFI, net_on},
         {"Modo escuro", settings_->theme == 1 ? "Desligado" : "Ligado", gfont::ICON_MOON, settings_->theme != 1},
         {"Transparência", settings_->transparency ? "Mica + Acrylic" : "Desligada", gfont::ICON_SNAP, settings_->transparency},
         {"Animações", settings_->animations ? "Ligadas" : "Desligadas", gfont::ICON_STAR, settings_->animations},
-        {"Não perturbe", dnd_ ? "Ligado" : "Desligado", gfont::ICON_BELL, dnd_},
-        {"Mostrar FPS", settings_->show_fps ? "Ligado" : "Desligado", gfont::ICON_CPU_GRAPH, settings_->show_fps},
-        {"Ampliar dock", settings_->dock_magnify ? "Ligado" : "Desligado", gfont::ICON_SEARCH, settings_->dock_magnify},
+        {"Não perturbe", dnd_ ? "Avisos no histórico" : "Desligado", gfont::ICON_BELL, dnd_},
+        {"Luz noturna", nl, gfont::ICON_SUN, night_eff_ != 0},
+        {"Filtro de cor", dfx::filter_name(settings_->color_filter), gfont::ICON_FILTER, settings_->color_filter != 0},
+        {"Lupa", zm, gfont::ICON_SEARCH, zoom_q8_ > 256},
+        {"Captura de tela", "Ctrl+Shift+3", gfont::ICON_CAMERA, false},
         {"Salvar ajustes", "na NVRAM do UEFI", gfont::ICON_SAVE, false},
+        {"Gravar tela", rec, gfont::ICON_FILM, rec_.active()},
+        {"Capturar área", "Ctrl+Shift+4", gfont::ICON_APERTURE, false},
+        {"Mostrar FPS", settings_->show_fps ? "Ligado" : "Desligado", gfont::ICON_CPU_GRAPH, settings_->show_fps},   // v2.0
+        {"Ampliar dock", settings_->dock_magnify ? "Ligado" : "Desligado", gfont::ICON_SEARCH, settings_->dock_magnify},   // v2.0
     };
-    int32_t rows = 4;
+    int32_t rows = (NT + 1) / 2;
     bool playing = player_ && player_->queue().size > 0;
-    r.h = pad + rows * (tile_h + px(8)) + px(60) + px(58) * 2 + px(44) + px(70) + (playing ? px(70) : 0) + pad;
+    r.h = pad + rows * (tile_h + tgap) + px(60) + px(58) * ((settings_->night_light || settings_->night_mode != nsched::MANUAL) ? 3 : 2) + px(44) + px(70) + (playing ? px(70) : 0) + pad;
     r.h = kstd::min_i32(r.h, sh() - r.y - px(10));
     ui_.hot(g.screen(), Hit::MENU_BG);
     g.shadow(r, px(16), px(30), 130, px(10));
@@ -1305,18 +1376,23 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
     g.stroke_round(r, px(16), theme_.border_strong);
     ui_.hot(r, Hit::SPOT_BOX);
     Font nf = F(Type::body_med), sf = F(Type::caption);
-    for (int i = 0; i < 8; ++i) {
-        Rect tr = {r.x + pad + (i % cols) * (cw + px(8)), r.y + pad + (i / cols) * (tile_h + px(8)), cw, tile_h};
+    for (int i = 0; i < NT; ++i) {
+        Rect tr = {r.x + pad + (i % cols) * (cw + px(8)), r.y + pad + (i / cols) * (tile_h + tgap), cw, tile_h};
         bool hv = ui_.hot(tr, Hit::CC_TILE, i);
         g.fill_round(tr, px(12), hv ? theme_.card_hover : (theme_.dark ? rgba(255, 255, 255, 16) : rgba(255, 255, 255, 170)));
         g.stroke_round(tr, px(12), theme_.border);
         float ccx = static_cast<float>(tr.x + px(26)), ccy = static_cast<float>(tr.y + tile_h / 2);
         g.fill_circle(ccx, ccy, static_cast<float>(px(16)), tiles[i].on ? theme_.accent : (theme_.dark ? rgba(255, 255, 255, 30) : rgba(0, 0, 0, 20)));
         g.icon(static_cast<int32_t>(ccx) - px(9), static_cast<int32_t>(ccy) - px(9), px(18), tiles[i].icon, tiles[i].on ? theme_.on_accent : theme_.text);
-        g.text(tr.x + px(50), tr.y + px(10), tiles[i].name, theme_.text, nf, tr.w - px(56));
-        g.text(tr.x + px(50), tr.y + px(30), tiles[i].sub, theme_.text2, sf, tr.w - px(56));
+        int32_t ty1 = tile_h >= px(56) ? px(10) : px(5);
+        g.text(tr.x + px(50), tr.y + ty1, tiles[i].name, theme_.text, nf, tr.w - px(56));
+        g.text(tr.x + px(50), tr.y + ty1 + px(20), tiles[i].sub, theme_.text2, sf, tr.w - px(56));
+        if (i == cc_focus_) {   // v1.12: anel de foco do teclado (2 px na cor de destaque, por fora)
+            Rect fr = {tr.x - px(3), tr.y - px(3), tr.w + px(6), tr.h + px(6)};
+            g.stroke_round(fr, px(14), theme_.accent, 2.0f);
+        }
     }
-    int32_t y = r.y + pad + rows * (tile_h + px(8));
+    int32_t y = r.y + pad + rows * (tile_h + tgap);
     // Cartao de Energia e Bateria (v1.5): perfil funcional em 3 modos
     {
         const auto& ps = power::manager().snapshot();
@@ -1338,6 +1414,7 @@ inline void DesktopEnvironment::render_control(Compositor& g) {
     };
     slider_card("Som", settings_->volume * 10, 0, gfont::ICON_VOLUME);
     slider_card("Velocidade do ponteiro", (settings_->mouse_speed - 1) * 1000 / 9, 1, gfont::ICON_CHEV_RIGHT);
+    if (settings_->night_light || settings_->night_mode != nsched::MANUAL) slider_card("Intensidade da luz noturna", settings_->night_light * 10, 2, gfont::ICON_SUN);
     // cores de destaque
     g.text(r.x + pad + px(4), y + px(2), "Cor de destaque", theme_.text2, sf);
     int32_t dot = px(22);
@@ -1460,6 +1537,95 @@ inline void DesktopEnvironment::render_alttab(Compositor& g) {
     }
 }
 
+// v1.12: selecao de area para captura (macOS Cmd+Shift+4, Windows Win+Shift+S)
+inline void DesktopEnvironment::render_area_select(Compositor& g) {
+    Rect sc = g.screen();
+    Color dim = rgba(0, 0, 0, 110), line = rgba(255, 255, 255, 230);
+    Font cf = F(Type::caption);
+    if (sel_.drag) {
+        Rect r = area_rect().intersect(sc);
+        g.fill_rect(sc.x, sc.y, sc.w, r.y - sc.y, dim);                                 // acima
+        g.fill_rect(sc.x, r.y + r.h, sc.w, sc.y + sc.h - (r.y + r.h), dim);             // abaixo
+        g.fill_rect(sc.x, r.y, r.x - sc.x, r.h, dim);                                   // esquerda
+        g.fill_rect(r.x + r.w, r.y, sc.x + sc.w - (r.x + r.w), r.h, dim);               // direita
+        g.fill_rect(r.x, r.y, r.w, 1, line); g.fill_rect(r.x, r.y + r.h - 1, r.w, 1, line);
+        g.fill_rect(r.x, r.y, 1, r.h, line); g.fill_rect(r.x + r.w - 1, r.y, 1, r.h, line);
+        for (int k = 0; k < 4; ++k) {   // alcas nos cantos
+            int32_t hx = (k & 1) ? r.x + r.w - px(4) : r.x - px(2), hy = (k & 2) ? r.y + r.h - px(4) : r.y - px(2);
+            g.fill_rect(hx, hy, px(6), px(6), line);
+        }
+        char t[32] = "";
+        kstd::cat_u64(t, static_cast<uint64_t>(r.w), sizeof(t)); kstd::strcat_safe(t, " × ", sizeof(t)); kstd::cat_u64(t, static_cast<uint64_t>(r.h), sizeof(t));
+        int32_t tw = g.text_width(t, cf) + px(14);
+        Rect lb = {kstd::min_i32(r.x + r.w + px(6), sc.w - tw - px(4)), kstd::min_i32(r.y + r.h + px(6), sc.h - px(26)), tw, px(22)};
+        g.fill_round(lb, px(6), rgba(20, 20, 24, 220));
+        g.text_center(lb, t, rgba(255, 255, 255, 255), cf);
+    } else {
+        g.fill_rect(sc, rgba(0, 0, 0, 60));
+        g.fill_rect(cursor_x_, sc.y, 1, sc.h, rgba(255, 255, 255, 150));   // mira
+        g.fill_rect(sc.x, cursor_y_, sc.w, 1, rgba(255, 255, 255, 150));
+        char t[32] = "";
+        kstd::cat_u64(t, static_cast<uint64_t>(cursor_x_), sizeof(t)); kstd::strcat_safe(t, ", ", sizeof(t)); kstd::cat_u64(t, static_cast<uint64_t>(cursor_y_), sizeof(t));
+        int32_t tw = g.text_width(t, cf) + px(14);
+        Rect lb = {kstd::min_i32(cursor_x_ + px(10), sc.w - tw - px(4)), kstd::min_i32(cursor_y_ + px(10), sc.h - px(26)), tw, px(22)};
+        g.fill_round(lb, px(6), rgba(20, 20, 24, 220));
+        g.text_center(lb, t, rgba(255, 255, 255, 255), cf);
+    }
+    const char* hint = sel_rec_ ? "Gravar área: arraste para selecionar  ·  Clique: janela  ·  Enter: tela inteira  ·  Espaço: janela em foco  ·  Esc: cancelar"
+                                : "Arraste para selecionar  ·  Clique: janela  ·  Enter: tela inteira  ·  Espaço: janela em foco  ·  Esc: cancelar";
+    Font hf = F(Type::body);
+    int32_t hw = g.text_width(hint, hf) + px(28);
+    Rect hr = {(sc.w - hw) / 2, MB() + px(14), hw, px(34)};
+    g.fill_round(hr, hr.h / 2, rgba(20, 20, 24, 225));
+    g.text_center(hr, hint, rgba(255, 255, 255, 255), hf);
+}
+
+// v1.11: historico da area de transferencia (Win+V)
+inline void DesktopEnvironment::render_clipboard(Compositor& g) {
+    int32_t w = kstd::min_i32(px(380), sw() - px(20));
+    int32_t n = clips_.count();
+    int32_t ih = px(46), pad = px(12);
+    int32_t h = pad + px(34) + (n ? kstd::min_i32(n, 8) * (ih + px(6)) : px(60)) + px(26) + pad;
+    Rect r = {(sw() - w) / 2, kstd::max_i32(MB() + px(10), (sh() - h) / 2), w, h};
+    ui_.hot(g.screen(), Hit::MENU_BG);
+    g.shadow(r, px(16), px(30), 140, px(10));
+    if (settings_->transparency && !power::manager().saver_mode()) g.acrylic(r, px(16), theme_.menu_tint); else g.fill_round(r, px(16), theme_.card);
+    g.stroke_round(r, px(16), theme_.border_strong);
+    ui_.hot(r, Hit::SPOT_BOX);
+    Font tf = F(Type::body_bold), bf = F(Type::body), cf = F(Type::caption);
+    g.icon(r.x + pad, r.y + pad + px(2), px(18), gfont::ICON_COPY, theme_.accent);
+    g.text(r.x + pad + px(26), r.y + pad, "Área de transferência", theme_.text, tf);
+    if (n) {
+        Rect cl = {r.right() - pad - px(96), r.y + pad - px(2), px(96), px(26)};
+        if (ui_.hot(cl, Hit::CLIP_CLEAR)) g.fill_round(cl, px(6), theme_.hover);
+        g.text_center(cl, "Limpar tudo", theme_.accent, cf);
+    }
+    int32_t y = r.y + pad + px(34);
+    if (!n) {
+        g.text_center({r.x, y + px(8), r.w, px(20)}, "Nada copiado ainda", theme_.text2, bf);
+        g.text_center({r.x, y + px(30), r.w, px(18)}, "Textos copiados com Ctrl+C aparecem aqui", theme_.text3, cf);
+    }
+    for (int32_t i = 0; i < n && i < 8; ++i) {
+        Rect it = {r.x + pad, y, r.w - 2 * pad, ih};
+        bool hv = ui_.hot(it, Hit::CLIP_ITEM, i);
+        bool sel = i == clip_sel_;
+        g.fill_round(it, px(10), sel ? theme_.hover : (hv ? theme_.card_hover : (theme_.dark ? rgba(255, 255, 255, 14) : rgba(255, 255, 255, 160))));
+        if (sel) g.stroke_round(it, px(10), theme_.accent, 1.5f);
+        char pv[96];
+        clips_.preview(i, pv, sizeof(pv));
+        g.text(it.x + px(12), it.y + px(6), pv[0] ? pv : "(espaços)", theme_.text, bf, it.w - px(56));
+        char sz[40] = "";
+        kstd::cat_u64(sz, clips_.size(i), sizeof(sz)); kstd::strcat_safe(sz, clips_.size(i) == 1 ? " caractere" : " bytes", sizeof(sz));
+        if (clips_.pinned(i)) kstd::strcat_safe(sz, " · fixado", sizeof(sz));
+        g.text(it.x + px(12), it.y + px(26), sz, theme_.text3, cf, it.w - px(56));
+        Rect pin = {it.right() - px(36), it.y + (ih - px(28)) / 2, px(28), px(28)};
+        if (ui_.hot(pin, Hit::CLIP_PIN, i)) g.fill_round(pin, px(6), theme_.hover);
+        g.icon(pin.x + px(5), pin.y + px(5), px(18), clips_.pinned(i) ? gfont::ICON_STAR_FILL : gfont::ICON_STAR, clips_.pinned(i) ? theme_.accent : theme_.text2);
+        y += ih + px(6);
+    }
+    g.text(r.x + pad, r.bottom() - pad - px(16), "Enter cola · P fixa · Del remove · L limpa · Esc fecha", theme_.text3, cf, r.w - 2 * pad);
+}
+
 inline void DesktopEnvironment::render_taskview(Compositor& g) {
     g.mica(g.screen(), 0, rgba(0, 0, 0, theme_.dark ? 150 : 110));
     ui_.hot(g.screen(), Hit::MENU_BG);
@@ -1533,6 +1699,7 @@ inline void DesktopEnvironment::render_popup(Compositor& g) {
         case Popup::SNAP: render_snap_flyout(g); break;
         case Popup::ALTTAB: render_alttab(g); break;
         case Popup::TASKVIEW: render_taskview(g); break;
+        case Popup::CLIPBOARD: render_clipboard(g); break;
         case Popup::LOGO_MENU: ui_.hot(g.screen(), Hit::MENU_BG); render_menu(g, px(8), MB() + px(2)); break;
         case Popup::APP_MENU: {
             ui_.hot(g.screen(), Hit::MENU_BG);
@@ -1571,7 +1738,7 @@ inline Rect DesktopEnvironment::overlay_panel(Compositor& g, int32_t w, int32_t 
 inline void DesktopEnvironment::render_overlay(Compositor& g) {
     Font bf = F(Type::body), cf = F(Type::caption);
     if (overlay_ == Overlay::HELP) {
-        Rect r = overlay_panel(g, px(760), px(560), "Atalhos do GiraOS Elite", gfont::ICON_KEYBOARD);
+        Rect r = overlay_panel(g, kstd::min_i32(px(860), sw() - px(20)), kstd::min_i32(px(640), sh() - px(20)), "Atalhos do GiraOS Elite", gfont::ICON_KEYBOARD);
         struct Row { const char* k; const char* v; };
         static constexpr Row ROWS[] = {
             {"Win / F10", "menu Iniciar"}, {"Ctrl+Espaço", "busca universal (apps, arquivos, contas)"},
@@ -1583,6 +1750,10 @@ inline void DesktopEnvironment::render_overlay(Compositor& g) {
             {"Arquivos", "N novo · M pasta · Del excluir · V grade · / buscar"}, {"Arquivos", "E executar · X extrair · I inspecionar · O abrir na IDE"},
             {"GiraStudio", "F5 compilar e executar · Ctrl+S salvar · F12 definição"}, {"Terminal", "'ajuda' lista os comandos do GiraShell"},
             {"Mouse", "arraste o título · borda da tela faz snap · 2 cliques maximiza"}, {"Botão verde", "segure o mouse para ver os Layouts de Snap"},
+            {"Ctrl+Shift+3", "captura da tela inteira"}, {"Ctrl+Shift+4 / Win+Shift+S", "captura de área (Espaço: janela)"},
+            {"Ctrl+Shift+5", "captura da janela em foco"}, {"Win+Alt+R", "gravar a tela em MP4 com som"}, {"Win+Shift+R", "gravar uma área"}, {"Win+Ctrl+Enter", "ligar o Narrador"}, {"Tab / Shift+Tab", "percorrer os controles do app"},
+            {"Win+V", "histórico da área de transferência"}, {"Win + / Win −", "lupa (Win+Esc desliga)"},
+            {"Ctrl+Alt+N", "luz noturna"}, {"Win+Ctrl+C", "filtro de cor"},
         };
         constexpr int32_t NR = static_cast<int32_t>(sizeof(ROWS) / sizeof(ROWS[0]));
         int32_t colw = (r.w - px(48)) / 2;
@@ -1696,3 +1867,4 @@ inline void DesktopEnvironment::render_overlay(Compositor& g) {
         g.text(bt.right() + px(16), g.vcenter(bt, cf), "setas rolam · Esc fecha", theme_.text3, cf, r.right() - bt.right() - px(30));
     }
 }
+

@@ -501,3 +501,4 @@ private:
     int32_t* chan_[8] = {};
 };
 } // namespace audio
+

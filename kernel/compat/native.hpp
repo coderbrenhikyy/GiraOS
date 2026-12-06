@@ -660,3 +660,4 @@ inline RunResult run_native(const uint8_t* d, size_t n, OmniFS& fs, int cwd, uin
     return R;
 }
 } // namespace compat
+

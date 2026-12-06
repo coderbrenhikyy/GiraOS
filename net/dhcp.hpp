@@ -97,3 +97,4 @@ inline size_t build(uint8_t* p, size_t cap, uint8_t type, uint32_t xid, const ui
 }
 
 } // namespace net::dhcp
+

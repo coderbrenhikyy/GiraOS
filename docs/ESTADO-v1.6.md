@@ -86,3 +86,4 @@ Histórico das rodadas anteriores: [ESTADO-v1.5.md](ESTADO-v1.5.md), [ESTADO-v1.
 - **Interpretador completo de ACPI AML (`_BST`/`_BIF`/`_BIX`) / EC I/O** para leitura dinâmica de bateria em notebooks sem `EFI_BATTERY_CHARGING_PROTOCOL`.
 - **Testes em hardware físico real** (apenas Simulador ASan+UBSan, QEMU e GitHub Actions CI).
 - **Isolamento de processos em Ring 3 / EL0, Wi-Fi/Bluetooth nativos e empacotamento PE32+ EFI de RISC-V 64**.
+

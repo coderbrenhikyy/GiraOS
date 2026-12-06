@@ -315,3 +315,4 @@ private:
     const char* last_error_ = nullptr;
 };
 } // namespace audio
+

@@ -297,3 +297,4 @@ static void test_v17() {
     // 6. Integridade do heap apos toda a suite v1.7
     CHECK(kheap().check(), "v17: KHeap integro (zero corrupcao ou vazamento critico)");
 }
+

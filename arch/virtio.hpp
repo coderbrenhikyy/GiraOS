@@ -129,3 +129,4 @@ private:
     uint32_t  features_lo_ = 0;
 };
 } // namespace virtio
+

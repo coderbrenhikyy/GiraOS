@@ -224,3 +224,4 @@ private:
     uint32_t dead_          = 0;
     uint32_t last_dead_key_ = 0;
 };
+

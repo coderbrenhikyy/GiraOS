@@ -171,3 +171,4 @@ if __name__ == '__main__':
         sys.exit(0 if conferir(sys.argv[2]) else 1)
     else:
         sys.exit(__doc__)
+

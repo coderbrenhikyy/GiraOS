@@ -222,3 +222,4 @@ constexpr const char* LOGO_BLADES[4] = {
 
 inline const IconDef* find_icon(uint16_t id) { return id < ICON_COUNT ? &ICONS[id] : nullptr; }
 } // namespace gfont
+

@@ -26,6 +26,11 @@
 #include "apps/app_studio.hpp"
 #include "apps/app_platform.hpp"
 #include "apps/app_usage.hpp"
+#include "apps/app_installer.hpp"
+#include "apps/app_connect.hpp"
+#include "apps/app_video_editor_ui.hpp"  // [INTEGRACAO v2.2] WIN_VEDITOR = 23
+#include "apps/app_photo_editor.hpp"     // [INTEGRACAO v2.2] WIN_PHOTO_EDITOR = 24
+#include "vkeyboard.hpp"                 // [v2.2 fix] teclado virtual ABNT2 (antes sem uso em producao)
 
 // Ambiente de desktop do GiraOS Elite 1.0 ("GiraGlass").
 // Hibrido macOS + Windows 11: barra de menus global no topo, dock flutuante
@@ -35,9 +40,15 @@
 // UI em modo imediato: cada controle desenhado registra seu retangulo
 // "quente"; o mesmo registro serve para hover e clique.
 
+#include "screenshot.hpp"
+#include "clip_history.hpp"
+#include "night_schedule.hpp"
+#include "screen_rec.hpp"
+#include "geo.hpp"
+
 enum class SystemScreen : uint8_t { BOOT_SPLASH = 0, LOCK_SCREEN = 1, DESKTOP = 2 };
 enum class Overlay : uint8_t { NONE, HELP, STRESS, VIEWER, ARCHIVE };
-enum class Popup : uint8_t { NONE, START, SPOTLIGHT, DOCK_SEARCH, CONTROL, CALENDAR, LOGO_MENU, APP_MENU, CONTEXT, POWER, SNAP, ALTTAB, TASKVIEW };
+enum class Popup : uint8_t { NONE, START, SPOTLIGHT, DOCK_SEARCH, CONTROL, CALENDAR, LOGO_MENU, APP_MENU, CONTEXT, POWER, SNAP, ALTTAB, TASKVIEW, CLIPBOARD };
 
 struct StressReport {
     bool executed = false;
@@ -76,7 +87,7 @@ struct MenuItem { const char* label; uint16_t icon; int32_t action; const char* 
 // Ordem inicial de empilhamento das janelas: precisa conter cada janela uma vez.
 // Antes faltavam Forma 3D e Revela (sobravam dois zeros = Arquivos repetido), e
 // trazer uma delas para frente tirava outra janela da pilha (ela sumia da tela).
-inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_USAGE, WIN_PLATFORM, WIN_STUDIO, WIN_CAMERA, WIN_LUME, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
+inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_CONNECT, WIN_INSTALLER, WIN_USAGE, WIN_PLATFORM, WIN_STUDIO, WIN_CAMERA, WIN_LUME, WIN_PHOTO_EDITOR, WIN_VEDITOR, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
                                                  WIN_NOTES, WIN_CALC, WIN_SETTINGS, WIN_IDE, WIN_PLAYER, WIN_TASKS, WIN_TERMINAL, WIN_EXPLORER};
 constexpr bool win_order_ok() {
     for (int id = 0; id < WIN_COUNT; ++id) {
@@ -116,7 +127,15 @@ public:
         apps_[WIN_BROWSER] = &browser_app_; apps_[WIN_GAME] = &game_app_; apps_[WIN_ABOUT] = &about_app_;
         apps_[WIN_PLAYER] = &music_app_; apps_[WIN_FORMA] = &forma_app_; apps_[WIN_REVELA] = &revela_app_;
         apps_[WIN_LUME] = &lume_app_;
-        apps_[WIN_CAMERA] = &camera_app_; apps_[WIN_STUDIO] = &studio_app_; apps_[WIN_PLATFORM] = &platform_app_; apps_[WIN_USAGE] = &usage_app_;
+        apps_[WIN_CAMERA] = &camera_app_; apps_[WIN_STUDIO] = &studio_app_; apps_[WIN_PLATFORM] = &platform_app_; apps_[WIN_USAGE] = &usage_app_; apps_[WIN_INSTALLER] = &installer_app_; apps_[WIN_CONNECT] = &connect_app_;
+        // [INTEGRACAO v2.2] A Central de Conectividade mostra os cartoes
+        // connectui (radio FM/AM e TV a cabo) a partir dos gerentes do
+        // Shell — o Shell continua sendo o dono deles.
+        connect_app_.bind_drivers(&shell_.tv_cable_manager(), &shell_.radio_fm_manager());
+        // [INTEGRACAO v2.2] Editores de video e foto: antes os WinIds 23/24
+        // existiam em app_base.hpp mas nenhum App estava registrado — o dock
+        // e o Iniciar listavam janelas sem conteudo.
+        apps_[WIN_VEDITOR] = &veditor_app_; apps_[WIN_PHOTO_EDITOR] = &photo_editor_app_;
         studio_app_.set_player(player);
         revela_app_.set_player(player);
         usage_app_.bind(&usage_, &pet_, nullptr);
@@ -162,6 +181,7 @@ public:
             return;
         }
         if (overlay_ != Overlay::NONE) { overlay_key(ev); return; }
+        if (sel_.on) { area_key(ev); return; }
 
         bool ctrl = (ev.mods & Mod::CTRL) != 0, alt = (ev.mods & Mod::ALT) != 0, sup = (ev.mods & Mod::SUPER) != 0;
         uint32_t lc = ev.key == Key::CHAR ? (ev.cp | 0x20) : 0;
@@ -173,6 +193,23 @@ public:
         if (ev.key == Key::CHAR && ev.cp == ' ' && (ctrl || alt || sup) && !(ctrl && alt)) { toggle_popup(Popup::SPOTLIGHT); return; }
         if (ctrl && !alt && !sup && lc == 'k' && focused() != WIN_IDE) { toggle_popup(Popup::SPOTLIGHT); return; }
         if (ev.key == Key::TAB && alt) { alttab_step(); return; }
+        // v1.11: captura de tela (macOS Cmd+Shift+3/4, Windows Win+Shift+S), lupa, filtros e area de transferencia
+        bool shf = (ev.mods & Mod::SHIFT) != 0;
+        if (ev.key == Key::CHAR && ctrl && shf && !alt && (ev.cp == '3' || ev.cp == '#')) { take_screenshot(false); return; }
+        // v1.12: Ctrl+Shift+4 (macOS) e Win+Shift+S (Windows) abrem a selecao de area; Espaco nela = janela
+        if (ev.key == Key::CHAR && ctrl && shf && !alt && (ev.cp == '4' || ev.cp == '$')) { begin_area_select(); return; }
+        if (ev.key == Key::CHAR && ctrl && shf && !alt && (ev.cp == '5' || ev.cp == '%')) { take_screenshot(true); return; }
+        if (ev.key == Key::CHAR && sup && shf && lc == 's') { begin_area_select(); return; }
+        if (ev.key == Key::CHAR && sup && alt && lc == 'r') { toggle_recording(); return; }
+        // v1.13: Win+Shift+R grava uma area (seleciona e grava); Win+Ctrl+Enter / Win+F5 liga o Narrador
+        if (ev.key == Key::CHAR && sup && shf && !alt && lc == 'r') { if (recording()) stop_recording(false); else begin_area_select(true); return; }
+        if ((sup && ctrl && ev.key == Key::ENTER) || (sup && ev.key == Key::F5)) { toggle_narrator(); return; }
+        if (sup && ev.key == Key::CHAR && (ev.cp == '+' || ev.cp == '=')) { zoom_step(+1); return; }
+        if (sup && ev.key == Key::CHAR && (ev.cp == '-' || ev.cp == '_')) { zoom_step(-1); return; }
+        if (sup && ev.key == Key::ESC && zoom_q8_ > 256) { set_zoom_level(256); return; }
+        if (sup && !ctrl && lc == 'v') { toggle_popup(Popup::CLIPBOARD); return; }
+        if (ctrl && sup && lc == 'c') { toggle_color_filter(); return; }
+        if (ctrl && alt && lc == 'n') { toggle_night_light(); return; }
         if (sup && ev.key == Key::TAB) { toggle_popup(Popup::TASKVIEW); return; }
         if ((ctrl && alt) || (ctrl && sup)) {
             if (ev.key == Key::LEFT) { switch_desktop(desk_ - 1); return; }
@@ -220,11 +257,18 @@ public:
         }
         if (ev.key == Key::CHAR && ctrl && ev.cp == 'w') { if (f >= 0) close_window(f); return; }
         if (ev.key == Key::CHAR && ctrl && ev.cp == 'q' && f >= 0) { close_window(f); return; }
+        // v1.13: foco por teclado nos controles do app (Tab / Shift+Tab / Enter / Espaco / Esc)
+        if (kf_on_ && kf_win_ == f && f >= 0) {
+            if (ev.key == Key::TAB && !ctrl) { kf_move(shf ? -1 : 1); return; }
+            if (ev.key == Key::ENTER || (ev.key == Key::CHAR && ev.cp == ' ' && !ctrl)) { kf_activate(); return; }
+            if (ev.key == Key::ESC) { kf_on_ = false; scene_dirty_ = true; return; }
+            kf_on_ = false;                                   // outra tecla devolve o teclado ao app
+        }
         if (f >= 0 && apps_[f]) { if (apps_[f]->key(ev)) return; }
         if (f == WIN_IDE) { ide_.handle_key(ev); return; }
         if (f == WIN_TERMINAL) { terminal_key(ev); return; }
         if (ev.key == Key::ESC) { close_popups(); return; }
-        if (ev.key == Key::TAB && f != WIN_EXPLORER) { cycle_focus(); return; }
+        if (ev.key == Key::TAB && f != WIN_EXPLORER) { if (f >= 0 && kf_move(shf ? -1 : 1)) return; cycle_focus(); return; }
         if (ev.key == Key::CHAR && !ctrl && f != WIN_EXPLORER && f != WIN_TASKS) {
             if (ev.cp == '?') { overlay_ = Overlay::HELP; return; }
         }
@@ -247,6 +291,19 @@ public:
         }
         for (int i = 0; i < MAX_NOTES; ++i)
             if (notes_[i].until && now_ms >= notes_[i].until) { notes_[i].until = 0; scene_dirty_ = true; }
+        if (clips_.observe(clipboard()) && popup_ == Popup::CLIPBOARD) scene_dirty_ = true;
+        if (flash_until_) { if (now_ms >= flash_until_) flash_until_ = 0; scene_dirty_ = true; }
+        if (gfx_ && gfx_->fx_pending()) scene_dirty_ = true;   // ex.: 'luz'/'filtro' pelo terminal
+        // v1.12: agendamento da luz noturna (1 vez por segundo de relogio)
+        if (now_ms / 1000 != night_tick_s_) { night_tick_s_ = now_ms / 1000; night_schedule_tick(); }
+        narrator_tick();   // v1.13: voz do Narrador e anuncios
+        // v1.12: gravacao de tela
+        if (rec_.active()) {
+            if (rec_follow_ >= 0 && visible(rec_follow_)) rec_.move_source(*gfx_, windows_[rec_follow_].r.x, windows_[rec_follow_].r.y);
+            if (rec_.tick(*gfx_, now_ms)) { stop_recording(true); }
+            else if (now_ms / 1000 != rec_sec_) { rec_sec_ = now_ms / 1000; scene_dirty_ = true; }   // cronometro da barra
+        }
+        if (clips_.dirty) save_clips();
         if (del_confirm_until_ && now_ms >= del_confirm_until_) del_confirm_until_ = 0;
         // GIF animado do perfil: avanca quadro na tela de bloqueio, menu Iniciar e Ajustes
         if (user_profile().tick(now_ms)) {
@@ -353,6 +410,7 @@ public:
         bool show_cursor = mouse_seen_ && screen_ != SystemScreen::BOOT_SPLASH && !last_touch_ && settings_->touch_mode != 1;
         gfx.set_cursor_kind(cursor_kind_);
         if (show_cursor) gfx.draw_cursor(cursor_x_, cursor_y_);
+        if (zoom_q8_ > 256 || gfx.zoom_q8() > 256) gfx.set_zoom(zoom_q8_, cursor_x_, cursor_y_);
         if (full) {
             gfx.present();
         } else {
@@ -373,6 +431,14 @@ public:
     const StressReport& stress_report() const { return stress_; }
     void force_redraw() { scene_dirty_ = true; }
     Shell& shell() { return shell_; }
+    // v1.11 (testes)
+    int32_t history_count() const { return hist_n_; }
+    const char* history_msg(int i) const { return (i >= 0 && i < hist_n_) ? hist_[i].msg : ""; }
+    int32_t active_toasts() const { int n = 0; for (int i = 0; i < MAX_NOTES; ++i) if (notes_[i].until) ++n; return n; }
+    bool dnd() const { return dnd_; }
+    void set_dnd(bool on) { dnd_ = on; scene_dirty_ = true; }
+    void run_command(const char* line) { shell_.execute(line); handle_shell_action(); }
+    int32_t clip_selected() const { return clip_sel_; }
     int focused_window() const { return focused(); }
     Rect window_rect(int id) const { return windows_[id].r; }
     bool window_open(int id) const { return windows_[id].open && !windows_[id].minimized; }
@@ -387,10 +453,14 @@ public:
     FormaApp& forma() { return forma_app_; }
     RevelaApp& revela() { return revela_app_; }
     LumeApp& lume() { return lume_app_; }
+    VideoEditorApp& veditor() { return veditor_app_; }        // [INTEGRACAO v2.2]
+    PhotoEditorApp& photo_editor() { return photo_editor_app_; }  // [INTEGRACAO v2.2]
     CameraApp& camera() { return camera_app_; }
     StudioApp& music_studio() { return studio_app_; }
     PlatformApp& platform() { return platform_app_; }
     UsageApp& usage_app() { return usage_app_; }
+    InstallerApp& installer_app() { return installer_app_; }
+    ConnectApp& connect_app() { return connect_app_; }
     UsageTracker& usage() { return usage_; }
     Companion& pet() { return pet_; }
     void toggle_pet() {
@@ -410,6 +480,7 @@ public:
         b.release();
         last_usage_save_ = now_ms_;
     }
+    void save_clips() { kbuf b; clips_.serialize(b); write_disk_file("/disco/uso", "area_transferencia.dat", b); b.release(); clips_.dirty = false; }
     void save_pet() { kbuf b; pet_.serialize(b); write_disk_file("/disco/uso", "companheiro.txt", b); b.release(); }
     bool write_disk_file(const char* dir, const char* name, const kbuf& b) {
         int d = fs_->mkdirs(OmniFS::ROOT, dir);
@@ -423,6 +494,8 @@ public:
     void load_wellbeing() {
         int f = fs_->resolve("/disco/uso/tempo.txt", OmniFS::ROOT);
         if (f >= 0) usage_.parse(fs_->node(f).content, static_cast<size_t>(fs_->node(f).size_bytes));
+        f = fs_->resolve("/disco/uso/area_transferencia.dat", OmniFS::ROOT);
+        if (f >= 0) clips_.parse(fs_->node(f).content, static_cast<size_t>(fs_->node(f).size_bytes));
         f = fs_->resolve("/disco/uso/companheiro.txt", OmniFS::ROOT);
         if (f >= 0 && pet_.parse(fs_->node(f).content, static_cast<size_t>(fs_->node(f).size_bytes)) && pet_.cfg.enabled) { pet_.cfg.enabled = false; pet_.set_enabled(true, work_area()); }
     }
@@ -433,6 +506,15 @@ public:
     bool viewer_markdown() const { return viewer_md_; }
     void click_at(int32_t x, int32_t y) { click(hit_test(x, y)); }
     void render_for_test() { render_scene(*gfx_); }
+    // [v2.2 fix] Teclado virtual (testes de integracao).
+    bool vkeyboard_visible_for_test() { return vkeyboard_visible(); }
+    Rect vkeyboard_rect_for_test() const { return vkeyboard_rect(); }
+    bool vkeyboard_drawn() const { return vkbd_drawn_; }
+    bool vkeyboard_key_at_for_test(int32_t x, int32_t y, vkeyboard::KeyDef& k) const { return vkeyboard_key_at(x, y, k); }
+    Rect vkeyboard_key_rect_for_test(int r, int c) const { Rect kr{}; return vkeyboard_key_rect(vkeyboard_rect(), r, c, kr) ? kr : Rect{0, 0, 0, 0}; }
+    bool vkeyboard_press_at_for_test(int32_t x, int32_t y) { return vk_press_at(x, y); }
+    vkeyboard::Keyboard& vkeyboard_for_test() { return vkbd_; }
+    const char* explorer_filter_for_test() const { return exp_filter_; }
     bool hit_exists(Hit k, int32_t arg) const { for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == k && hot_[i].arg == arg) return true; return false; }
     // Onde o avatar foi desenhado no ultimo quadro (testes de regressao).
     Rect lock_avatar_rect() const { return lock_avatar_; }
@@ -501,6 +583,24 @@ public:
         else if (screen_ == SystemScreen::LOCK_SCREEN) render_lock(gfx);
         else render_desktop(gfx);
         gfx.reset_clip();
+        if (screen_ == SystemScreen::DESKTOP && kf_active()) {   // v1.13: anel de foco do teclado (2 px, cor de destaque)
+            Rect fr = kf_rect();
+            if (!fr.empty()) gfx.stroke_round({fr.x - px(2), fr.y - px(2), fr.w + px(4), fr.h + px(4)}, px(6), theme_.accent, 2.0f);
+        }
+        // [v2.2 fix] Teclado virtual: overlay na parte inferior, por cima do
+        // desktop (janelas, dock, popups) e abaixo do flash de captura.
+        vkbd_drawn_ = false;
+        vkbd_rect_ = {0, 0, 0, 0};
+        if (screen_ == SystemScreen::DESKTOP && vkeyboard_visible()) {
+            render_vkeyboard(gfx);
+            vkbd_drawn_ = true;
+        }
+        if (sel_.on && screen_ == SystemScreen::DESKTOP) render_area_select(gfx);
+        if (flash_until_ > now_ms_) {   // flash da captura de tela (como no macOS)
+            uint64_t left = flash_until_ - now_ms_;
+            gfx.fill_rect(gfx.screen(), rgba(255, 255, 255, static_cast<uint8_t>(left * 160 / 180)));
+            scene_dirty_ = true;
+        }
     }
 
     // ---------------------------------------------------------------- DeskServices
@@ -529,8 +629,387 @@ public:
         theme_ = make_theme(settings_->theme != 1, settings_->accent);
         update_scale();
         gfx_->build_wallpaper(settings_->wallpaper, theme_.accent, settings_->theme != 1);
+        apply_display_fx();
         if (player_) player_->set_volume(settings_->volume);
         scene_dirty_ = true;
+    }
+
+    // ---------------------------------------------------------- v1.11: tela e acessibilidade
+    void toggle_night_light() {
+        if (settings_->night_mode != nsched::MANUAL) {   // agendada: liga/desliga ate a proxima borda (macOS "ate amanha")
+            night_override_ = night_eff_ > 0 ? 0 : 1;
+            apply_display_fx();
+            toast(night_eff_ ? "Luz noturna ligada até o próximo horário agendado" : "Luz noturna desligada até o próximo horário agendado", Tone::OK);
+            scene_dirty_ = true;
+            return;
+        }
+        if (settings_->night_light) { night_last_ = settings_->night_light; settings_->night_light = 0; }
+        else settings_->night_light = night_last_ ? night_last_ : 50;
+        apply_display_fx();
+        char m[64] = "Luz noturna: ";
+        if (settings_->night_light) { kstd::cat_u64(m, static_cast<uint64_t>(dfx::night_kelvin(settings_->night_light)), sizeof(m)); kstd::strcat_safe(m, " K", sizeof(m)); }
+        else kstd::strcat_safe(m, "desligada", sizeof(m));
+        toast(m, Tone::OK);
+        scene_dirty_ = true;
+    }
+    void set_night_strength(uint8_t v) {
+        if (settings_->night_mode != nsched::MANUAL && v == 0) v = 1;
+        settings_->night_light = v > 100 ? 100 : v;
+        if (v) night_last_ = settings_->night_light;
+        apply_display_fx();
+        scene_dirty_ = true;
+    }
+    void set_color_filter(uint8_t f) {
+        settings_->color_filter = f < dfx::FILTER_COUNT ? f : 0;
+        if (settings_->color_filter) filter_last_ = settings_->color_filter;
+        apply_display_fx();
+        scene_dirty_ = true;
+    }
+    // Win+Ctrl+C (como no Windows): liga/desliga o ultimo filtro usado (padrao: tons de cinza).
+    void toggle_color_filter() {
+        set_color_filter(settings_->color_filter ? 0 : (filter_last_ ? filter_last_ : 1));
+        char m[64] = "Filtro de cor: ";
+        kstd::strcat_safe(m, dfx::filter_name(settings_->color_filter), sizeof(m));
+        toast(m, Tone::OK);
+    }
+    void cycle_color_filter() { set_color_filter(static_cast<uint8_t>((settings_->color_filter + 1) % dfx::FILTER_COUNT)); }
+    // Lupa: 1x -> 1,5x -> 2x -> 3x -> 4x (Win + / Win -; Win+Esc desliga).
+    static constexpr int32_t ZOOM_STEPS[5] = {256, 384, 512, 768, 1024};
+    void set_zoom_level(int32_t q8) {
+        zoom_q8_ = kstd::clamp_i32(q8, 256, 1024);
+        gfx_->set_zoom(zoom_q8_, cursor_x_, cursor_y_);
+        scene_dirty_ = true;
+    }
+    void zoom_step(int dir) {
+        int i = 0;
+        while (i < 4 && ZOOM_STEPS[i] < zoom_q8_) ++i;
+        if (ZOOM_STEPS[i] != zoom_q8_ && dir < 0) { set_zoom_level(ZOOM_STEPS[i > 0 ? i - 1 : 0]); return; }
+        i = kstd::clamp_i32(i + dir, 0, 4);
+        set_zoom_level(ZOOM_STEPS[i]);
+    }
+    int32_t zoom_level() const { return zoom_q8_; }
+    // ------------------------------------------------------------ v1.12: luz noturna agendada
+    wallclock::DateTime local_now() const { return Shell::now_local(*info_, *settings_, stats_->uptime_sec); }
+    uint8_t night_effective() const { return nsched::effective(*settings_, local_now(), night_override_); }
+    void apply_display_fx() {
+        night_eff_ = night_effective();
+        gfx_->set_display_fx(night_eff_, settings_->color_filter);
+        gfx_->set_zoom_smooth(settings_->zoom_smooth);
+    }
+    void night_schedule_tick() {
+        if (!gfx_) return;
+        if (settings_->night_mode != night_mode_seen_) {   // mudou pelo terminal ou Ajustes
+            night_mode_seen_ = settings_->night_mode;
+            night_override_ = -1;
+            night_in_ = nsched::in_window(*settings_, local_now());
+        }
+        if (settings_->night_mode != nsched::MANUAL) {
+            bool in = nsched::in_window(*settings_, local_now());
+            if (in != night_in_) { night_in_ = in; night_override_ = -1; }   // passou a borda: volta a seguir a agenda
+        } else night_override_ = -1;
+        if (night_effective() != night_eff_ || settings_->zoom_smooth != gfx_->zoom_smooth()) { apply_display_fx(); scene_dirty_ = true; }
+    }
+    void set_night_mode(uint8_t m) {
+        settings_->night_mode = m < nsched::MODE_COUNT ? m : 0;
+        if (settings_->night_mode != nsched::MANUAL && !settings_->night_light) settings_->night_light = night_last_ ? night_last_ : 50;
+        night_override_ = -1;
+        night_in_ = nsched::in_window(*settings_, local_now());
+        night_mode_seen_ = settings_->night_mode;
+        apply_display_fx();
+        scene_dirty_ = true;
+    }
+    uint8_t night_now() const { return night_eff_; }
+    int8_t night_override() const { return night_override_; }
+
+    // ------------------------------------------------------------ v1.12: captura por selecao de area
+    void begin_area_select(bool for_recording = false) {
+        close_popups();
+        sel_ = AreaSel{};
+        sel_.on = true;
+        sel_rec_ = for_recording;
+        scene_dirty_ = true;
+    }
+    bool area_selecting() const { return sel_.on; }
+    Rect area_rect() const {
+        int32_t x0 = kstd::min_i32(sel_.ax, sel_.bx), y0 = kstd::min_i32(sel_.ay, sel_.by);
+        return {x0, y0, kstd::max_i32(sel_.ax, sel_.bx) - x0 + 1, kstd::max_i32(sel_.ay, sel_.by) - y0 + 1};
+    }
+    int window_at(int32_t x, int32_t y) const {
+        for (int i = WIN_COUNT - 1; i >= 0; --i) { int id = order_[i]; if (visible(id) && windows_[id].r.contains(x, y)) return id; }
+        return -1;
+    }
+    void area_key(const InputEvent& ev) {
+        scene_dirty_ = true;
+        if (ev.key == Key::ESC) { sel_.on = false; return; }
+        if (ev.key == Key::ENTER) { sel_.on = false; if (sel_rec_) start_recording(gfx_->screen()); else take_screenshot(false); return; }
+        if (ev.key == Key::CHAR && ev.cp == ' ') {
+            sel_.on = false;
+            if (sel_rec_) { int fw = focused(); if (fw >= 0) record_window(fw); else start_recording(gfx_->screen()); }
+            else take_screenshot(true);
+            return;
+        }
+        // setas ajustam a selecao pelo teclado (acessivel sem mouse): Shift move o canto final
+        if (ev.key == Key::LEFT || ev.key == Key::RIGHT || ev.key == Key::UP || ev.key == Key::DOWN) {
+            int32_t d = (ev.mods & Mod::CTRL) ? 1 : 10;
+            int32_t dx = ev.key == Key::LEFT ? -d : (ev.key == Key::RIGHT ? d : 0), dy = ev.key == Key::UP ? -d : (ev.key == Key::DOWN ? d : 0);
+            if (!sel_.drag) { sel_.drag = true; sel_.ax = sel_.bx = cursor_x_; sel_.ay = sel_.by = cursor_y_; }
+            if (ev.mods & Mod::SHIFT) { sel_.bx = kstd::clamp_i32(sel_.bx + dx, 0, sw() - 1); sel_.by = kstd::clamp_i32(sel_.by + dy, 0, sh() - 1); }
+            else { sel_.ax = kstd::clamp_i32(sel_.ax + dx, 0, sw() - 1); sel_.ay = kstd::clamp_i32(sel_.ay + dy, 0, sh() - 1);
+                   sel_.bx = kstd::clamp_i32(sel_.bx + dx, 0, sw() - 1); sel_.by = kstd::clamp_i32(sel_.by + dy, 0, sh() - 1); }
+            return;
+        }
+        if (ev.key == Key::TAB && sel_.drag) { finish_area(); return; }
+    }
+    void area_mouse(bool left, bool pressed, bool released) {
+        scene_dirty_ = true;
+        if (pressed) { sel_.drag = true; sel_.ax = sel_.bx = cursor_x_; sel_.ay = sel_.by = cursor_y_; return; }
+        if (left && sel_.drag) { sel_.bx = cursor_x_; sel_.by = cursor_y_; return; }
+        if (released && sel_.drag) {
+            sel_.bx = cursor_x_; sel_.by = cursor_y_;
+            Rect r = area_rect();
+            if (r.w < 4 || r.h < 4) {   // clique sem arrastar: captura a janela sob o ponteiro (macOS: Espaco + clique)
+                int id = window_at(cursor_x_, cursor_y_);
+                sel_.on = false;
+                if (id >= 0) { if (sel_rec_) record_window(id); else take_screenshot_rect(windows_[id].r, "Captura da janela"); }
+                return;
+            }
+            finish_area();
+        }
+    }
+    void finish_area() {
+        Rect r = area_rect();
+        sel_.on = false;
+        if (r.w < 4 || r.h < 4) return;
+        if (sel_rec_) { start_recording(r); return; }
+        take_screenshot_rect(r, "Captura de área");
+    }
+
+    // ------------------------------------------------------------ v1.13: Narrador (leitor de tela com voz)
+    bool narrator_on() const { return audio::narrator().enabled; }
+    void toggle_narrator() { set_narrator(!audio::narrator().enabled); }
+    void set_narrator(bool on) {
+        audio::Narrator& n = audio::narrator();
+        if (on == n.enabled) return;
+        n.enabled = false;                                        // o aviso visual nao e lido (a fala abaixo ja informa)
+        toast(on ? "Narrador ligado (Win+Ctrl+Enter desliga)" : "Narrador desligado");
+        if (on) { n.enabled = true; nar_win_ = focused(); n.say("Narrador ligado. Tab percorre os controles, Enter ativa."); }
+        else n.say("Narrador desligado", true);
+    }
+    void narrate(const char* text) { if (audio::narrator().enabled) audio::narrator().say(text); }
+    // Descreve um alvo clicavel: rotulo + papel ("Salvar, botão")
+    void describe_hot(const HotRect& h, char* out, size_t n) const {
+        out[0] = 0;
+        if (h.label[0]) kstd::strcpy_safe(out, h.label, n);
+        else if (h.kind == Hit::CC_TILE) kstd::strcpy_safe(out, "Mosaico", n);
+        else kstd::strcpy_safe(out, "Controle", n);
+        const char* role = h.role == ROLE_BUTTON ? ", botão" : h.role == ROLE_TOGGLE_ON ? ", interruptor, ligado" : h.role == ROLE_TOGGLE_OFF ? ", interruptor, desligado"
+                         : h.role == ROLE_SLIDER ? ", controle deslizante" : h.role == ROLE_TAB ? ", guia" : ", botão";
+        kstd::strcat_safe(out, role, n);
+    }
+    // ------------------------------------------------------------ v1.13: foco por teclado em todos os apps
+    // Os alvos focaveis sao os HotRects que o proprio app desenhou no ultimo quadro: Hit::APP do
+    // app em foco (e EXP_*/TM_* do Arquivos/Monitor), dentro da janela, sem repetidos, em ordem
+    // de leitura (linhas de 8 px, depois x).
+    int kf_collect(int win, int32_t* idx, int max) const {
+        if (win < 0 || win >= WIN_COUNT || !visible(win)) return 0;
+        Rect wr = windows_[win].r;
+        int n = 0;
+        for (int32_t i = 0; i < hot_count_ && n < max; ++i) {
+            const HotRect& h = hot_[i];
+            bool mine = (h.kind == Hit::APP && (h.arg >> 16) == win) ||
+                        (win == WIN_TASKS && (h.kind == Hit::TM_NEW || h.kind == Hit::TM_KILL || h.kind == Hit::TM_PAUSE || h.kind == Hit::TM_TAB || h.kind == Hit::TM_SORT));
+            if (!mine || h.r.w < 4 || h.r.h < 4 || !wr.contains(h.r.x + h.r.w / 2, h.r.y + h.r.h / 2)) continue;
+            bool dup = false;
+            for (int k = 0; k < n && !dup; ++k) if (hot_[idx[k]].kind == h.kind && hot_[idx[k]].arg == h.arg) dup = true;
+            if (!dup) idx[n++] = i;
+        }
+        for (int a = 1; a < n; ++a) {   // insercao estavel por (linha, x)
+            int32_t v = idx[a]; int b = a - 1;
+            auto key = [&](int32_t j) { return static_cast<int64_t>(hot_[j].r.y / 8) * 100000 + hot_[j].r.x; };
+            while (b >= 0 && key(idx[b]) > key(v)) { idx[b + 1] = idx[b]; --b; }
+            idx[b + 1] = v;
+        }
+        return n;
+    }
+    bool kf_move(int dir) {
+        int f = focused();
+        if (scene_dirty_ && gfx_) render_scene(*gfx_);
+        static int32_t idx[MAX_HOT];
+        int n = kf_collect(f, idx, MAX_HOT);
+        if (n == 0) return false;
+        int cur = -1;
+        if (kf_on_ && kf_win_ == f) for (int i = 0; i < n; ++i) if (hot_[idx[i]].kind == kf_.kind && hot_[idx[i]].arg == kf_.arg) cur = i;
+        int nx = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
+        kf_ = {hot_[idx[nx]].kind, hot_[idx[nx]].arg};
+        kf_win_ = f; kf_on_ = true; kf_count_ = n; kf_index_ = nx;
+        char d[96]; describe_hot(hot_[idx[nx]], d, sizeof(d));
+        kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
+        narrate(d);
+        scene_dirty_ = true;
+        return true;
+    }
+    // Enter/Espaco: clique sintetico no centro do controle focado (o app nao sabe a diferenca)
+    bool kf_activate() {
+        Rect r = kf_rect();
+        if (r.empty()) { kf_on_ = false; return false; }
+        int32_t ox = cursor_x_, oy = cursor_y_;
+        HitId keep = kf_; int win = kf_win_;
+        cursor_x_ = r.x + r.w / 2; cursor_y_ = r.y + r.h / 2;
+        mouse_buttons_ |= 1;
+        click(kf_);
+        if (capture_app_ >= 0 && apps_[capture_app_]) apps_[capture_app_]->pointer(cursor_x_, cursor_y_, 0, false, true);
+        mouse_buttons_ &= ~1u;
+        capture_app_ = -1; slider_active_ = {}; press_hit_ = {};
+        cursor_x_ = ox; cursor_y_ = oy;
+        ++kf_activations_;
+        kf_ = keep; kf_win_ = win; kf_on_ = focused() == win;
+        render_scene(*gfx_);                                   // estado novo (ex.: interruptor) para o anuncio
+        for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == kf_.kind && hot_[i].arg == kf_.arg) {
+            char d[96]; describe_hot(hot_[i], d, sizeof(d)); kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
+            if (hot_[i].role == ROLE_TOGGLE_ON || hot_[i].role == ROLE_TOGGLE_OFF) narrate(hot_[i].role == ROLE_TOGGLE_ON ? "ligado" : "desligado");
+            break;
+        }
+        scene_dirty_ = true;
+        return true;
+    }
+    Rect kf_rect() const {
+        if (!kf_on_ || kf_win_ != focused()) return {0, 0, 0, 0};
+        for (int32_t i = hot_count_ - 1; i >= 0; --i) if (hot_[i].kind == kf_.kind && hot_[i].arg == kf_.arg) return hot_[i].r;
+        return {0, 0, 0, 0};
+    }
+    bool kf_active() const { return kf_on_ && kf_win_ == focused(); }
+    HitId kf_target() const { return kf_; }
+    int kf_count() const { return kf_count_; }
+    int kf_index() const { return kf_index_; }
+    int kf_activations() const { return kf_activations_; }
+    const char* kf_description() const { return kf_desc_; }
+    int32_t hot_used() const { return hot_count_; }
+    static constexpr int32_t hot_capacity() { return MAX_HOT; }
+    int focusable_count(int win) const { static int32_t idx[MAX_HOT]; return kf_collect(win, idx, MAX_HOT); }
+    // anuncios por tick: janela focada, Alt+Tab, mosaico da central
+    void narrator_tick() {
+        audio::tap().pump();
+        if (!audio::narrator().enabled) return;
+        int f = focused();
+        if (f != nar_win_) {
+            nar_win_ = f;
+            if (f >= 0) { char m[96]; kstd::strcpy_safe(m, app_info(f).name, sizeof(m)); kstd::strcat_safe(m, ", janela", sizeof(m)); narrate(m); }
+        }
+        if (popup_ == Popup::ALTTAB && alttab_sel_ != nar_alttab_ && alttab_sel_ < alttab_n_) {
+            nar_alttab_ = alttab_sel_;
+            narrate(app_info(alttab_ids_[alttab_sel_]).name);
+        } else if (popup_ != Popup::ALTTAB) nar_alttab_ = -1;
+        if (popup_ == Popup::CONTROL && cc_focus_ != nar_cc_ && cc_focus_ >= 0) {
+            nar_cc_ = cc_focus_;
+            for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == Hit::CC_TILE && hot_[i].arg == cc_focus_) { if (hot_[i].label[0]) narrate(hot_[i].label); break; }
+        } else if (popup_ != Popup::CONTROL) nar_cc_ = -1;
+        if (popup_ != nar_popup_) {
+            nar_popup_ = popup_;
+            if (popup_ == Popup::START) narrate("Menu Iniciar");
+            else if (popup_ == Popup::CONTROL) narrate("Central de controle");
+            else if (popup_ == Popup::SPOTLIGHT) narrate("Pesquisa");
+            else if (popup_ == Popup::CLIPBOARD) narrate("Área de transferência");
+        }
+    }
+
+    // ------------------------------------------------------------ v1.12: gravacao de tela (GIF)
+    bool recording() const { return rec_.active(); }
+    const srec::Recorder& recorder() const { return rec_; }
+    const scap::Result& last_recording() const { return last_rec_; }
+    size_t last_recording_bytes() const { return last_rec_bytes_; }
+    void toggle_recording() { if (rec_.active()) stop_recording(false); else start_recording(); }
+    // v1.13: formato padrao MP4 (H.264 + som FLAC); "gravar gif" mantem o GIF da v1.12
+    void set_record_format(srec::Format f) { rec_fmt_ = f; }
+    srec::Format record_format() const { return rec_fmt_; }
+    bool area_for_recording() const { return sel_rec_; }
+    bool start_recording() { return start_recording(gfx_->screen()); }
+    // v1.13: grava uma janela e acompanha quando ela e arrastada
+    bool record_window(int id) {
+        if (id < 0 || id >= WIN_COUNT || !visible(id)) return false;
+        if (!start_recording(windows_[id].r)) return false;
+        rec_follow_ = id;
+        return true;
+    }
+    int recording_follows() const { return rec_.active() ? rec_follow_ : -1; }
+    bool start_recording(Rect area) {
+        if (rec_.active()) return true;
+        rec_follow_ = -1;
+        if (scene_dirty_) render_scene(*gfx_);
+        if (!rec_.start(*gfx_, area, now_ms_, rec_fmt_, &audio::tap())) { toast("Não foi possível iniciar a gravação (memória)", Tone::ERR); return false; }
+        narrate(rec_fmt_ == srec::MP4 ? "Gravando a tela com som" : "Gravando a tela em GIF");
+        rec_sec_ = now_ms_ / 1000;
+        scene_dirty_ = true;
+        return true;
+    }
+    bool stop_recording(bool auto_stop) {
+        if (!rec_.active()) return false;
+        if (scene_dirty_) render_scene(*gfx_);
+        int32_t w = rec_.out_w(), h = rec_.out_h();
+        bool mp4 = rec_.format() == srec::MP4;
+        kbuf out;
+        int frames_v = rec_.frames();
+        bool audio = rec_.has_audio();
+        uint64_t vms = rec_.video_ms();
+        bool ok = rec_.finish(*gfx_, now_ms_, out);
+        int frames = ok ? (mp4 ? frames_v + 1 : count_gif_frames(out)) : 0;
+        last_rec_ = scap::Result{};
+        if (ok) ok = scap::save_named(*fs_, info_, "/usuarios/admin/Vídeos/Gravações", "/disco/videos/gravacoes", "Gravação ", mp4 ? ".mp4" : ".gif", local_now(),
+                                     reinterpret_cast<const uint8_t*>(out.data), out.size, last_rec_);
+        last_rec_bytes_ = ok ? out.size : 0;
+        out.release();
+        scene_dirty_ = true;
+        if (!ok) { toast("Falha ao salvar a gravação de tela", Tone::ERR); return false; }
+        last_rec_.w = w; last_rec_.h = h;
+        char m[112] = "";
+        kstd::cat_u64(m, static_cast<uint64_t>(frames), sizeof(m)); kstd::strcat_safe(m, " quadros · ", sizeof(m));
+        kstd::cat_u64(m, static_cast<uint64_t>(w), sizeof(m)); kstd::strcat_safe(m, "×", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(h), sizeof(m));
+        if (mp4) {
+            kstd::strcat_safe(m, " · ", sizeof(m)); kstd::cat_u64(m, vms / 1000, sizeof(m)); kstd::strcat_safe(m, ",", sizeof(m)); kstd::cat_u64(m, vms / 100 % 10, sizeof(m));
+            kstd::strcat_safe(m, audio ? " s · H.264 + som" : " s · H.264 (sem saída de áudio)", sizeof(m));
+        }
+        kstd::strcat_safe(m, auto_stop ? (mp4 ? " · limite de 5 min" : " · limite de 12 s") : " · Vídeos/Gravações", sizeof(m));
+        notify("Gravação de tela", m, Tone::OK);
+        return true;
+    }
+    // Conta os Graphic Control Extensions (21 F9 04) de um GIF: um por quadro do codificador nativo.
+    static int count_gif_frames(const kbuf& b) {
+        int n = 0;
+        for (size_t i = 0; i + 2 < b.size; ++i) if (static_cast<uint8_t>(b.data[i]) == 0x21 && static_cast<uint8_t>(b.data[i + 1]) == 0xF9 && b.data[i + 2] == 4) ++n;
+        return n;
+    }
+
+    // Captura: tela inteira ou janela em foco (com a sombra de fora). Sem ponteiro e sem filtros.
+    bool take_screenshot(bool window_only) {
+        Rect r = gfx_->screen();
+        int f = focused();
+        if (window_only) {
+            if (f < 0 || !windows_[f].open || windows_[f].minimized) { toast("Nenhuma janela em foco para capturar", Tone::WARN); return false; }
+            r = windows_[f].r;
+        }
+        return take_screenshot_rect(r, window_only ? "Captura da janela" : "Captura de tela");
+    }
+    bool take_screenshot_rect(Rect r, const char* title) {
+        scene_dirty_ = true;
+        render_scene(*gfx_);   // a captura reflete o estado atual (e nunca a moldura da selecao)   // a captura reflete o estado atual, nao o quadro anterior
+        wallclock::DateTime dt = Shell::now_local(*info_, *settings_, stats_->uptime_sec);
+        scap::Result res = scap::capture(*fs_, info_, *gfx_, r, dt);
+        last_shot_ = res;
+        if (!res.ok) { toast("Falha ao salvar a captura de tela", Tone::ERR); return false; }
+        flash_until_ = now_ms_ + 180;
+        char m[112] = "";
+        kstd::cat_u64(m, static_cast<uint64_t>(res.w), sizeof(m)); kstd::strcat_safe(m, "×", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(res.h), sizeof(m));
+        kstd::strcat_safe(m, res.persisted ? " · Imagens/Capturas e /disco/imagens" : " · Imagens/Capturas", sizeof(m));
+        notify(title, m, Tone::OK);
+        scene_dirty_ = true;
+        return true;
+    }
+    const scap::Result& last_screenshot() const { return last_shot_; }
+    ClipHistory& clip_history() { return clips_; }
+    void clip_activate(int i) {
+        if (i < 0 || i >= clips_.count()) return;
+        clips_.paste_to(i, clipboard());
+        close_popups();
+        toast("Copiado do histórico", Tone::OK);
     }
 
     // Toast legado (mensagem curta).
@@ -539,7 +1018,7 @@ public:
 private:
     // ================================================================ metricas
     static constexpr uint64_t ANIM_MS = 160;
-    static constexpr int32_t MAX_HOT = 512;
+    static constexpr int32_t MAX_HOT = 2048;   // v1.13: 512 enchia com ~19 janelas e os ultimos apps perdiam cliques/foco
     static constexpr int MAX_NOTES = 4;
 
     int32_t px(int32_t v) const { return (v * ui_pct_ + 50) / 100; }
@@ -758,6 +1237,8 @@ private:
         if (p == Popup::SPOTLIGHT) { spot_q_[0] = 0; spot_sel_ = 0; }
         if (p == Popup::START) { start_q_[0] = 0; start_sel_ = 0; start_all_ = false; }
         if (p == Popup::DOCK_SEARCH) { dock_q_[0] = 0; dock_sel_ = 0; dock_tab_ = 0; }
+        if (p == Popup::CLIPBOARD) clip_sel_ = 0;
+        if (p == Popup::CONTROL) cc_focus_ = -1;
         scene_dirty_ = true;
     }
     void toggle_popup(Popup p) { if (popup_ == p) close_popups(); else open_popup(p); }
@@ -800,6 +1281,16 @@ private:
             if (ev.key == Key::RIGHT || ev.key == Key::TAB) { alttab_step(); return true; }
             if (ev.key == Key::LEFT) { alttab_sel_ = (alttab_sel_ + alttab_n_ - 1) % kstd::max_i32(1, alttab_n_); alttab_t0_ = now_ms_; return true; }
             return false;
+        }
+        if (popup_ == Popup::CLIPBOARD) {
+            int n = clips_.count();
+            if (ev.key == Key::DOWN) { if (clip_sel_ + 1 < n) ++clip_sel_; return true; }
+            if (ev.key == Key::UP) { if (clip_sel_ > 0) --clip_sel_; return true; }
+            if (ev.key == Key::ENTER) { clip_activate(clip_sel_); return true; }
+            if (ev.key == Key::DEL) { clips_.remove(clip_sel_); if (clip_sel_ >= clips_.count()) clip_sel_ = kstd::max_i32(0, clips_.count() - 1); return true; }
+            if (ev.key == Key::CHAR && (ev.cp | 0x20) == 'p') { clips_.toggle_pin(clip_sel_); return true; }
+            if (ev.key == Key::CHAR && (ev.cp | 0x20) == 'l') { clips_.clear_unpinned(); clip_sel_ = 0; return true; }
+            return true;
         }
         if (popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || popup_ == Popup::DOCK_SEARCH) {
             char* q = popup_ == Popup::SPOTLIGHT ? spot_q_ : (popup_ == Popup::START ? start_q_ : dock_q_);
@@ -844,7 +1335,19 @@ private:
             }
             return true;
         }
-        if (popup_ == Popup::CONTROL || popup_ == Popup::CALENDAR || popup_ == Popup::SNAP) { close_popups(); return false; }
+        if (popup_ == Popup::CONTROL) {   // v1.12: navegacao por teclado com anel de foco (Tab/setas + Enter/Espaco)
+            int32_t n = CC_TILES;
+            bool shift = (ev.mods & Mod::SHIFT) != 0;
+            if (ev.key == Key::TAB) { cc_focus_ = cc_focus_ < 0 ? (shift ? n - 1 : 0) : (cc_focus_ + (shift ? n - 1 : 1)) % n; return true; }
+            if (ev.key == Key::RIGHT) { cc_focus_ = cc_focus_ < 0 ? 0 : kstd::min_i32(n - 1, cc_focus_ + 1); return true; }
+            if (ev.key == Key::LEFT) { cc_focus_ = cc_focus_ < 0 ? 0 : kstd::max_i32(0, cc_focus_ - 1); return true; }
+            if (ev.key == Key::DOWN) { cc_focus_ = cc_focus_ < 0 ? 0 : (cc_focus_ + 2 < n ? cc_focus_ + 2 : cc_focus_); return true; }
+            if (ev.key == Key::UP) { cc_focus_ = cc_focus_ < 0 ? 0 : (cc_focus_ >= 2 ? cc_focus_ - 2 : cc_focus_); return true; }
+            if (cc_focus_ >= 0 && (ev.key == Key::ENTER || (ev.key == Key::CHAR && ev.cp == ' '))) { control_tile(cc_focus_); return true; }
+            close_popups();
+            return false;
+        }
+        if (popup_ == Popup::CALENDAR || popup_ == Popup::SNAP) { close_popups(); return false; }
         return false;
     }
 
@@ -1201,6 +1704,7 @@ private:
             devc::state().kind = static_cast<uint8_t>(device_kind());
             layout_windows();
         }
+        if (last_touch_) vk_focus_.note_touch_event();   // [v2.2 fix] alimenta o gancho do teclado virtual
         // Entrada chega no sistema de coordenadas fisico; com a tela girada,
         // gira junto (mesmo mapeamento do Compositor::to_phys, invertido).
         int32_t ex = ev.dx, ey = ev.dy;
@@ -1225,6 +1729,10 @@ private:
         bool rpressed = right && !(mouse_buttons_ & 2);
         bool rreleased = !right && (mouse_buttons_ & 2);
         mouse_buttons_ = ev.buttons;
+        if (sel_.on) { (void)rpressed; (void)rreleased; area_mouse(left, pressed, released); return; }
+        // [v2.2 fix] Toque sobre o teclado virtual: vira tecla e nunca
+        // chega aos apps (nem foca janela, nem arrasta, nem clica).
+        if (pressed && vk_press_at(cursor_x_, cursor_y_)) return;
 
         if (ev.wheel) wheel(ev.wheel);
 
@@ -1339,6 +1847,7 @@ private:
             int32_t v = Ui::slider_value(r, cursor_x_, true, ui_pct_);
             if (h.arg == 0) { settings_->volume = static_cast<uint8_t>(v / 10); if (player_) player_->set_volume(settings_->volume); }
             else if (h.arg == 1) { settings_->mouse_speed = static_cast<uint8_t>(kstd::clamp_i32(1 + v * 9 / 1000, 1, 10)); }
+            else if (h.arg == 2) { set_night_strength(static_cast<uint8_t>(kstd::clamp_i32(v / 10, 1, 100))); }
         } else if (h.kind == Hit::APP) {
             int app = h.arg >> 16;
             if (app >= 0 && app < WIN_COUNT && apps_[app]) apps_[app]->click(h.arg & 0xFFFF, cursor_x_, cursor_y_);
@@ -1365,6 +1874,7 @@ private:
                 if (popup_ == Popup::APP_MENU && menu_open_ == h.arg) { close_popups(); return; }
                 menu_open_ = h.arg; build_app_menu(h.arg); menu_sel_ = -1; open_popup(Popup::APP_MENU); return;
             case Hit::STATUS_CC: toggle_popup(Popup::CONTROL); return;
+            case Hit::STATUS_REC: stop_recording(false); return;
             case Hit::STATUS_CLOCK: toggle_popup(Popup::CALENDAR); return;
             case Hit::STATUS_SEARCH: toggle_popup(Popup::SPOTLIGHT); return;
             case Hit::STATUS_POWER: close_popups(); settings_app_.go_page(SettingsApp::PAGE_POWER); focus_window(WIN_SETTINGS); return;
@@ -1391,7 +1901,7 @@ private:
                 if (popup_ == Popup::DOCK_SEARCH) activate_dock_search(dock_q_, dock_tab_, h.arg);
                 else activate_search(popup_ == Popup::START ? start_q_ : spot_q_, h.arg);
                 return;
-            case Hit::SPOT_BOX: case Hit::START_SEARCH: return;
+            case Hit::SPOT_BOX: case Hit::START_SEARCH: vkbd_dismissed_ = false; return;   // [v2.2 fix] tocar no campo reexibe o teclado
             case Hit::CC_TILE: control_tile(h.arg); return;
             case Hit::CC_SLIDER: slider_active_ = h; slider_drag(h); return;
             case Hit::CC_ACCENT: settings_->accent = static_cast<uint8_t>(h.arg); apply_appearance(); return;
@@ -1408,6 +1918,9 @@ private:
             case Hit::DESK_ADD: add_desktop(); if (popup_ != Popup::TASKVIEW) open_popup(Popup::TASKVIEW); return;
             case Hit::TASKVIEW_WIN: close_popups(); focus_window(h.arg); return;
             case Hit::ALTTAB_ITEM: alttab_sel_ = h.arg; commit_alttab(); return;
+            case Hit::CLIP_ITEM: clip_activate(h.arg); return;
+            case Hit::CLIP_PIN: clips_.toggle_pin(h.arg); return;
+            case Hit::CLIP_CLEAR: clips_.clear_unpinned(); clip_sel_ = 0; return;
             case Hit::NOTIF: for (auto& n : notes_) n.until = 0; return;
             case Hit::CAL_DAY: return;
             default: break;
@@ -1436,6 +1949,7 @@ private:
                 break;
             case Hit::WIN_BODY: case Hit::TERM_BODY:
                 focus_window(h.arg);
+                if (h.kind == Hit::TERM_BODY) vkbd_dismissed_ = false;   // [v2.2 fix] tocar no terminal reexibe o teclado
                 if (h.arg == WIN_IDE) ide_.click(cursor_x_, cursor_y_, now_ms_);
                 else if (apps_[h.arg]) { capture_app_ = h.arg; apps_[h.arg]->pointer(cursor_x_, cursor_y_, mouse_buttons_, true, false); }
                 if (h.arg == WIN_EXPLORER) exp_search_focus_ = false;
@@ -1469,7 +1983,7 @@ private:
             case Hit::EXP_BACK: focus_window(WIN_EXPLORER); explorer_back(); break;
             case Hit::EXP_FWD: focus_window(WIN_EXPLORER); explorer_forward(); break;
             case Hit::EXP_VIEW: focus_window(WIN_EXPLORER); exp_view_ = h.arg; break;
-            case Hit::EXP_SEARCH: focus_window(WIN_EXPLORER); exp_search_focus_ = true; break;
+            case Hit::EXP_SEARCH: focus_window(WIN_EXPLORER); exp_search_focus_ = true; vkbd_dismissed_ = false; break;   // [v2.2 fix]
             case Hit::EXP_SORT:
                 focus_window(WIN_EXPLORER);
                 if (exp_sort_col_ == h.arg) exp_sort_desc_ = !exp_sort_desc_;
@@ -1500,9 +2014,15 @@ private:
             case 2: settings_->transparency = !settings_->transparency; break;
             case 3: settings_->animations = !settings_->animations; break;
             case 4: dnd_ = !dnd_; break;
-            case 5: settings_->show_fps = !settings_->show_fps; break;
-            case 6: settings_->dock_magnify = !settings_->dock_magnify; break;
-            case 7: { bool ok = hal::save_settings(*info_, settings_->to_persisted()); toast(ok ? "Configurações salvas na NVRAM" : "NVRAM indisponível", ok ? Tone::OK : Tone::WARN); break; }
+            case 5: toggle_night_light(); return;
+            case 6: cycle_color_filter(); return;
+            case 7: zoom_step(zoom_q8_ >= 1024 ? -4 : +1); return;
+            case 8: close_popups(); render_scene(*gfx_); take_screenshot(false); return;
+            case 10: close_popups(); toggle_recording(); return;
+            case 11: begin_area_select(); return;
+            case 9: { bool ok = hal::save_settings(*info_, settings_->to_persisted()); toast(ok ? "Configurações salvas na NVRAM" : "NVRAM indisponível", ok ? Tone::OK : Tone::WARN); break; }
+            case 12: settings_->show_fps = !settings_->show_fps; break;   // v2.0
+            case 13: settings_->dock_magnify = !settings_->dock_magnify; break;   // v2.0
             default: break;
         }
         scene_dirty_ = true;
@@ -1540,18 +2060,24 @@ private:
 
     struct Note { char title[48]; char msg[112]; Tone tone; uint64_t until; uint64_t t0; int16_t app; };
     void push_note(const char* title, const char* msg, Tone tone, int app) {
-        if (dnd_ && tone != Tone::ERR) return;
-        for (int i = MAX_NOTES - 1; i > 0; --i) notes_[i] = notes_[i - 1];
-        Note& n = notes_[0];
+        // Nao perturbe (como Foco no macOS / One UI): nao mostra o aviso, mas guarda no historico.
+        bool quiet = dnd_ && tone != Tone::ERR;
+        Note tmp{};
+        if (!quiet) for (int i = MAX_NOTES - 1; i > 0; --i) notes_[i] = notes_[i - 1];
+        Note& n = quiet ? tmp : notes_[0];
         kstd::strcpy_safe(n.title, title ? title : (app >= 0 ? app_info(app).name : "GiraOS"), sizeof(n.title));
         kstd::strcpy_safe(n.msg, msg ? msg : "", sizeof(n.msg));
         n.tone = tone;
         n.t0 = now_ms_;
-        n.until = now_ms_ + 3600;
+        n.until = quiet ? 0 : now_ms_ + 3600;
         n.app = static_cast<int16_t>(app);
         for (int i = MAX_HIST - 1; i > 0; --i) hist_[i] = hist_[i - 1];
         hist_[0] = n;
         if (hist_n_ < MAX_HIST) ++hist_n_;
+        if (audio::narrator().enabled && !quiet) {   // v1.13: o Narrador le a notificacao
+            char m[160] = "Notificação. "; kstd::strcat_safe(m, n.title, sizeof(m)); kstd::strcat_safe(m, ". ", sizeof(m)); kstd::strcat_safe(m, msg ? msg : "", sizeof(m));
+            audio::narrator().say(m);
+        }
         scene_dirty_ = true;
     }
 
@@ -1572,7 +2098,8 @@ private:
     }
 
     void handle_shell_action() {
-        switch (shell_.take_action()) {
+        ShellAction sa = shell_.take_action();
+        switch (sa) {
             case ShellAction::LOCK: lock(); break;
             case ShellAction::ROTATE: {
                 int q = shell_.action_arg();
@@ -1593,6 +2120,26 @@ private:
             case ShellAction::BENCH: run_stress_suite(); overlay_ = Overlay::NONE; break;
             case ShellAction::REBOOT: hal::reboot(*info_); toast("Firmware recusou o reinício", Tone::ERR); break;
             case ShellAction::SHUTDOWN: hal::shutdown(*info_); toast("Firmware recusou o desligamento", Tone::ERR); break;
+            case ShellAction::SCREENSHOT: case ShellAction::SCREENSHOT_WINDOW: {
+                bool win = sa == ShellAction::SCREENSHOT_WINDOW;
+                if (take_screenshot(win)) { con_->line(last_shot_.path, Tone::OK); }
+                else con_->line("captura: falhou", Tone::ERR);
+                break;
+            }
+            case ShellAction::SCREENSHOT_AREA: overlay_ = Overlay::NONE; begin_area_select(); con_->line("Arraste para selecionar · Enter: tela inteira · Espaço: janela · Esc: cancela", Tone::NORMAL); break;
+            case ShellAction::NARRATOR: set_narrator(shell_.action_arg() != 0); con_->line(narrator_on() ? "Narrador ligado" : "Narrador desligado", Tone::OK); break;
+            case ShellAction::RECORD:
+                if (!recording() && shell_.action_arg() != 3) set_record_format(shell_.action_arg() == 1 ? srec::GIF : srec::MP4);
+                if (!recording() && shell_.action_arg() == 3) {
+                    int fw = focused();
+                    if (record_window(fw)) con_->line("Gravando a janela em foco (acompanha quando ela é arrastada). 'gravar' de novo para parar.", Tone::OK);
+                    else con_->line("gravar janela: nenhuma janela em foco", Tone::ERR);
+                    break;
+                }
+                if (!recording() && shell_.action_arg() == 2) { overlay_ = Overlay::NONE; begin_area_select(true); con_->line("Selecione a área a gravar (Enter: tela inteira · Esc: cancela)", Tone::NORMAL); break; }
+                if (recording()) { if (stop_recording(false)) con_->line(last_rec_.path, Tone::OK); else con_->line("gravar: falhou", Tone::ERR); }
+                else if (start_recording()) con_->line(rec_fmt_ == srec::MP4 ? "Gravando a tela em MP4 com som (até 5 min). 'gravar' de novo ou Win+Alt+R para parar." : "Gravando a tela em GIF (até 12 s). 'gravar' de novo ou Win+Alt+R para parar.", Tone::OK);
+                break;
             case ShellAction::THEME:
                 apply_appearance();
                 toast("Tema aplicado (use 'salvar' para manter)");
@@ -1603,6 +2150,17 @@ private:
             case ShellAction::OPEN_PLAYER: focus_window(WIN_PLAYER); break;
             case ShellAction::OPEN_VIEWER: viewer_node_ = shell_.action_node(); viewer_scroll_ = 0; viewer_md_ = true; overlay_ = Overlay::VIEWER; break;
             case ShellAction::OPEN_URL: focus_window(WIN_BROWSER); browser_app_.navigate(shell_.action_url(), true); break;
+            case ShellAction::OPEN_CONNECT: focus_window(WIN_CONNECT); if (media::hub().tv().state() != iptv::TvState::STOPPED) connect_app_.set_tab(ConnectApp::T_TV); break;
+            // [INTEGRACAO v2.2] Comandos `veditor`/`video` e `foto`/`photo`:
+            // o Shell so marca a acao; abrir a janela e trabalho do desktop.
+            case ShellAction::OPEN_VEDITOR:
+                if (shell_.action_node() >= 0) veditor_app_.open_node(shell_.action_node());
+                focus_window(WIN_VEDITOR);
+                break;
+            case ShellAction::OPEN_PHOTO:
+                if (shell_.action_node() >= 0) photo_editor_app_.open_node(shell_.action_node());
+                focus_window(WIN_PHOTO_EDITOR);
+                break;
             case ShellAction::OPEN_FILE: open_node(shell_.action_node()); break;
             default: return;
         }
@@ -1827,6 +2385,13 @@ private:
                 if (studio_app_.open_node(exp_sel_)) toast("Projeto aberto no Estúdio", Tone::OK);
                 return;
             }
+            // [INTEGRACAO v2.2] Projeto do Editor de Video (.vedit, texto).
+            if (archive::ends_with_ci(vn.name, ".vedit")) {
+                focus_window(WIN_VEDITOR);
+                if (veditor_app_.open_node(exp_sel_)) toast("Projeto aberto no Editor de Vídeo", Tone::OK);
+                else toast("Projeto .vedit inválido", Tone::ERR);
+                return;
+            }
             if (archive::ends_with_ci(vn.name, ".lumepreset")) {
                 focus_window(WIN_LUME);
                 lume_app_.open_node(exp_sel_);
@@ -2039,10 +2604,165 @@ private:
         if (shell_.handle_key(ev)) term_scroll_ = 0;
     }
 
+    // ================================================================ teclado virtual (v2.2 fix)
+    // Antes desta correcao, ui/vkeyboard.hpp era logica pura sem nenhum
+    // uso em producao: o header citava ganchos (on_text_field_focus /
+    // note_touch_event) que nao existiam no codigo. Aqui o caminho e
+    // real: toque alimenta o gancho, o foco em campo de texto e
+    // mapeado, o overlay e desenhado e os toques sobre ele viram teclas.
+    // O teclado fisico nao muda: o virtual e adicional.
+    //
+    // Campo de texto em foco agora (fonte unica de verdade; o
+    // FocusHook e sincronizado a partir daqui em vkeyboard_visible()).
+    // Mapeamento completo dos campos editaveis do desktop:
+    //   terminal (caso principal, o campo mais usado), busca do
+    //   Explorador, Spotlight / Iniciar / busca do dock, Notas, IDE e
+    //   navegador (barra de endereco ou Localizar). Campos sem ponto
+    //   de foco explicito nao existem alem destes: calculadora e
+    //   demais apps nao tem entrada de texto (ver RELATORIO-VKEYBOARD-FIX.md).
+    bool vk_text_focused() const {
+        if (screen_ != SystemScreen::DESKTOP || overlay_ != Overlay::NONE) return false;
+        if (popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || popup_ == Popup::DOCK_SEARCH) return true;
+        if (exp_search_focus_) return true;
+        int f = focused();
+        if (f == WIN_TERMINAL || f == WIN_NOTES || f == WIN_IDE) return true;
+        if (f == WIN_BROWSER && (browser_app_.address_focused() || browser_app_.find_open())) return true;
+        return false;
+    }
+
+    // Assinatura do foco de texto atual: quando muda, a tecla Ocultar
+    // deixa de valer (o teclado volta a aparecer no novo campo).
+    int vk_focus_signature() const {
+        int f = focused();
+        int sig = f + 1;   // -1 (nenhuma janela) vira 0
+        sig = sig * 16 + static_cast<int>(popup_);
+        sig = sig * 2 + (exp_search_focus_ ? 1 : 0);
+        if (f == WIN_BROWSER) sig = sig * 2 + ((browser_app_.address_focused() || browser_app_.find_open()) ? 1 : 0);
+        return sig;
+    }
+
+    // Decisao de exibicao: sincroniza o FocusHook com o estado vivo
+    // (toque ja visto em devc::state() + foco atual) e aplica
+    // Settings.touch_mode (0 automatico, 1 sempre, 2 nunca).
+    bool vkeyboard_visible() {
+        if (devc::state().touch_seen) vk_focus_.note_touch_event();
+        bool focused_text = vk_text_focused();
+        vk_focus_.on_text_field_focus(focused_text);
+        int sig = vk_focus_signature();
+        if (sig != vkbd_sig_) { vkbd_sig_ = sig; vkbd_dismissed_ = false; }
+        if (vkbd_dismissed_ || !focused_text) return false;
+        return vk_focus_.visible(settings_->touch_mode);
+    }
+
+    // Geometria do overlay: largura total, 6 fileiras na parte inferior.
+    Rect vkeyboard_rect() const {
+        int32_t rh = px(46);
+        int32_t gap = px(4);
+        int32_t h = rh * vkeyboard::ROW_COUNT + gap * (vkeyboard::ROW_COUNT - 1) + px(12);
+        return {0, sh() - h, sw(), h};
+    }
+
+    // Retangulo de uma tecla (fileira r, coluna c) dentro de kb; a mesma
+    // matematica do desenho (render_vkeyboard) e do hit-test, para o
+    // que se ve ser o que se toca.
+    bool vkeyboard_key_rect(const Rect& kb, int r, int c, Rect& out) const {
+        int n = 0;
+        const vkeyboard::KeyDef* keys = vkeyboard::row(vkbd_.layer(), r, n);
+        if (r < 0 || r >= vkeyboard::ROW_COUNT || c < 0 || c >= n) return false;
+        int32_t margin = px(8), gap = px(4), rh = px(46);
+        int32_t units = 0;
+        for (int i = 0; i < n; ++i) units += keys[i].width;
+        // Avanco por unidade de largura (inclui o gap): a soma das teclas
+        // mais os gaps nunca passa da largura util.
+        int32_t step = (kb.w - 2 * margin + gap) / (units > 0 ? units : 1);
+        int32_t x = kb.x + margin;
+        for (int i = 0; i < c; ++i) x += step * keys[i].width;
+        int32_t w = step * keys[c].width - gap;
+        out = {x, kb.y + px(6) + r * (rh + gap), w, rh};
+        return true;
+    }
+
+    // Hit-test por fileira/coluna a partir das coordenadas.
+    bool vkeyboard_key_at(int32_t x, int32_t y, vkeyboard::KeyDef& out) const {
+        Rect kb = vkeyboard_rect();
+        if (!kb.contains(x, y)) return false;
+        int32_t gap = px(4), rh = px(46);
+        int32_t rel = y - (kb.y + px(6));
+        if (rel < 0) return false;
+        int r = rel / (rh + gap);
+        if (r < 0 || r >= vkeyboard::ROW_COUNT) return false;
+        if (rel % (rh + gap) >= rh) return false;   // intervalo entre fileiras
+        int n = 0;
+        const vkeyboard::KeyDef* keys = vkeyboard::row(vkbd_.layer(), r, n);
+        for (int c = 0; c < n; ++c) {
+            Rect kr;
+            if (!vkeyboard_key_rect(kb, r, c, kr)) continue;
+            if (kr.contains(x, y)) { out = keys[c]; return true; }
+        }
+        return false;
+    }
+
+    // Entrega a saida de Keyboard::press() ao campo focado: CHAR vira
+    // insercao de caractere (cp e, quando houver, cp2); ACTION vira a
+    // tecla correspondente (Backspace/Delete/Enter/Tab/setas/Home/End/
+    // PgUp/PgDn/Esc); HIDE esconde o teclado ate o foco mudar.
+    void vk_deliver_output(const vkeyboard::Output& o) {
+        if (o.type == vkeyboard::Output::Type::NONE) return;
+        if (o.type == vkeyboard::Output::Type::ACTION && o.action == vkeyboard::Special::HIDE) {
+            vkbd_dismissed_ = true;
+            scene_dirty_ = true;
+            return;
+        }
+        auto key_for = [](vkeyboard::Special s) -> Key {
+            switch (s) {
+                case vkeyboard::Special::BACKSPACE: return Key::BACKSPACE;
+                case vkeyboard::Special::DELETE_KEY: return Key::DEL;
+                case vkeyboard::Special::ENTER: return Key::ENTER;
+                case vkeyboard::Special::TAB: return Key::TAB;
+                case vkeyboard::Special::ESC: return Key::ESC;
+                case vkeyboard::Special::LEFT: return Key::LEFT;
+                case vkeyboard::Special::RIGHT: return Key::RIGHT;
+                case vkeyboard::Special::UP: return Key::UP;
+                case vkeyboard::Special::DOWN: return Key::DOWN;
+                case vkeyboard::Special::HOME: return Key::HOME;
+                case vkeyboard::Special::END: return Key::END;
+                case vkeyboard::Special::PGUP: return Key::PGUP;
+                case vkeyboard::Special::PGDN: return Key::PGDN;
+                default: return Key::CHAR;
+            }
+        };
+        auto send_key = [&](const InputEvent& ev) {
+            if (popup_ == Popup::SPOTLIGHT || popup_ == Popup::START || popup_ == Popup::DOCK_SEARCH) { popup_key(ev); return; }
+            if (exp_search_focus_) { explorer_key(ev); return; }
+            int f = focused();
+            if (f == WIN_TERMINAL) { terminal_key(ev); return; }
+            if (f == WIN_IDE) { ide_.handle_key(ev); return; }
+            if (f >= 0 && apps_[f]) apps_[f]->key(ev);
+        };
+        if (o.type == vkeyboard::Output::Type::CHAR) {
+            send_key(make_key(Key::CHAR, 0, o.cp));
+            if (o.cp2) send_key(make_key(Key::CHAR, 0, o.cp2));
+        } else {
+            send_key(make_key(key_for(o.action)));
+        }
+        scene_dirty_ = true;
+    }
+
+    // Toque sobre o teclado virtual: vira press(KeyDef). Devolve true
+    // quando consumiu o toque (o evento nao chega aos apps).
+    bool vk_press_at(int32_t x, int32_t y) {
+        if (!vkeyboard_visible()) return false;
+        vkeyboard::KeyDef k;
+        if (!vkeyboard_key_at(x, y, k)) return false;
+        vk_deliver_output(vkbd_.press(k));
+        return true;
+    }
+
     // ================================================================ desenho (desktop_render.hpp)
     void render_boot(Compositor& g);
     void render_lock(Compositor& g);
     void render_desktop(Compositor& g);
+    void render_vkeyboard(Compositor& g);   // [v2.2 fix] overlay do teclado virtual ABNT2
     void render_menubar(Compositor& g);
     void render_dock(Compositor& g);
     void render_window(Compositor& g, int id, bool focus);
@@ -2057,6 +2777,8 @@ private:
     void render_spotlight(Compositor& g);
     void render_dock_search(Compositor& g);
     void render_control(Compositor& g);
+    void render_clipboard(Compositor& g);
+    void render_area_select(Compositor& g);
     void render_calendar_flyout(Compositor& g);
     void render_snap_flyout(Compositor& g);
     void render_alttab(Compositor& g);
@@ -2132,6 +2854,10 @@ private:
     StudioApp       studio_app_{};
     PlatformApp     platform_app_{};
     UsageApp        usage_app_{};
+    InstallerApp    installer_app_{};
+    ConnectApp      connect_app_{};
+    VideoEditorApp  veditor_app_{};        // [INTEGRACAO v2.2] WIN_VEDITOR = 23
+    PhotoEditorApp  photo_editor_app_{};   // [INTEGRACAO v2.2] WIN_PHOTO_EDITOR = 24
     UsageTracker    usage_{};
     Companion       pet_{};
     uint64_t        last_usage_s_ = 0, last_input_ms_ = 0, last_usage_save_ = 0;
@@ -2193,8 +2919,47 @@ private:
     int32_t  boot_progress_ = 0;
     uint64_t boot_start_ms_ = 0;
     bool     last_touch_ = false;
+    // [v2.2 fix] Teclado virtual ABNT2 (ui/vkeyboard.hpp): antes so
+    // existia a logica; nenhum codigo de producao a usava. O desktop
+    // mantem o teclado + o gancho de foco e desenha o overlay.
+    vkeyboard::Keyboard vkbd_{};
+    vkeyboard::FocusHook vk_focus_{};
+    Rect vkbd_rect_{0, 0, 0, 0};   // geometria do ultimo overlay desenhado
+    bool vkbd_drawn_ = false;      // o ultimo quadro desenhou o teclado
+    bool vkbd_dismissed_ = false;  // tecla Ocultar: some ate o foco mudar
+    int  vkbd_sig_ = -1;           // assinatura do foco de texto atual
     static constexpr uint64_t BOOT_SPLASH_MS = 2200;
     bool     dnd_ = false;
+    // v1.11
+    ClipHistory clips_{};
+    int32_t  clip_sel_ = 0;
+    int32_t  zoom_q8_ = 256;
+    uint8_t  night_last_ = 50, filter_last_ = 1;
+    uint64_t flash_until_ = 0;
+    scap::Result last_shot_{};
+    // v1.12
+    static constexpr int32_t CC_TILES = 14;   // v2.1: 12 da v1.13 + Mostrar FPS e Ampliar dock (v2.0)
+    struct AreaSel { bool on = false, drag = false; int32_t ax = 0, ay = 0, bx = 0, by = 0; };
+    AreaSel  sel_{};
+    srec::Recorder rec_{};
+    scap::Result last_rec_{};
+    size_t last_rec_bytes_ = 0;
+    srec::Format rec_fmt_ = srec::MP4;
+    int rec_follow_ = -1;   // v1.13: janela acompanhada pela gravacao (-1 = area fixa)
+    bool sel_rec_ = false;
+    // v1.13: foco por teclado e Narrador
+    HitId kf_{};
+    int kf_win_ = -1, kf_count_ = 0, kf_index_ = -1, kf_activations_ = 0;
+    bool kf_on_ = false;
+    char kf_desc_[96] = "";
+    int nar_win_ = -2, nar_alttab_ = -1, nar_cc_ = -1;
+    Popup nar_popup_ = Popup::NONE;
+    uint64_t rec_sec_ = 0, night_tick_s_ = 0;
+    int8_t   night_override_ = -1;
+    bool     night_in_ = false;
+    uint8_t  night_eff_ = 0;
+    int32_t  cc_focus_ = -1;
+    uint8_t  night_mode_seen_ = 0;
 
     // menus
     MenuItem menu_items_[MAX_MENU]{};
@@ -2253,3 +3018,4 @@ private:
 };
 
 #include "desktop_render.hpp"
+

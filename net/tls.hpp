@@ -35,16 +35,36 @@ struct Config {
 
 // Raizes adicionadas pelo usuario (arquivos .der em /disco/certificados, lidos
 // no boot). Somam-se as raizes do sistema em todas as conexoes.
+//
+// [SEGURANCA-v2.2 2026-12-06] P-03: add() guardava {der, len} apontando para
+// o buffer do chamador sem copiar os bytes: se o buffer fosse liberado ou
+// reutilizado (ex.: buffer de leitura de arquivo descartado apos o boot),
+// a ancora passava a apontar para lixo e a validacao da cadeia lia memoria
+// invalida. Agora os bytes DER sao COPIADOS para um buffer interno gerenciado
+// (store_) e a Anchor aponta sempre para ele: o tempo de vida da ancora e o
+// tempo de vida do proprio UserAnchors (global, programa inteiro). O teto
+// MAX_DER = 4096 bytes cobre todas as raizes do sistema (a maior tem ~2 KB)
+// e certificados RSA-4096 tipicos; DER maior que isso e recusado com false
+// (falha segura, documentada) em vez de truncado. O armazenamento e estatico
+// de proposito: add() funciona antes mesmo de o heap existir e nao pode
+// falhar por falta de memoria.
 struct UserAnchors {
     static constexpr int MAX = 16;
+    static constexpr size_t MAX_DER = 4096;
     x509::Anchor a[MAX] = {};
     int n = 0;
     bool add(const uint8_t* der, size_t len) {
+        if (n >= MAX || !der || len == 0 || len > MAX_DER) return false;
+        uint8_t* dst = store_[n];
+        for (size_t i = 0; i < len; ++i) dst[i] = der[i];   // copia propria (sem <cstring> aqui)
         x509::Cert c;
-        if (n >= MAX || !x509::parse(der, len, c) || c.key == x509::Key::NONE) return false;
-        a[n++] = {der, len};
+        if (!x509::parse(dst, len, c) || c.key == x509::Key::NONE) return false;
+        a[n] = {dst, len};
+        ++n;
         return true;
     }
+    // Bytes DER de propriedade deste objeto (a[i].der aponta para store_[i]).
+    uint8_t store_[MAX][MAX_DER] = {};
 };
 inline UserAnchors& user_anchors() {
     static constinit UserAnchors u{};
@@ -643,3 +663,4 @@ private:
 };
 
 } // namespace net::tls
+

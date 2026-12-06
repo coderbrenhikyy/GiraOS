@@ -298,3 +298,4 @@ inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
     r.skipped += bi.disk_skipped;
     return r;
 }
+

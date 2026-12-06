@@ -193,3 +193,4 @@ if __name__ == "__main__":
     fails = results.count(False)
     print(f"{len(results)} verificacoes v1.4 QEMU, {fails} falhas (saida em {OUT})")
     sys.exit(1 if fails else 0)
+

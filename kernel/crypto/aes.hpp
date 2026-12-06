@@ -73,6 +73,22 @@ struct Aes {
         return static_cast<uint8_t>(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63u);
     }
 
+    // S-box inversa FIPS 197 em tempo constante: afim inversa + x^254 em GF(2^8).
+    static inline uint8_t ct_inv_sbox(uint8_t y) {
+        uint8_t x    = static_cast<uint8_t>(rotl8(y, 1) ^ rotl8(y, 3) ^ rotl8(y, 6) ^ 0x05u);
+        uint8_t x2   = gf_sq(x);
+        uint8_t x3   = gf_mul(x2, x);
+        uint8_t x6   = gf_sq(x3);
+        uint8_t x12  = gf_sq(x6);
+        uint8_t x15  = gf_mul(x12, x3);
+        uint8_t x30  = gf_sq(x15);
+        uint8_t x60  = gf_sq(x30);
+        uint8_t x120 = gf_sq(x60);
+        uint8_t x240 = gf_sq(x120);
+        uint8_t x252 = gf_mul(x240, x12);
+        return gf_mul(x252, x2);
+    }
+
     static inline uint32_t sub_word(uint32_t w) {
         return (static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w >> 24))) << 24) |
                (static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w >> 16))) << 16) |
@@ -131,6 +147,32 @@ struct Aes {
         wipe(s, sizeof(s));
     }
 
+    // Decifragem AES em software 100% tempo constante (para CBC, RFC 3394 Key Unwrap, HLS AES-128).
+    void decrypt_sw(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t s[16];
+        for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ (rk[4 * rounds + i / 4] >> (24 - 8 * (i % 4))));
+        for (int r = rounds - 1; r >= 0; --r) {
+            uint8_t t[16];
+            for (int c = 0; c < 4; ++c)
+                for (int row = 0; row < 4; ++row)
+                    t[4 * ((c + row) % 4) + row] = ct_inv_sbox(s[4 * c + row]);
+            for (int i = 0; i < 16; ++i) t[i] = static_cast<uint8_t>(t[i] ^ (rk[4 * r + i / 4] >> (24 - 8 * (i % 4))));
+            if (r > 0) {
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t* a = t + 4 * c;
+                    s[4 * c + 0] = static_cast<uint8_t>(gf_mul(a[0], 0x0Eu) ^ gf_mul(a[1], 0x0Bu) ^ gf_mul(a[2], 0x0Du) ^ gf_mul(a[3], 0x09u));
+                    s[4 * c + 1] = static_cast<uint8_t>(gf_mul(a[0], 0x09u) ^ gf_mul(a[1], 0x0Eu) ^ gf_mul(a[2], 0x0Bu) ^ gf_mul(a[3], 0x0Du));
+                    s[4 * c + 2] = static_cast<uint8_t>(gf_mul(a[0], 0x0Du) ^ gf_mul(a[1], 0x09u) ^ gf_mul(a[2], 0x0Eu) ^ gf_mul(a[3], 0x0Bu));
+                    s[4 * c + 3] = static_cast<uint8_t>(gf_mul(a[0], 0x0Bu) ^ gf_mul(a[1], 0x0Du) ^ gf_mul(a[2], 0x09u) ^ gf_mul(a[3], 0x0Eu));
+                }
+            } else {
+                memcpy(s, t, 16);
+            }
+        }
+        memcpy(out, s, 16);
+        wipe(s, sizeof(s));
+    }
+
 #if defined(GIRA_X86_CRYPTO)
     static inline __m128i load_rk_ni(const uint32_t* w) {
         uint8_t b[16];
@@ -148,6 +190,15 @@ struct Aes {
         m = _mm_xor_si128(m, load_rk_ni(rk));
         for (int r = 1; r < rounds; ++r) m = _mm_aesenc_si128(m, load_rk_ni(rk + 4 * r));
         m = _mm_aesenclast_si128(m, load_rk_ni(rk + 4 * rounds));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
+    }
+
+    __attribute__((target("aes,sse2"))) void decrypt_ni(const uint8_t in[16], uint8_t out[16]) const {
+        __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        m = _mm_xor_si128(m, load_rk_ni(rk + 4 * rounds));
+        for (int r = rounds - 1; r >= 1; --r)
+            m = _mm_aesdec_si128(m, _mm_aesimc_si128(load_rk_ni(rk + 4 * r)));
+        m = _mm_aesdeclast_si128(m, load_rk_ni(rk));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
     }
 
@@ -191,6 +242,16 @@ struct Aes {
         for (int r = 0; r < rounds - 1; ++r) st = vaesmcq_u8(vaeseq_u8(st, load_rk_arm64(rk + 4 * r)));
         st = vaeseq_u8(st, load_rk_arm64(rk + 4 * (rounds - 1)));
         st = veorq_u8(st, load_rk_arm64(rk + 4 * rounds));
+        vst1q_u8(out, st);
+    }
+
+    __attribute__((target("aes"))) void decrypt_arm64(const uint8_t in[16], uint8_t out[16]) const {
+        uint8x16_t st = vld1q_u8(in);
+        st = vaesimcq_u8(vaesdq_u8(st, load_rk_arm64(rk + 4 * rounds)));
+        for (int r = rounds - 1; r >= 2; --r)
+            st = vaesimcq_u8(vaesdq_u8(st, vaesimcq_u8(load_rk_arm64(rk + 4 * r))));
+        st = vaesdq_u8(st, vaesimcq_u8(load_rk_arm64(rk + 4)));
+        st = veorq_u8(st, load_rk_arm64(rk));
         vst1q_u8(out, st);
     }
 
@@ -255,6 +316,14 @@ struct Aes {
         if (use_aesni()) { encrypt_arm64(in, out); return; }
 #endif
         encrypt_sw(in, out);
+    }
+    void decrypt(const uint8_t in[16], uint8_t out[16]) const {
+#if defined(GIRA_X86_CRYPTO)
+        if (use_aesni()) { decrypt_ni(in, out); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) { decrypt_arm64(in, out); return; }
+#endif
+        decrypt_sw(in, out);
     }
 };
 
@@ -526,4 +595,72 @@ struct AesGcm {
     }
 };
 
+// AES-CBC (128/256 bits) com suporte opcional a preenchimento PKCS#7 (usado por HLS AES-128).
+struct AesCbc {
+    static bool encrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
+                        const uint8_t* pt, size_t n, uint8_t* out, size_t* out_len = nullptr, bool pkcs7 = false) {
+        Aes a;
+        if (!a.set_key(key, klen)) return false;
+        if (!pkcs7 && (n % 16) != 0) return false;
+        uint8_t prev[16];
+        memcpy(prev, iv, 16);
+        size_t full = (n / 16) * 16;
+        for (size_t off = 0; off < full; off += 16) {
+            uint8_t blk[16];
+            for (int i = 0; i < 16; ++i) blk[i] = static_cast<uint8_t>(pt[off + i] ^ prev[i]);
+            a.encrypt(blk, out + off);
+            memcpy(prev, out + off, 16);
+        }
+        size_t total = full;
+        if (pkcs7) {
+            uint8_t blk[16];
+            size_t rem = n - full;
+            uint8_t pad = static_cast<uint8_t>(16 - rem);
+            for (size_t i = 0; i < rem; ++i) blk[i] = pt[full + i];
+            for (size_t i = rem; i < 16; ++i) blk[i] = pad;
+            for (int i = 0; i < 16; ++i) blk[i] ^= prev[i];
+            a.encrypt(blk, out + full);
+            total = full + 16;
+        }
+        if (out_len) *out_len = total;
+        wipe(&a, sizeof(a));
+        wipe(prev, sizeof(prev));
+        return true;
+    }
+
+    static bool decrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
+                        const uint8_t* ct, size_t n, uint8_t* out, size_t* out_len = nullptr, bool pkcs7 = false) {
+        if (n == 0 || (n % 16) != 0) return false;
+        Aes a;
+        if (!a.set_key(key, klen)) return false;
+        uint8_t prev[16], cur[16];
+        memcpy(prev, iv, 16);
+        for (size_t off = 0; off < n; off += 16) {
+            memcpy(cur, ct + off, 16); // permite in-place (out == ct)
+            uint8_t dec[16];
+            a.decrypt(cur, dec);
+            for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
+            memcpy(prev, cur, 16);
+        }
+        wipe(&a, sizeof(a));
+        wipe(prev, sizeof(prev));
+        wipe(cur, sizeof(cur));
+        size_t total = n;
+        if (pkcs7) {
+            uint8_t pad = out[n - 1];
+            uint8_t bad = static_cast<uint8_t>((pad == 0) | (pad > 16));
+            uint8_t check_n = bad ? 0 : pad;
+            for (uint8_t i = 0; i < 16; ++i) {
+                uint8_t mask = static_cast<uint8_t>(0u - static_cast<uint8_t>(i < check_n));
+                bad |= static_cast<uint8_t>((out[n - 1 - i] ^ pad) & mask);
+            }
+            if (bad) return false;
+            total = n - pad;
+        }
+        if (out_len) *out_len = total;
+        return true;
+    }
+};
+
 } // namespace crypto
+

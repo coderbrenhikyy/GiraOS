@@ -501,6 +501,7 @@ void test_v15() {
         sh.execute("hexdump /tmp/alias.txt > /tmp/hex.txt");
         int fh = fs.resolve("/tmp/hex.txt", OmniFS::ROOT);
         CHECK(fh >= 0 && kstd::contains(fs.node(fh).content, "0000"), "v15 shell: comando hexdump formata hexadecimal");
+        power::manager().detach_settings();
     }
 
     // 4b. Calendario: semana ISO (nunca 0!) + eventos persistentes
@@ -613,3 +614,4 @@ void test_v15() {
         CHECK(fa.key(cz), "v15 Forma 3D: Ctrl+Z desfaz ultima acao");
     }
 }
+

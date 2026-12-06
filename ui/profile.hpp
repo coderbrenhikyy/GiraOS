@@ -344,3 +344,4 @@ inline void draw_avatar(Compositor& g, Rect r, Color accent, const Font& initial
     g.fill_round_vgradient(r, r.w / 2, lighten(accent, 50), darken(accent, 40));
     g.text_center(r, p.initials, rgba(255, 255, 255), initials_font);
 }
+

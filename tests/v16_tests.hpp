@@ -462,3 +462,4 @@ void test_v16() {
               "v16 Paint: exportacao PNG salva no OmniFS e persiste no volume de boot (giraos_disk/imagens/)");
     }
 }
+

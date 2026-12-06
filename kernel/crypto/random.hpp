@@ -96,3 +96,4 @@ inline Rng& rng() {
 }
 
 } // namespace crypto
+

@@ -77,10 +77,24 @@ struct Song {
 inline float midi_hz(int p) { return static_cast<float>(440.0 * kmath::pow(2.0, (p - 69) / 12.0)); }
 
 // Tabela de seno (4096 pontos) para os osciladores e parciais.
+// [SEGURANCA-v2.2 2026-12-06] P-02: a guarda 'static bool ready' era uma race
+// (mesmo padrao de A-06 em kernel/audio/mp3.hpp): duas threads podiam
+// construir a tabela ao mesmo tempo e uma terceira podia ler a tabela ainda
+// pela metade. Mesmo spinlock atomico (__atomic_*) de A-06: a construcao
+// acontece sob o lock e 'ready' so e lido/escrito sob o lock.
+inline void sine_table_lock_acquire(uint32_t& lk) {
+    while (__atomic_exchange_n(&lk, 1u, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) { }
+    }
+}
+inline void sine_table_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
 inline const float* sine_table() {
     static float t[4097];
+    static uint32_t lk = 0;
     static bool ready = false;
+    sine_table_lock_acquire(lk);
     if (!ready) { for (int i = 0; i <= 4096; ++i) t[i] = static_cast<float>(kmath::sin(2.0 * kmath::PI * i / 4096.0)); ready = true; }
+    sine_table_lock_release(lk);
     return t;
 }
 inline float sin01(float ph) {                              // fase em ciclos (0..1)
@@ -503,3 +517,4 @@ inline void demo(Song& s) {
 }
 
 } // namespace studio
+

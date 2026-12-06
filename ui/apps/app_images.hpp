@@ -336,3 +336,4 @@ private:
     Rect    view_r_{0, 0, 0, 0};
     char    error_[96]{};
 };
+

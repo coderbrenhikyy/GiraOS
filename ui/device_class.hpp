@@ -58,3 +58,4 @@ inline const char* rotation_name(int q) {
 }
 
 } // namespace devc
+

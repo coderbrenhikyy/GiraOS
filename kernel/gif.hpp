@@ -324,3 +324,4 @@ inline bool decode_gif(const uint8_t* d, size_t n, Image& im, const char** err) 
 }
 
 } // namespace img
+

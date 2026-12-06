@@ -344,3 +344,4 @@ inline const char* validate(const Der* chain, int count, const char* host, int64
 }
 
 } // namespace net::x509
+

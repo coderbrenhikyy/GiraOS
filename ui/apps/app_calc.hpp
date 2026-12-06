@@ -586,3 +586,4 @@ private:
     char hist_res_[HIST][64]{};
     char hist_raw_[HIST][64]{};
 };
+

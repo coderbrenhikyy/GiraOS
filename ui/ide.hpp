@@ -355,9 +355,16 @@ public:
     void set_profile(Profile p) { profile_ = p; assistant_ = profile_info(p).assistant_default || assistant_; }
     Profile profile() const { return profile_; }
     void cycle_profile() { set_profile(static_cast<Profile>((static_cast<int>(profile_) + 1) % static_cast<int>(Profile::COUNT))); }
-    void open_workspace(int dir) {
-        if (!fs_->is_valid(dir)) return;
-        if (!fs_->node(dir).is_dir) { open_file(dir); workspace_ = fs_->node(dir).parent_idx; return; }
+    // [INTEGRACAO v2.2 / P-01] Devolve true quando ao menos uma aba ficou
+    // aberta. Antes era void e falhava em SILENCIO quando o diretorio nao
+    // existia, nao era um projeto analisavel ou nao tinha arquivo legivel:
+    // o chamador assumia active_tab() != nullptr e o UBSan abortava o
+    // simulador (host_sim.cpp:1169, "member access within null pointer of
+    // type 'const struct Tab'"). O teste (e qualquer chamador) deve verificar
+    // o retorno — ou active_tab() — antes de dereferenciar a aba.
+    bool open_workspace(int dir) {
+        if (!fs_ || !fs_->is_valid(dir)) return false;
+        if (!fs_->node(dir).is_dir) { bool ok = open_file(dir); workspace_ = fs_->node(dir).parent_idx; return ok; }
         workspace_ = dir;
         expanded_.clear();
         expanded_.push(dir);
@@ -369,11 +376,12 @@ public:
         kstd::strcat_safe(l, p, sizeof(l));
         out_con_.line(l, Tone::ACCENT);
         // abre o ponto de entrada do projeto, se houver
+        bool opened = false;
         forge::Project pr;
         forge::Analyzer an(*fs_);
         if (an.analyze(dir, pr)) {
-            if (pr.entry_node >= 0) open_file(pr.entry_node);
-            else if (pr.sources.size) open_file(pr.sources[0]);
+            if (pr.entry_node >= 0) opened = open_file(pr.entry_node);
+            else if (pr.sources.size) opened = open_file(pr.sources[0]);
             char m[160] = "Projeto detectado: ";
             kstd::strcat_safe(m, forge::kind_name(pr.kind), sizeof(m));
             kstd::strcat_safe(m, " via ", sizeof(m));
@@ -381,6 +389,27 @@ public:
             out_con_.line(m, Tone::OK);
         }
         pr.release();
+        // Diretorio sem projeto analisavel: abre o primeiro arquivo legivel
+        // em vez de deixar o usuario (e o teste) sem nenhuma aba.
+        if (!opened) opened = open_first_file(dir);
+        if (!opened) out_con_.line("Workspace vazio: nenhum arquivo para abrir", Tone::WARN);
+        return opened;
+    }
+    // Fallback do open_workspace: primeiro arquivo de codigo do diretorio
+    // (ou o primeiro arquivo qualquer). false quando nao ha nenhum arquivo.
+    bool open_first_file(int dir) {
+        if (!fs_ || !fs_->is_valid(dir)) return false;
+        kvec<int> kids;
+        fs_->children_of(dir, kids);
+        int fallback = -1;
+        for (size_t i = 0; i < kids.size; ++i) {
+            const OmniNode& k = fs_->node(kids[i]);
+            if (k.is_dir) continue;
+            if (fallback < 0) fallback = kids[i];
+            if (lang_of(k.name) != Lang::PLAIN) { fallback = kids[i]; break; }
+        }
+        kids.release();
+        return fallback >= 0 && open_file(fallback);
     }
     int workspace() const { return workspace_; }
     bool open_file(int node) {
@@ -702,7 +731,13 @@ private:
         for (int k = i; k < ntabs_ - 1; ++k) { tabs_[k] = tabs_[k + 1]; }
         tabs_[ntabs_ - 1] = Tab();
         --ntabs_;
+        // [INTEGRACAO v2.2 / P-01] Fechar uma aba ANTES da ativa deslocava a
+        // ativa para a aba seguinte (o indice nao era ajustado): a aba
+        // "ativa" mudava sem o usuario pedir. O clamp abaixo so cobria o
+        // caso da ultima aba.
+        if (i < active_) --active_;
         if (active_ >= ntabs_) active_ = ntabs_ - 1;
+        if (ntabs_ == 0) active_ = -1;
     }
     void save_tab(Tab& t) {
         if (t.dirty && fs_->write_bin(t.node, t.text.c_str(), t.text.size, false) == FsError::OK) {
@@ -820,6 +855,7 @@ private:
     void jump_to(int node, int line) {
         if (!open_file(node)) return;
         Tab* t = cur();
+        if (!t) return;  // [INTEGRACAO v2.2 / P-01] open_file() true implica aba ativa, mas nunca dereferenciar sem guarda
         layout(*t);
         int32_t l = kstd::clamp_i32(line - 1, 0, static_cast<int32_t>(t->lines.size) - 1);
         t->cursor = t->lines[static_cast<size_t>(l)];
@@ -1300,7 +1336,10 @@ private:
     }
     const char* completion_text(int c) {
         Tab* t = cur();
-        if (c >= 0) return symbols_[static_cast<size_t>(c)].name;
+        // [INTEGRACAO v2.2 / P-01] indice de simbolo fora da faixa nao pode
+        // ler symbols_[] sem guarda (o completador so deveria gerar indices
+        // validos, mas um estado inconsistente nao pode virar OOB).
+        if (c >= 0) return static_cast<size_t>(c) < symbols_.size ? symbols_[static_cast<size_t>(c)].name : "";
         return Highlighter::keywords(t ? t->lang : Lang::PLAIN)[-c - 1];
     }
     void accept_completion() {
@@ -1914,3 +1953,4 @@ private:
     }
 };
 } // namespace ide
+

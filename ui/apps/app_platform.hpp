@@ -558,3 +558,4 @@ inline void PlatformApp::render(Ui& ui, Rect b, bool focused) {
     } else if (scr_ == OVER) banner("Fim de jogo", "Enter: tentar de novo");
     else if (scr_ == WIN) banner("Você atravessou o Vale dos Ventos!", "Enter: voltar ao início");
 }
+

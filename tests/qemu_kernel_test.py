@@ -262,7 +262,8 @@ check("QEMU chegou ao fim do roteiro (ARM64, 4 CPUs)", r.returncode == 0)
 arm_kinds = [("ud", r"instrucao indefinida \(ARM64\) em PC 0x[0-9A-F]+, codigo 0x2000000"),
              ("gp", r"aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x8000000000000000"),
              ("nulo", r"aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x0,"),
-             ("nx", r"aborto de instrucao \(ARM64\) em PC (0x[0-9A-F]+), endereco \1,")]
+             ("nx", r"aborto de instrucao \(ARM64\) em PC (0x[0-9A-F]+), endereco \1,"),
+             ("pilha", r"aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x[0-9A-F]+ \(pagina de guarda: estouro de pilha\)")]
 script = []
 for k in ("div0", "ud", "gp", "nulo", "nx", "ro", "pilha"):
     script += ["send falha " + k, "wait 2"]
@@ -279,15 +280,17 @@ for k, pat in arm_kinds:
     m = re.search(r"Falha isolada: thread '%s' \(id \d+, CPU \d\): (.*)" % k, log)
     check("ARM64: falha %s isolada so na thread" % k, m is not None and re.search(pat, m.group(0)) is not None,
           m.group(1)[:100] if m else "sem registro")
-# Sem excecao no ARM64 com as tabelas do firmware: a tarefa segue e o ps diz isso.
-check("ARM64: div0 e ro nao geram excecao (relatado como protecao ausente, sem fingir)",
-      len(re.findall(r"^\d+\s+(?:div0|ro)\s+EXECUTANDO\s+[\d.]+\s+\d+\s+sem falha \(protecao", log, re.M)) == 2)
-check("ARM64: falha pilha recusada (sem pagina de guarda)", "falha pilha: no ARM64 as pilhas nao tem pagina de guarda" in log)
+# v1.13: com o TTBR0 proprio (W^X) a escrita em .rdata gera aborto de dados (permissao, nivel 3);
+# a divisao por zero inteira nao gera excecao no ARMv8 (resultado 0, pela arquitetura) e o ps diz isso.
+m = re.search(r"Falha isolada: thread 'ro' \(id \d+, CPU \d\): aborto de dados \(ARM64\) em PC 0x[0-9A-F]+, endereco 0x[0-9A-F]+, codigo 0x9600004F", log)
+check("ARM64 v1.13: escrita em dado somente leitura gera aborto de permissao (W^X real)", m is not None)
+check("ARM64: div0 nao gera excecao (relatado como protecao ausente, sem fingir)",
+      len(re.findall(r"^\d+\s+div0\s+EXECUTANDO\s+[\d.]+\s+\d+\s+sem falha \(protecao", log, re.M)) == 1)
 check("ARM64: o sistema segue depois das falhas (mem)", re.search(r"FALHOU[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
 check("ARM64: suite de estresse passa com threads reais",
       re.search(r"\[OK\] escalonador: \d+ operacoes", log) is not None and "[FALHA]" not in log)
 check("ARM64: NVRAM grava pelo SetVariable do firmware com o nucleo preemptivo", "configuracoes gravadas na NVRAM UEFI" in log)
-check("ARM64: cpus conta 4 falhas isoladas", re.search(r"Falhas isoladas\s+4 ", log) is not None)
+check("ARM64: cpus conta 6 falhas isoladas (ud, gp, nulo, nx, ro e pilha)", re.search(r"Falhas isoladas\s+6 ", log) is not None)
 check("ARM64: falha na thread da interface: panico com registradores (sem reiniciar)",
       re.search(r"PANICO DO NUCLEO[\s\S]*BRK, armadilha do compilador \(ARM64\)[\s\S]*thread \"Interface\"[\s\S]*PC 0x[0-9A-F]+ \(imagem\+[\s\S]*X28 0x", log) is not None
       and log.count("Arquitetura: ARM64") == 1)
@@ -296,3 +299,4 @@ check("QEMU chegou ao fim do roteiro (ARM64, falhas)", r.returncode == 0)
 fails = results.count(False)
 print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))
 sys.exit(1 if fails else 0)
+

@@ -26,3 +26,4 @@ long soma_primos(int limite) {
     }
     return s;
 }
+

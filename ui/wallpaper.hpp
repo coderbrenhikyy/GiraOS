@@ -296,3 +296,4 @@ inline void Compositor::build_cursors() {
             }
     }
 }
+

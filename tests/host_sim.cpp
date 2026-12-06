@@ -20,10 +20,21 @@
 #include "../kernel/audio/aac.hpp"
 #include "../kernel/audio/m4a.hpp"
 #include "../kernel/compat/compat.hpp"
+// v2.1 (M3): os headers de desempenho declaram `namespace perf` e DEVEM ser
+// incluidos aqui, em escopo global, ANTES do `namespace {` (linha 59). Se
+// fossem incluidos primeiro dentro do namespace anonimo (via
+// perf_stress_tests.hpp), criariam um {anonimo}::perf distinto do ::perf
+// ja criado por shell.hpp -> shell_perf.hpp -> perf_profiler.hpp, e
+// perf_overload.hpp nao enxergaria `Perfil` (erro de compilacao).
+#include "../kernel/perf_bench.hpp"
+#include "../kernel/perf_overload.hpp"
+#include "../kernel/perf_profiler.hpp"
+#include "../ui/perf_panel.hpp"
 
 extern "C" {
 void* malloc(size_t);
 void  free(void*);
+void* memcpy(void*, const void*, size_t);
 int   printf(const char*, ...);
 char* getenv(const char*);
 int   fflush(void*);
@@ -33,6 +44,7 @@ int   close(int);
 long  read(int, void*, size_t);
 }
 
+namespace hal { extern UsbDevRecord g_host_usb[MAX_USB_RECORDS]; extern int g_host_usb_n; }
 static const char* g_fixtures = "build/fixtures";
 
 // Le um arquivo do hospedeiro para um kbuf (fixtures reais).
@@ -1152,8 +1164,18 @@ void test_ide() {
     ctx.fs = &fs;
     st.init(ctx);
     int dir = fs.resolve("/disco/repos/c_app", 0);
-    st.open_workspace(dir);
-    CHECK(st.tab_count() == 1 && kstd::streq(fs.node(st.active_tab()->node).name, "main.c"), "IDE abre o ponto de entrada do projeto");
+    // [INTEGRACAO v2.2 / P-01] Sem fixtures o diretorio nao existe, o
+    // workspace nao abre nenhuma aba e active_tab() e nullptr: o CHECK
+    // abaixo dereferenciava o nulo e o UBSan abortava o simulador
+    // (host_sim.cpp:1169, "member access within null pointer of type
+    // 'const struct Tab'"). Falhar limpo aqui, sem dereferenciar.
+    CHECK(dir >= 0, "IDE: /disco/repos/c_app presente (fixtures carregadas)");
+    if (dir < 0) return;
+    bool opened = st.open_workspace(dir);
+    CHECK(opened && st.active_tab(), "IDE abre o workspace (ao menos uma aba)");
+    if (!st.active_tab()) return;
+    const ide::Tab* at0 = st.active_tab();
+    CHECK(st.tab_count() == 1 && kstd::streq(fs.node(at0->node).name, "main.c"), "IDE abre o ponto de entrada do projeto");
     auto sym = [&](const char* nm, const char* kind) { for (size_t i = 0; i < st.symbols().size; ++i) if (kstd::streq(st.symbols()[i].name, nm) && kstd::streq(st.symbols()[i].kind, kind)) return true; return false; };
     CHECK(sym("fib", "funcao") && sym("main", "funcao") && sym("mdc", "funcao") && sym("soma_primos", "funcao") && sym("LIMITE", "macro"), "indice de simbolos do projeto");
     auto k = [&](Key key, uint8_t mods = 0, uint32_t cp = 0) { InputEvent e = make_key(key, mods, cp); st.handle_key(e); };
@@ -1494,6 +1516,7 @@ void boot_sim(Sim& s) {
     kernel_init(&bi);
 }
 
+bool click_hit(const Sim& s, Hit k, int32_t arg, uint8_t button);
 int scenario(Sim& s) {
     boot_sim(s);
     DesktopEnvironment& d = kernel_desktop();
@@ -1741,6 +1764,29 @@ int scenario(Sim& s) {
     host_push(cw); run_ms(60);
     host_push(cw); run_ms(60);
 
+    // v1.9: Conectividade (bateria, Wi-Fi, Bluetooth, radio, TV) pelo terminal e pela janela
+    key(Key::F4);
+    cmd("wifi");
+    CHECK(console_has("=== Wi-Fi ==="), "terminal: wifi lista adaptadores Wi-Fi detectados");
+    cmd("bt");
+    CHECK(console_has("=== Bluetooth ==="), "terminal: bt lista adaptadores Bluetooth detectados");
+    cmd("radio status");
+    CHECK(console_has("Internet ==="), "terminal: radio status");
+    cmd("conectividade");
+    run_ms(300);
+    CHECK(d.focused_window() == WIN_CONNECT, "conectividade abre a janela Conectividade");
+    {
+        static const char* const tabs[] = {"12_conect_bateria", "12_conect_wifi", "12_conect_bt", "12_conect_radio", "12_conect_tv"};
+        bool all = true;
+        for (int t = 0; t < 5; ++t) {
+            all = click_hit(s, Hit::APP, app_ctrl(WIN_CONNECT, ConnectApp::C_TAB + t), 1) && all;
+            run_ms(200);
+            shot(s, tabs[t]);
+        }
+        CHECK(all, "Conectividade: as 5 abas respondem ao clique");
+    }
+    host_push(cw); run_ms(60);
+
     // Tema
     key(Key::F4);
     cmd("tema violeta");
@@ -1924,6 +1970,9 @@ void test_profile_photo(Sim& s) {
 #include "kthread_tests.hpp"
 #include "xhci_tests.hpp"
 #include "simd_tests.hpp"
+#include "v111_tests.hpp"
+#include "v112_tests.hpp"
+#include "v113_tests.hpp"
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2578,6 +2627,9 @@ int showcase(Sim& s) {
     test_lume_showcase(s);
     test_browser_fuzz(s);
     test_apps_showcase(s);
+    test_v111_showcase(s);
+    test_v112_showcase(s);
+    test_v113_showcase(s);
 
     // Snap lado a lado e Layouts de Snap
     key(Key::F2);
@@ -2854,6 +2906,33 @@ int showcase(Sim& s) {
 #include "v15_tests.hpp"
 #include "v16_tests.hpp"
 #include "v17_tests.hpp"
+#include "v18_tests.hpp"
+#include "v19_tests.hpp"
+#include "v20_tests.hpp"
+#include "cache_tests.hpp"
+#include "cpu_gpu_tests.hpp"
+#include "drivers_tests.hpp"
+#include "goose_tests.hpp"
+#include "video_tests.hpp"
+#include "photo_tests.hpp"
+// v2.1 (integracao M1/M2/M3): suites dos modulos fundidos.
+#include "cache_cpu_tests.hpp"
+#include "gpu_tests.hpp"
+#include "drivers_extra_tests.hpp"
+#include "editores_tests.hpp"
+#include "goose_glue_tests.hpp"
+#include "perf_stress_tests.hpp"
+#include "vkeyboard_integration_tests.hpp"   // [v2.2 fix] teclado virtual no caminho de producao
+#include "../kernel/crypto/sha2.hpp"
+
+// v2.1: SHA-256 real do kernel para os testes de drivers (verificacao de firmware).
+static void host_sha256_fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+    crypto::Sha256::hash(data, len, out);
+}
+
+void test_v18() {
+    v18_tests::run_all([](bool ok, const char* msg) { CHECK(ok, msg); });
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2906,6 +2985,26 @@ int main(int argc, char** argv) {
         if (want("v15")) test_v15();
         if (want("v16")) test_v16();
         if (want("v17")) test_v17();
+        if (want("v18")) test_v18();
+        if (want("v19")) test_v19();
+        if (want("v20")) test_v20();
+        if (want("v111")) test_v111_unit();
+        if (want("v112")) test_v112_unit();
+        if (want("v113")) test_v113_unit();
+        if (want("cache")) test_cache();
+        if (want("cpu_gpu")) test_cpu_gpu();
+        if (want("drivers")) test_drivers(host_sha256_fn);
+        if (want("goose")) test_goose();
+        if (want("video")) test_video();
+        if (want("photo")) test_photo_editor();
+        // v2.1 (integracao M1/M2/M3): suites novas dos modulos fundidos.
+        if (want("cache_cpu")) test_cache_cpu();
+        if (want("gpu")) test_gpu();
+        if (want("drivers_extra")) drv_extra::test_drivers_extra(host_sha256_fn);
+        if (want("editores")) edtest::test_editores();
+        if (want("goose_glue")) test_goose_glue();
+        if (want("perf")) perf_test::test_perf();
+        if (want("vkeyboard")) test_vkeyboard_integration();   // [v2.2 fix] teclado virtual integrado
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;
@@ -2934,3 +3033,4 @@ int main(int argc, char** argv) {
     printf("   %d verificacoes aprovadas, %d falhas\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
+

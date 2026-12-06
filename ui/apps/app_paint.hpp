@@ -344,3 +344,4 @@ private:
     float     sx_ = 0, sy_ = 0, lx_ = 0, ly_ = 0;
     Rect      view_{0, 0, 1, 1};
 };
+

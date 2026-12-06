@@ -47,3 +47,4 @@ inline void init(const BootInfo& info, bool fw_mode) {
 }
 
 } // namespace net_native
+

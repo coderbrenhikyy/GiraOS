@@ -39,3 +39,4 @@ with open(out, "w") as f:
     f.write("};\ninline constexpr int COUNT = %d;\n\n} // namespace net::roots\n" % len(keep))
 print("%s: %d raizes (%d ignoradas)" % (out, len(keep), len(skipped)))
 for n, _ in skipped: print("  ignorada:", n)
+

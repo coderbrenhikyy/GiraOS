@@ -189,6 +189,16 @@ public:
     };
 
     int keyboards = 0, mice = 0, tablets = 0, pads = 0, touches = 0, devices = 0;
+    // v1.9: inventario USB (descritor de dispositivo + classes das interfaces), usado pela
+    // deteccao de Bluetooth, Wi-Fi USB e sintonizadores de TV/radio (arch/wireless_db.hpp).
+    struct UsbInfo {
+        uint16_t vid = 0, pid = 0, bcd = 0;
+        uint8_t  cls = 0, sub = 0, proto = 0, speed = 0, port = 0, nif = 0;
+        uint8_t  ifc[6][3]{};
+    };
+    static constexpr int MAX_USB_INFO = 16;
+    UsbInfo usb_info[MAX_USB_INFO]{};
+    int     n_usb_info = 0;
     uint32_t rep_kbd = 0, rep_ptr = 0, rep_other = 0, errors = 0;    // relatorios recebidos (diagnostico)
     int32_t  last_x = -1, last_y = -1;                               // ultima posicao absoluta (0..65535)
     uint16_t vendor = 0, device_id = 0;
@@ -456,6 +466,19 @@ private:
             if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_EVAL_CTX << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return;
         }
         ++devices;
+        UsbInfo* ui = nullptr;
+        {
+            alignas(64) static uint8_t dd[18];
+            if (control(d, 0x80, 6, 0x0100, 0, 18, dd) && dd[0] >= 18 && dd[1] == 1 && n_usb_info < MAX_USB_INFO) {
+                ui = &usb_info[n_usb_info++];
+                *ui = UsbInfo{};
+                ui->bcd = static_cast<uint16_t>(dd[2] | (dd[3] << 8));
+                ui->cls = dd[4]; ui->sub = dd[5]; ui->proto = dd[6];
+                ui->vid = static_cast<uint16_t>(dd[8] | (dd[9] << 8));
+                ui->pid = static_cast<uint16_t>(dd[10] | (dd[11] << 8));
+                ui->speed = static_cast<uint8_t>(speed); ui->port = static_cast<uint8_t>(port);
+            }
+        }
         if (!control(d, 0x80, 6, 0x0200, 0, 9, desc)) return;
         uint32_t total = desc[2] | (static_cast<uint32_t>(desc[3]) << 8);
         if (total > sizeof(desc)) total = sizeof(desc);
@@ -470,6 +493,10 @@ private:
             uint8_t len = desc[i], type = desc[i + 1];
             if (i + len > total) break;
             if (type == 4 && len >= 9) {
+                if (ui && desc[i + 3] == 0 && ui->nif < 6) {
+                    ui->ifc[ui->nif][0] = desc[i + 5]; ui->ifc[ui->nif][1] = desc[i + 6]; ui->ifc[ui->nif][2] = desc[i + 7];
+                    ++ui->nif;
+                }
                 if (cur.ok) add_hid(d, cur.num, cur.sub, cur.proto, cur.ep, cur.mps, cur.interval, cur.rlen);
                 cur = If{};
                 in_alt0 = desc[i + 3] == 0 && desc[i + 5] == 3;
@@ -647,3 +674,4 @@ struct Bus {
 };
 
 } // namespace xhci
+

@@ -1075,3 +1075,4 @@ a imagem SD e a correção do FAT. **Todo o resto abaixo continua como na v1.1:*
 Ordem sugerida para as próximas rodadas: (1) imagens nas páginas do Navegador; (2) kernel (preemptivo, MMU,
 SMP) e drivers (xHCI → câmera UVC); (3) SIMD na compensação de movimento e no desbloqueio, para 1080p em
 máquinas fracas.
+

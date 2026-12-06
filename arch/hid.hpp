@@ -238,3 +238,4 @@ inline bool decode_pointer(const Device& dev, const uint8_t* r, size_t n, Pointe
 }
 
 } // namespace hid
+

@@ -197,3 +197,4 @@ inline Result parse_a(const uint8_t* msg, size_t len, uint16_t id, const char* q
 }
 
 } // namespace net::dns
+

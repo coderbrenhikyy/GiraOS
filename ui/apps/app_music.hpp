@@ -615,3 +615,4 @@ private:
     int sleep_idx_ = 0;
     bool bass_boost_ = false;
 };
+

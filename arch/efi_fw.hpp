@@ -36,11 +36,12 @@ struct State {
 // Relatorios de mouse HID (boot protocol) entregues pela transferencia de
 // interrupcao assincrona do firmware. O callback roda em TPL_CALLBACK (timer
 // do firmware) e so escreve no anel; o kernel consome em poll().
+// Anel SPSC com semantica acquire/release (v1.8: corrige reordenacao em ARM64/RISC-V).
 struct HidRing {
     static constexpr uint32_t CAP = 64;
     struct Rep { int16_t dx, dy; int8_t wheel; uint8_t buttons; };
     Rep r[CAP];
-    volatile uint32_t head = 0, tail = 0;
+    uint32_t head = 0, tail = 0;
 };
 inline HidRing& hid_ring() {
     static constinit HidRing h{};
@@ -50,10 +51,11 @@ inline EFI_STATUS hid_mouse_cb(void* data, uintptr_t len, void*, uint32_t status
     if (status != 0 || !data || len < 3) return EFI_SUCCESS;
     const auto* b = static_cast<const uint8_t*>(data);
     HidRing& h = hid_ring();
-    uint32_t t = h.tail, n = (t + 1) % HidRing::CAP;
-    if (n == h.head) return EFI_SUCCESS; // cheio: descarta
+    uint32_t t = __atomic_load_n(&h.tail, __ATOMIC_RELAXED);
+    uint32_t n = (t + 1) % HidRing::CAP;
+    if (n == __atomic_load_n(&h.head, __ATOMIC_ACQUIRE)) return EFI_SUCCESS; // cheio: descarta
     h.r[t] = {static_cast<int8_t>(b[1]), static_cast<int8_t>(b[2]), len >= 4 ? static_cast<int8_t>(b[3]) : static_cast<int8_t>(0), static_cast<uint8_t>(b[0] & 7)};
-    h.tail = n;
+    __atomic_store_n(&h.tail, n, __ATOMIC_RELEASE);
     return EFI_SUCCESS;
 }
 
@@ -70,7 +72,7 @@ struct HidDev {
     hid::Device desc{};
     uint8_t rep[RN][RL]{};
     uint8_t rlen[RN]{};
-    volatile uint32_t head = 0, tail = 0;
+    uint32_t head = 0, tail = 0;
     hid::PadState pad{};
     hid::TouchState touch{};
     hid::PointerState ptr{};
@@ -82,13 +84,14 @@ inline HidDevs& hid_devs() { static constinit HidDevs h{}; return h; }
 inline EFI_STATUS hid_generic_cb(void* data, uintptr_t len, void* ctx, uint32_t status) {
     auto* dv = static_cast<HidDev*>(ctx);
     if (status != 0 || !data || !len || !dv) return EFI_SUCCESS;
-    uint32_t t = dv->tail, n = (t + 1) % HidDev::RN;
-    if (n == dv->head) return EFI_SUCCESS;
+    uint32_t t = __atomic_load_n(&dv->tail, __ATOMIC_RELAXED);
+    uint32_t n = (t + 1) % HidDev::RN;
+    if (n == __atomic_load_n(&dv->head, __ATOMIC_ACQUIRE)) return EFI_SUCCESS;
     uintptr_t l = len > static_cast<uintptr_t>(HidDev::RL) ? static_cast<uintptr_t>(HidDev::RL) : len;
     const auto* b = static_cast<const uint8_t*>(data);
     for (uintptr_t i = 0; i < l; ++i) dv->rep[t][i] = b[i];
     dv->rlen[t] = static_cast<uint8_t>(l);
-    dv->tail = n;
+    __atomic_store_n(&dv->tail, n, __ATOMIC_RELEASE);
     return EFI_SUCCESS;
 }
 
@@ -99,7 +102,8 @@ inline void init(const BootInfo& info) {
     if (info.boot_mode != BootMode::FIRMWARE || !info.efi_system_table) return;
     s.st = reinterpret_cast<EFI_SYSTEM_TABLE*>(static_cast<uintptr_t>(info.efi_system_table));
     s.bs = s.st->BootServices;
-    s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_boot_device));
+    // v1.9: /disco vive na particao de dados quando ela existe (dados=<GUID> no giraos.cfg).
+    s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_data_device ? info.efi_data_device : info.efi_boot_device));
     s.blt_gop = reinterpret_cast<EFI_GRAPHICS_OUTPUT_PROTOCOL*>(static_cast<uintptr_t>(info.fb.blt_gop));
     EFI_HANDLE in = s.st->ConsoleInHandle;
     s.kin = s.st->ConIn;
@@ -408,11 +412,13 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
         int32_t dx = 0, dy = 0, wh = 0;
         int got = 0;
         uint8_t btn = 0;
-        while (h.head != h.tail) {
-            const HidRing::Rep& r = h.r[h.head];
+        uint32_t hd_idx = __atomic_load_n(&h.head, __ATOMIC_RELAXED);
+        while (hd_idx != __atomic_load_n(&h.tail, __ATOMIC_ACQUIRE)) {
+            const HidRing::Rep& r = h.r[hd_idx];
             if (got && r.buttons != btn) break; // mudanca de botao vira evento proprio
             dx += r.dx; dy += r.dy; wh += r.wheel; btn = r.buttons;
-            h.head = (h.head + 1) % HidRing::CAP;
+            hd_idx = (hd_idx + 1) % HidRing::CAP;
+            __atomic_store_n(&h.head, hd_idx, __ATOMIC_RELEASE);
             ++got;
         }
         if (got) {
@@ -430,9 +436,10 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
         for (int di = 0; di < hd.n; ++di) {
             HidDev& dv = hd.d[di];
             bool got = false;
-            while (dv.head != dv.tail) {
-                const uint8_t* r = dv.rep[dv.head];
-                size_t rl = dv.rlen[dv.head];
+            uint32_t dhd = __atomic_load_n(&dv.head, __ATOMIC_RELAXED);
+            while (dhd != __atomic_load_n(&dv.tail, __ATOMIC_ACQUIRE)) {
+                const uint8_t* r = dv.rep[dhd];
+                size_t rl = dv.rlen[dhd];
                 switch (dv.desc.kind) {
                     case hid::Kind::GAMEPAD: if (hid::decode_pad(dv.desc, r, rl, dv.pad)) { dv.map.update(dv.pad, now_ms, q); got = true; } break;
                     case hid::Kind::TOUCH: if (hid::decode_touch(dv.desc, r, rl, dv.touch)) { dv.gest.update(dv.touch, now_ms, q); got = true; } break;
@@ -445,7 +452,8 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
                         }
                         break;
                 }
-                dv.head = (dv.head + 1) % HidDev::RN;
+                dhd = (dhd + 1) % HidDev::RN;
+                __atomic_store_n(&dv.head, dhd, __ATOMIC_RELEASE);
             }
             if (!got) {
                 if (dv.desc.kind == hid::Kind::GAMEPAD) dv.map.idle(dv.pad, now_ms, q);
@@ -584,3 +592,4 @@ inline bool delete_file(const char* path) {
     return ok;
 }
 } // namespace fw
+

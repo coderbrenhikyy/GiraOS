@@ -56,8 +56,8 @@ enum WinId : uint8_t {
     WIN_EXPLORER = 0, WIN_TASKS = 1, WIN_TERMINAL = 2, WIN_IDE = 3, WIN_PLAYER = 4,
     WIN_SETTINGS = 5, WIN_CALC = 6, WIN_NOTES = 7, WIN_CALENDAR = 8, WIN_PAINT = 9,
     WIN_IMAGES = 10, WIN_BROWSER = 11, WIN_GAME = 12, WIN_ABOUT = 13,
-    WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16, WIN_CAMERA = 17, WIN_STUDIO = 18, WIN_PLATFORM = 19, WIN_USAGE = 20,
-    WIN_COUNT = 21
+    WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16, WIN_CAMERA = 17, WIN_STUDIO = 18, WIN_PLATFORM = 19, WIN_USAGE = 20, WIN_INSTALLER = 21, WIN_CONNECT = 22,
+    WIN_VEDITOR = 23, WIN_PHOTO_EDITOR = 24, WIN_COUNT = 25
 };
 
 struct AppInfo {
@@ -93,6 +93,11 @@ inline const AppInfo& app_info(int id) {
         {"Estúdio", "Estúdio — criação musical", "musica estudio compor daw piano roll sequenciador sintetizador trautonio bateria mixer wav", gfont::ICON_PIANO, {255, 140, 200, 255}, {150, 60, 220, 255}, 1240, 760},
         {"Pipo", "Pipo e o Vale dos Ventos", "jogo plataforma pipo pular aventura 2.5d fases", gfont::ICON_GAMEPAD, {120, 220, 255, 255}, {40, 120, 230, 255}, 1100, 640},
         {"Tempo de uso", "Tempo de uso e companheiro", "tempo de uso bem-estar limite pausa ganso companheiro gaspar mascote", gfont::ICON_HOURGLASS, {140, 230, 190, 255}, {30, 150, 120, 255}, 820, 680},
+        {"Instalar SO", "Instalar GiraOS Elite", "instalar instalador disco ssd nvme sata gpt fat32 efi setup", gfont::ICON_DOWNLOAD, {88, 190, 255, 255}, {28, 92, 224, 255}, 860, 560},
+        {"Conectividade", "Central de Conectividade", "bateria energia wifi wi-fi rede bluetooth radio fm am estacao icecast tv televisao iptv canal hls m3u sintonizador",
+         gfont::ICON_WIFI, {120, 200, 255, 255}, {60, 90, 230, 255}, 1180, 760},
+        {"Editor de Vídeo", "Editor de Vídeo", "video edicao editor montagem multicam cor grading exportar mp4", gfont::ICON_FILM, {74, 127, 165, 255}, {30, 52, 68, 255}, 1280, 780},
+        {"Editor de Foto", "Editor de Foto", "foto edicao editor revelacao cor upscaling retoque", gfont::ICON_IMAGE, {150, 150, 160, 255}, {60, 60, 70, 255}, 1280, 780},
     };
     return APPS[(id >= 0 && id < WIN_COUNT) ? id : 0];
 }
@@ -147,3 +152,4 @@ protected:
     void redraw() const { if (env_.desk) env_.desk->request_redraw(); }
     AppEnv env_{};
 };
+

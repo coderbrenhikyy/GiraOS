@@ -608,3 +608,4 @@ private:
     Rect    area_{0, 0, 0, 0};
     Compositor* g_ = nullptr;
 };
+

@@ -93,7 +93,7 @@ inline void spin(SovereignTask& t, uint64_t) {
     for (;;) *c = *c + 1;
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 [[gnu::noinline]] inline uint64_t deep_recursion(uint64_t n) {
     volatile uint8_t buf[512];
     buf[n & 511] = static_cast<uint8_t>(n);
@@ -128,8 +128,8 @@ inline void fault(SovereignTask& t, uint64_t) {
     // ARM64 (etapa K2): as tabelas de pagina sao as do firmware. Divisao inteira
     // por zero nao gera excecao (a arquitetura devolve 0) e o endereco 0 pode
     // estar mapeado (na virt do QEMU e a flash): nesses casos a tarefa segue e
-    // o shell mostra "sem falha (protecao ausente)". A pilha nao tem pagina de
-    // guarda, entao "pilha" e recusado antes de chegar aqui.
+    // o shell mostra "sem falha (protecao ausente)". v1.13: a pilha tem pagina de
+    // guarda e os vetores trocam para a pilha de emergencia da CPU no estouro.
     switch (static_cast<FaultKind>(t.st[3])) {
         case FaultKind::DIV0: {
             uint64_t q, z = 0;
@@ -150,6 +150,7 @@ inline void fault(SovereignTask& t, uint64_t) {
             asm volatile("mov w9, #1; strb w9, [%0]" :: "r"(ro) : "x9", "memory");
             break;
         }
+        case FaultKind::STACK: t.st[2] = deep_recursion(0); break;   // v1.13: guarda + pilha de emergencia
         default: break;
     }
 #endif
@@ -418,3 +419,4 @@ private:
     uint32_t      next_cap_ = 100;
     uint32_t      rr_ = 0;
 };
+

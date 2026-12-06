@@ -106,7 +106,78 @@ struct Snapshot {
     char     model[48] = "";
     char     source_desc[64] = "Alimentação AC (sem bateria detectada)";
     char     status_text[96] = "Alimentação AC · sem bateria detectada";
+    // v1.9: estimativa e alertas
+    int32_t  minutes_left = -1;        // ate esvaziar (descarregando) ou encher (carregando); -1 = sem dados
+    uint8_t  estimate_method = 0;      // 0 nenhum, 1 potencia (I x V), 2 tendencia da carga (regressao)
+    uint8_t  alert_level = 0;          // 0 ok, 1 baixa (<=20%), 2 critica (<=10%), 3 reserva (<=5%)
+    bool     auto_saver_active = false;// economia ligada automaticamente pela bateria baixa
 };
+
+// v1.9: estimativa de autonomia.
+//   Metodo 1 (potencia): E = pct/100 * C_design [mWh]; P = |I| * V / 1000 [mW]; t = 60 * E / P [min].
+//     Carregando: t = 60 * (1 - pct/100) * C / P.
+//   Metodo 2 (tendencia): regressao linear minimos quadrados de pct(t) nas ultimas N amostras:
+//     b = (N*Sum(t*p) - Sum(t)*Sum(p)) / (N*Sum(t^2) - Sum(t)^2)  [%/s]
+//     descarregando (b < 0): t = pct / -b / 60 min;  carregando (b > 0): t = (100 - pct) / b / 60.
+//   Exige variacao observada (|b| > 0) e N >= 4 amostras com pelo menos 60 s de janela.
+struct Estimator {
+    static constexpr int N = 32;
+    int64_t t_[N]{};
+    int8_t  p_[N]{};
+    int     n = 0, head = 0;
+    void reset() { n = 0; head = 0; }
+    // Amostra quando a carga muda ou a cada SPACING s: com tick de 1 s, guardar tudo encheria as
+    // 32 posicoes em 31 s (janela curta demais: a carga muda ~1 % a cada varios minutos).
+    static constexpr int64_t SPACING = 60;
+    void add(int64_t t_s, int8_t pct) {
+        if (pct < 0) return;
+        if (n) {
+            int li = (head + N - 1) % N;
+            if (t_[li] == t_s) return;
+            if (p_[li] == pct && t_s - t_[li] < SPACING) return;
+        }
+        t_[head] = t_s; p_[head] = pct; head = (head + 1) % N; if (n < N) ++n;
+    }
+    // inclinacao em %/hora; false se indeterminada
+    bool slope_pct_per_hour(double& out) const {
+        if (n < 4) return false;
+        int first = (head + N - n) % N, last = (head + N - 1) % N;
+        if (t_[last] - t_[first] < 60) return false;
+        double st = 0, sp = 0, stt = 0, stp = 0;
+        int64_t t0 = t_[first];
+        for (int k = 0; k < n; ++k) {
+            int i = (first + k) % N;
+            double t = static_cast<double>(t_[i] - t0), pv = p_[i];
+            st += t; sp += pv; stt += t * t; stp += t * pv;
+        }
+        double den = n * stt - st * st;
+        if (den <= 0) return false;
+        double b = (n * stp - st * sp) / den;          // %/s
+        if (b == 0) return false;
+        out = b * 3600.0;
+        return true;
+    }
+};
+
+inline int32_t minutes_from_power(int pct, uint32_t cap_mwh, int32_t current_ma, uint16_t volt_mv, bool charging) {
+    if (pct < 0 || !cap_mwh || !current_ma || !volt_mv) return -1;
+    uint64_t i = static_cast<uint64_t>(current_ma < 0 ? -static_cast<int64_t>(current_ma) : current_ma);
+    uint64_t p_mw = i * volt_mv / 1000;
+    if (!p_mw) return -1;
+    uint64_t e_mwh = static_cast<uint64_t>(charging ? 100 - pct : pct) * cap_mwh / 100;
+    uint64_t m = e_mwh * 60 / p_mw;
+    return m > 100000 ? 100000 : static_cast<int32_t>(m);
+}
+inline int32_t minutes_from_slope(int pct, double pct_per_hour) {
+    if (pct < 0 || pct_per_hour == 0) return -1;
+    double left = pct_per_hour < 0 ? pct / -pct_per_hour : (100 - pct) / pct_per_hour;
+    double m = left * 60.0;
+    return m > 100000 ? 100000 : static_cast<int32_t>(m + 0.5);
+}
+inline uint8_t alert_for(int pct, bool discharging) {
+    if (!discharging || pct < 0) return 0;
+    return pct <= 5 ? 3 : (pct <= 10 ? 2 : (pct <= 20 ? 1 : 0));
+}
 
 class Manager {
 public:
@@ -167,6 +238,8 @@ public:
         rebuild_strings();
     }
 
+    void detach_settings() { settings_ = nullptr; bi_ = nullptr; }
+
     void set_profile(Profile p, Settings* s = nullptr) {
         snap_.profile = p;
         if (s) s->power_profile = static_cast<uint8_t>(p);
@@ -195,6 +268,16 @@ public:
         uint8_t next = static_cast<uint8_t>((static_cast<uint8_t>(snap_.profile) + 1) % 3);
         set_profile(static_cast<Profile>(next), s);
     }
+
+    // v1.9: chamado a cada segundo pelo laco principal (t em segundos, monotono).
+    void tick(int64_t t_s) {
+        now_s_ = t_s;
+        poll_second();
+        update_estimate();
+    }
+    // Liga Economia ao cair para <= 15% descarregando; volta ao perfil anterior ao carregar.
+    void set_auto_saver(bool on) { auto_saver_enabled_ = on; }
+    bool auto_saver() const { return auto_saver_enabled_; }
 
     void poll_second() {
         if (virtual_active_) return;
@@ -243,6 +326,17 @@ public:
         rebuild_strings();
     }
 
+    // Teste: muda a carga da bateria virtual (simula descarga real ao longo do tempo).
+    void set_virtual_pct_for_test(uint8_t pct, bool charging, bool ac_online) {
+        if (!virtual_active_) return;
+        snap_.pct = static_cast<int8_t>(pct > 100 ? 100 : pct);
+        snap_.ac_online = ac_online;
+        snap_.state = (pct >= 100 && ac_online) ? State::FULL : (charging ? State::CHARGING : State::DISCHARGING);
+        snap_.current_ma = charging ? 1850 : -1120;
+        rebuild_strings();
+    }
+    void set_virtual_current_for_test(int32_t ma) { if (virtual_active_) snap_.current_ma = ma; }
+
     void clear_virtual_battery_for_test() {
         virtual_active_ = false;
         if (bi_) init(*bi_, settings_);
@@ -271,6 +365,38 @@ public:
     }
 
 private:
+    void update_estimate() {
+        if (!snap_.has_battery || snap_.pct < 0) { snap_.minutes_left = -1; snap_.estimate_method = 0; snap_.alert_level = 0; return; }
+        const bool chg = snap_.state == State::CHARGING;
+        const bool dis = snap_.state == State::DISCHARGING;
+        if (static_cast<int>(chg) != last_dir_) { est_.reset(); last_dir_ = chg; }   // mudou de sentido: recomeca a serie
+        est_.add(now_s_, snap_.pct);
+        snap_.minutes_left = -1; snap_.estimate_method = 0;
+        if (chg || dis) {
+            int32_t m = minutes_from_power(snap_.pct, snap_.design_cap_mwh, snap_.current_ma, snap_.design_volt_mv, chg);
+            if (m >= 0) { snap_.minutes_left = m; snap_.estimate_method = 1; }
+            else {
+                double b;
+                if (est_.slope_pct_per_hour(b) && ((dis && b < 0) || (chg && b > 0))) {
+                    snap_.minutes_left = minutes_from_slope(snap_.pct, b); snap_.estimate_method = 2;
+                }
+            }
+        }
+        snap_.alert_level = alert_for(snap_.pct, dis);
+        // economia automatica
+        if (auto_saver_enabled_) {
+            if (dis && snap_.pct <= 15 && !snap_.auto_saver_active && snap_.profile != Profile::POWER_SAVER) {
+                saved_profile_ = snap_.profile;
+                set_profile(Profile::POWER_SAVER, nullptr);
+                snap_.auto_saver_active = true;
+            } else if (snap_.auto_saver_active && (chg || snap_.ac_online)) {
+                set_profile(saved_profile_, nullptr);
+                snap_.auto_saver_active = false;
+            }
+        }
+        rebuild_strings();
+    }
+
     void apply_efi_battery(const EfiBatterySnap& eb) {
         snap_.has_battery = true;
         if (snap_.battery_count == 0) snap_.battery_count = 1;
@@ -346,6 +472,15 @@ private:
         } else {
             kstd::strcpy_safe(snap_.status_text, "Bateria presente (telemetria EC indisponível)", sizeof(snap_.status_text));
         }
+        if (snap_.minutes_left >= 0 && snap_.state != State::FULL) {
+            kstd::strcat_safe(snap_.status_text, " · ", sizeof(snap_.status_text));
+            kstd::cat_u64(snap_.status_text, static_cast<uint64_t>(snap_.minutes_left / 60), sizeof(snap_.status_text));
+            kstd::strcat_safe(snap_.status_text, " h ", sizeof(snap_.status_text));
+            uint64_t mm = static_cast<uint64_t>(snap_.minutes_left % 60);
+            if (mm < 10) kstd::strcat_safe(snap_.status_text, "0", sizeof(snap_.status_text));
+            kstd::cat_u64(snap_.status_text, mm, sizeof(snap_.status_text));
+            kstd::strcat_safe(snap_.status_text, snap_.state == State::CHARGING ? " para encher" : " restantes", sizeof(snap_.status_text));
+        }
         if (snap_.design_cap_mwh) {
             kstd::strcat_safe(snap_.status_text, " · ", sizeof(snap_.status_text));
             kstd::cat_u64(snap_.status_text, snap_.design_cap_mwh / 1000, sizeof(snap_.status_text));
@@ -356,6 +491,11 @@ private:
     const BootInfo* bi_ = nullptr;
     Settings*       settings_ = nullptr;
     Snapshot        snap_{};
+    Estimator       est_{};
+    int64_t         now_s_ = 0;
+    int             last_dir_ = -1;
+    bool            auto_saver_enabled_ = true;
+    Profile         saved_profile_ = Profile::BALANCED;
     bool            virtual_active_ = false;
     bool            dts_ok_ = false;
     int16_t         dts_tjmax_ = 100;
@@ -367,3 +507,4 @@ inline Manager& manager() {
 }
 
 } // namespace power
+

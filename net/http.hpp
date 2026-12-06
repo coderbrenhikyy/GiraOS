@@ -115,6 +115,14 @@ inline bool resolve(const char* base, const char* ref, char* out, size_t cap) {
         format_url(r, out, cap);
         return true;
     }
+    {   // RFC 3986 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":" -> URI absoluta de outro esquema
+        const char* q = ref;
+        if ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z')) {
+            ++q;
+            while ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '+' || *q == '-' || *q == '.') ++q;
+            if (*q == ':') return false;                         // rtmp:, ftp:, udp:, data:... nao suportados
+        }
+    }
     if (!parse_url(base, b)) return false;
     if (ref[0] == '/' && ref[1] == '/') {                        // sem esquema: herda o da base
         char tmp[URL_MAX];
@@ -162,7 +170,7 @@ public:
     void start(Stack& s, const char* url) {
         cancel(s);
         redirects_ = 0;
-        body_.clear();
+        body_.clear(); body_got_ = 0;
         if (!parse_url(url, url_)) { fail(s, "endereco invalido"); return; }
         begin(s);
     }
@@ -214,6 +222,7 @@ public:
         }
         uint8_t buf[4096];
         for (int guard = 0; guard < 64; ++guard) {
+            if (streaming_ && head_done_ && body_.size >= STREAM_HIGH) { last_us_ = now; break; }   // contrapressao
             size_t n = url_.https ? tls_.read(buf, sizeof(buf)) : s.tcp_read(sock_, buf, sizeof(buf));
             if (!n) break;
             last_us_ = now;
@@ -254,6 +263,28 @@ public:
     int64_t     content_length() const { return clen_; }
     bool        was_chunked() const { return chunked_; }
 
+    // ---- v1.9: modo streaming (radio pela Internet, Icecast/SHOUTcast) ----
+    // Antes de start(): o corpo nao tem limite de tamanho; o consumidor retira os bytes
+    // com take(). Contrapressao real: acima de STREAM_HIGH bytes pendentes o cliente
+    // para de ler o socket (a janela TCP enche e o servidor espera), sem descartar nada.
+    static constexpr size_t STREAM_HIGH = 512 * 1024;
+    void set_streaming(bool on, bool icy_metadata) { streaming_ = on; want_icy_ = on && icy_metadata; }
+    bool streaming() const { return streaming_; }
+    size_t take(uint8_t* out, size_t cap) {
+        size_t n = body_.size < cap ? body_.size : cap;
+        if (!n) return 0;
+        memcpy(out, body_.data, n);
+        memmove(body_.data, body_.data + n, body_.size - n);
+        body_.size -= n;
+        return n;
+    }
+    size_t      pending() const { return body_.size; }
+    uint32_t    icy_metaint() const { return icy_metaint_; }
+    const char* icy_name() const { return icy_name_; }
+    const char* icy_genre() const { return icy_genre_; }
+    uint32_t    icy_bitrate() const { return icy_br_; }
+    bool        head_received() const { return head_done_; }
+
 private:
     enum ChunkState : uint8_t { C_SIZE, C_EXT, C_SIZE_LF, C_DATA, C_DATA_CR, C_DATA_LF, C_TRAILER, C_DONE };
 
@@ -265,10 +296,11 @@ private:
         head_.clear(); req_.clear();
         req_off_ = 0; head_done_ = false; status_ = 0; clen_ = -1; chunked_ = false;
         interim_1xx_ = 0;
+        icy_metaint_ = 0; icy_br_ = 0; icy_name_[0] = 0; icy_genre_[0] = 0;
         cstate_ = C_SIZE; chunk_left_ = 0; chunk_digits_ = 0; ext_len_ = 0; trailer_len_ = 0; trailer_total_ = 0;
         ctype_[0] = 0; location_[0] = 0; err_[0] = 0;
         received_ = 0;
-        body_.clear();
+        body_.clear(); body_got_ = 0;
         last_us_ = s.now_us();
         st_ = State::RESOLVING;
         poll(s);
@@ -279,7 +311,9 @@ private:
         req_.append("GET "); req_.append(url_.path); req_.append(" HTTP/1.1\r\nHost: "); req_.append(url_.host);
         if (url_.port != 80) { req_.append(":"); req_.append_u64(url_.port); }
         req_.append("\r\nUser-Agent: GiraOS/1.2 (NavegadorGira)\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.5\r\n"
-                    "Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                    "Accept-Encoding: identity\r\nConnection: close\r\n");
+        if (want_icy_) req_.append("Icy-MetaData: 1\r\n");
+        req_.append("\r\n");
         req_off_ = 0;
     }
 
@@ -324,9 +358,12 @@ private:
         auto line_end = [&](size_t from) { size_t e = from; while (e < len && h[e] != '\n') ++e; return e; };
         size_t e = line_end(0);
         size_t ll = (e > 0 && h[e - 1] == '\r') ? e - 1 : e;
-        if (ll < 12 || !kstd::starts_with(h, "HTTP/1.") || h[8] != ' ') return false;
+        // SHOUTcast v1 responde "ICY 200 OK" no lugar de "HTTP/1.x 200 OK" (so no modo streaming).
+        const bool icy_line = streaming_ && ll >= 7 && kstd::starts_with(h, "ICY ");
+        if (!icy_line && (ll < 12 || !kstd::starts_with(h, "HTTP/1.") || h[8] != ' ')) return false;
+        const int c0 = icy_line ? 4 : 9;
         int code = 0;
-        for (int k = 9; k < 12; ++k) { if (h[k] < '0' || h[k] > '9') return false; code = code * 10 + (h[k] - '0'); }
+        for (int k = c0; k < c0 + 3; ++k) { if (h[k] < '0' || h[k] > '9') return false; code = code * 10 + (h[k] - '0'); }
         if (code < 100) return false;
         status_ = code;
         i = e + 1;
@@ -353,11 +390,26 @@ private:
             } else if (header_is(line, n, "content-type", v, vl)) {
                 size_t c = vl < sizeof(ctype_) - 1 ? vl : sizeof(ctype_) - 1;
                 memcpy(ctype_, v, c); ctype_[c] = 0;
+            } else if (header_is(line, n, "icy-metaint", v, vl)) {
+                uint32_t m = 0; size_t k = 0;
+                for (; k < vl && k < 7 && v[k] >= '0' && v[k] <= '9'; ++k) m = m * 10 + static_cast<uint32_t>(v[k] - '0');
+                if (k != vl || m == 0 || m > 1000000) return false;   // intervalo absurdo: recusa
+                icy_metaint_ = m;
+            } else if (header_is(line, n, "icy-br", v, vl)) {
+                uint32_t m = 0;
+                for (size_t k = 0; k < vl && k < 5 && v[k] >= '0' && v[k] <= '9'; ++k) m = m * 10 + static_cast<uint32_t>(v[k] - '0');
+                icy_br_ = m;
+            } else if (header_is(line, n, "icy-name", v, vl)) {
+                size_t c = vl < sizeof(icy_name_) - 1 ? vl : sizeof(icy_name_) - 1;
+                memcpy(icy_name_, v, c); icy_name_[c] = 0;
+            } else if (header_is(line, n, "icy-genre", v, vl)) {
+                size_t c = vl < sizeof(icy_genre_) - 1 ? vl : sizeof(icy_genre_) - 1;
+                memcpy(icy_genre_, v, c); icy_genre_[c] = 0;
             }
             i = e + 1;
         }
         if (chunked_) clen_ = -1;                                // RFC 9112 6.3: chunked vence
-        if (clen_ > static_cast<int64_t>(MAX_BODY)) { set_err("pagina grande demais (limite de 48 MiB)"); return false; }
+        if (!streaming_ && clen_ > static_cast<int64_t>(MAX_BODY)) { set_err("pagina grande demais (limite de 48 MiB)"); return false; }
         return true;
     }
 
@@ -410,18 +462,19 @@ private:
     }
 
     bool append_body(Stack& s, const uint8_t* d, size_t n) {
-        if (body_.size + n > MAX_BODY) { fail(s, "pagina grande demais (limite de 48 MiB)"); return false; }
+        if (!streaming_ && body_.size + n > MAX_BODY) { fail(s, "pagina grande demais (limite de 48 MiB)"); return false; }
         if (!body_.append(d, n)) { fail(s, "memoria insuficiente para a pagina"); return false; }
+        body_got_ += n;                                          // total do corpo (em streaming body_ e consumido por take())
         return true;
     }
 
     bool body_bytes(Stack& s, const uint8_t* d, size_t n) {
         if (!chunked_) {
             if (clen_ >= 0) {
-                uint64_t want = static_cast<uint64_t>(clen_) - body_.size;
+                uint64_t want = static_cast<uint64_t>(clen_) - body_got_;
                 if (n > want) n = static_cast<size_t>(want);     // excesso: ignorado
                 if (!append_body(s, d, n)) return false;
-                if (body_.size == static_cast<uint64_t>(clen_)) { done(s); return false; }
+                if (body_got_ == static_cast<uint64_t>(clen_)) { done(s); return false; }
                 return true;
             }
             return append_body(s, d, n);                         // ate o fechamento
@@ -489,7 +542,7 @@ private:
     void finish_at_eof(Stack& s) {
         if (!head_done_) { fail(s, head_.size ? "resposta HTTP malformada" : "o servidor fechou a conexao sem responder"); return; }
         if (chunked_ && cstate_ != C_DONE) { fail(s, "conexao encerrada antes do fim da resposta"); return; }
-        if (!chunked_ && clen_ >= 0 && body_.size < static_cast<uint64_t>(clen_)) { fail(s, "conexao encerrada antes do fim da resposta"); return; }
+        if (!chunked_ && clen_ >= 0 && body_got_ < static_cast<uint64_t>(clen_)) { fail(s, "conexao encerrada antes do fim da resposta"); return; }
         if (url_.https && !chunked_ && clen_ < 0 && tls_.truncated()) { fail(s, "conexao segura encerrada sem aviso (resposta possivelmente truncada)"); return; }
         done(s);
     }
@@ -520,9 +573,15 @@ private:
     char     err_[200] = "";
     uint64_t last_us_ = 0;
     uint64_t received_ = 0;
+    uint64_t body_got_ = 0;                                      // bytes de corpo aceitos desde o inicio da resposta
     tls::Client tls_{};
     tls::Config tls_cfg_{};
     bool     secure_ = false;
+    bool     streaming_ = false, want_icy_ = false;
+    uint32_t icy_metaint_ = 0, icy_br_ = 0;
+    char     icy_name_[96] = "";
+    char     icy_genre_[64] = "";
 };
 
 } // namespace net::http
+

@@ -139,3 +139,4 @@ Todos os aplicativos nativos foram auditados, corrigidos e expandidos com recurs
 - **Leitura de bateria via interpretador completo de AML (`_BST`/`_BIF`/`_BIX`) / EC I/O**: a varredura AML e o SMBIOS Tipo 22 identificam baterias reais com segurança e o `EFI_BATTERY_CHARGING_PROTOCOL` fornece carga viva quando exposto pelo firmware, mas um interpretador completo de bytecode ACPI AML (ACPICA/uACPI) para consultar `_BST` dinamicamente em notebooks sem protocolo UEFI fica para a próxima versão.
 - **Hardware físico real**: nenhum teste em máquinas físicas foi executado (apenas Simulador ASan+UBSan e QEMU).
 - **Isolamento de processos em Ring 3 / EL0, Wi-Fi/Bluetooth nativos e empacotamento PE32+ EFI de RISC-V 64**: continuam conforme documentado em [ESTADO-v1.4.md](ESTADO-v1.4.md).
+

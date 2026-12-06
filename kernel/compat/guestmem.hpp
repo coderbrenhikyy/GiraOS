@@ -86,3 +86,4 @@ private:
     uint64_t fault_addr_ = 0;
 };
 } // namespace compat
+

@@ -148,6 +148,7 @@ bool        input_thread_start() { return false; }
 void        thread_reap() {}
 void        idle() { asm volatile("yield"); }
 const char* kernel_status() { return "ARMv7-A (AArch32): multitarefa cooperativa"; }
+int usb_devices(UsbDevRecord*, int) { return 0; }   // xHCI nativo desativado nesta arquitetura
 const char* usb_status() { return g_fw_mode ? "modo firmware: USB pelo UEFI" : "ARMv7-A: xHCI nativo desativado"; }
 nvme::Bus*  nvme_bus() { return nullptr; }
 const char* nvme_status() { return g_fw_mode ? "modo firmware: armazenamento pelo UEFI" : "ARMv7-A: NVMe nativo desativado"; }
@@ -260,3 +261,4 @@ int64_t  __stoi64(float f) { return __dtoi64(static_cast<double>(f)); }
 
 } // extern "C"
 #endif
+

@@ -294,3 +294,4 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         }
     }
 }
+

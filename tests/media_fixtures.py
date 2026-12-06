@@ -697,3 +697,4 @@ if __name__ == "__main__":
     make(os.path.join(out, "disk"))
     write_list(out)
     print("midia gerada em", out)
+

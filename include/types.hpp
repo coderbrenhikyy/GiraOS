@@ -172,6 +172,10 @@ inline void cat_u64(char* dst, uint64_t v, size_t max_len) {
     u64_to_str(v, tmp);
     strcat_safe(dst, tmp, max_len);
 }
+inline void cat_i64(char* dst, int64_t v, size_t max_len) {
+    if (v < 0) { strcat_safe(dst, "-", max_len); cat_u64(dst, static_cast<uint64_t>(-(v + 1)) + 1, max_len); }
+    else cat_u64(dst, static_cast<uint64_t>(v), max_len);
+}
 
 // Converte texto decimal (com sinal opcional). Retorna false se invalido.
 inline bool parse_i64(const char* s, int64_t& out) {
@@ -245,3 +249,4 @@ inline int utf8_encode(uint32_t cp, char* out) {
     return 0;
 }
 } // namespace kstd
+

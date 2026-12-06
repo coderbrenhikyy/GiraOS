@@ -15,11 +15,23 @@
 #include "../kernel/crypto/sha2.hpp"
 #include "../kernel/driver_mgr.hpp"
 #include "../arch/power.hpp"
+#include "../arch/cache.hpp"
+#include "../arch/gpu.hpp"
 #include "../kernel/bench.hpp"
+#include "shell_perf.hpp"  // [INTEGRACAO-M3] comando `perf`
+#include "shell_drivers.hpp"  // [INTEGRACAO v2.2] tv cabo / radio FM-AM / wifi / bt
+#include "../kernel/photo/catalog_store.hpp"  // [INTEGRACAO v2.2] presets de radio em /disco
+#include "../kernel/media/hub.hpp"
+#include "../net/wpa2.hpp"
+#include "../arch/bt_hci.hpp"
+#include "../kernel/audio/tap.hpp"
+#include "geo.hpp"
+#include "../arch/hw_detect.hpp"
 #include "app_base.hpp"
+#include "night_schedule.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
-enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE };
+enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE, OPEN_CONNECT, SCREENSHOT, SCREENSHOT_WINDOW, SCREENSHOT_AREA, RECORD, NARRATOR, OPEN_VEDITOR, OPEN_PHOTO };
 
 struct LsOpts { bool longf = false, all = false, human = false; };
 
@@ -68,6 +80,14 @@ public:
     int32_t cursor_cp() const { return static_cast<int32_t>(utf8_count(input_, cursor_)); }
 
     ShellAction take_action() { ShellAction a = action_; action_ = ShellAction::NONE; return a; }
+    // [INTEGRACAO v2.2] Gerentes dos drivers de conectividade (TV a cabo e
+    // radio FM/AM). O Shell e o dono deles: sem backend ligado, respondem
+    // com a mensagem honesta ("nenhum sintonizador detectado"); o boot /
+    // driver_mgr liga o backend real quando houver hardware, e os testes
+    // ligam o backend falso (radiofm::FakeRadio). A Central de
+    // Conectividade recebe os mesmos ponteiros via Desktop::init.
+    tvcable::Manager& tv_cable_manager() { return tv_cable_; }
+    radiofm::Manager& radio_fm_manager() { return radio_fm_; }
     int action_node() const { return action_node_; }
     int action_arg() const { return action_arg_; }
     const char* action_url() const { return action_url_; }
@@ -318,6 +338,7 @@ private:
         else if (is(c, "teclado", "kbd")) cmd_kbd(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "tema", "theme")) cmd_theme(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "fps")) cmd_fps(argc > 1 ? argv[1] : nullptr);
+        else if (is(c, "perf", "desempenho")) cmd_perf(argc, argv);
         else if (is(c, "salvar", "save")) cmd_save();
         else if (is(c, "historico", "history")) cmd_history();
         else if (is(c, "stress", "estresse")) action_ = ShellAction::STRESS;
@@ -333,6 +354,30 @@ private:
         else if (is(c, "sobre", "about")) cmd_about();
         else if (is(c, "rede", "net")) cmd_net(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "ping")) cmd_ping(argc, argv);
+        else if (is(c, "radio", "rádio")) cmd_radio(argc, argv);
+        else if (is(c, "tv", "iptv")) cmd_tv(argc, argv);
+        else if (is(c, "captura", "screenshot")) {
+            action_ = (argc >= 2 && is(argv[1], "janela", "window")) ? ShellAction::SCREENSHOT_WINDOW
+                    : (argc >= 2 && is(argv[1], "area", "área")) ? ShellAction::SCREENSHOT_AREA : ShellAction::SCREENSHOT;
+        }
+        else if (is(c, "gravar", "record")) {   // v1.13: gravar [mp4|gif|area|janela]
+            action_arg_ = 0;
+            if (argc >= 2) {
+                if (is(argv[1], "gif", "gif")) action_arg_ = 1;
+                else if (is(argv[1], "area", "area") || kstd::streq(argv[1], "área")) action_arg_ = 2;
+                else if (is(argv[1], "mp4", "video")) action_arg_ = 0;
+                else if (is(argv[1], "janela", "window")) action_arg_ = 3;   // v1.13: segue a janela em foco
+                else { con_->line("uso: gravar [mp4|gif|area|janela]  (padrão: MP4 com som)", Tone::WARN); return false; }
+            }
+            action_ = ShellAction::RECORD;
+        }
+        else if (is(c, "narrador", "narrator")) cmd_narrator(argc, argv);
+        else if (is(c, "lupa", "magnifier")) cmd_zoom(argc, argv);
+        else if (is(c, "luz", "nightlight")) cmd_night(argc, argv);
+        else if (is(c, "filtro", "colorfilter")) cmd_filter(argc, argv);
+        else if (is(c, "wifi", "wi-fi")) cmd_wireless(true, argc, argv);
+        else if (is(c, "bt", "bluetooth")) cmd_wireless(false, argc, argv);
+        else if (is(c, "conectividade", "connect")) action_ = ShellAction::OPEN_CONNECT;
         else if (is(c, "dns", "nslookup")) { if (need(argc, 2, "dns <nome>")) start_job(NetJob::DNS, argv[1], 0); }
         else if (is(c, "web", "curl")) { if (need(argc, 2, "web <http://...|https://...>")) start_job(NetJob::WEB, argv[1], 0); }
         else if (is(c, "navegador", "browser")) {
@@ -561,12 +606,15 @@ private:
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb bateria audit", Tone::NORMAL);
         con_->line("Energia  : bateria [perfil equilibrado|economia|desempenho]   bloquear reiniciar desligar", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
-        con_->line("Testes   : bench [all|mem|heap|crypto|vfs|gfx]  stress  falha <tipo>  paralelo  drivers  tela", Tone::NORMAL);
+        con_->line("Testes   : bench [all|mem|heap|crypto|vfs|gfx]  stress  falha <tipo>  paralelo  drivers  tela  perf [minimo|medio|maximo]", Tone::NORMAL);
         con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   sha256 <arquivo>", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema/energia na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
         con_->line("Rede     : rede [renovar|arp]  ping <ip|nome> [-c N]  dns <nome>  web <url>  navegador [url]", Tone::NORMAL);
+        con_->line("Conexoes : radio [url|parar|volume N]  tv [url|parar|isdbt N]  wifi [pmk|fw]  bt  bateria [perfil X]  conectividade", Tone::NORMAL);
+        con_->line("Tela     : captura [janela|area]  gravar  lupa [suave|nitida]  filtro [nenhum|cinza|invertido|contraste|deutan]", Tone::NORMAL);
+        con_->line("Luz      : luz [0-100|ligar|desligar|manual|status]  luz agendar 22:00 07:00  luz sol [lat lon]", Tone::NORMAL);
         con_->line("Musica   : tocar <arq|pasta> (sem arg alterna) parar proxima anterior volume <0-100> buscar <seg> fila player", Tone::NORMAL);
         con_->line("Atalhos  : Tab completa, Setas historico, Ctrl+R busca hist., Ctrl+V cola, Ctrl+L limpa, Ctrl+C cancela", Tone::DIM);
     }
@@ -1286,6 +1334,16 @@ private:
                 kstd::strcat_safe(pct, "%", sizeof(pct));
                 kv("Carga", pct, s.pct <= 20 ? Tone::WARN : Tone::OK);
             }
+            if (s.minutes_left >= 0) {
+                char est[64] = "";
+                kstd::cat_u64(est, static_cast<uint64_t>(s.minutes_left / 60), sizeof(est)); kstd::strcat_safe(est, " h ", sizeof(est));
+                kstd::cat_u64(est, static_cast<uint64_t>(s.minutes_left % 60), sizeof(est));
+                kstd::strcat_safe(est, s.state == power::State::CHARGING ? " min para encher" : " min restantes", sizeof(est));
+                kstd::strcat_safe(est, s.estimate_method == 1 ? " (I x V)" : " (regressao da carga)", sizeof(est));
+                kv("Estimativa", est, Tone::ACCENT);
+            }
+            if (s.alert_level) kv("Alerta", s.alert_level >= 3 ? "reserva (<=5%)" : (s.alert_level == 2 ? "critica (<=10%)" : "baixa (<=20%)"), Tone::WARN);
+            if (s.auto_saver_active) kv("Economia", "ligada automaticamente (<=15%)", Tone::WARN);
             if (s.maker[0]) kv("Fabricante", s.maker);
             if (s.model[0]) kv("Modelo", s.model);
             kv("Quimica", power::chemistry_name(s.chemistry));
@@ -1510,7 +1568,7 @@ private:
             {"nulo", FaultKind::NULLPTR, "leitura no endereco 0 (aborto de dados, se a pagina 0 nao estiver mapeada)"},
             {"nx", FaultKind::NX, "execucao de dado gravavel (aborto de instrucao, se o firmware marcou XN)"},
             {"ro", FaultKind::RODATA, "escrita em dado somente leitura (aborto, se o firmware protegeu a imagem)"},
-            {"pilha", FaultKind::STACK, "recursao sem fim (recusado: sem pagina de guarda no ARM64)"},
+            {"pilha", FaultKind::STACK, "recursao sem fim (pagina de guarda + pilha de emergencia da CPU)"},
         };
 #else
         static constexpr K KINDS[] = {
@@ -1527,12 +1585,6 @@ private:
             con_->line("falha: exige multitarefa preemptiva (modo nativo)", Tone::ERR);
             return;
         }
-#if defined(__aarch64__)
-        if (kind && is(kind, "pilha")) {
-            con_->line("falha pilha: no ARM64 as pilhas nao tem pagina de guarda (tabelas de pagina do firmware); o estouro invadiria a pilha vizinha, entao o teste e recusado", Tone::ERR);
-            return;
-        }
-#endif
         if (kind && is(kind, "nucleo")) {
 #if defined(__aarch64__)
             con_->line("provocando BRK na thread da interface: o sistema vai parar com a tela de panico", Tone::WARN);
@@ -1894,6 +1946,21 @@ private:
         kv("Sistema", GIRAOS_NOME " (bare-metal, UEFI)");
         kv("Arquitetura", hal::arch_name());
         kv("CPU", bi.cpu_vendor);
+#if defined(__x86_64__)
+        // v2.1: topologia de caches L1/L2/L3 (CPUID folha 4 / 0x8000001D) e GPU
+        // detectada por PCI, com fallback honesto para GOP quando nao ha driver.
+        cache::detect();
+        {
+            char cb[256];
+            if (cache::format_cache(cb, sizeof(cb))) kv("Cache L1/L2/L3", cb);
+        }
+        gpu::detect(pci::system_access(bi), bi.fb.base_addr != 0);
+        {
+            char gb[256];
+            gpu::format_gpu(gb, sizeof(gb));
+            kv("GPU", gb);
+        }
+#endif
         v[0] = '\0';
         uint32_t cpus = hal::cpu_count();
         if (cpus) {
@@ -2016,6 +2083,40 @@ private:
     void cmd_fps(const char* arg) {
         if (arg) ctx_.settings->show_fps = is(arg, "on", "ligar");
         con_->line(ctx_.settings->show_fps ? "contador de FPS: ligado" : "contador de FPS: desligado");
+    }
+
+    // [INTEGRACAO-M3 + v2.2] `perf [minimo|medio|maximo|host]`: painel de
+    // desempenho (kernel/perf_profiler.hpp + ui/perf_panel.hpp via
+    // ui/shell_perf.hpp). Quadro medido ao vivo (SystemStats::frame_us) e
+    // gargalo classificado ao vivo (quadro + cpu_pct medidos; GPU/IO sem
+    // medida por quadro nao sao classificados). Resolucao do framebuffer
+    // real (BootInfo::fb) e GPU detectada no boot (gpu::info()). Abertura
+    // de app sem medicao ao vivo neste Shell (mostra "n/d") — a medicao
+    // real vive em tests/run_perf.cpp.
+    void cmd_perf(int argc, char** argv) {
+        perf::Perfil p = shellperf::perfil_detectado(hal::cpu_count(), ctx_.info->total_ram_bytes);
+        if (argc > 1) {
+            perf::Perfil pedido = perf::Perfil::Minimo;
+            if (!shellperf::perfil_por_nome(argv[1], pedido)) {
+                con_->line("uso: perf [minimo|medio|maximo|host]", Tone::WARN);
+                return;
+            }
+            p = pedido;
+        }
+        shellperf::Medidas m;
+        if (ctx_.stats) {
+            m.quadro_ms = (double)ctx_.stats->frame_us / 1000.0;
+            m.cpu_pct = (double)ctx_.stats->cpu_pct_x10 / 10.0;
+        }
+        shellperf::LineSink sink;
+        sink.ctx = con_;
+        sink.line = [](void* c, const char* t, int) { static_cast<Console*>(c)->line(t); };
+        const char* gpu_nome = gpu::info().kind == gpu::Kind::NONE ? nullptr : gpu::kind_name(gpu::info().kind);
+        shellperf::imprimir_painel(sink, p, m.quadro_ms, -1.0, shellperf::classificar_ao_vivo(m),
+                                   ctx_.info ? ctx_.info->fb.width : 0, ctx_.info ? ctx_.info->fb.height : 0,
+                                   gpu_nome);
+        con_->line("abertura de app: sem medicao ao vivo (ver tests/run_perf.cpp)", Tone::DIM);
+        con_->line("gargalo ao vivo: quadro + CPU medidos; GPU/IO sem medida por quadro", Tone::DIM);
     }
 
     void cmd_save() {
@@ -2197,6 +2298,364 @@ private:
         kstd::cat_u64(v, st.tx_failed, sizeof(v)); kstd::strcat_safe(v, " falhas de envio", sizeof(v));
         kv("Erros", v, (st.rx_bad_checksum || st.tx_failed) ? Tone::WARN : Tone::DIM);
         kv("Aleatoriedade", crypto::rng().status(), crypto::rng().strength() == crypto::Rng::Strength::HARDWARE ? Tone::NORMAL : Tone::WARN);
+    }
+
+    // ---- v1.9: radio, TV e radios sem fio
+    void cmd_radio(int argc, char** argv) {
+        // [INTEGRACAO v2.2] Radio FM/AM pelo sintonizador (shelldrv, com os
+        // gerentes do Shell); o resto continua sendo radio pela Internet.
+        if (argc >= 2 && (is(argv[1], "fm") || is(argv[1], "am") || is(argv[1], "rds"))) {
+            shelldrv::cmd_radio_fm(radio_fm_, argc, argv, drv_sink());
+            if (argc >= 4 && is(argv[1], "fm") && is(argv[2], "salvar") && ctx_.fs &&
+                persist::save_radio_presets(*ctx_.fs, radio_fm_.presets))
+                con_->line("Presets de radio salvos em /disco/config/radio_presets.txt.", Tone::DIM);
+            return;
+        }
+        media::Hub& h = media::hub();
+        audio::RadioPlayer& r = h.radio();
+        net::Stack& s = netstack();
+        if (argc >= 2 && is(argv[1], "parar", "stop")) { r.stop(s); con_->line("Rádio parado.", Tone::OK); return; }
+        if (argc >= 2 && is(argv[1], "volume", "vol")) {
+            int64_t v = 0;
+            if (argc < 3 || !kstd::parse_i64(argv[2], v) || v < 0 || v > 100) { con_->line("uso: radio volume 0..100", Tone::WARN); return; }
+            r.set_volume(static_cast<int>(v)); h.tv().set_volume(static_cast<int>(v)); con_->line("Volume ajustado.", Tone::OK); return;
+        }
+        if (argc >= 2 && (kstd::starts_with(argv[1], "http://") || kstd::starts_with(argv[1], "https://"))) {
+            if (!s.has_nic()) { con_->line("radio: nenhuma placa de rede", Tone::ERR); return; }
+            h.play_radio(s, argv[1]);
+            con_->line("Conectando à estação… (radio = estado, radio parar)", Tone::OK);
+            return;
+        }
+        if (argc >= 2 && !is(argv[1], "status", "estado")) { con_->line("uso: radio [<url http(s)|.m3u|.pls>] | parar | volume N | status", Tone::WARN); return; }
+        con_->line("=== Rádio pela Internet ===", Tone::ACCENT);
+        kv("Estado", r.state() == audio::RadioState::FAILED ? r.error() : audio::radio_state_name(r.state()), r.state() == audio::RadioState::FAILED ? Tone::ERR : Tone::NORMAL);
+        if (r.state() == audio::RadioState::STOPPED) return;
+        if (r.station()[0]) kv("Estação", r.station());
+        if (r.title()[0]) kv("Tocando", r.title(), Tone::OK);
+        char v[96] = "";
+        if (r.codec()[0]) { kstd::strcat_safe(v, r.codec(), sizeof(v)); kstd::strcat_safe(v, " · ", sizeof(v)); }
+        kstd::cat_u64(v, r.bitrate(), sizeof(v)); kstd::strcat_safe(v, " kbit/s · ", sizeof(v)); kstd::cat_u64(v, r.sample_rate(), sizeof(v)); kstd::strcat_safe(v, " Hz", sizeof(v));
+        kv("Fluxo", v);
+        v[0] = 0; kstd::cat_u64(v, r.bytes_in() >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB recebidos · buffer ", sizeof(v)); kstd::cat_u64(v, r.buffered() >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB · ", sizeof(v));
+        kstd::cat_u64(v, r.metadata_blocks(), sizeof(v)); kstd::strcat_safe(v, " blocos ICY", sizeof(v));
+        kv("Rede", v);
+        v[0] = 0; kstd::cat_u64(v, r.underruns(), sizeof(v)); kstd::strcat_safe(v, " falta(s) de dados · ", sizeof(v)); kstd::cat_u64(v, static_cast<uint64_t>(r.retries()), sizeof(v)); kstd::strcat_safe(v, " reconexão(ões)", sizeof(v));
+        kv("Saúde", v, r.underruns() ? Tone::WARN : Tone::OK);
+    }
+    // v1.11: luz noturna e filtros de cor (aplicados no compositor; "salvar" grava na NVRAM)
+    void apply_fx() {
+        if (!ctx_.gfx) return;
+        uint8_t eff = nsched::effective(*ctx_.settings, now_local(*ctx_.info, *ctx_.settings, ctx_.stats->uptime_sec));
+        ctx_.gfx->set_display_fx(eff, ctx_.settings->color_filter);
+        ctx_.gfx->set_zoom_smooth(ctx_.settings->zoom_smooth);
+    }
+    // "22:00" ou "7" -> passo de 15 min (0..95). -1 se invalido.
+    static int parse_hm_q(const char* t) {
+        int64_t h = 0, m = 0;
+        char buf[8]; size_t n = kstd::strlen(t);
+        if (n == 0 || n > 5) return -1;
+        kstd::strcpy_safe(buf, t, sizeof(buf));
+        char* colon = nullptr;
+        for (char* q = buf; *q; ++q) if (*q == ':' || *q == 'h') { colon = q; break; }
+        if (colon) { *colon = 0; if (colon[1] && !kstd::parse_i64(colon + 1, m)) return -1; }
+        if (!kstd::parse_i64(buf, h) || h < 0 || h > 23 || m < 0 || m > 59) return -1;
+        return static_cast<int>((h * 60 + m + 7) / 15) % 96;
+    }
+    void cmd_zoom(int argc, char** argv) {
+        Settings& st = *ctx_.settings;
+        if (argc >= 2) {
+            if (is(argv[1], "suave", "smooth")) st.zoom_smooth = true;
+            else if (is(argv[1], "nitida", "nítida")) st.zoom_smooth = false;
+            else { con_->line("uso: lupa [suave|nitida]  (Win + / Win - ampliam; Win+Esc desliga)", Tone::WARN); return; }
+            apply_fx();
+        }
+        con_->line(st.zoom_smooth ? "Lupa: suave (interpolação bilinear)" : "Lupa: nítida (vizinho mais próximo)", Tone::OK);
+    }
+    // v1.13: Narrador (leitor de tela com voz sintetizada em pt-BR)
+    void cmd_narrator(int argc, char** argv) {
+        audio::Narrator& n = audio::narrator();
+        if (argc >= 2 && (is(argv[1], "ligar", "on"))) action_arg_ = 1, action_ = ShellAction::NARRATOR;
+        else if (argc >= 2 && (is(argv[1], "desligar", "off"))) action_arg_ = 0, action_ = ShellAction::NARRATOR;
+        else if (argc >= 3 && is(argv[1], "falar", "say")) {
+            char t[160] = "";
+            for (int i = 2; i < argc; ++i) { if (i > 2) kstd::strcat_safe(t, " ", sizeof(t)); kstd::strcat_safe(t, argv[i], sizeof(t)); }
+            bool ok = n.say(t, true);
+            char m[96] = "Falando: "; kstd::cat_u64(m, ok ? n.length() * 1000 / tts::FS : 0, sizeof(m)); kstd::strcat_safe(m, " ms de voz", sizeof(m));
+            con_->line(ok ? m : "narrador: nada para falar", ok ? Tone::OK : Tone::WARN);
+        } else if (argc >= 3 && is(argv[1], "voz", "voice")) {
+            if (is(argv[2], "feminina", "female")) n.voice.f0 = 205; else if (is(argv[2], "masculina", "male")) n.voice.f0 = 118;
+            else { con_->line("uso: narrador voz feminina|masculina", Tone::WARN); return; }
+            con_->line("Voz do Narrador alterada", Tone::OK);
+        } else if (argc >= 3 && is(argv[1], "velocidade", "rate")) {
+            int64_t v = 0;
+            if (!kstd::parse_i64(argv[2], v) || v < 50 || v > 250) { con_->line("uso: narrador velocidade 50..250 (%)", Tone::WARN); return; }
+            n.voice.rate = static_cast<double>(v) / 100.0;
+            con_->line("Velocidade do Narrador alterada", Tone::OK);
+        } else if (argc >= 2 && is(argv[1], "fonemas", "phonemes")) {
+            char t[160] = "", ph[256];
+            for (int i = 2; i < argc; ++i) { if (i > 2) kstd::strcat_safe(t, " ", sizeof(t)); kstd::strcat_safe(t, argv[i], sizeof(t)); }
+            tts::phoneme_string(t, ph, sizeof(ph));
+            con_->line(ph, Tone::NORMAL);
+        } else {
+            char m[128] = "Narrador: ";
+            kstd::strcat_safe(m, n.enabled ? "ligado" : "desligado", sizeof(m));
+            kstd::strcat_safe(m, " · voz ", sizeof(m)); kstd::strcat_safe(m, n.voice.f0 > 160 ? "feminina" : "masculina", sizeof(m));
+            kstd::strcat_safe(m, " · ", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(n.spoken), sizeof(m)); kstd::strcat_safe(m, " falas", sizeof(m));
+            con_->line(m, Tone::NORMAL);
+            con_->line("uso: narrador ligar|desligar|falar <texto>|voz feminina|masculina|velocidade <50-250>|fonemas <texto>  · atalho Win+Ctrl+Enter", Tone::NORMAL);
+        }
+    }
+    // v1.13: "luz local <cidade>" | "luz local auto" | "luz local" (mostra a cidade mais proxima)
+    void cmd_night_local(int argc, char** argv) {
+        Settings& st = *ctx_.settings;
+        int ci = -1;
+        if (argc >= 3 && is(argv[2], "auto", "auto")) {
+            ci = geo::by_timezone(st.tz_offset_min);
+            if (ci < 0) { con_->line("luz local auto: nenhuma cidade conhecida no fuso atual; use 'luz local <cidade>'", Tone::WARN); return; }
+        } else if (argc >= 3) {
+            char q[96] = "";
+            for (int i = 2; i < argc; ++i) { if (i > 2) kstd::strcat_safe(q, " ", sizeof(q)); kstd::strcat_safe(q, argv[i], sizeof(q)); }
+            ci = geo::find(q);
+            if (ci < 0) { con_->line("Cidade não encontrada (há 69 na base: capitais do Brasil e grandes cidades do mundo)", Tone::WARN); return; }
+        } else {
+            double km = 0;
+            int nc = geo::nearest(st.night_lat, st.night_lon, &km);
+            char m[160] = "Posição: lat ";
+            kstd::cat_i64(m, st.night_lat, sizeof(m)); kstd::strcat_safe(m, ", lon ", sizeof(m)); kstd::cat_i64(m, st.night_lon, sizeof(m));
+            kstd::strcat_safe(m, " · mais próxima: ", sizeof(m)); kstd::strcat_safe(m, geo::CITIES[nc].name, sizeof(m));
+            kstd::strcat_safe(m, " (", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(km + 0.5), sizeof(m)); kstd::strcat_safe(m, " km)", sizeof(m));
+            con_->line(m, Tone::NORMAL);
+            con_->line("uso: luz local <cidade> | luz local auto (pelo fuso)", Tone::NORMAL);
+            return;
+        }
+        const geo::City& c = geo::CITIES[ci];
+        st.night_lat = static_cast<int8_t>(geo::round_deg(c.lat_c100));
+        st.night_lon = static_cast<int16_t>(geo::round_deg(c.lon_c100));
+        st.night_mode = nsched::SUN;
+        if (!st.night_light) st.night_light = 50;
+        apply_fx();
+        char m[160] = "Local: ";
+        kstd::strcat_safe(m, c.name, sizeof(m)); kstd::strcat_safe(m, " (", sizeof(m)); kstd::strcat_safe(m, c.region, sizeof(m)); kstd::strcat_safe(m, ")", sizeof(m));
+        if (c.tz_min != st.tz_offset_min) kstd::strcat_safe(m, " · aviso: fuso da cidade difere do relógio", sizeof(m));
+        con_->line(m, Tone::OK);
+    }
+    void cmd_night(int argc, char** argv) {
+        Settings& st = *ctx_.settings;
+        if (argc >= 2 && !is(argv[1], "status", "estado")) {
+            if (is(argv[1], "desligar", "off")) { st.night_mode = nsched::MANUAL; st.night_light = 0; }
+            else if (is(argv[1], "ligar", "on")) { st.night_mode = nsched::MANUAL; st.night_light = st.night_light ? st.night_light : 50; }
+            else if (is(argv[1], "manual", "manual")) st.night_mode = nsched::MANUAL;
+            else if (is(argv[1], "agendar", "schedule")) {
+                int a = argc >= 4 ? parse_hm_q(argv[2]) : -1, b = argc >= 4 ? parse_hm_q(argv[3]) : -1;
+                if (a < 0 || b < 0 || a == b) { con_->line("uso: luz agendar <início HH:MM> <fim HH:MM>  (ex.: luz agendar 22:00 07:00)", Tone::WARN); return; }
+                st.night_mode = nsched::FIXED; st.night_from = static_cast<uint8_t>(a); st.night_to = static_cast<uint8_t>(b);
+                if (!st.night_light) st.night_light = 50;
+            } else if (is(argv[1], "local", "location")) {
+                cmd_night_local(argc, argv);
+                if (argc < 3) return;
+            } else if (is(argv[1], "sol", "sun")) {
+                if (argc >= 4) {
+                    int64_t la = 0, lo = 0;
+                    if (!kstd::parse_i64(argv[2], la) || !kstd::parse_i64(argv[3], lo) || la < -90 || la > 90 || lo < -180 || lo > 180) {
+                        con_->line("uso: luz sol [latitude longitude]  em graus inteiros (Rio: -23 -43)", Tone::WARN); return;
+                    }
+                    st.night_lat = static_cast<int8_t>(la); st.night_lon = static_cast<int16_t>(lo);
+                }
+                st.night_mode = nsched::SUN;
+                if (!st.night_light) st.night_light = 50;
+            } else {
+                int64_t v = 0;
+                if (!kstd::parse_i64(argv[1], v) || v < 0 || v > 100) { con_->line("uso: luz [0-100|ligar|desligar|manual|status] | luz agendar HH:MM HH:MM | luz sol [lat lon]", Tone::WARN); return; }
+                if (st.night_mode != nsched::MANUAL && v == 0) v = 1;   // agendada: 0 desligaria a agenda inteira
+                st.night_light = static_cast<uint8_t>(v);
+            }
+            apply_fx();
+        }
+        wallclock::DateTime now = now_local(*ctx_.info, st, ctx_.stats->uptime_sec);
+        uint8_t eff = nsched::effective(st, now);
+        char m[128] = "Luz noturna: ";
+        if (eff) {
+            kstd::cat_u64(m, eff, sizeof(m)); kstd::strcat_safe(m, "% (", sizeof(m));
+            kstd::cat_u64(m, static_cast<uint64_t>(dfx::night_kelvin(eff)), sizeof(m)); kstd::strcat_safe(m, " K)", sizeof(m));
+        } else kstd::strcat_safe(m, "desligada", sizeof(m));
+        kstd::strcat_safe(m, " · modo ", sizeof(m)); kstd::strcat_safe(m, nsched::mode_name(st.night_mode), sizeof(m));
+        con_->line(m, eff ? Tone::OK : Tone::NORMAL);
+        int32_t a = 0, b = 0;
+        if (st.night_mode != nsched::MANUAL) {
+            char l[128] = "", t1[8], t2[8];
+            if (nsched::window_of(st, now, a, b)) {
+                nsched::fmt_hm(a, t1, sizeof(t1)); nsched::fmt_hm(b, t2, sizeof(t2));
+                kstd::strcpy_safe(l, "Agenda: das ", sizeof(l)); kstd::strcat_safe(l, t1, sizeof(l)); kstd::strcat_safe(l, " às ", sizeof(l)); kstd::strcat_safe(l, t2, sizeof(l));
+                kstd::strcat_safe(l, " · intensidade ", sizeof(l)); kstd::cat_u64(l, st.night_light, sizeof(l)); kstd::strcat_safe(l, "% · transição de 30 min", sizeof(l));
+            } else kstd::strcpy_safe(l, "Agenda: sem noite hoje (dia polar)", sizeof(l));
+            con_->line(l, Tone::NORMAL);
+            if (st.night_mode == nsched::SUN) {
+                nsched::SunTimes sn = nsched::sun_times(nsched::day_of_year(now.year, now.month, now.day), st.night_lat, st.night_lon, st.tz_offset_min);
+                char l2[96] = "Sol: nasce ";
+                nsched::fmt_hm(sn.rise_min, t1, sizeof(t1)); nsched::fmt_hm(sn.set_min, t2, sizeof(t2));
+                kstd::strcat_safe(l2, t1, sizeof(l2)); kstd::strcat_safe(l2, " · põe ", sizeof(l2)); kstd::strcat_safe(l2, t2, sizeof(l2));
+                kstd::strcat_safe(l2, " (lat ", sizeof(l2)); kstd::cat_i64(l2, st.night_lat, sizeof(l2)); kstd::strcat_safe(l2, ", lon ", sizeof(l2)); kstd::cat_i64(l2, st.night_lon, sizeof(l2)); kstd::strcat_safe(l2, ")", sizeof(l2));
+                con_->line(l2, Tone::NORMAL);
+            }
+        }
+    }
+    void cmd_filter(int argc, char** argv) {
+        Settings& st = *ctx_.settings;
+        if (argc >= 2) {
+            static const char* const N[dfx::FILTER_COUNT][2] = {{"nenhum", "none"}, {"cinza", "gray"}, {"invertido", "invert"}, {"contraste", "contrast"}, {"deutan", "deuteranopia"}};
+            int f = -1;
+            for (int i = 0; i < dfx::FILTER_COUNT; ++i) if (is(argv[1], N[i][0], N[i][1])) f = i;
+            if (f < 0) { con_->line("uso: filtro [nenhum|cinza|invertido|contraste|deutan]", Tone::WARN); return; }
+            st.color_filter = static_cast<uint8_t>(f);
+            apply_fx();
+        }
+        char m[80] = "Filtro de cor: ";
+        kstd::strcat_safe(m, dfx::filter_name(st.color_filter), sizeof(m));
+        con_->line(m, st.color_filter ? Tone::OK : Tone::NORMAL);
+    }
+    void cmd_tv(int argc, char** argv) {
+        // [INTEGRACAO v2.2] TV a cabo pelo sintonizador (shelldrv); o resto
+        // continua sendo IPTV (abaixo). "tv cabo epg" nao lista eventos: o
+        // Manager nao armazena EPG (ver persist::EpgGuide / catalog_store).
+        if (argc >= 2 && is(argv[1], "cabo")) {
+            shelldrv::cmd_tv_cable(tv_cable_, argc, argv, drv_sink());
+            return;
+        }
+        media::Hub& h = media::hub();
+        iptv::TvPlayer& tv = h.tv();
+        net::Stack& s = netstack();
+        if (argc >= 2 && is(argv[1], "parar", "stop")) { tv.stop(s); con_->line("TV parada.", Tone::OK); return; }
+        if (argc >= 2 && (kstd::starts_with(argv[1], "http://") || kstd::starts_with(argv[1], "https://"))) {
+            if (!s.has_nic()) { con_->line("tv: nenhuma placa de rede", Tone::ERR); return; }
+            h.play_tv(s, argv[1]);
+            con_->line("Abrindo o canal… a imagem aparece no app Conectividade (aba TV).", Tone::OK);
+            action_ = ShellAction::OPEN_CONNECT;
+            return;
+        }
+        if (argc >= 2 && is(argv[1], "isdbt", "sbtvd")) {
+            int64_t ch = 0;
+            if (argc < 3 || !kstd::parse_i64(argv[2], ch) || ch < 7 || ch > 51) {
+                con_->line("uso: tv isdbt <canal 7..51> (ABNT NBR 15601, Brasil)", Tone::WARN); return;
+            }
+            uint32_t khz = wdb::isdbt_br_channel_khz(static_cast<int>(ch));
+            char msg[128] = "Canal "; kstd::cat_u64(msg, static_cast<uint64_t>(ch), sizeof(msg));
+            kstd::strcat_safe(msg, ch <= 13 ? " (VHF) -> " : " (UHF) -> ", sizeof(msg));
+            kstd::cat_u64(msg, khz / 1000u, sizeof(msg)); kstd::strcat_safe(msg, ",", sizeof(msg));
+            kstd::cat_u64(msg, khz % 1000u, sizeof(msg)); kstd::strcat_safe(msg, " MHz (6 MHz, ABNT NBR 15601)", sizeof(msg));
+            con_->line(msg, Tone::OK);
+            return;
+        }
+        if (argc >= 2 && !is(argv[1], "status", "estado")) { con_->line("uso: tv [<url .m3u8|.ts|.m3u>] | parar | status | isdbt <7..51>", Tone::WARN); return; }
+        con_->line("=== TV pela Internet (IPTV) ===", Tone::ACCENT);
+        kv("Estado", tv.state() == iptv::TvState::FAILED ? tv.error() : iptv::tv_state_name(tv.state()), tv.state() == iptv::TvState::FAILED ? Tone::ERR : Tone::NORMAL);
+        if (tv.state() == iptv::TvState::STOPPED) return;
+        char v[128] = "";
+        kstd::cat_u64(v, static_cast<uint64_t>(tv.frame_w()), sizeof(v)); kstd::strcat_safe(v, "x", sizeof(v)); kstd::cat_u64(v, static_cast<uint64_t>(tv.frame_h()), sizeof(v));
+        kstd::strcat_safe(v, " · ", sizeof(v)); kstd::cat_u64(v, tv.frames(), sizeof(v)); kstd::strcat_safe(v, " quadros · áudio ", sizeof(v)); kstd::strcat_safe(v, tv.audio_codec(), sizeof(v));
+        if (tv.is_fmp4()) kstd::strcat_safe(v, " · fMP4", sizeof(v));
+        if (tv.is_aes128()) kstd::strcat_safe(v, " · AES-128", sizeof(v));
+        if (tv.has_separate_audio()) kstd::strcat_safe(v, " · áudio sep.", sizeof(v));
+        kv("Vídeo", v);
+        const bcast::TsStats& st = tv.ts_stats();
+        v[0] = 0; kstd::cat_u64(v, st.packets, sizeof(v)); kstd::strcat_safe(v, " pacotes TS · ", sizeof(v)); kstd::cat_u64(v, st.cc_errors, sizeof(v)); kstd::strcat_safe(v, " perdas CC · ", sizeof(v));
+        kstd::cat_u64(v, st.crc_errors, sizeof(v)); kstd::strcat_safe(v, " CRC ruins · ", sizeof(v)); kstd::cat_u64(v, tv.segments(), sizeof(v)); kstd::strcat_safe(v, " segmentos", sizeof(v));
+        kv("Transporte", v, st.cc_errors || st.crc_errors ? Tone::WARN : Tone::OK);
+        if (tv.encrypted()) {
+            v[0] = 0; kstd::strcat_safe(v, "AES-128-CBC · ", sizeof(v)); kstd::cat_u64(v, tv.decrypted_segments(), sizeof(v));
+            kstd::strcat_safe(v, " segmentos decifrados · ", sizeof(v)); kstd::strcat_safe(v, tv.key_hardware() ? "AES-NI (hardware)" : "software", sizeof(v));
+            kv("Cifragem", v, Tone::OK);
+        }
+        if (tv.alt_audio()) kv("Faixa de áudio", tv.alt_audio_error()[0] ? tv.alt_audio_error() : (tv.alt_audio_name()[0] ? tv.alt_audio_name() : "separada"), tv.alt_audio_error()[0] ? Tone::WARN : Tone::OK);
+    }
+    void cmd_wireless(bool wifi, int argc, char** argv) {
+        // [INTEGRACAO v2.2] "wifi status" / "bt status": estado e firmware
+        // via shelldrv, a partir do primeiro radio do inventario. Sem radio,
+        // o Device/Controller vazio responde "sem dispositivo" — nunca um
+        // estado inventado. Associator/Transport sem vinculo relatam
+        // "nao conectado" / sem pares (o vinculo real e do driver_mgr).
+        if (argc >= 2 && is(argv[1], "status", "estado")) {
+            hw::Inventory& inv = hw::inventory();
+            if (wifi) {
+                wifidet::Device d{};
+                for (int i = 0; i < inv.radio_count(); ++i) {
+                    const hw::RadioDev& r = inv.radio(i);
+                    if (!wdb::is_wifi(r.kind)) continue;
+                    wifidet::from_chip(d, r.usb, r.vid, r.pid, 0, 0, 0, r.chip);
+                    break;
+                }
+                wifiassoc::Associator a;
+                shelldrv::cmd_wifi_status(d, a, drv_sink());
+            } else {
+                btdet::Controller c{};
+                for (int i = 0; i < inv.radio_count(); ++i) {
+                    const hw::RadioDev& r = inv.radio(i);
+                    if (!wdb::is_bt(r.kind)) continue;
+                    btdet::from_chip(c, r.usb, r.vid, r.pid, r.chip);
+                    break;
+                }
+                bthci::Transport t;
+                shelldrv::cmd_bt_status(c, t, drv_sink());
+            }
+            return;
+        }
+        if (wifi && argc >= 2 && is(argv[1], "pmk")) {
+            if (argc < 4) { con_->line("uso: wifi pmk <ssid> <senha>", Tone::WARN); return; }
+            uint8_t pmk[32];
+            wpa2::derive_pmk(argv[3], argv[2], pmk);
+            static const char hx[] = "0123456789abcdef";
+            char out[72] = "";
+            for (int i = 0; i < 32; ++i) { out[2 * i] = hx[pmk[i] >> 4]; out[2 * i + 1] = hx[pmk[i] & 0x0F]; }
+            out[64] = 0;
+            kv("PMK (WPA2-PSK)", out, Tone::OK);
+            return;
+        }
+        if (wifi && argc >= 2 && is(argv[1], "fw", "firmware")) {
+            if (argc < 3 || !ctx_.fs) { con_->line("uso: wifi fw <arquivo>", Tone::WARN); return; }
+            kbuf fwb; uint8_t h[32] = {};
+            if (!wpa2::load_firmware(*ctx_.fs, argv[2], fwb, h)) {
+                con_->line("Firmware não encontrado em /disco/firmware/ nem /firmware/.", Tone::WARN); return;
+            }
+            static const char hx[] = "0123456789abcdef";
+            char msg[128] = ""; kstd::cat_u64(msg, fwb.size, sizeof(msg)); kstd::strcat_safe(msg, " bytes · SHA-256 ", sizeof(msg));
+            size_t base = kstd::strlen(msg);
+            for (int i = 0; i < 8 && base + 2 < sizeof(msg); ++i) { msg[base++] = hx[h[i] >> 4]; msg[base++] = hx[h[i] & 0x0F]; }
+            msg[base] = 0;
+            kv(argv[2], msg, Tone::OK);
+            fwb.release();
+            return;
+        }
+        hw::Inventory& inv = hw::inventory();
+        con_->line(wifi ? "=== Wi-Fi ===" : "=== Bluetooth ===", Tone::ACCENT);
+        int n = 0;
+        for (int i = 0; i < inv.radio_count(); ++i) {
+            const hw::RadioDev& d = inv.radio(i);
+            if (wifi ? !wdb::is_wifi(d.kind) : !wdb::is_bt(d.kind)) continue;
+            ++n;
+            char v[200];
+            kstd::strcpy_safe(v, d.usb ? "USB " : "PCIe ", sizeof(v)); kstd::strcat_safe(v, d.hw_id, sizeof(v));
+            if (d.chip) {
+                kstd::strcat_safe(v, " · driver ", sizeof(v)); kstd::strcat_safe(v, d.chip->driver, sizeof(v));
+                if (d.chip->firmware[0]) {
+                    kstd::strcat_safe(v, " · fw ", sizeof(v)); kstd::strcat_safe(v, d.chip->firmware, sizeof(v));
+                    if (ctx_.fs) {
+                        kbuf tmp;
+                        bool ok = wpa2::load_firmware(*ctx_.fs, d.chip->firmware, tmp, nullptr);
+                        tmp.release();
+                        kstd::strcat_safe(v, ok ? " [OK]" : " [ausente]", sizeof(v));
+                    }
+                }
+            }
+            kv(d.name, v, Tone::OK);
+        }
+        if (!n) con_->line(wifi ? "Nenhum adaptador Wi-Fi detectado." : "Nenhum adaptador Bluetooth detectado.", Tone::DIM);
+        if (wifi) {
+            kv("Motor WPA2-PSK", "PBKDF2-SHA1 · PRF-384 · 4-Way Handshake · CCMP-AES (ativo)", Tone::OK);
+            net::Stack& s = netstack();
+            kv("Rede ativa", s.up() ? s.nic_name() : "desconectada", s.up() ? Tone::OK : Tone::WARN);
+        } else {
+            kv("Pilha BT", "HCI USB · ACL/L2CAP · SBC A2DP", Tone::OK);
+            kv("HCI USB", "Reset/Version/BD_ADDR/Inquiry/EIR", Tone::DIM);
+        }
     }
 
     void cmd_ping(int argc, char** argv) {
@@ -2450,6 +2909,21 @@ private:
     char         action_url_[320] = "";
     int          action_node_ = -1;
     int          action_arg_ = 0;
+    tvcable::Manager tv_cable_{};   // [INTEGRACAO v2.2] ver tv_cable_manager()
+    radiofm::Manager radio_fm_{};   // [INTEGRACAO v2.2] ver radio_fm_manager()
+
+    // Adaptador Console <- shelldrv::LineSink. Os tons do shelldrv sao
+    // 0 normal / 1 ok / 2 aviso / 3 erro e NAO coincidem com a ordem do
+    // enum Tone (NORMAL=0, ACCENT=1, OK=2, WARN=3, ERR=4): mapear aqui.
+    shelldrv::LineSink drv_sink() {
+        return shelldrv::LineSink{con_, [](void* ctx, const char* text, int tone) {
+            Tone t = Tone::NORMAL;
+            if (tone == 1) t = Tone::OK;
+            else if (tone == 2) t = Tone::WARN;
+            else if (tone == 3) t = Tone::ERR;
+            static_cast<Console*>(ctx)->line(text, t);
+        }};
+    }
 
     int need_node(const char* path) {
         int n = ctx_.fs->resolve(path, cwd_);
@@ -2544,6 +3018,25 @@ private:
             if (action_node_ >= 0) action_ = ShellAction::OPEN_IDE;
             return true;
         }
+        // [INTEGRACAO v2.2] Editores high-end: `veditor [projeto.vedit|video]`
+        // e `foto [imagem]`. Sem argumento abrem vazios (projeto padrao /
+        // sem foto); o desktop abre a janela (OPEN_VEDITOR / OPEN_PHOTO).
+        if (is(c, "veditor", "video")) {
+            if (argc > 1) {
+                action_node_ = need_node(argv[1]);
+                if (action_node_ < 0) return true;
+            } else action_node_ = -1;
+            action_ = ShellAction::OPEN_VEDITOR;
+            return true;
+        }
+        if (is(c, "foto", "photo")) {
+            if (argc > 1) {
+                action_node_ = need_node(argv[1]);
+                if (action_node_ < 0) return true;
+            } else action_node_ = -1;
+            action_ = ShellAction::OPEN_PHOTO;
+            return true;
+        }
         if (is(c, "abrir", "open")) {                // abre o arquivo no app padrao (video no Revela, foto em Imagens...)
             if (!need(argc, 2, "abrir <arquivo>")) return true;
             action_node_ = need_node(argv[1]);
@@ -2588,3 +3081,4 @@ private:
         return false;
     }
 };
+

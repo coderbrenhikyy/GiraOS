@@ -170,3 +170,4 @@ private:
     size_t   heap_offset_  = 0;
     size_t   peak_         = 0;
 };
+

@@ -324,3 +324,4 @@ void test_v14() {
               "v14 drvmgr: verifica SHA-256, instala em /disco/drivers e aplica otimizacao no kernel");
     }
 }
+

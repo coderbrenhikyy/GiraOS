@@ -81,3 +81,4 @@ inline void for_each(ConfigAccess& a, F&& fn, int max_bus = 16) {
             }
 }
 } // namespace pci
+

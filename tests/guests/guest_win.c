@@ -21,3 +21,4 @@ void start(void) {
     MessageBoxA(0, "Ola GiraOS", "Titulo", 0);
     ExitProcess(7);
 }
+

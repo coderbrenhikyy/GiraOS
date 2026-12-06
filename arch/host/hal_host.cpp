@@ -3,6 +3,8 @@
 #include "../hal.hpp"
 #include "../cpu.hpp"
 #include "hal_host.hpp"
+#include "../../kernel/cache_tune.hpp"  // [INTEGRACAO v2.2] cache::detect() no boot
+#include "../gpu.hpp"  // [INTEGRACAO v2.2] gpu::detect() no boot (sem PCI no host)
 
 namespace {
 uint64_t   g_now = 0;
@@ -52,7 +54,15 @@ uint64_t host_serial_bytes() { return g_serial_bytes; }
 uint32_t host_reboot_requests() { return g_reboots; }
 
 namespace hal {
-void        init(const BootInfo&) { cpu::detect(false); }
+// [INTEGRACAO v2.2] Boot (host): mesmo caminho das HALs bare-metal —
+// cache detectada por CPUID real + soc::tune(); GPU sem acesso PCI no
+// host, entao detect() com acesso nulo registra GOP_FALLBACK quando ha
+// framebuffer (o do simulador) e NONE quando nao ha.
+void        init(const BootInfo& info) {
+    cpu::detect(false);
+    cache_tune::configure_from_detected(soc::CoreClass::BIG, cpu::features().erms, cpu::features().fsrm, 0);
+    gpu::detect(nullptr, info.fb.base_addr != 0);
+}
 const char* boot_mode_name() { return "simulado"; }
 bool        can_write_boot_volume() { return true; }
 bool        write_boot_file(const char* path, const void*, size_t size) {
@@ -77,6 +87,14 @@ bool        input_thread_start() { return false; }
 void        thread_reap() {}
 void        idle() { cpu_relax(); }
 const char* kernel_status() { return "simulador hospedeiro: multitarefa cooperativa"; }
+// Simulador: os testes injetam dispositivos USB (ex.: dongle Bluetooth, RTL2832U).
+UsbDevRecord g_host_usb[MAX_USB_RECORDS]{};
+int g_host_usb_n = 0;
+int usb_devices(UsbDevRecord* out, int cap) {
+    int k = 0;
+    for (; k < g_host_usb_n && k < cap; ++k) out[k] = g_host_usb[k];
+    return k;
+}
 const char* usb_status() { return "simulador hospedeiro: sem USB"; }
 nvme::Bus*  nvme_bus() { return nullptr; }
 const char* nvme_status() { return "simulador hospedeiro: sem NVMe"; }
@@ -170,3 +188,4 @@ const char* net_status() {
 }
 }
 vnet::Bench& host_vnet() { return g_vnet; }
+

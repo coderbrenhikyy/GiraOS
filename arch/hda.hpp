@@ -299,3 +299,4 @@ private:
     const char* status_ = "nao inicializado";
 };
 } // namespace hda
+

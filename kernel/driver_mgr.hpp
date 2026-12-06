@@ -627,3 +627,4 @@ inline Manager& manager() {
 }
 
 } // namespace drvmgr
+

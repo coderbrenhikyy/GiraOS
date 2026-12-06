@@ -287,7 +287,19 @@ public:
         if (!up() || !port) return -1;
         int id = -1;
         for (int i = 0; i < TCP_N; ++i) if (!tcb_[i].owned) { id = i; break; }
-        if (id < 0) return -2;
+        if (id < 0) {
+            // v2.1: sem soquete livre, reutiliza o TIME_WAIT mais antigo.
+            // Sem isto, requisicoes sequenciais esgotam os 4 soquetes: cada
+            // fechamento ativo retém o soquete por TCP_TIME_WAIT (2 s) e o
+            // navegador falha no 5o fetch com "conexoes demais abertas".
+            // O reuso é seguro aqui: o ISN é sorteado a cada conexao e o
+            // recebimento só aceita segmentos em ordem (segmentos velhos do
+            // par, com sequencia antiga, sao descartados).
+            uint64_t oldest = ~0ULL;
+            for (int i = 0; i < TCP_N; ++i)
+                if (tcb_[i].state == TcpState::TIME_WAIT && tcb_[i].tw_until < oldest) { oldest = tcb_[i].tw_until; id = i; }
+            if (id < 0) return -2;
+        }
         uint16_t lp = ephemeral_port();
         if (!lp) return -2;
         Tcb& t = tcb_[id];
@@ -1256,3 +1268,4 @@ inline Stack& stack() {
 }
 
 } // namespace net
+

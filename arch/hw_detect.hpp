@@ -13,6 +13,7 @@
 #include "soc.hpp"
 #include "hal.hpp"
 #include "power.hpp"
+#include "wireless_db.hpp"
 #include "../include/boot_info.hpp"
 
 namespace hw {
@@ -189,12 +190,26 @@ inline const char* pci_device_desc(const pci::Device& d) {
     return nullptr;
 }
 
+// v1.9: radio detectado (Wi-Fi, Bluetooth, TV, radio FM/SDR) com a ficha do chip.
+struct RadioDev {
+    wdb::Kind        kind = wdb::Kind::NONE;
+    bool             usb = false;
+    uint16_t         vid = 0, pid = 0;
+    const wdb::Chip* chip = nullptr;     // nullptr = reconhecido so pela classe
+    char             name[64] = "";
+    char             hw_id[28] = "";
+};
+
 class Inventory {
 public:
     static constexpr size_t MAX_DEVS = 64;
+    static constexpr int MAX_RADIOS = 16;
+    int radio_count() const { return nradio_; }
+    const RadioDev& radio(int i) const { return radio_[i]; }
+    int radio_count_of(bool (*pred)(wdb::Kind)) const { int n = 0; for (int i = 0; i < nradio_; ++i) if (pred(radio_[i].kind)) ++n; return n; }
 
     void scan(const BootInfo& bi, bool fw_mode) {
-        count_ = 0;
+        count_ = 0; nradio_ = 0;
         has_wifi_hw_ = has_bt_hw_ = has_camera_hw_ = has_battery_ = has_tv_hw_ = false;
         has_eth_hw_ = has_nvme_hw_ = has_xhci_hw_ = has_audio_hw_ = false;
         fw_mode_ = fw_mode;
@@ -239,6 +254,11 @@ public:
             pci::for_each(*pa, [&](const pci::Device& d) {
                 if (d.cls == 0x06) return; // pontes PCI/host/ISA
                 Category cat = classify_pci(d.cls, d.subcls, d.progif, d.vendor, d.device);
+                const wdb::Chip* chip = nullptr;
+                wdb::Kind wk = wdb::classify_pci(d.cls, d.subcls, d.vendor, d.device, &chip);
+                if (wdb::is_wifi(wk)) cat = Category::NET_WIFI;
+                else if (wdb::is_bt(wk)) cat = Category::BLUETOOTH;
+                else if (wdb::is_tv(wk)) cat = Category::TV_RADIO;
                 DeviceEntry e{};
                 e.cat = cat;
                 e.vendor = d.vendor;
@@ -248,7 +268,9 @@ public:
                 e.is_pci = true;
                 fmt_pci_id(d.vendor, d.device, e.hw_id, sizeof(e.hw_id));
 
-                if (const char* desc = pci_device_desc(d)) {
+                if (chip) {
+                    kstd::strcpy_safe(e.name, chip->name, sizeof(e.name));
+                } else if (const char* desc = pci_device_desc(d)) {
                     kstd::strcpy_safe(e.name, desc, sizeof(e.name));
                 } else {
                     kstd::strcpy_safe(e.name, vendor_name(d.vendor), sizeof(e.name));
@@ -266,8 +288,9 @@ public:
                     } else { e.state = DriverState::NO_DRIVER; kstd::strcpy_safe(e.driver, "nenhum (use modo UEFI)", sizeof(e.driver)); }
                 } else if (cat == Category::NET_WIFI) {
                     has_wifi_hw_ = true;
+                    if (wdb::is_bt(wk)) has_bt_hw_ = true;   // combo: a metade BT costuma aparecer no USB interno
                     e.state = fw_mode ? DriverState::FIRMWARE : DriverState::NO_DRIVER;
-                    kstd::strcpy_safe(e.driver, fw_mode ? "UEFI SNP (se houver)" : "requer firmware Wi-Fi", sizeof(e.driver));
+                    kstd::strcpy_safe(e.driver, fw_mode ? "UEFI SNP (se houver)" : (chip ? chip->driver : "requer firmware Wi-Fi"), sizeof(e.driver));
                 } else if (cat == Category::STORAGE) {
                     if (d.cls == 0x01 && d.subcls == 0x08 && d.progif == 0x02) {
                         has_nvme_hw_ = true;
@@ -314,6 +337,7 @@ public:
                     e.state = DriverState::NO_DRIVER;
                     kstd::strcpy_safe(e.driver, "genérico", sizeof(e.driver));
                 }
+                if (wk != wdb::Kind::NONE) add_radio(wk, false, d.vendor, d.device, chip, e.name, e.hw_id);
                 add(e);
             }, 8);
         } else {
@@ -339,6 +363,43 @@ public:
                 kstd::strcpy_safe(e.driver, "Mixer PCM", sizeof(e.driver));
                 kstd::strcpy_safe(e.hw_id, "audio:pcm48k", sizeof(e.hw_id));
                 e.optimized = true;
+                add(e);
+            }
+        }
+
+        // 4b. v1.9: USB — inventario do firmware (BootInfo, antes de ExitBootServices) e do
+        //     xHCI nativo, sem duplicar o mesmo VID:PID. Classifica Bluetooth/Wi-Fi/TV/radio.
+        {
+            UsbDevRecord recs[MAX_USB_RECORDS * 2];
+            int nr = 0;
+            for (uint32_t i = 0; i < bi.usb_fw_count && i < MAX_USB_RECORDS; ++i) recs[nr++] = bi.usb_fw[i];
+            nr += hal::usb_devices(recs + nr, static_cast<int>(MAX_USB_RECORDS));
+            usb_seen_ = 0;
+            for (int i = 0; i < nr; ++i) {
+                bool dup = false;
+                for (int j = 0; j < i && !dup; ++j) {
+                    if (recs[j].vid != recs[i].vid || recs[j].pid != recs[i].pid) continue;
+                    // mesmo dispositivo: so conta de novo se esta interface muda a classificacao
+                    dup = wdb::classify_usb(recs[j]) == wdb::classify_usb(recs[i]) || wdb::classify_usb(recs[i]) == wdb::Kind::NONE;
+                }
+                if (dup) continue;
+                ++usb_seen_;
+                const wdb::Chip* chip = nullptr;
+                wdb::Kind wk = wdb::classify_usb(recs[i], &chip);
+                if (wk == wdb::Kind::NONE) continue;
+                DeviceEntry e{};
+                e.cat = wdb::is_wifi(wk) ? Category::NET_WIFI : (wdb::is_bt(wk) ? Category::BLUETOOTH : Category::TV_RADIO);
+                e.vendor = recs[i].vid; e.device = recs[i].pid;
+                kstd::strcpy_safe(e.hw_id, "usb:", sizeof(e.hw_id));
+                char hx[12]; fmt_pci_id(recs[i].vid, recs[i].pid, hx, sizeof(hx));
+                kstd::strcat_safe(e.hw_id, hx, sizeof(e.hw_id));
+                kstd::strcpy_safe(e.name, chip ? chip->name : (wk == wdb::Kind::BLUETOOTH ? "Adaptador Bluetooth USB (HCI)" : "Sintonizador de TV USB"), sizeof(e.name));
+                e.state = DriverState::NO_DRIVER;
+                kstd::strcpy_safe(e.driver, chip ? chip->driver : "btusb (genérico)", sizeof(e.driver));
+                if (wdb::is_wifi(wk)) has_wifi_hw_ = true;
+                if (wdb::is_bt(wk)) has_bt_hw_ = true;
+                if (wdb::is_tv(wk) || wdb::is_radio(wk)) has_tv_hw_ = true;
+                add_radio(wk, true, recs[i].vid, recs[i].pid, chip, e.name, e.hw_id);
                 add(e);
             }
         }
@@ -467,6 +528,17 @@ private:
         return FormFactor::DESKTOP;
     }
 
+    void add_radio(wdb::Kind k, bool usb, uint16_t v, uint16_t p, const wdb::Chip* c, const char* name, const char* id) {
+        if (nradio_ >= MAX_RADIOS) return;
+        RadioDev& r = radio_[nradio_++];
+        r = RadioDev{};
+        r.kind = k; r.usb = usb; r.vid = v; r.pid = p; r.chip = c;
+        kstd::strcpy_safe(r.name, name, sizeof(r.name));
+        kstd::strcpy_safe(r.hw_id, id, sizeof(r.hw_id));
+    }
+public:
+    int usb_seen() const { return usb_seen_; }
+private:
     void add(const DeviceEntry& e) {
         if (count_ < MAX_DEVS) devs_[count_++] = e;
     }
@@ -480,6 +552,9 @@ private:
     bool        has_eth_hw_ = false, has_wifi_hw_ = false, has_bt_hw_ = false;
     bool        has_camera_hw_ = false, has_audio_hw_ = false, has_nvme_hw_ = false;
     bool        has_xhci_hw_ = false, has_battery_ = false, has_tv_hw_ = false;
+    RadioDev    radio_[MAX_RADIOS]{};
+    int         nradio_ = 0;
+    int         usb_seen_ = 0;
 };
 
 inline Inventory& inventory() {
@@ -488,3 +563,4 @@ inline Inventory& inventory() {
 }
 
 } // namespace hw
+

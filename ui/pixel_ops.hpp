@@ -328,3 +328,4 @@ inline void vram_copy(uint32_t* dst, const uint32_t* src, size_t px, bool swap) 
 }
 
 } // namespace pix
+

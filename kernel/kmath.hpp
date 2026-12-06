@@ -125,3 +125,4 @@ inline void fft(float* re, float* im, int n, bool inverse = false) {
     }
 }
 } // namespace kmath
+

@@ -1,4 +1,5 @@
 #pragma once
+#include "color_science.hpp"
 // Lume — motor de revelacao de fotografias (nao destrutivo).
 //
 // A foto original nunca e alterada: a edicao e um conjunto de parametros
@@ -42,17 +43,23 @@ inline float expf_(float x) { return static_cast<float>(kmath::exp(static_cast<d
 inline float sinf_(float x) { return static_cast<float>(kmath::sin(static_cast<double>(x))); }
 inline float smooth(float a, float b, float x) { float t = clampf((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
 inline int32_t floori(float x) { int32_t i = static_cast<int32_t>(x); return (x < 0 && static_cast<float>(i) != x) ? i - 1 : i; }
-// 2^x e log2(x) rapidos (erro ~1e-4), para uso por pixel.
+// 2^x e log2(x) rapidos (erro < 1e-6).
+// [SEGURANCA-v2.2 2026-12-06] P-05 (precisao): a versao anterior usava um
+// polinomio de 3a/4a ordem com erro de ate 0,307 em log2 (medido no harness
+// desta frente). Unificada com kernel/media/ed_math.hpp (serie atanh p/
+// ln(m) + Taylor de e^z ate z^8/8!), a implementacao de referencia do
+// projeto; vmath, ed_math e develop agora usam o mesmo algoritmo.
 inline float fast_exp2(float x) {
     x = clampf(x, -60, 60);
     int32_t i = floori(x);
     float f = x - static_cast<float>(i);
-    float p = 1.0f + f * (0.6957778f + f * (0.2262208f + f * 0.0782566f));
+    float z = f * 0.6931471805599453f;
+    float r = 1.0f + z * (1.0f + z * (0.5f + z * (1.0f / 6 + z * (1.0f / 24 + z * (1.0f / 120 + z * (1.0f / 720 + z * (1.0f / 5040 + z * (1.0f / 40320))))))));
     uint32_t bits;
-    __builtin_memcpy(&bits, &p, 4);
+    __builtin_memcpy(&bits, &r, 4);
     bits += static_cast<uint32_t>(i) << 23;
-    __builtin_memcpy(&p, &bits, 4);
-    return p;
+    __builtin_memcpy(&r, &bits, 4);
+    return r;
 }
 inline float fast_log2(float x) {
     if (x <= 1e-20f) return -66.0f;
@@ -61,15 +68,31 @@ inline float fast_log2(float x) {
     int32_t e = static_cast<int32_t>((bits >> 23) & 255) - 127;
     bits = (bits & 0x007FFFFFu) | 0x3F800000u;
     float m;
-    __builtin_memcpy(&m, &bits, 4);
-    return static_cast<float>(e) + (-1.7417939f + (2.8212026f + (-1.4699568f + (0.44717955f - 0.056570851f * m) * m) * m) * m);
+    __builtin_memcpy(&m, &bits, 4);  // m em [1,2)
+    float y = (m - 1.0f) / (m + 1.0f);
+    float y2 = y * y;
+    float s = y * (1.0f + y2 * (1.0f / 3 + y2 * (1.0f / 5 + y2 * (1.0f / 7 + y2 * (1.0f / 9)))));
+    return static_cast<float>(e) + 2.8853900817779268f * s;  // 2/ln(2)
 }
 inline float srgb_dec(float c) { return c <= 0.04045f ? c / 12.92f : powf_((c + 0.055f) / 1.055f, 2.4f); }
 inline float srgb_enc(float c) { if (c <= 0) return 0; return c <= 0.0031308f ? c * 12.92f : 1.055f * powf_(c, 1.0f / 2.4f) - 0.055f; }
+// [SEGURANCA-v2.2 2026-12-06] P-02: a guarda 'static bool ready' de
+// srgb_table() era uma race (mesmo padrao de A-06 em kernel/audio/mp3.hpp).
+// Spinlock atomico (__atomic_*): a construcao acontece sob o lock e 'ready'
+// so e lido/escrito sob o lock.
+inline void srgb_table_lock_acquire(uint32_t& lk) {
+    while (__atomic_exchange_n(&lk, 1u, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) { }
+    }
+}
+inline void srgb_table_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
 inline const float* srgb_table() {
     static float t[256];
+    static uint32_t lk = 0;
     static bool ready = false;
+    srgb_table_lock_acquire(lk);
     if (!ready) { for (int i = 0; i < 256; ++i) t[i] = srgb_dec(static_cast<float>(i) / 255.0f); ready = true; }
+    srgb_table_lock_release(lk);
     return t;
 }
 inline uint32_t hash32(uint32_t x) { x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16; return x; }
@@ -1664,4 +1687,18 @@ inline const char* builtin_preset(int i, Params& p) {
 }
 inline const char* builtin_preset_name(int i) { Params t; return builtin_preset(i, t); }
 
+
+// v1.8: Integracao Cinema Pro (ACEScct, OKLab, LUT 3D Tetraedrica Kodak 2383,
+// Dehancer Halation/Bloom/Grain, Dehaze Guided Filter de He et al. e Escopos Broadcast).
+inline bool apply_cinema_pro_v18(uint32_t* rgba, int w, int h,
+                                 const color_science::FilmGradeParams& grade,
+                                 color_science::ScopeBuffers* out_scopes = nullptr) {
+    static color_science::Lut3D s_kodak2383{};
+    if (!s_kodak2383.ready) s_kodak2383.build_kodak_2383(0.30f);
+    bool ok = color_science::apply_film_grade_rgba(rgba, w, h, grade, &s_kodak2383);
+    if (ok && out_scopes) color_science::compute_broadcast_scopes(rgba, w, h, *out_scopes);
+    return ok;
+}
+
 } // namespace lume
+

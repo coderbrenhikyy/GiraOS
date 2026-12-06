@@ -144,3 +144,4 @@ private:
 };
 
 } // namespace efi_snp
+

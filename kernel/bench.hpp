@@ -262,3 +262,4 @@ inline void run(Console& con, OmniFS& fs, const char* suite) {
 }
 
 } // namespace bench
+

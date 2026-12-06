@@ -32,11 +32,21 @@ $CXX -target thumbv7-unknown-windows-msvc $COMMON_FLAGS $LINK_FLAGS \
     -o build/armv7/EFI/BOOT/BOOTARM.EFI
 python3 -c 'import struct; p="build/armv7/EFI/BOOT/BOOTARM.EFI"; b=bytearray(open(p,"rb").read()); pe=struct.unpack_from("<I",b,0x3C)[0]; struct.pack_into("<H",b,pe+4,0x01C2); open(p,"wb").write(b)'
 
-echo "=== [4/4] GiraOS Elite v$VER — RISC-V 64 (RV64GC objetos ELF) ==="
-RV_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+echo "=== [4/4] GiraOS Elite v$VER — RISC-V 64 (RV64GC ELF + binario bootavel OpenSBI) ==="
+RV_FLAGS="-std=c++20 -O2 -mcmodel=medany -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+RV_OBJS=()
 for f in $SOURCES_COMMON arch/riscv64/hal_riscv64.cpp; do
-    $CXX -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d $RV_FLAGS -c "$f" -o "build/riscv64/$(basename "$f" .cpp).o"
+    obj="build/riscv64/$(basename "$f" .cpp).o"
+    RV_OBJS+=("$obj")
+    $CXX -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d $RV_FLAGS -c "$f" -o "$obj" &
 done
+wait
+if command -v ld.lld >/dev/null 2>&1; then
+    ld.lld -T arch/riscv64/riscv64.ld --gc-sections -o build/riscv64/giraos_rv64.elf "${RV_OBJS[@]}"
+    if command -v llvm-objcopy >/dev/null 2>&1; then
+        llvm-objcopy -O binary build/riscv64/giraos_rv64.elf build/riscv64/giraos_rv64.bin
+    fi
+fi
 
 ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI build/armv7/EFI/BOOT/BOOTARM.EFI build/riscv64/hal_riscv64.o
 echo "=== Compilacao concluida sem avisos (-Werror) ==="
@@ -73,6 +83,7 @@ if [[ "${1:-}" == "test" ]]; then
         rm -rf $FIX
         python3 tests/make_fixtures.py $FIX
     fi
+    if [[ ! -f $FIX/v19/tv.info || tests/v19_fixtures.py -nt $FIX/v19/tv.info ]]; then python3 tests/v19_fixtures.py $FIX; fi
     echo "=== Simulador hospedeiro + testes (ASan + UBSan) ==="
     mkdir -p build/host build/screens build/forge
     HOST_CXX="${HOST_CXX:-g++}"   # g++ traz o runtime do ASan/UBSan na maioria das distros
@@ -86,6 +97,9 @@ if [[ "${1:-}" == "test" ]]; then
     trap 'kill $TLS_PID 2>/dev/null || true' EXIT
     for _ in $(seq 100); do [[ -f $FIX/tls/portas.txt ]] && break; sleep 0.1; done
     ./build/host/giraos_sim unit $FIX
+    echo "=== Auditoria do instalador e FAT32 (23 cenarios, ASan + UBSan) ==="
+    $HOST_CXX -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp arch/host/hal_host.cpp tests/sock_bridge.cpp -o build/host/installer_audit
+    mkdir -p audit_out && ./build/host/installer_audit
     echo "=== Execucao NATIVA dos ELF x86_64 gerados pelo GiraForge CC ==="
     for app in c_app c_torture conta_cpp; do
         set +e
@@ -110,3 +124,4 @@ if [[ "${1:-}" == "test" ]]; then
         --gif build/vitrine/v14_perfil_video.gif
     echo "=== Todos os testes aprovados ==="
 fi
+

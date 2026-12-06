@@ -14,10 +14,13 @@ enum class Hit : uint8_t {
     MENUBAR_LOGO, MENUBAR_MENU, MENU_ITEM, MENU_BG, STATUS_CC, STATUS_CLOCK, STATUS_NET, STATUS_VOL, STATUS_SEARCH, STATUS_POWER,
     DOCK_START, DOCK_SEARCH, DOCK_SEARCH_TAB, DOCK_SEARCH_WEB, START_APP, START_FILE, START_POWER, START_USER, START_SEARCH, START_ALL, POWER_ITEM,
     SPOT_RESULT, SPOT_BOX, CC_TILE, CC_SLIDER, CC_ACCENT, CC_MEDIA, CC_WALL, CC_POWER,
-    SNAP_ZONE, DESK_SWITCH, DESK_ADD, CTX_ITEM, ALTTAB_ITEM, APP, DESKTOP_BG, NOTIF, TASKVIEW_WIN, CAL_DAY
+    SNAP_ZONE, DESK_SWITCH, DESK_ADD, CTX_ITEM, ALTTAB_ITEM, APP, DESKTOP_BG, NOTIF, TASKVIEW_WIN, CAL_DAY,
+    // v1.11
+    CLIP_ITEM, CLIP_PIN, CLIP_CLEAR, STATUS_REC
 };
 
-struct HotRect { Rect r; Hit kind; int32_t arg; };
+struct HotRect { Rect r; Hit kind; int32_t arg; char label[40] = ""; uint8_t role = 0; };   // v1.13: rotulo/papel p/ Narrador
+enum : uint8_t { ROLE_NONE = 0, ROLE_BUTTON, ROLE_TOGGLE_ON, ROLE_TOGGLE_OFF, ROLE_SLIDER, ROLE_TAB };
 struct HitId {
     Hit kind = Hit::NONE; int32_t arg = 0;
     bool operator==(const HitId& o) const { return kind == o.kind && arg == o.arg; }
@@ -36,6 +39,8 @@ struct Ui {
     HitId    hover{};
     HitId    pressed{};
     bool     animations = true;
+    const char* next_label = nullptr;   // v1.13: o proximo hot() leva este rotulo (Narrador)
+    uint8_t     next_role = 0;
 
     int32_t px(int32_t v) const { return (v * pct + 50) / 100; }
     Font font(const Font& base) const { Font f = base; f.size = static_cast<uint16_t>((base.size * pct + 50) / 100); return f; }
@@ -44,7 +49,12 @@ struct Ui {
     bool hot(Rect r, Hit kind, int32_t arg = 0) {
         if (!hot_list || !hot_count || *hot_count >= hot_max) return is_hover(kind, arg);
         Rect v = r.intersect(g->clip());
-        if (!v.empty()) hot_list[(*hot_count)++] = {v, kind, arg};
+        if (!v.empty()) {
+            HotRect& h = hot_list[(*hot_count)++];
+            h.r = v; h.kind = kind; h.arg = arg; h.role = next_role;
+            kstd::strcpy_safe(h.label, next_label ? next_label : "", sizeof(h.label));
+        }
+        next_label = nullptr; next_role = 0;
         return is_hover(kind, arg);
     }
     bool is_hover(Hit k, int32_t arg = 0) const { return hover.kind == k && hover.arg == arg; }
@@ -54,6 +64,7 @@ struct Ui {
     enum class Btn : uint8_t { PRIMARY, SECONDARY, SUBTLE, DANGER };
 
     void button(Rect r, const char* label, Hit k, int32_t arg = 0, Btn style = Btn::SECONDARY, uint16_t icon_id = 0xFFFF, bool enabled = true) {
+        next_label = label; next_role = ROLE_BUTTON;
         bool hv = enabled && hot(r, k, arg);
         bool pr = hv && is_pressed(k, arg);
         int32_t rad = px(6);
@@ -87,6 +98,7 @@ struct Ui {
 
     // Interruptor estilo iOS/Win11.
     void toggle(Rect r, bool on, Hit k, int32_t arg = 0) {
+        next_role = on ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
         bool hv = hot(r, k, arg);
         int32_t h = kstd::min_i32(r.h, px(22)), w = h * 2 - px(4);
         Rect tr = {r.x, r.y + (r.h - h) / 2, w, h};
@@ -98,6 +110,7 @@ struct Ui {
 
     // Controle deslizante (valor 0..1000); o desktop converte o clique em valor.
     void slider(Rect r, int32_t value, Hit k, int32_t arg = 0, uint16_t icon_id = 0xFFFF) {
+        next_role = ROLE_SLIDER;
         hot(r, k, arg);
         int32_t x0 = r.x, w = r.w;
         if (icon_id != 0xFFFF) { g->icon(r.x, r.y + (r.h - px(18)) / 2, px(18), icon_id, t->text2); x0 += px(26); w -= px(26); }
@@ -159,6 +172,7 @@ struct Ui {
         Font f = font(Type::body_med);
         for (int32_t i = 0; i < n; ++i) {
             Rect c = {r.x + i * w + px(2), r.y + px(2), w - px(4), r.h - px(4)};
+            next_label = labels[i]; next_role = ROLE_TAB;
             bool hv = hot(c, k, i);
             if (i == sel) { g->fill_round(c, px(5), t->dark ? rgba(255, 255, 255, 34) : rgba(255, 255, 255)); }
             else if (hv) g->fill_round(c, px(5), t->hover);
@@ -193,3 +207,4 @@ struct Ui {
         for (int k = 0; k < 4; ++k) g->icon(x, y, size, static_cast<uint16_t>(gfont::ICON_LOGO_B0 + k), c[k]);
     }
 };
+

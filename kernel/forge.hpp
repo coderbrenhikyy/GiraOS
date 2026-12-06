@@ -693,3 +693,4 @@ inline RunResult run_gapp(OmniFS& fs, const uint8_t* d, size_t n) {
     return run_shell_node(fs, en);
 }
 } // namespace forge
+

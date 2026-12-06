@@ -129,3 +129,4 @@ audio::Sink* audio_sink() { return g_sink; }
 const char* audio_status() { return g_status; }
 } // namespace hal
 #endif
+

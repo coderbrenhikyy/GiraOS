@@ -5,3 +5,4 @@ int mdc(int a, int b);
 int eh_primo(int n);
 long soma_primos(int limite);
 #endif
+

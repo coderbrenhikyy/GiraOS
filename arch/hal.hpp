@@ -59,6 +59,9 @@ bool        can_write_boot_volume();             // gravacao persistente disponi
 bool        write_boot_file(const char* path, const void* data, size_t size); // caminho relativo a raiz do volume
 bool        delete_boot_file(const char* path);  // remove arquivo relativo a raiz do volume de boot
 const char* cpu_features();                      // extensoes detectadas (SSE4.2/AVX2/NEON/SVE2/...)
+// v1.9: dispositivos USB enumerados pelo xHCI nativo (um registro por interface).
+// No modo firmware, o inventario vem do carregador (BootInfo::usb_fw).
+int         usb_devices(UsbDevRecord* out, int cap);
 } // namespace hal
 
 // v1.2: rede. A placa e descoberta no init da HAL (somente no modo nativo:
@@ -158,3 +161,4 @@ inline InputEvent make_key(Key k, uint8_t mods = 0, uint32_t cp = 0) {
 namespace hal {
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 } // namespace hal
+

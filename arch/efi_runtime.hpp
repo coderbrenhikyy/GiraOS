@@ -23,3 +23,4 @@ inline bool save_settings(const BootInfo& info, const PersistedSettings& s) {
     return rt->SetVariable(giraos_settings_var_name(), &GIRAOS_VENDOR_GUID, attrs, sizeof(s), &s) == EFI_SUCCESS;
 }
 } // namespace efi_rt
+

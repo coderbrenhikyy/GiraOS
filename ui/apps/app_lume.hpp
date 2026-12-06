@@ -1387,3 +1387,4 @@ inline void LumeApp::render_right(Ui& ui, Rect r) {
     rscroll_ = content_h <= c.h ? 0 : kstd::min_i32(rscroll_, content_h - c.h + ui.px(16));
     g.set_clip(saved);
 }
+

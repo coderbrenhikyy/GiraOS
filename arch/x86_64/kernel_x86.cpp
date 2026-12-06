@@ -17,6 +17,7 @@
 //     da interface, na ociosa ou dentro do tratador = panico (tela + serial).
 // O modo firmware nao passa por aqui: os Boot Services sao donos do timer.
 #include "../hal.hpp"
+#include "../irq.hpp"
 #include "../acpi.hpp"
 #include "../pci_access.hpp"
 #include "../../kernel/kthread.hpp"
@@ -796,7 +797,11 @@ extern "C" uint64_t gira_isr_dispatch(Frame* f) {
     else if (v == VEC_SPURIOUS) {}
     else if (v == 2) ++pc.nmi;                                         // NMI: contada
     else if (v < 32) r = on_exception(pc, f);
-    else { lapic_eoi(); ++kt::sys().cpu[pc.index].other_irqs; }
+    else {
+        irq::dispatcher().dispatch(static_cast<uint32_t>(v));
+        lapic_eoi();
+        ++kt::sys().cpu[pc.index].other_irqs;
+    }
     --pc.depth;
     return r;
 }
@@ -1103,3 +1108,4 @@ void idle() {
 const char* kernel_status() { return g_status; }
 } // namespace hal
 #endif
+

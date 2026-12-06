@@ -98,3 +98,4 @@ Validado em hardware emulado no QEMU (`-cpu max`) — **12/12 verificações v1.
 - Pipeline `.github/workflows/giraos.yml` atualizado para executar `tests/qemu_v17_test.py` (x86_64 + ARM64) além de `qemu_v15_test.py` e `qemu_v14_test.py`.
 
 > **Transparência**: Todos os resultados acima foram validados em simulador hospedeiro (ASan+UBSan), em emulação UEFI real no QEMU (`x86_64`, `ARM64`, `ARMv7-A`) e em GitHub Actions CI. **Hardware físico ainda não foi testado.**
+

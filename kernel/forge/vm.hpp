@@ -724,3 +724,4 @@ inline bool Vm::import_module(const char* name, uint32_t len, Value& out_mod) {
     return true;
 }
 } // namespace forge
+

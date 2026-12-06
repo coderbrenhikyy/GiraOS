@@ -430,3 +430,4 @@ void test_input_thread() {
     kthread_t::reset();
     CHECK(!kt::available(), "entrada: simulador volta ao modo cooperativo");
 }
+

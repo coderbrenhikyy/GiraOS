@@ -103,7 +103,15 @@ struct PersistedSettings {
     uint8_t  touch_mode;     // v3: 0 = automatico, 1 = sempre, 2 = nunca
     uint8_t  search_engine;  // v4: 0 = Google, 1 = DuckDuckGo, 2 = Bing
     uint8_t  power_profile;  // v5: 0 = Equilibrado, 1 = Economia, 2 = Alto Desempenho
-    uint8_t  reserved[9];
+    uint8_t  night_light;    // v6: luz noturna 0 = desligada, 1..100 = intensidade
+    uint8_t  color_filter;   // v6: 0 nenhum, 1 tons de cinza, 2 cores invertidas, 3 alto contraste, 4 deuteranopia
+    uint8_t  night_mode;     // v7: 0 manual, 1 horario fixo, 2 por do sol
+    uint8_t  night_from;     // v7: inicio em passos de 15 min (0..95)
+    uint8_t  night_to;       // v7: fim em passos de 15 min (0..95)
+    int8_t   night_lat;      // v7: latitude em graus (-90..90)
+    uint8_t  night_lon_lo;   // v7: longitude em graus (int16, -180..180), byte baixo
+    uint8_t  night_lon_hi;   //     byte alto
+    uint8_t  zoom_smooth;    // v7: lupa com interpolacao bilinear (1) ou vizinho mais proximo (0)
 };
 static_assert(sizeof(PersistedSettings) == 32, "PersistedSettings deve ter 32 bytes");
 constexpr uint32_t SETTINGS_MAGIC = 0x47434647u;
@@ -144,6 +152,14 @@ struct EfiBatterySnap {
     int32_t  charge_current_ma;   // corrente (mA, positivo = carga, negativo = descarga)
     uint32_t rated_cap_mwh;       // capacidade nominal reportada pelo firmware (mWh)
 };
+
+// v1.9: dispositivo USB visto pelo firmware (EFI_USB_IO_PROTOCOL, um registro por interface).
+struct UsbDevRecord {
+    uint16_t vid, pid;
+    uint8_t  dev_class, dev_sub, dev_proto;
+    uint8_t  if_class, if_sub, if_proto, if_num, reserved;
+};
+constexpr uint32_t MAX_USB_RECORDS = 24;
 
 struct BootInfo {
     uint64_t          magic;               // 0x474952414F53454C ("GIRAOSEL")
@@ -198,6 +214,26 @@ struct BootInfo {
     // ---- v1.5: bateria real (SMBIOS Tipo 22 + UEFI Battery Charging Protocol)
     SmbiosBattery     smbios_battery;
     EfiBatterySnap    efi_battery;
+    // ---- v1.8.1: copia do proprio \EFI\BOOT\BOOTX64.EFI lida do volume de boot
+    // (EfiLoaderData, preservada apos ExitBootServices) para o instalador gravar no disco.
+    uint64_t          boot_efi_image;      // ponteiro (0 = indisponivel)
+    uint64_t          boot_efi_size;
+    // ---- v1.9: identidade da particao de boot (no HD do device path UEFI, tipo 4/subtipo 1)
+    // usada pelo kernel para montar a ESP certa quando ha varios discos.
+    uint8_t           boot_part_sig[16];   // GUID da particao (GPT) ou assinatura MBR nos 4 1os bytes
+    uint8_t           boot_part_sig_type;  // 0 = desconhecido, 1 = MBR, 2 = GPT
+    uint8_t           boot_part_reserved[7];
+    uint64_t          boot_part_start;     // LBA inicial da particao de boot
+    uint64_t          boot_part_size;      // setores
+    // ---- v1.9: particao "GiraOS Data" (/disco) indicada por dados=<GUID> no giraos.cfg
+    uint64_t          efi_data_device;     // handle SFS da particao de dados (0 = /disco na ESP)
+    uint8_t           data_part_sig[16];   // GUID unico da particao de dados
+    uint8_t           data_part_valid;     // 1 = /disco foi importado da particao de dados
+    uint8_t           data_part_reserved[7];
+    // ---- v1.9: inventario USB do firmware (antes de ExitBootServices)
+    uint32_t          usb_fw_count;
+    uint32_t          usb_fw_reserved;
+    UsbDevRecord      usb_fw[MAX_USB_RECORDS];
 };
 
 inline const char* boot_mode_reason_str(uint32_t r) {
@@ -217,3 +253,4 @@ inline const char* boot_mode_reason_str(uint32_t r) {
 }
 
 extern "C" void kernel_main(BootInfo* boot_info);
+

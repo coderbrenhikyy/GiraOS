@@ -172,3 +172,4 @@ inline const uint8_t* glyph_for(uint32_t cp) {
     return BOX; // caractere desconhecido: caixa visivel (v0.3 trocava por 'a')
 }
 } // namespace font8x8
+

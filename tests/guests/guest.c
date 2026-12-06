@@ -63,3 +63,4 @@ void _start(void) {
     sys3(SYS_EXIT, 42, 0, 0);
     for (;;) {}
 }
+

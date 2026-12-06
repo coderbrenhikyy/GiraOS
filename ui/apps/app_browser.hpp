@@ -117,6 +117,9 @@ public:
     // Rele favoritos e historico dos arquivos (ex.: depois de restaurar /disco).
     void reload_user_data() { loaded_files_ = true; load_favorites(); load_history(); }
     const char* url() const { return url_; }
+    // [v2.2 fix] Foco em campo de texto do navegador (teclado virtual):
+    // barra de endereco em edicao (find_open() ja existia).
+    bool address_focused() const { return addr_focus_; }
     bool loading() const { return T().fetching; }
     void go_back_public() { go_back(); }
     // Equivale a digitar na barra de enderecos e apertar Enter.
@@ -1252,3 +1255,4 @@ private:
         h.release();
     }
 };
+

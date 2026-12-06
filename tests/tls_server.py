@@ -113,3 +113,4 @@ with open(tmp, "w") as f:
 os.replace(tmp, os.path.join(base, "portas.txt"))
 while True:
     time.sleep(3600)
+

@@ -3,6 +3,11 @@
 #include "fat.hpp"
 #include "../net/net.hpp"
 #include "../net/tls.hpp"
+#include "media/hub.hpp"
+#include "audio/tap.hpp"
+#include "cache_tune.hpp"  // [INTEGRACAO v2.2] log do tune de cache/soc no boot
+#include "../arch/gpu.hpp"  // [INTEGRACAO v2.2] log da GPU detectada no boot
+#include "photo/catalog_store.hpp"  // [INTEGRACAO v2.2] restaura presets de radio
 
 namespace {
 constinit MemoryManager      g_mm{};
@@ -61,6 +66,9 @@ void kernel_init(BootInfo* bi) {
     hal::set_keyboard_layout(g_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
 
     g_mm.init(*bi);
+    // v1.8.1: copia do BOOTX64.EFI em execucao (EfiLoaderData, fora do heap) para o instalador.
+    installer::boot_image() = {reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(bi->boot_efi_image)),
+                               static_cast<size_t>(bi->boot_efi_size)};
     g_gfx.init(bi->fb, g_mm);
     if (bi->fb.base_addr == 0 && bi->fb.blt_gop) {
         g_gfx.set_blt(&hal::fb_blt);   // virtio-gpu e afins: imagem por GOP.Blt (modo firmware)
@@ -84,7 +92,27 @@ void kernel_init(BootInfo* bi) {
     hal::serial_write("\n");
     g_sched.init();
     g_fs.init(*bi, hal::arch_name(), hal::hw_bus_info());
-    g_player.init(&g_fs, hal::audio_sink());
+    // [INTEGRACAO v2.2] Boot: cache/soc e GPU ja foram detectados em
+    // hal::init(); aqui so o registro no log serial. Os formatadores tem
+    // fallback ("nao detectados" / "nenhuma"), entao nunca falha nem
+    // inventa hardware quando a deteccao nao encontrou nada.
+    {
+        char tl[160];
+        cache_tune::format_tune(tl, sizeof tl);
+        hal::serial_write("[GiraOS Elite] Cache/soc: ");
+        hal::serial_write(tl);
+        hal::serial_write("\n");
+        char gl[160];
+        gpu::format_gpu(gl, sizeof gl);
+        hal::serial_write("[GiraOS Elite] GPU: ");
+        hal::serial_write(gl);
+        hal::serial_write("\n");
+    }
+    // v1.13: todo o audio passa pelo Tap (voz do Narrador + captura para a gravacao em MP4)
+    audio::tap().attach(hal::audio_sink());
+    audio::Sink* out_sink = hal::audio_sink() ? static_cast<audio::Sink*>(&audio::tap()) : nullptr;
+    g_player.init(&g_fs, out_sink);
+    media::hub().init(&g_player, out_sink);   // v1.9: radio e TV pela Internet
     g_disk = import_boot_disk(*bi, g_fs);
     // Gerador aleatorio criptografico: RDSEED/RDRAND/RNDR + semente do EFI_RNG + jitter.
     crypto::rng().seed_hardware(bi->rng_seed, bi->rng_seed_len);
@@ -96,6 +124,14 @@ void kernel_init(BootInfo* bi) {
         int64_t e = wallclock::boot_epoch(bi->boot_time);
         if (e && bi->boot_time.efi_timezone != 2047) e += static_cast<int64_t>(bi->boot_time.efi_timezone) * 60;
         net::stack().set_epoch_base(e);
+        // v1.9: carimbos FAT32 em hora local (o RTC do PC guarda hora local; o UTC do TLS
+        // volta a ela pelo mesmo fuso do EFI). Sem fuso conhecido, usa o UTC.
+        static int16_t s_tz = bi->boot_time.efi_timezone;
+        fat32::set_clock([]() -> int64_t {
+            int64_t u = net::stack().epoch_now();
+            if (!u) return 0;
+            return s_tz != 2047 ? u - static_cast<int64_t>(s_tz) * 60 : u;
+        });
     }
     // Raizes TLS adicionadas pelo usuario: /disco/certificados/*.der (copiadas para memoria propria).
     {
@@ -126,6 +162,21 @@ void kernel_init(BootInfo* bi) {
     hal::serial_write("\n");
     g_console.set_mirror_serial(true);
     g_desktop.init(*bi, g_mm, g_sched, g_fs, g_settings, g_stats, g_console, g_gfx, &g_player);
+    // [INTEGRACAO v2.2] Restaura os presets de radio FM salvos em /disco
+    // (persistidos pelo comando `radio fm salvar`). Sem arquivo salvo, o
+    // gerente segue com os presets vazios — sem erro e sem inventar nada.
+    {
+        int n = persist::load_radio_presets(g_fs, g_desktop.shell().radio_fm_manager().presets);
+        if (n > 0) {
+            char nb[96] = "[GiraOS Elite] Radio: ";
+            char tmp[16];
+            tmp[0] = '\0';
+            kstd::cat_u64(tmp, static_cast<uint64_t>(n), sizeof(tmp));
+            kstd::strcat_safe(nb, tmp, sizeof(nb));
+            kstd::strcat_safe(nb, " preset(s) restaurado(s) de /disco\n", sizeof(nb));
+            hal::serial_write(nb);
+        }
+    }
 
     g_loop.info = bi;
     g_loop.freq = hal::ticks_per_second();
@@ -235,6 +286,13 @@ void kernel_step() {
 
         uint64_t a0 = hal::read_ticks();
         if (g_player.pump()) { uint64_t a1 = hal::read_ticks(); L.busy += a1 - a0; }
+        if (media::hub().active()) {                       // v1.9: radio/TV ao vivo (rede -> decodificador -> DMA)
+            uint64_t el = t1 - L.start;
+            uint64_t us = (el / L.freq) * 1000000ULL + ((el % L.freq) * 1000000ULL) / L.freq;
+            uint64_t m0 = hal::read_ticks();
+            media::hub().poll(net::stack(), us);
+            L.busy += hal::read_ticks() - m0;
+        }
         if (!kt::available()) {
             uint64_t budget = L.freq / 500; // ate 2 ms por quadro para os workers (modo cooperativo)
             uint64_t used = g_sched.run_workers(budget);
@@ -293,7 +351,7 @@ void kernel_step() {
         g_stats.frame_us = L.frames ? static_cast<uint32_t>((L.render_ticks * 1000000ULL / L.freq) / L.frames) : 0;
         g_sched.account(TaskScheduler::SVC_IDLE, idle_ticks);
         g_sched.roll_window(elapsed);
-        power::manager().poll_second();
+        power::manager().tick(static_cast<int64_t>(now / (L.freq ? L.freq : 1)));   // v1.9: estimativa + alertas
         g_desktop.on_second();
         L.window_start = now;
         L.busy = 0;
@@ -317,6 +375,7 @@ SystemStats&        kernel_stats()      { return g_stats; }
 const DiskImportResult& kernel_disk_import() { return g_disk; }
 MemoryManager&      kernel_mm()         { return g_mm; }
 audio::Player&      kernel_player()     { return g_player; }
+Settings&           kernel_settings()   { return g_settings; }
 
 extern "C" void kernel_main(BootInfo* boot_info) {
     if (!boot_info || boot_info->magic != 0x474952414F53454CULL) {
@@ -325,3 +384,4 @@ extern "C" void kernel_main(BootInfo* boot_info) {
     kernel_init(boot_info);
     while (true) kernel_step();
 }
+

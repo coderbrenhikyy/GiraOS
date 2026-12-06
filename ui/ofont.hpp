@@ -203,3 +203,4 @@ inline void draw_glyph(Raster& r, const OFace& f, const OGlyph& g, Scale s, floa
 }
 
 } // namespace gfont::outline
+

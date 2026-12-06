@@ -294,3 +294,4 @@ private:
     char    draft_[64] = "";
     int     draft_len_ = 0;
 };
+

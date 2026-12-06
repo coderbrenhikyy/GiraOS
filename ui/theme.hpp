@@ -151,3 +151,4 @@ constexpr Color SHADOW       = {0,   0,   0,   255};
 inline Color accent(uint8_t idx) { return Accents::LIST[idx % 8]; }
 inline const char* accent_name(uint8_t idx) { return Accents::NAMES[idx % 8]; }
 } // namespace Palette
+

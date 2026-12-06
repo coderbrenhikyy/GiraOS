@@ -959,13 +959,18 @@ private:
         int32_t fw = cap ? static_cast<int32_t>(bar.w * kstd::min_u64(used, cap) / cap) : 0;
         if (fw > 0) ui.g->fill_round({bar.x, bar.y, kstd::max_i32(ui.px(8), fw), bar.h}, ui.px(4), ui.t->accent);
         bool can = hal::can_write_boot_volume();
-        r = row(ui, "Volume de boot (/disco)", can ? "Gravação disponível (modo firmware UEFI)" : "Somente leitura no modo nativo", gfont::ICON_SAVE);
+        const bool fw_mode = kstd::streq(hal::boot_mode_name(), "firmware UEFI");
+        const char* st = !can ? "Somente leitura (nenhum volume FAT gravável encontrado)"
+                       : fw_mode ? "Gravação disponível (modo firmware UEFI)"
+                              : "Gravação disponível (FAT32 nativo)";
+        r = row(ui, "Volume de boot (/disco)", st, gfont::ICON_SAVE);
         if (can) ui.button({r.right() - ui.px(190), r.y + (r.h - ui.px(32)) / 2, ui.px(170), ui.px(32)}, "Sincronizar /disco", Hit::APP, app_ctrl(WIN_SETTINGS, 170), Ui::Btn::PRIMARY, gfont::ICON_UPLOAD);
         header(ui, "Importado no boot");
         v[0] = 0; kstd::cat_u64(v, env_.info->disk_entry_count, sizeof(v)); kstd::strcat_safe(v, " entradas · ", sizeof(v)); kstd::cat_u64(v, env_.info->disk_total_bytes >> 10, sizeof(v)); kstd::strcat_safe(v, " KiB", sizeof(v));
         kv(ui, "/disco", v);
         kv(ui, "Limite por arquivo", "48 MiB (OmniFS, HTTP/HTTPS, perfil GIF/vídeo e drivers)");
-        kv(ui, "Origem", env_.info->disk_from_subdir ? "pasta giraos_disk do volume de boot" : "raiz do volume de boot");
+        kv(ui, "Origem", env_.info->data_part_valid ? (env_.info->disk_from_subdir ? "pasta giraos_disk da partição GiraOS Data" : "raiz da partição GiraOS Data")
+                         : env_.info->disk_from_subdir ? "pasta giraos_disk do volume de boot" : "raiz do volume de boot");
     }
 
     void page_about(Ui& ui) {
@@ -1089,3 +1094,4 @@ private:
     int32_t pct_ = 100;
     Rect    vol_rect_{0, 0, 0, 0}, mouse_rect_{0, 0, 0, 0};
 };
+

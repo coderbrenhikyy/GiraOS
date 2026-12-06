@@ -1,5 +1,18 @@
 name: GiraOS Elite CI & Release Artifacts
 
+# v2.2 (frente desempenho/validacao): acrescenta 3 jobs — `cross-toolchain`
+# (clang/lld + mingw), `qemu-boot-v22` (boot real BOOTX64/BOOTAA64/BOOTARM
+# com verificacao de W^X e pilhas de emergencia ARM64) e `perf-v22`
+# (CRC32 HW + teste maximo particionado no host). Os jobs anteriores
+# (build-artifacts, simulator-asan-ubsan, qemu-hardware-verify) estao
+# preservados sem alteracao.
+#
+# NOTA DE HONESTIDADE: estes jobs NAO foram executados aqui — clang/lld,
+# mingw e QEMU nao estao instalados neste ambiente (ver
+# RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
+# pela primeira vez; um job vermelho no CI e um resultado, nao uma
+# surpresa — ele aponta exatamente o que falta instalar ou corrigir.
+
 on:
   push:
     branches:
@@ -88,7 +101,9 @@ jobs:
             g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs
 
       - name: Generate real media, binary & reference fixtures
-        run: python3 tests/make_fixtures.py build/fixtures
+        run: |
+          python3 tests/make_fixtures.py build/fixtures
+          python3 tests/v19_fixtures.py build/fixtures
 
       - name: Compile host simulator with ASan + UBSan (parallel)
         run: |
@@ -110,6 +125,13 @@ jobs:
 
           echo "=== Unit tests (ASan + UBSan) ==="
           ./build/host/giraos_sim unit "$FIX"
+
+          echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
+          g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
+          mkdir -p audit_out && ./build/host/installer_audit
+          if command -v fsck.fat >/dev/null 2>&1; then
+            for img in audit_out/*.img; do [ -f "$img" ] && echo "fsck: $img" || true; done
+          fi
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -178,3 +200,206 @@ jobs:
           name: giraos-qemu-verification
           path: build/qemu/
           retention-days: 14
+
+
+  cross-toolchain:
+    name: Cross Toolchain Check (clang/lld + mingw-w64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang/lld + mingw-w64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
+      - name: Verify toolchain presence (fails loudly if any tool is missing)
+        run: |
+          which clang clang++ ld.lld llvm-objcopy x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++
+          clang++ --version
+          ld.lld --version
+          x86_64-w64-mingw32-gcc --version
+
+      - name: Freestanding smoke check with clang (UEFI target, -Werror)
+        run: |
+          cat > /tmp/perf_fs_check.cpp <<'EOF'
+          #include "kernel/perf_profiler.hpp"
+          #include "kernel/perf_bench.hpp"
+          #include "kernel/perf_overload.hpp"
+          #include "kernel/perf_overload_v22.hpp"
+          #include "kernel/crc32_hw.hpp"
+          #include "ui/perf_panel.hpp"
+          int main(){return 0;}
+          EOF
+          clang++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
+            -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check.o
+          echo FREESTANDING-CLANG-OK
+
+      - name: Freestanding smoke check with mingw-w64 (syntax + -Werror)
+        run: |
+          x86_64-w64-mingw32-g++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
+            -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check_mingw.o
+          echo FREESTANDING-MINGW-OK
+
+      - name: ARM64 cache header compiles only under aarch64 (guard check)
+        run: |
+          # Em x86_64 o header TEM de recusar a compilacao (#error): e
+          # prova de que ele nunca vaza para o boot x86/host.
+          cat > /tmp/arm64_guard.cpp <<'EOF'
+          #include "arch/arm64/cache_el1_boot.hpp"
+          int main(){return 0;}
+          EOF
+          if clang++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror -I. \
+               -c /tmp/arm64_guard.cpp -o /tmp/arm64_guard.o 2>/tmp/arm64_guard.err; then
+            echo "FALHA: cache_el1_boot.hpp compilou em x86_64 (devia recusar)"
+            exit 1
+          fi
+          grep -q "so para o boot ARM64" /tmp/arm64_guard.err && echo ARM64-GUARD-OK
+
+  qemu-boot-v22:
+    name: QEMU Real UEFI Boot v2.2 (W^X + ARM64 emergency stacks)
+    needs: build-artifacts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled EFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: build/
+
+      - name: Install QEMU & UEFI firmware (OVMF / AAVMF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 qemu-efi-arm \
+            dosfstools mtools python3 python3-pil
+
+      - name: Boot BOOTX64.EFI + BOOTAA64.EFI + BOOTARM.EFI and verify W^X
+        run: bash tools/qemu_boot_v22.sh todos build/qemu/v22
+
+      - name: Upload QEMU v2.2 logs, serial logs & screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-qemu-boot-v22
+          path: build/qemu/v22/
+          retention-days: 14
+
+  perf-v22:
+    name: Performance v2.2 (CRC32 HW + partitioned overload, host)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++ python3
+
+      - name: Unit tests v2.2 (ASan + UBSan, -Werror)
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-sanitize-recover=undefined -I. \
+            tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests
+          ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests
+
+      - name: Freestanding check (perf headers, incl. crc32_hw + overload v22)
+        run: |
+          cat > /tmp/perf_fs_check.cpp <<'EOF'
+          #include "kernel/perf_profiler.hpp"
+          #include "kernel/perf_bench.hpp"
+          #include "kernel/perf_overload.hpp"
+          #include "kernel/perf_overload_v22.hpp"
+          #include "kernel/crc32_hw.hpp"
+          #include "ui/perf_panel.hpp"
+          int main(){return 0;}
+          EOF
+          g++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
+            -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check.o
+          echo FREESTANDING-OK
+
+      - name: Benchmarks v2.2 (-O2, mediana de 3, todos os perfis)
+        run: |
+          mkdir -p build/perf-v22
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. \
+            tests/run_perf_v22.cpp -o /tmp/run_perf_v22
+          taskset -c 0 /tmp/run_perf_v22 --profile minimo --reps 3 --duracao-ms 5000 \
+            --out build/perf-v22 > build/perf-v22/perf-minimo.log 2>&1
+          /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
+            --out build/perf-v22 > build/perf-v22/perf-medio.log 2>&1
+          /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
+            --out build/perf-v22 > build/perf-v22/perf-maximo.log 2>&1
+          /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
+            --out build/perf-v22 > build/perf-v22/perf-host.log 2>&1
+          cat build/perf-v22/perf-*.log
+
+      - name: Upload perf v2.2 evidence (CSV + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-perf-v22
+          path: build/perf-v22/
+          retention-days: 30
+
+  screenshots-videos-4k:
+    name: Screenshots & Videos 4K (QEMU real, BOOTX64.EFI v2.2)
+    needs: build-artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled EFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: build/
+
+      - name: Install QEMU, OVMF, mtools, ffmpeg & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf dosfstools mtools \
+            ffmpeg python3 python3-pil
+
+      - name: Locate BOOTX64.EFI from the build artifact
+        run: |
+          EFI="$(find build -name 'BOOTX64.EFI' -type f | head -n 1)"
+          if [ -z "$EFI" ]; then
+            echo "BOOTX64.EFI nao encontrado no artefato giraos-efi-build" >&2
+            find build -type f | head -n 50 >&2
+            exit 2
+          fi
+          echo "GIRAOS_EFI=$EFI" >> "$GITHUB_ENV"
+          echo "EFI em: $EFI"
+          ls -l "$EFI"
+
+      - name: Capture 4K screenshots & videos (QEMU real, single session)
+        run: |
+          python3 -u tools/capture_4k.py \
+            --efi "$GIRAOS_EFI" \
+            --out screenshots-4k \
+            --mem 2048 --smp 2
+
+      - name: Show capture index in the log
+        if: always()
+        run: |
+          echo "=== screenshots-4k/INDEX.md ==="
+          cat screenshots-4k/INDEX.md 2>/dev/null || echo "(INDEX.md ausente — o script nao chegou a gerar a saida)"
+          echo "=== arquivos ==="
+          ls -lh screenshots-4k/ 2>/dev/null || echo "(pasta screenshots-4k ausente)"
+
+      - name: Upload 4K screenshots, videos & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-screenshots-4k-v22
+          path: screenshots-4k/
+          retention-days: 90

@@ -18,6 +18,7 @@
 // pilhas e estouro de pilha nao e isolavel; divisao inteira por zero nao gera
 // excecao no ARM64 (a arquitetura devolve 0).
 #include "../hal.hpp"
+#include "../irq.hpp"
 #include "../acpi.hpp"
 #include "../../kernel/kthread.hpp"
 #include "../../kernel/heap.hpp"
@@ -45,8 +46,11 @@ struct alignas(64) PerCpu {
     uint32_t          depth;
     uint64_t          mpidr;
     uint64_t          gicr;      // GICv3: redistribuidor desta CPU
+    uint64_t          stk_lo;    // +40 v1.13: base util da pilha da thread atual (0 = sem verificacao)
+    uint64_t          emerg_top; // +48 v1.13: topo da pilha de emergencia desta CPU
 };
 static_assert(__builtin_offsetof(PerCpu, release) == 8, "tpidr+8");
+static_assert(__builtin_offsetof(PerCpu, stk_lo) == 40 && __builtin_offsetof(PerCpu, emerg_top) == 48, "tpidr+40/+48 (vetores)");
 
 // Dados de partida de um nucleo secundario (lidos com a MMU desligada).
 struct alignas(64) ApBoot {
@@ -77,6 +81,29 @@ gira_arm_vectors:
     .set gira_k, 0
     .rept 16
     .balign 128
+    // v1.13: se faltam menos de 816 bytes (um quadro) acima da guarda da pilha da
+    // thread, o quadro iria para a pagina de guarda e o aborto se repetiria sem fim.
+    // Nesse caso o quadro vai para a pilha de emergencia da CPU e o tipo ganha +16.
+    msr tpidrro_el0, x0
+    msr tpidr_el0, x1
+    mrs x0, tpidr_el1
+    ldr x1, [x0, #40]
+    cbz x1, 2f
+    mov x0, sp
+    sub x1, x0, x1
+    cmp x1, #816
+    b.ge 2f
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #48]
+    mov sp, x0
+    mrs x0, tpidrro_el0
+    mrs x1, tpidr_el0
+    sub sp, sp, #816
+    stp x0, x1, [sp, #0]
+    mov x0, #(gira_k + 16)
+    b gira_arm_common
+2:  mrs x0, tpidrro_el0
+    mrs x1, tpidr_el0
     sub sp, sp, #816
     stp x0, x1, [sp, #0]
     mov x0, #gira_k
@@ -222,6 +249,8 @@ constexpr uint64_t SLOT_BYTES = 64 * 1024;
 constexpr uint32_t SGI_STOP   = 1;
 
 constinit PerCpu   g_pc[kt::MAX_CPUS]{};
+constexpr uint64_t EMERG_BYTES = 16 * 1024;
+alignas(16) constinit uint8_t g_emerg[kt::MAX_CPUS][EMERG_BYTES]{};   // v1.13: pilhas de emergencia (estouro)
 constinit ApBoot   g_ap[kt::MAX_CPUS]{};
 constinit uint8_t* g_slots = nullptr;
 constinit uint64_t g_slot_used = 0;
@@ -362,8 +391,10 @@ kt::Thread* new_thread(const char* name, uint8_t prio, int8_t pin, void (*entry)
     { kt::Guard g; t = kt::alloc_locked(name, prio, pin); }
     if (!t) { slot_free(slot); return nullptr; }
     t->slot = slot;
-    t->stack_lo = reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(slot) * SLOT_BYTES;
-    t->stack_hi = t->stack_lo + SLOT_BYTES;
+    // v1.13: a primeira pagina do slot e a guarda; stack_lo e a base util (como no x86_64)
+    uint64_t base = reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(slot) * SLOT_BYTES;
+    t->stack_lo = base + 4096;
+    t->stack_hi = base + SLOT_BYTES;
     t->entry = entry;
     t->arg = arg;
     t->resources = 1;
@@ -431,6 +462,7 @@ uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
     kt::Thread* prev = kt::sys().cpu[pc.index].cur;
     kt::Thread* next = kt::schedule(pc.index, reinterpret_cast<uint64_t>(f), why);
     if (next != prev) pc.release = prev ? &prev->on_cpu : nullptr;
+    pc.stk_lo = (next->slot >= 0 && next->stack_lo > 4096 && pc.emerg_top) ? next->stack_lo : 0;   // v1.13: verificacao de estouro nos vetores
     return next->ctx;
 }
 
@@ -471,6 +503,282 @@ void clean_to_poc(const void* p, size_t n) {
     asm volatile("dsb sy" ::: "memory");
 }
 
+// v1.13: Tabelas de pagina proprias ARM64, reescritas.
+//
+// Defeito da v1.8-v1.12 (achado ao depurar o boot no QEMU virt + AAVMF 2025):
+// as tabelas eram montadas em paginas do heap, que vem de EfiConventionalMemory;
+// depois do ExitBootServices o TTBR0 ainda apontava para as tabelas do firmware,
+// e o memset do pool zerava uma delas: a CPU perdia o mapeamento do proprio codigo
+// e ficava presa no vetor de excecao (VBAR+0x200) sem mensagem. Alem disso, o MAIR
+// era trocado antes do TTBR0 (por um instante o codigo virava memoria Device) e
+// todo o primeiro 1 GiB (UART, PCIe, GIC do QEMU virt) era mapeado como RAM cacheavel.
+//
+// Agora:
+//   * os dois conjuntos de tabelas ficam em .bss (memoria da imagem, fora do heap);
+//   * o conjunto "cedo" e ativado no hal::init, antes de qualquer alocacao; o
+//     conjunto "final" (W^X, pagina 0, guardas de pilha) e montado no threads_start
+//     enquanto o cedo esta ativo e so entao trocado;
+//   * TCR e MAIR do firmware sao mantidos (so o TTBR0 muda): os indices de atributo
+//     sao procurados no MAIR existente (WB 0xFF, Device 0x00, NC 0x44);
+//   * RAM (mapa de memoria do UEFI) = Normal WB; o resto = Device-nGnRnE;
+//     framebuffer fora da RAM = Normal nao cacheavel (write-combining);
+//   * nivel inicial 0 ou 1 conforme o T0SZ do firmware; cobre todo o espaco de
+//     enderecos fisicos do TCR.IPS ate 4 TiB (as BARs de 64 bits do QEMU ficam em 512 GiB+).
+constexpr uint64_t A64_PAGE      = 4096ULL;
+constexpr uint64_t A64_DESC_BLK  = 0x1ULL;
+constexpr uint64_t A64_DESC_TBL  = 0x3ULL;
+constexpr uint64_t A64_DESC_PAGE = 0x3ULL;
+constexpr uint64_t A64_AF        = (1ULL << 10);
+constexpr uint64_t A64_SH_INNER  = (3ULL << 8);
+constexpr uint64_t A64_AP_RO     = (2ULL << 6); // EL1 Read-Only
+constexpr uint64_t A64_PXN       = (1ULL << 53);
+constexpr uint64_t A64_UXN       = (1ULL << 54);
+constexpr uint64_t A64_ADDR_MASK = 0x0000FFFFFFFFF000ULL;
+constexpr uint32_t A64_POOL_PAGES = 96;
+
+alignas(4096) uint8_t g_a64_pool_early[A64_POOL_PAGES * A64_PAGE];
+alignas(4096) uint8_t g_a64_pool_final[A64_POOL_PAGES * A64_PAGE];
+
+constinit uint64_t* g_a64_root = nullptr;      // tabela do nivel inicial (L0 ou L1)
+constinit int       g_a64_start_level = 1;
+constinit uint64_t  g_a64_va_limit = 0;        // enderecos mapeados: [0, limite)
+constinit uint8_t*  g_a64_pool = nullptr;
+constinit uint32_t  g_a64_pool_cap = 0, g_a64_pool_used = 0;
+constinit uint32_t  g_a64_guards = 0;
+constinit bool      g_a64_own_mmu = false;
+constinit bool      g_a64_early = false;
+constinit uint64_t  g_attr_norm = 0, g_attr_dev = 0, g_attr_nc = 0;
+constinit uint64_t  g_fb_lo = 0, g_fb_hi = 0;
+constinit const BootInfo* g_a64_bi = nullptr;
+constinit char      g_a64_note[96] = "";
+
+uint64_t* a64_alloc_table() {
+    if (g_a64_pool_used >= g_a64_pool_cap) return nullptr;
+    auto* t = reinterpret_cast<uint64_t*>(g_a64_pool + static_cast<uint64_t>(g_a64_pool_used++) * A64_PAGE);
+    memset(t, 0, A64_PAGE);
+    return t;
+}
+
+// Classe de memoria de [lo, hi): 0 = Device, 1 = RAM, 2 = framebuffer (NC), 3 = misto.
+int a64_classify(uint64_t lo, uint64_t hi) {
+    if (g_fb_hi > g_fb_lo && lo >= g_fb_lo && hi <= g_fb_hi) return 2;
+    bool any_ram = false, any_other = g_fb_hi > g_fb_lo && lo < g_fb_hi && hi > g_fb_lo;
+    uint64_t covered = 0;
+    if (g_a64_bi) {
+        const BootInfo& bi = *g_a64_bi;
+        for (uint32_t i = 0; i < bi.region_count; ++i) {
+            const MemoryRegion& r = bi.regions[i];
+            uint64_t rlo = r.base, rhi = r.base + r.pages * A64_PAGE;
+            if (rhi <= lo || rlo >= hi) continue;
+            bool ram = EfiMem::is_ram(r.efi_type) || r.usable;
+            if (ram) {
+                any_ram = true;
+                covered += (rhi < hi ? rhi : hi) - (rlo > lo ? rlo : lo);
+            }
+        }
+        // Mapa truncado: na duvida, um bloco que toca RAM inteira e RAM (codigo nunca vira Device).
+        if (bi.regions_truncated && any_ram && !any_other) return 1;
+    }
+    if (!any_ram) return any_other ? 3 : 0;
+    if (covered >= hi - lo && !any_other) return 1;
+    return 3;
+}
+
+uint64_t a64_leaf_attrs(int cls) {
+    if (cls == 1) return g_attr_norm | A64_UXN;
+    if (cls == 2) return g_attr_nc | A64_UXN | A64_PXN;
+    return g_attr_dev;
+}
+
+// Preenche uma tabela do nivel lvl (1, 2 ou 3) cobrindo a partir de base.
+bool a64_fill(uint64_t* t, int lvl, uint64_t base) {
+    uint64_t span = lvl == 1 ? (1ULL << 30) : (lvl == 2 ? (1ULL << 21) : A64_PAGE);
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t lo = base + i * span;
+        if (lo >= g_a64_va_limit) { t[i] = 0; continue; }
+        int cls = a64_classify(lo, lo + span);
+        if (lvl == 3) {
+            t[i] = lo | a64_leaf_attrs(cls == 3 ? 1 : cls) | A64_DESC_PAGE;   // 4 KiB misto: RAM vence
+            continue;
+        }
+        if (cls != 3) { t[i] = lo | a64_leaf_attrs(cls) | A64_DESC_BLK; continue; }
+        uint64_t* sub = a64_alloc_table();
+        if (!sub || !a64_fill(sub, lvl + 1, lo)) return false;
+        t[i] = reinterpret_cast<uint64_t>(sub) | A64_DESC_TBL;
+    }
+    return true;
+}
+
+// Entrada L1 do endereco (criando L1 sob o L0 quando o nivel inicial e 0).
+uint64_t* a64_l1_for(uint64_t addr) {
+    if (g_a64_start_level == 1) return g_a64_root;
+    uint64_t e0 = g_a64_root[(addr >> 39) & 0x1FFu];
+    if ((e0 & 3u) != A64_DESC_TBL) return nullptr;
+    return reinterpret_cast<uint64_t*>(e0 & A64_ADDR_MASK);
+}
+
+uint64_t* a64_split_to_l3(uint64_t addr) {
+    uint64_t* l1 = a64_l1_for(addr);
+    if (!l1) return nullptr;
+    uint64_t l1i = (addr >> 30) & 0x1FFu;
+    uint64_t l2i = (addr >> 21) & 0x1FFu;
+    uint64_t e1 = l1[l1i];
+    uint64_t* l2 = nullptr;
+    if ((e1 & 3u) == A64_DESC_TBL) {
+        l2 = reinterpret_cast<uint64_t*>(e1 & A64_ADDR_MASK);
+    } else {
+        l2 = a64_alloc_table();
+        if (!l2) return nullptr;
+        uint64_t base1 = addr & ~((1ULL << 30) - 1);
+        uint64_t attrs = (e1 & 1u) ? (e1 & ~(A64_ADDR_MASK | 3ULL)) : 0;
+        for (uint64_t i = 0; i < 512; ++i) l2[i] = (e1 & 1u) ? ((base1 + (i << 21)) | attrs | A64_DESC_BLK) : 0;
+        l1[l1i] = reinterpret_cast<uint64_t>(l2) | A64_DESC_TBL;
+    }
+    uint64_t e2 = l2[l2i];
+    if ((e2 & 3u) == A64_DESC_TBL) return reinterpret_cast<uint64_t*>(e2 & A64_ADDR_MASK);
+    uint64_t* l3 = a64_alloc_table();
+    if (!l3) return nullptr;
+    uint64_t base2 = addr & ~((1ULL << 21) - 1);
+    uint64_t attrs = (e2 & 1u) ? (e2 & ~(A64_ADDR_MASK | 3ULL)) : 0;
+    for (uint64_t i = 0; i < 512; ++i) l3[i] = (e2 & 1u) ? ((base2 + (i << 12)) | attrs | A64_DESC_PAGE) : 0;
+    l2[l2i] = reinterpret_cast<uint64_t>(l3) | A64_DESC_TBL;
+    return l3;
+}
+
+bool a64_set_range(uint64_t lo, uint64_t hi, uint64_t set_bits, uint64_t clr_bits, bool unmap = false) {
+    lo &= ~(A64_PAGE - 1);
+    hi = (hi + A64_PAGE - 1) & ~(A64_PAGE - 1);
+    for (uint64_t a = lo; a < hi; a += A64_PAGE) {
+        if (a >= g_a64_va_limit) return false;
+        uint64_t* l3 = a64_split_to_l3(a);
+        if (!l3) return false;
+        uint64_t idx = (a >> 12) & 0x1FFu;
+        if (unmap) l3[idx] = 0;
+        else l3[idx] = (l3[idx] & ~clr_bits) | set_bits | A64_DESC_PAGE;
+    }
+    return true;
+}
+
+// Indices de atributo no MAIR do firmware (sem trocar o MAIR). Falta algum = nao assume nada.
+bool a64_pick_attrs(uint64_t mair) {
+    int wb = -1, dev = -1, nc = -1;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = static_cast<uint8_t>(mair >> (i * 8));
+        if (b == 0xFF && wb < 0) wb = i;
+        if (b == 0x00 && dev < 0) dev = i;
+        if (b == 0x44 && nc < 0) nc = i;
+    }
+    if (wb < 0 || dev < 0) return false;
+    if (nc < 0) nc = dev;                                    // sem NC: framebuffer como Device (correto, so mais lento)
+    g_attr_norm = (static_cast<uint64_t>(wb) << 2) | A64_SH_INNER | A64_AF;
+    g_attr_dev  = (static_cast<uint64_t>(dev) << 2) | A64_AF | A64_PXN | A64_UXN;
+    g_attr_nc   = (static_cast<uint64_t>(nc) << 2) | A64_SH_INNER | A64_AF;
+    return true;
+}
+
+// Monta um mapa identidade completo no pool dado (sem ativar).
+bool a64_build_identity(uint8_t* pool) {
+    g_a64_pool = pool;
+    g_a64_pool_cap = A64_POOL_PAGES;
+    g_a64_pool_used = 0;
+    g_a64_root = a64_alloc_table();
+    if (!g_a64_root) return false;
+    if (g_a64_start_level == 1) return a64_fill(g_a64_root, 1, 0);
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t lo = i << 39;
+        if (lo >= g_a64_va_limit) break;
+        uint64_t* l1 = a64_alloc_table();
+        if (!l1 || !a64_fill(l1, 1, lo)) return false;
+        g_a64_root[i] = reinterpret_cast<uint64_t>(l1) | A64_DESC_TBL;
+    }
+    return true;
+}
+
+void a64_activate() {
+    clean_to_poc(g_a64_pool, static_cast<size_t>(g_a64_pool_used) * A64_PAGE);
+    asm volatile("dsb ishst\n\tmsr ttbr0_el1, %0\n\tisb\n\ttlbi vmalle1\n\tdsb ish\n\tisb"
+                 :: "r"(reinterpret_cast<uint64_t>(g_a64_root)) : "memory");
+    g_a64_own_mmu = true;
+}
+
+// Ve se o TCR do firmware serve (granulo 4 KiB, nivel inicial 0 ou 1) e calcula o alcance.
+bool a64_geometry() {
+    uint64_t tcr = SYSREG_RD(tcr_el1);
+    uint64_t sctlr = SYSREG_RD(sctlr_el1);
+    if (!(sctlr & 1)) { kstd::strcpy_safe(g_a64_note, "MMU desligada pelo firmware", sizeof(g_a64_note)); return false; }
+    if (((tcr >> 14) & 3) != 0) { kstd::strcpy_safe(g_a64_note, "granulo do firmware nao e 4 KiB", sizeof(g_a64_note)); return false; }
+    uint32_t t0sz = static_cast<uint32_t>(tcr & 0x3F);
+    uint32_t va_bits = 64 - t0sz;
+    if (va_bits < 31 || va_bits > 48) { kstd::strcpy_safe(g_a64_note, "T0SZ do firmware fora do esperado", sizeof(g_a64_note)); return false; }
+    g_a64_start_level = va_bits > 39 ? 0 : 1;
+    static const uint8_t ips_bits[] = {32, 36, 40, 42, 44, 48, 52, 52};
+    uint32_t pa_bits = ips_bits[(tcr >> 32) & 7];
+    uint32_t bits = pa_bits < va_bits ? pa_bits : va_bits;
+    if (bits > 42) bits = 42;                                 // ate 4 TiB: cobre as janelas PCIe altas
+    g_a64_va_limit = 1ULL << bits;
+    if (!a64_pick_attrs(SYSREG_RD(mair_el1))) { kstd::strcpy_safe(g_a64_note, "MAIR do firmware sem WB/Device", sizeof(g_a64_note)); return false; }
+    return true;
+}
+
+bool build_arm64_early(const BootInfo& bi) {
+    g_a64_bi = &bi;
+    if (bi.fb.base_addr && bi.fb.size_bytes) {
+        g_fb_lo = bi.fb.base_addr & ~(A64_PAGE - 1);
+        g_fb_hi = (bi.fb.base_addr + bi.fb.size_bytes + A64_PAGE - 1) & ~(A64_PAGE - 1);
+        if (a64_classify(g_fb_lo, g_fb_hi) == 1) g_fb_lo = g_fb_hi = 0;   // framebuffer na RAM (ramfb): fica WB
+    }
+    if (!a64_geometry()) return false;
+    if (!a64_build_identity(g_a64_pool_early)) { kstd::strcpy_safe(g_a64_note, "pool de tabelas cedo esgotado", sizeof(g_a64_note)); return false; }
+    a64_activate();
+    g_a64_early = true;
+    return true;
+}
+
+bool build_arm64_page_tables(const BootInfo& bi) {
+    if (!g_a64_early && !build_arm64_early(bi)) return false;
+    g_a64_guards = 0;
+    if (!a64_build_identity(g_a64_pool_final)) return false;
+
+    // Regioes MMIO conhecidas (GIC) sempre como Device, mesmo se o mapa as omitir.
+    if (g_gicd) a64_set_range(g_gicd, g_gicd + 0x10000ULL, g_attr_dev, ~(A64_ADDR_MASK | 3ULL));
+    if (g_gicc) a64_set_range(g_gicc, g_gicc + 0x10000ULL, g_attr_dev, ~(A64_ADDR_MASK | 3ULL));
+    if (g_gicr && g_gicr_len) a64_set_range(g_gicr, g_gicr + g_gicr_len, g_attr_dev, ~(A64_ADDR_MASK | 3ULL));
+
+    // W^X nas secoes PE da imagem do kernel
+    if (g_img_base && g_img_size >= A64_PAGE) {
+        const auto* dos = reinterpret_cast<const uint8_t*>(g_img_base);
+        if (dos[0] == 'M' && dos[1] == 'Z') {
+            uint32_t pe_off = *reinterpret_cast<const uint32_t*>(dos + 0x3C);
+            if (pe_off + 24 < g_img_size && memcmp(dos + pe_off, "PE\0\0", 4) == 0) {
+                uint16_t nsec = *reinterpret_cast<const uint16_t*>(dos + pe_off + 6);
+                uint16_t opt  = *reinterpret_cast<const uint16_t*>(dos + pe_off + 20);
+                const uint8_t* sh = dos + pe_off + 24 + opt;
+                a64_set_range(g_img_base, g_img_base + A64_PAGE, A64_AP_RO | A64_PXN | A64_UXN, 0);
+                for (uint16_t i = 0; i < nsec; ++i) {
+                    uint32_t vsz  = *reinterpret_cast<const uint32_t*>(sh + i * 40 + 8);
+                    uint32_t va   = *reinterpret_cast<const uint32_t*>(sh + i * 40 + 12);
+                    uint32_t ch   = *reinterpret_cast<const uint32_t*>(sh + i * 40 + 36);
+                    uint64_t lo = g_img_base + va;
+                    uint64_t hi = lo + (vsz ? vsz : A64_PAGE);
+                    bool w = (ch & 0x80000000u) != 0;
+                    bool x = (ch & 0x20000000u) != 0;
+                    if (x && !w) a64_set_range(lo, hi, A64_AP_RO | A64_UXN, A64_PXN);
+                    else if (!w) a64_set_range(lo, hi, A64_AP_RO | A64_PXN | A64_UXN, 0);
+                    else         a64_set_range(lo, hi, A64_PXN | A64_UXN, A64_AP_RO);
+                }
+            }
+        }
+    }
+    if (!a64_set_range(0, A64_PAGE, 0, 0, true)) return false;            // pagina 0: ponteiro nulo = Data Abort
+    for (int s = 0; s < NUM_SLOTS; ++s) {                                 // guardas na base de cada pilha
+        uint64_t guard = reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(s) * SLOT_BYTES;
+        if (!a64_set_range(guard, guard + A64_PAGE, 0, 0, true)) return false;
+        ++g_a64_guards;
+    }
+    a64_activate();
+    return true;
+}
+
 void start_aps(const acpi::GicInfo& gi) {
     kt::System& s = kt::sys();
     uint64_t me = my_mpidr();
@@ -487,6 +795,7 @@ void start_aps(const acpi::GicInfo& gi) {
         pc.self = &pc;
         pc.index = idx;
         pc.mpidr = target;
+        pc.emerg_top = reinterpret_cast<uint64_t>(&g_emerg[idx][EMERG_BYTES]);
         {
             kt::Guard g;
             t->st = kt::St::RUNNING;
@@ -533,6 +842,16 @@ extern "C" uint64_t gira_arm_dispatch(Frame* f) {
     PerCpu& pc = this_pc();
     ++pc.depth;
     uint64_t r = reinterpret_cast<uint64_t>(f);
+    if (f->kind & 16) {   // v1.13: chegou pela pilha de emergencia (estouro da pilha da thread)
+        uint32_t ec = static_cast<uint32_t>((f->esr >> 26) & 0x3F);
+        uint64_t addr = (f->kind & 3) == 0 && (ec == 0x24 || ec == 0x25) ? SYSREG_RD(far_el1) : pc.stk_lo - 8;
+        if (pc.depth > 1 || !kt::available() || !kt::isolate_fault(pc.index, 0x125, f->elr, addr, f->esr))
+            panic(f, "estouro de pilha numa thread do sistema", pc);
+        pc.stk_lo = 0;
+        r = resched(pc, f, kt::Why::FAULT);
+        --pc.depth;
+        return r;
+    }
     switch (f->kind & 3) {
         case 0: r = on_sync(pc, f); break;
         case 1: {
@@ -546,6 +865,7 @@ extern "C" uint64_t gira_arm_dispatch(Frame* f) {
                 gic_eoi(iar);
                 halt_forever();
             } else {
+                irq::dispatcher().dispatch(id);
                 gic_eoi(iar);
                 ++kt::sys().cpu[pc.index].other_irqs;
             }
@@ -575,6 +895,27 @@ extern "C" [[noreturn]] void gira_arm_ap_main(uint64_t idx) {
 }
 
 namespace hal {
+// v1.13: vetores proprios ja no inicio do modo nativo. Antes, uma excecao entre o
+// ExitBootServices e o threads_start caia nos vetores do firmware (ja sem servicos)
+// e a CPU ficava presa em VBAR+0x200 sem nenhuma mensagem. Agora vira panico com
+// ESR/ELR/FAR na serial (e na tela, se o compositor ja existir).
+void early_traps(const BootInfo& bi) {
+    if (bi.boot_mode == BootMode::FIRMWARE && bi.efi_system_table) return;
+    if (((SYSREG_RD(CurrentEL) >> 2) & 3) != 1) return;
+    if (reinterpret_cast<uint64_t>(gira_arm_vectors) & 0x7FF) return;
+    g_img_base = bi.kernel_image_base;
+    g_img_size = bi.kernel_image_size;
+    PerCpu& pc = g_pc[0];
+    pc.self = &pc;
+    pc.index = 0;
+    pc.mpidr = my_mpidr();
+    pc.emerg_top = reinterpret_cast<uint64_t>(&g_emerg[0][EMERG_BYTES]);
+    SYSREG_WR(tpidr_el1, reinterpret_cast<uint64_t>(&pc));
+    SYSREG_WR(vbar_el1, reinterpret_cast<uint64_t>(gira_arm_vectors));
+    asm volatile("isb");
+    build_arm64_early(bi);   // antes do heap: as tabelas do firmware podem ser reaproveitadas como RAM livre
+}
+
 bool threads_start(const BootInfo& bi) {
     if (bi.boot_mode == BootMode::FIRMWARE && bi.efi_system_table) {
         kstd::strcpy_safe(g_status, "modo firmware: o timer e as interrupcoes sao dos Boot Services do UEFI", sizeof(g_status));
@@ -616,6 +957,7 @@ bool threads_start(const BootInfo& bi) {
     void* raw = kheap().alloc(static_cast<size_t>(NUM_SLOTS) * SLOT_BYTES + 4096, false);
     if (!raw) return false;
     g_slots = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(raw) + 4095) & ~4095ULL);
+    build_arm64_page_tables(bi);
 
     // CPU 0: SP_EL1 (EL1h), TPIDR, vetores, GIC e timer
     asm volatile("mov x9, sp; msr spsel, #1; mov sp, x9" ::: "x9", "memory");
@@ -682,7 +1024,14 @@ bool threads_start(const BootInfo& bi) {
     if (boot & 1) kstd::strcat_safe(st, g_psci_hvc ? " (PSCI HVC)" : " (PSCI SMC)", N);
     else kstd::strcat_safe(st, " (sem PSCI na FADT)", N);
     if (g_ap_failed) kstd::strcat_safe(st, " (um nucleo nao respondeu)", N);
-    kstd::strcat_safe(st, ", SIMD q0-q31 por troca; tabelas de pagina do firmware (sem guardas de pilha)", N);
+    if (g_a64_own_mmu) {
+        kstd::strcat_safe(st, ", SIMD q0-q31; TTBR0 proprio (W^X, pag.0, ", N);
+        kstd::cat_u64(st, g_a64_guards, N);
+        kstd::strcat_safe(st, " guardas de pilha)", N);
+    } else {
+        kstd::strcat_safe(st, ", SIMD q0-q31; tabelas de pagina do firmware", N);
+        if (g_a64_note[0]) { kstd::strcat_safe(st, " (", N); kstd::strcat_safe(st, g_a64_note, N); kstd::strcat_safe(st, ")", N); }
+    }
     return true;
 }
 
@@ -732,3 +1081,4 @@ void idle() {
 const char* kernel_status() { return g_status; }
 } // namespace hal
 #endif
+

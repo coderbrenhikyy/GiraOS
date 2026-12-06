@@ -106,3 +106,4 @@ inline void test_nvme_unit() {
     nvme::id_string(raw, 8, out, sizeof(out));
     CHECK(kstd::streq(out, "QE MU"), "nvme Identify: espacos finais cortados e byte de controle vira espaco");
 }
+

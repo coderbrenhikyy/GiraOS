@@ -181,6 +181,10 @@ inline bool decode_bmp(const uint8_t* d, size_t n, Image& im, const char** err) 
     int32_t w = static_cast<int32_t>(le32(d + 18)), h = static_cast<int32_t>(le32(d + 22));
     uint16_t bpp = le16(d + 28);
     uint32_t comp = le32(d + 30);
+    // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-03: h == INT32_MIN (-2147483648) fazia -h estourar int com
+    // sinal (UB, confirmado por UBSan). Largura negativa tambem e invalida
+    // no BMP e so era barrada depois, apos o calculo de stride com size_t.
+    if (w < 0 || h == -2147483647 - 1) { if (err) *err = "dimensoes BMP invalidas"; return false; }
     bool top_down = h < 0;
     if (h < 0) h = -h;
     if ((bpp != 24 && bpp != 32 && bpp != 8) || (comp != 0 && !(comp == 3 && bpp == 32))) { if (err) *err = "BMP comprimido ou de profundidade nao suportada"; return false; }
@@ -440,3 +444,4 @@ inline bool encode_ppm(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
     return true;
 }
 } // namespace img
+

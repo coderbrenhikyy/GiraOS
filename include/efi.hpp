@@ -219,7 +219,7 @@ struct EFI_FILE_PROTOCOL {
     EFI_STATUS (*Delete)(EFI_FILE_PROTOCOL* This);
     EFI_STATUS (*Read)(EFI_FILE_PROTOCOL* This, uintptr_t* BufferSize, void* Buffer);
     EFI_STATUS (*Write)(EFI_FILE_PROTOCOL* This, uintptr_t* BufferSize, const void* Buffer);
-    void* GetPosition;
+    EFI_STATUS (*GetPosition)(EFI_FILE_PROTOCOL* This, uint64_t* Position);
     EFI_STATUS (*SetPosition)(EFI_FILE_PROTOCOL* This, uint64_t Position);
     void* GetInfo;
     void* SetInfo;
@@ -438,3 +438,6 @@ constexpr EFI_GUID GIRAOS_VENDOR_GUID = {0x7a3c1e09, 0x4b2d, 0x4f61, {0x9c, 0x11
 inline const uint16_t* giraos_settings_var_name() {
     return reinterpret_cast<const uint16_t*>(u"GiraOSEliteCfg");
 }
+
+
+

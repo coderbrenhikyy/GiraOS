@@ -16,3 +16,4 @@ int main(void) {
     printf("soma dos primos < %d = %ld\n", LIMITE, soma_primos(LIMITE));
     return 3;
 }
+

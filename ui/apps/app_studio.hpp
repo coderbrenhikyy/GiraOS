@@ -483,3 +483,4 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
         }
     }
 }
+

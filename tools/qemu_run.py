@@ -236,7 +236,10 @@ def main():
         cmd = ["qemu-system-x86_64", "-machine", a.machine or "q35", "-cpu", a.cpu or "max", "-smp", a.smp]
         dev = ["-vga", "none", "-device", "bochs-display,xres=%s,yres=%s" % (w, h)]
     elif a.arch == "arm64":
-        cmd = ["qemu-system-aarch64", "-machine", a.machine or "virt", "-cpu", a.cpu or "max", "-smp", a.smp]
+        # v1.13: com "-cpu max" o AAVMF 2025.x nao passa do banner no TCG (a emulacao
+        # da autenticacao de ponteiros QARMA5 e lenta demais); cortex-a72 tem AES/PMULL/SHA2
+        # e inicia em segundos. "max" ainda pode ser pedido com --cpu max.
+        cmd = ["qemu-system-aarch64", "-machine", a.machine or "virt", "-cpu", a.cpu or "cortex-a72", "-smp", a.smp]
         dev = ["-device", "ramfb"]
     else:
         cmd = ["qemu-system-arm", "-machine", "virt", "-cpu", "cortex-a15", "-smp", "1"]
@@ -416,3 +419,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

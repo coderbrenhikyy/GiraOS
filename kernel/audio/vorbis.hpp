@@ -148,9 +148,23 @@ private:
     static uint64_t rd64(const uint8_t* p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
     static uint32_t rd32(const uint8_t* p) { return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16)) | (static_cast<uint32_t>(p[3]) << 24); }
 
+    // [SEGURANCA-v2.2 2026-12-06] P-02: spinlock atomico (__atomic_*), mesmo
+    // idioma de A-06 (kernel/audio/mp3.hpp): as tabelas 'static' abaixo eram
+    // guardadas por 'static bool ready' sem sincronizacao. O lock e adquirido
+    // antes de testar 'ready' e liberado depois de construir; quem chega
+    // depois espera a construcao terminar em vez de construir junto.
+    static void tables_lock_acquire(uint32_t& lk) {
+        while (__atomic_exchange_n(&lk, 1u, __ATOMIC_ACQUIRE)) {
+            while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) { }
+        }
+    }
+    static void tables_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
+
     static uint32_t ogg_crc(const uint8_t* p, size_t n) {
         static uint32_t t[256];
+        static uint32_t lk = 0;
         static bool ready = false;
+        tables_lock_acquire(lk);
         if (!ready) {
             for (uint32_t i = 0; i < 256; ++i) {
                 uint32_t r = i << 24;
@@ -159,6 +173,7 @@ private:
             }
             ready = true;
         }
+        tables_lock_release(lk);
         uint32_t c = 0;
         for (size_t i = 0; i < n; ++i) {
             uint8_t b = (i >= 22 && i < 26) ? 0 : p[i];
@@ -509,12 +524,15 @@ private:
 
     static const float* inverse_db() {
         static float t[256];
+        static uint32_t lk = 0;
         static bool ready = false;
+        tables_lock_acquire(lk);
         if (!ready) {
             double lmin = kmath::log(1.0649863e-07);
             for (int i = 0; i < 256; ++i) t[i] = static_cast<float>(kmath::exp(lmin * (255 - i) / 255.0));
             ready = true;
         }
+        tables_lock_release(lk);
         return t;
     }
 
@@ -773,3 +791,4 @@ private:
     uint64_t emitted_ = 0;
 };
 } // namespace audio
+

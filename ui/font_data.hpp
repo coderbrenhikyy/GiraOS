@@ -260,3 +260,4 @@ constexpr GlyphDef DOTLESS_I = {0x0131, 200, "M 100 0 L 100 500", 100};
 constexpr GlyphDef DOTLESS_I_MONO = {0x0131, 600, "M 150 500 L 300 500 L 300 0 M 130 0 L 470 0", 300};
 
 } // namespace gfont
+

@@ -7,9 +7,21 @@
 namespace archive {
 
 // ------------------------------------------------------------------ CRC32 / Adler32
+// [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-07: tabelas preguicosas construidas sem sincronizacao
+// (mesmo padrao da race do MP3, A-06): dois threads descomprimindo ao
+// mesmo tempo escreviam table[]/lc/dc juntos. Spinlock atomico freestanding.
+inline void archive_lock_acquire(uint32_t& lk) {
+    while (__atomic_exchange_n(&lk, 1u, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) { }
+    }
+}
+inline void archive_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
+
 inline uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
     static uint32_t table[256];
+    static uint32_t lk = 0;
     static bool ready = false;
+    archive_lock_acquire(lk);
     if (!ready) {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
@@ -18,6 +30,7 @@ inline uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
         }
         ready = true;
     }
+    archive_lock_release(lk);
     crc = ~crc;
     for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     return ~crc;
@@ -146,7 +159,9 @@ private:
 
     bool fixed() {
         static Huff lc, dc;
+        static uint32_t lk = 0;
         static bool built = false;
+        archive_lock_acquire(lk);  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-07: idem crc32_update()
         if (!built) {
             uint8_t l[320];
             int s = 0;
@@ -159,6 +174,7 @@ private:
             construct(dc, l, 30);
             built = true;
         }
+        archive_lock_release(lk);
         return codes(lc, dc);
     }
 
@@ -834,3 +850,4 @@ inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const u
     return r;
 }
 } // namespace archive
+

@@ -106,3 +106,4 @@ inline void configure(CoreClass core, bool erms, bool fsrm, uint32_t zva) {
 }
 
 } // namespace soc
+

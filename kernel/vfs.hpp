@@ -21,6 +21,8 @@ struct OmniNode {
     uint64_t size_bytes;
     uint64_t cap;           // 0 = buffer vazio estatico (nao alocado)
     uint64_t mtime;
+    bool     backed_by_disk; // v1.8: leitura sob demanda no disco (sem limite de 48 MiB em RAM)
+    char     disk_path[128]; // caminho relativo no volume FAT32/bloco
 };
 
 enum class FsError : int8_t {
@@ -48,7 +50,55 @@ class OmniFS {
 public:
     static constexpr int ROOT = 0;
     static constexpr size_t CHUNK = 256;
-    static constexpr uint64_t MAX_FILE_BYTES = 48ULL << 20; // limite maximo de arquivo: 48 MiB
+    static constexpr uint64_t MAX_FILE_BYTES = 48ULL << 20;       // limite em RAM: 48 MiB
+    static constexpr uint64_t MAX_DISK_FILE_BYTES = 0xFFFFFFFFULL; // limite sob demanda em disco (FAT32: 4 GiB - 1)
+
+    using DiskReadRangeFn = bool (*)(void* ctx, const char* path, uint64_t offset, void* out_buf, size_t len, size_t& out_read);
+    using DiskWriteFileFn = bool (*)(void* ctx, const char* path, const void* data, size_t len);
+    void mount_disk_backend(void* ctx, DiskReadRangeFn rd, DiskWriteFileFn wr = nullptr) {
+        disk_ctx_ = ctx; disk_rd_ = rd; disk_wr_ = wr;
+    }
+    bool has_disk_backend() const { return disk_ctx_ != nullptr && disk_rd_ != nullptr; }
+
+    // Registra arquivo grande sob demanda (zero copia para RAM; suporta > 48 MiB ate 4 GiB).
+    int register_disk_file(int parent, const char* name, const char* disk_rel_path, uint64_t file_size) {
+        if (!is_valid(parent) || !at(parent).is_dir || !valid_name(name) || !disk_rel_path) return -1;
+        if (file_size > MAX_DISK_FILE_BYTES) return -1;
+        int existing = find_child(parent, name);
+        if (existing >= 0) {
+            OmniNode& en = at(existing);
+            if (en.cap) { kfree(en.content); en.content = empty_buf(); en.cap = 0; }
+            en.backed_by_disk = true;
+            kstd::strcpy_safe(en.disk_path, disk_rel_path, sizeof(en.disk_path));
+            en.size_bytes = file_size;
+            en.mtime = now_;
+            ++version_;
+            return existing;
+        }
+        int id = add_node_bin(parent, name, false, false, "", 0);
+        if (id < 0) return -1;
+        OmniNode& n = at(id);
+        n.backed_by_disk = true;
+        kstd::strcpy_safe(n.disk_path, disk_rel_path, sizeof(n.disk_path));
+        n.size_bytes = file_size;
+        return id;
+    }
+
+    // Leitura por janela (streaming): atende arquivos em RAM e arquivos > 48 MiB em disco.
+    bool read_stream(int idx, uint64_t offset, void* dst, size_t len, size_t& out_read) const {
+        out_read = 0;
+        if (!is_valid(idx) || !dst || at(idx).is_dir) return false;
+        const OmniNode& n = at(idx);
+        if (offset >= n.size_bytes) return true;
+        if (n.backed_by_disk && disk_rd_) {
+            return disk_rd_(disk_ctx_, n.disk_path, offset, dst, len, out_read);
+        }
+        uint64_t avail = n.size_bytes - offset;
+        size_t take = (len < avail) ? len : static_cast<size_t>(avail);
+        if (take > 0) memcpy(dst, n.content + offset, take);
+        out_read = take;
+        return true;
+    }
 
     void init(const BootInfo& info, const char* arch_str, const char* bus_str) {
         reset();
@@ -337,7 +387,7 @@ public:
     bool is_valid(int idx) const { return idx >= 0 && static_cast<size_t>(idx) < count_ && at(idx).used; }
 
     const OmniNode& node(int idx) const {
-        static const OmniNode EMPTY{false, false, false, -1, -1, -1, -1, {0}, const_cast<char*>(""), 0, 0, 0};
+        static const OmniNode EMPTY{false, false, false, -1, -1, -1, -1, {0}, const_cast<char*>(""), 0, 0, 0, false, {0}};
         return is_valid(idx) ? at(idx) : EMPTY;
     }
 
@@ -493,4 +543,8 @@ private:
     uint64_t used_bytes_ = 0;
     uint32_t version_ = 0;
     uint64_t now_ = 0;
+    void* disk_ctx_ = nullptr;
+    DiskReadRangeFn disk_rd_ = nullptr;
+    DiskWriteFileFn disk_wr_ = nullptr;
 };
+

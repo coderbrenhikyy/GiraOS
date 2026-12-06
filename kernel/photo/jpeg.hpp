@@ -200,3 +200,4 @@ inline bool encode(const uint32_t* px, int32_t w, int32_t h, int quality, kbuf& 
 }
 
 } // namespace jpeg
+

@@ -400,7 +400,31 @@ public:
         reset_pending();
         return true;
     }
+    // Fluxo continuo (radio/TV ao vivo): abre o proximo bloco ADTS mantendo a sobreposicao
+    // MDCT (overlap + forma da janela) e o gerador de ruido do PNS do bloco anterior. Com open() comum, a primeira metade
+    // de janela de cada bloco saia sem a soma de sobreposicao (clique a cada bloco).
+    // A memoria d/n tem de continuar valida enquanto o bloco toca (como em open()).
+    bool open_next(const uint8_t* d, size_t n) {
+        if (!ch_ || !outp_[0] || !tmp_) return open(d, n);
+        const int MAXC = aacd::MAX_CH + 1;
+        float* ov = static_cast<float*>(kmalloc(sizeof(float) * 1024 * static_cast<size_t>(MAXC)));
+        int shp[aacd::MAX_CH + 1];
+        if (ov) for (int c = 0; c < MAXC; ++c) { memcpy(ov + c * 1024, ch_[c].overlap, sizeof(float) * 1024); shp[c] = ch_[c].prev_shape; }
+        int psr = sr_, pcfg = cfg_;
+        uint32_t prnd = rnd_;                                    // gerador do PNS (ruido perceptual) continua
+        bool ok = open(d, n);
+        if (ok && ov && psr == sr_ && pcfg == cfg_) {
+            for (int c = 0; c < MAXC; ++c) { memcpy(ch_[c].overlap, ov + c * 1024, sizeof(float) * 1024); ch_[c].prev_shape = shp[c]; }
+            rnd_ = prnd;
+            ++continued_;
+        }
+        if (ov) kfree(ov);
+        return ok;
+    }
+    uint32_t continued_blocks() const { return continued_; }
+
     void release() override {
+        continued_ = 0;
         if (ch_) { kfree(ch_); ch_ = nullptr; }
         for (int c = 0; c < 2; ++c) if (outp_[c]) { kfree(outp_[c]); outp_[c] = nullptr; }
         if (tmp_) { kfree(tmp_); tmp_ = nullptr; }
@@ -959,6 +983,7 @@ private:
     kvec<Frm> idx_{};
     size_t next_ = 0;
     int sr_ = 4, cfg_ = 2;
+    uint32_t continued_ = 0;
     aacd::Ch* ch_ = nullptr;
     float* outp_[2] = {nullptr, nullptr};
     float* tmp_ = nullptr;
@@ -970,3 +995,4 @@ private:
 };
 
 } // namespace audio
+

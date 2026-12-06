@@ -75,3 +75,4 @@ public:
         g.text_center({b.x, b.bottom() - ui.px(22), b.w, ui.px(16)}, "Sistema operacional autoral escrito do zero em C++20 freestanding.", t.text3, ui.font(Type::caption));
     }
 };
+

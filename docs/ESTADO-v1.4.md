@@ -177,3 +177,4 @@ Medições desta rodada (QEMU TCG sem KVM e simulador no hospedeiro):
 ## 10. Licenças
 
 Nenhum código ou binário proprietário de terceiros foi adicionado na v1.4. Todo o código novo (`gif_enc.hpp`, `e1000.hpp`, `hw_detect.hpp`, `driver_mgr.hpp`, `ipv6.hpp`, `hal_arm32.cpp`, `hal_riscv64.cpp`, `v14_tests.hpp`, `qemu_v14_test.py`) é autoral, escrito em C++20 freestanding / Python a partir de especificações públicas (GIF89a, Intel 8254x SDM, RFC 4861/4862/5952, UEFI 2.10, ARMv7-A ARM, RISC-V Privileged Spec). As fontes OFL (`Inter`, `JetBrains Mono`, `Source Serif 4`) e a `GiraSans` mantêm suas licenças em `docs/licencas/`.
+

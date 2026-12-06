@@ -117,3 +117,4 @@ void test_jpeg_decode() {
     base.release(); jb.release();
     CHECK(img::is_image_name("FOTO.JPG") && img::is_image_name("a.jpeg") && !img::is_image_name("a.jpgx"), "jpeg: .jpg/.jpeg reconhecidos como imagem");
 }
+

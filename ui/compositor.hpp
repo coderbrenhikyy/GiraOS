@@ -3,6 +3,7 @@
 #include "../kernel/mm.hpp"
 #include "theme.hpp"
 #include "pixel_ops.hpp"
+#include "display_fx.hpp"
 
 // Compositor 2D do GiraOS Elite 1.0 ("GiraGlass")
 //  * backbuffer em formato interno fixo 0xFFRRGGBB; present() converte para
@@ -723,6 +724,86 @@ public:
     void present(int32_t y0 = 0, int32_t y1 = 0x7FFFFFFF) {
         present_rows_ = 0;
         if (!back_) return;
+        if (fx_full_) { y0 = 0; y1 = 0x7FFFFFFF; fx_full_ = false; }
+        if (fx_.color_active() || zoom_.active()) { present_fx(y0, y1); return; }
+        present_raw(y0, y1);
+    }
+
+    // ---------- pos-processamento de exibicao (v1.11) ----------
+    // Luz noturna, filtros de cor e lupa so na copia para a tela (ver display_fx.hpp).
+    void set_display_fx(uint8_t night, uint8_t filter) {
+        if (fx_.configure(night, filter)) { invalidate_shadow(); fx_full_ = true; }
+    }
+    // Lupa: q8 = 256 desliga; (cx, cy) e o ponto sob o ponteiro, que fica fixo na tela.
+    void set_zoom(int32_t q8, int32_t cx, int32_t cy) {
+        if (q8 < 256) q8 = 256;
+        if (q8 > 1024) q8 = 1024;
+        if (q8 != zoom_.q8) { invalidate_shadow(); fx_full_ = true; }
+        zoom_.q8 = q8; zoom_cx_ = cx; zoom_cy_ = cy;
+        if (zoom_.active()) fx_full_ = true;
+    }
+    int32_t zoom_q8() const { return zoom_.q8; }
+    void set_zoom_smooth(bool on) { if (on != zoom_smooth_) { zoom_smooth_ = on; if (zoom_.active()) { invalidate_shadow(); fx_full_ = true; } } }
+    bool zoom_smooth() const { return zoom_smooth_; }
+    bool fx_pending() const { return fx_full_; }   // efeito mudou e a tela ainda nao foi refeita
+    const dfx::Processor& display_fx() const { return fx_; }
+    bool fx_buffer_ok() const { return post_ != nullptr; }
+    // Pixel como aparece na tela depois do pos-processamento (testes).
+    uint32_t shown_pixel(int32_t x, int32_t y) const {
+        if (!back_ || !in_screen(x, y)) return 0;
+        if ((fx_.color_active() || zoom_.active()) && post_) return post_[static_cast<size_t>(y) * fb_.width + x];
+        return back_[static_cast<size_t>(y) * stride_ + x];
+    }
+    // Monta o quadro processado em post_ e apresenta a partir dele (o backbuffer nao muda).
+    void present_fx(int32_t y0, int32_t y1) {
+        const uint32_t w = fb_.width, h = fb_.height;
+        size_t px = static_cast<size_t>(w) * h;
+        if (!post_ || post_px_ != px) {
+            post_ = mm_ ? static_cast<uint32_t*>(mm_->alloc(px * 4, 64, false)) : nullptr;
+            post_px_ = post_ ? px : 0;
+            invalidate_shadow();
+            y0 = 0; y1 = 0x7FFFFFFF;
+        }
+        if (!post_) { present_raw(y0, y1); return; }   // sem RAM: mostra sem efeito (nunca tela preta)
+        if (zoom_.active()) {
+            y0 = 0; y1 = static_cast<int32_t>(h);
+            int32_t ox = dfx::Zoom::origin(zoom_cx_, static_cast<int32_t>(w), zoom_.q8);
+            int32_t oy = dfx::Zoom::origin(zoom_cy_, static_cast<int32_t>(h), zoom_.q8);
+            uint32_t step = static_cast<uint32_t>((256u << 16) / static_cast<uint32_t>(zoom_.q8));   // Q16
+            bool col = fx_.color_active();
+            for (uint32_t y = 0; y < h; ++y) {
+                uint64_t syq = (static_cast<uint64_t>(oy) << 16) + y * static_cast<uint64_t>(step);
+                uint32_t sy = static_cast<uint32_t>(syq >> 16);
+                if (sy >= h) sy = h - 1;
+                uint32_t sy1 = sy + 1 < h ? sy + 1 : sy;
+                uint32_t fy = static_cast<uint32_t>((syq >> 8) & 255);
+                const uint32_t* srow = back_ + static_cast<size_t>(sy) * w;
+                const uint32_t* srow1 = back_ + static_cast<size_t>(sy1) * w;
+                uint32_t* drow = post_ + static_cast<size_t>(y) * w;
+                for (uint32_t x = 0; x < w; ++x) {
+                    uint64_t sxq = (static_cast<uint64_t>(ox) << 16) + x * static_cast<uint64_t>(step);
+                    uint32_t sx = static_cast<uint32_t>(sxq >> 16);
+                    if (sx >= w) sx = w - 1;
+                    uint32_t v;
+                    if (zoom_smooth_) {   // v1.12: bilinear (sem "escadinha" em 3x e 4x)
+                        uint32_t sx1 = sx + 1 < w ? sx + 1 : sx;
+                        uint32_t fx = static_cast<uint32_t>((sxq >> 8) & 255);
+                        v = dfx::bilinear(srow[sx], srow[sx1], srow1[sx], srow1[sx1], fx, fy);
+                    } else v = srow[sx];
+                    drow[x] = col ? fx_.apply(v) : v;
+                }
+            }
+        } else {
+            int32_t a = kstd::max_i32(0, y0), b = kstd::min_i32(static_cast<int32_t>(h), y1);
+            for (int32_t y = a; y < b; ++y) fx_.apply_row(back_ + static_cast<size_t>(y) * w, post_ + static_cast<size_t>(y) * w, w);
+        }
+        uint32_t* keep = back_;
+        back_ = post_;
+        present_raw(y0, y1);
+        back_ = keep;
+    }
+
+    void present_raw(int32_t y0, int32_t y1) {
         if (fb_.base_addr == 0) { if (blt_) present_blt(y0, y1); return; }
         if (rot_) { present_rotated(y0, y1); return; }
         y0 = kstd::max_i32(0, y0);
@@ -1075,6 +1156,14 @@ private:
     CursorKind cur_kind_ = CursorKind::ARROW;
     uint32_t  under_[CUR_MAX * CUR_MAX]{};
     CursorImg cursors_[static_cast<int>(CursorKind::COUNT)]{};
+    dfx::Processor fx_{};
+    dfx::Zoom  zoom_{};
+    int32_t   zoom_cx_ = 0, zoom_cy_ = 0;
+    uint32_t* post_ = nullptr;
+    size_t    post_px_ = 0;
+    bool      fx_full_ = false;
+    bool      zoom_smooth_ = true;
 };
 
 #include "wallpaper.hpp"
+

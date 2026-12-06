@@ -27,3 +27,4 @@ private:
     uint8_t cycle_ = 0;
     uint8_t pkt_[3]{};
 };
+

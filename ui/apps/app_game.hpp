@@ -377,3 +377,4 @@ private:
     int  score2048_ = 0, best2048_ = 0;
     bool over2048_ = false, won2048_ = false;
 };
+

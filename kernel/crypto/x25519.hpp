@@ -93,3 +93,4 @@ inline void x25519_base(uint8_t pub[32], const uint8_t priv[32]) {
 }
 
 } // namespace crypto
+

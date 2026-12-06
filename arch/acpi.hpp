@@ -257,18 +257,193 @@ inline EcdtInfo ecdt(uint64_t rsdp_addr) {
 //   ACPI0003 (AC Adapter), PNP0C09 (Embedded Controller), PNP0C0D (Lid Switch).
 struct PowerDevices {
     uint8_t battery_count = 0;
+    uint8_t disabled_count = 0;      // v1.8: dispositivos com _STA == 0 (stubs de desktop) ignorados
     bool    has_ac_adapter = false;
     bool    has_ec = false;
     bool    has_lid = false;
     bool    has_smart_battery = false;
     bool    scanned_aml = false;
+    bool    used_scope_parser = false;
 };
 
+namespace aml_detail {
+    // Decodifica PkgLength conforme ACPI Spec 20.2.4. Retorna bytes consumidos (0 se invalido).
+    inline size_t decode_pkg_len(const uint8_t* p, size_t avail, uint32_t& pkg_len) {
+        if (!p || avail == 0) return 0;
+        uint8_t lead = p[0];
+        uint8_t extra = static_cast<uint8_t>(lead >> 6);
+        if (extra == 0) {
+            pkg_len = static_cast<uint32_t>(lead & 0x3F);
+            return 1;
+        }
+        if (avail < static_cast<size_t>(1 + extra)) return 0;
+        uint32_t v = static_cast<uint32_t>(lead & 0x0F);
+        for (uint8_t i = 0; i < extra; ++i) {
+            v |= static_cast<uint32_t>(p[1 + i]) << (4 + 8 * i);
+        }
+        pkg_len = v;
+        return static_cast<size_t>(1 + extra);
+    }
+
+    // Pula um NameString AML simples (RootChar/ParentPrefix + Seg/Dual/MultiName).
+    inline size_t skip_name_string(const uint8_t* p, size_t avail) {
+        size_t i = 0;
+        while (i < avail && (p[i] == 0x5C || p[i] == 0x5E)) ++i; // '\' ou '^'
+        if (i >= avail) return avail;
+        if (p[i] == 0x00) return i + 1;                          // NullName
+        if (p[i] == 0x2E) return (i + 9 <= avail) ? i + 9 : avail; // DualNamePrefix + 8 bytes
+        if (p[i] == 0x2F) {                                      // MultiNamePrefix + count
+            if (i + 2 > avail) return avail;
+            size_t cnt = p[i + 1];
+            size_t end = i + 2 + cnt * 4;
+            return end <= avail ? end : avail;
+        }
+        return (i + 4 <= avail) ? i + 4 : avail;                 // NameSeg (4 bytes)
+    }
+
+    // Avalia constante inteira AML (ZeroOp, OneOp, Byte/Word/DWord/QWordPrefix).
+    inline bool eval_const_int(const uint8_t* p, size_t avail, uint64_t& val, size_t& consumed) {
+        if (!p || avail == 0) return false;
+        uint8_t op = p[0];
+        if (op == 0x00) { val = 0; consumed = 1; return true; }
+        if (op == 0x01) { val = 1; consumed = 1; return true; }
+        if (op == 0xFF) { val = 0xFFFFFFFFFFFFFFFFull; consumed = 1; return true; }
+        if (op == 0x0A && avail >= 2) { val = p[1]; consumed = 2; return true; }
+        if (op == 0x0B && avail >= 3) { val = static_cast<uint64_t>(p[1]) | (static_cast<uint64_t>(p[2]) << 8); consumed = 3; return true; }
+        if (op == 0x0C && avail >= 5) { val = rd32(p + 1); consumed = 5; return true; }
+        if (op == 0x0E && avail >= 9) { val = rd64(p + 1); consumed = 9; return true; }
+        return false;
+    }
+
+    enum class HidKind : uint8_t { NONE = 0, BATTERY, SMART_BATTERY, AC_ADAPTER, EC, LID };
+
+    inline HidKind match_hid_value(const uint8_t* p, size_t avail) {
+        if (!p || avail < 2) return HidKind::NONE;
+        static constexpr uint8_t EISA_BAT[4] = {0x41, 0xD0, 0x0C, 0x0A};
+        static constexpr uint8_t EISA_EC[4]  = {0x41, 0xD0, 0x0C, 0x09};
+        static constexpr uint8_t EISA_LID[4] = {0x41, 0xD0, 0x0C, 0x0D};
+        if (p[0] == 0x0C && avail >= 5) { // DWordPrefix (EISA ID)
+            if (memcmp(p + 1, EISA_BAT, 4) == 0) return HidKind::BATTERY;
+            if (memcmp(p + 1, EISA_EC, 4) == 0)  return HidKind::EC;
+            if (memcmp(p + 1, EISA_LID, 4) == 0) return HidKind::LID;
+        } else if (p[0] == 0x0D) { // StringPrefix
+            if (avail >= 8 && memcmp(p + 1, "PNP0C0A", 7) == 0) return HidKind::BATTERY;
+            if (avail >= 8 && memcmp(p + 1, "PNP0C09", 7) == 0) return HidKind::EC;
+            if (avail >= 8 && memcmp(p + 1, "PNP0C0D", 7) == 0) return HidKind::LID;
+            if (avail >= 9 && memcmp(p + 1, "ACPI0003", 8) == 0) return HidKind::AC_ADAPTER;
+            if (avail >= 9 && memcmp(p + 1, "ACPI0002", 8) == 0) return HidKind::SMART_BATTERY;
+        }
+        return HidKind::NONE;
+    }
+
+    inline void record_hid(HidKind k, PowerDevices& out) {
+        switch (k) {
+            case HidKind::BATTERY:       if (out.battery_count < 8) ++out.battery_count; break;
+            case HidKind::SMART_BATTERY: out.has_smart_battery = true; if (out.battery_count < 8) ++out.battery_count; break;
+            case HidKind::AC_ADAPTER:    out.has_ac_adapter = true; break;
+            case HidKind::EC:            out.has_ec = true; break;
+            case HidKind::LID:           out.has_lid = true; break;
+            default: break;
+        }
+    }
+
+    // Analisa o corpo de um DeviceOp (0x5B 0x82), respeitando escopos aninhados e _STA.
+    inline void parse_device_scope(const uint8_t* body, size_t len, PowerDevices& out, int depth) {
+        if (!body || len < 4 || depth > 12) return;
+        size_t pos = skip_name_string(body, len);
+        HidKind hid = HidKind::NONE;
+        bool has_const_sta = false;
+        uint64_t sta_val = 0x0F; // ACPI Spec 6.3.7: _STA ausente implica dispositivo presente e funcional (0x0F)
+
+        for (size_t i = pos; i < len;) {
+            // DeviceOp aninhado: 0x5B 0x82 PkgLength NameString ObjectList
+            if (i + 3 <= len && body[i] == 0x5B && body[i + 1] == 0x82) {
+                uint32_t plen = 0;
+                size_t pb = decode_pkg_len(body + i + 2, len - (i + 2), plen);
+                if (pb > 0 && plen >= pb && i + 2 + plen <= len) {
+                    parse_device_scope(body + i + 2 + pb, plen - pb, out, depth + 1);
+                    i += 2 + plen;
+                    continue;
+                }
+            }
+            // NameOp (0x08) _HID ou _STA
+            if (body[i] == 0x08 && i + 6 <= len) {
+                if (memcmp(body + i + 1, "_HID", 4) == 0) {
+                    HidKind k = match_hid_value(body + i + 5, len - (i + 5));
+                    if (k != HidKind::NONE) hid = k;
+                    i += 5;
+                    continue;
+                }
+                if (memcmp(body + i + 1, "_STA", 4) == 0) {
+                    uint64_t v = 0; size_t c = 0;
+                    if (eval_const_int(body + i + 5, len - (i + 5), v, c)) {
+                        has_const_sta = true;
+                        sta_val = v;
+                        i += 5 + c;
+                        continue;
+                    }
+                }
+            }
+            // MethodOp (0x14) PkgLength _STA Flags Body -> verifica Return(Const) direto
+            if (body[i] == 0x14 && i + 7 <= len) {
+                uint32_t mlen = 0;
+                size_t mb = decode_pkg_len(body + i + 1, len - (i + 1), mlen);
+                if (mb > 0 && mlen >= mb + 5 && i + 1 + mlen <= len) {
+                    const uint8_t* mbody = body + i + 1 + mb;
+                    size_t mavail = mlen - mb;
+                    if (memcmp(mbody, "_STA", 4) == 0 && mavail >= 6) {
+                        // mbody[4] = MethodFlags; procura ReturnOp (0xA4) no inicio do metodo
+                        const uint8_t* code = mbody + 5;
+                        size_t clen = mavail - 5;
+                        if (clen >= 2 && code[0] == 0xA4) {
+                            uint64_t v = 0; size_t c = 0;
+                            if (eval_const_int(code + 1, clen - 1, v, c)) {
+                                has_const_sta = true;
+                                sta_val = v;
+                            }
+                        }
+                    }
+                    i += 1 + mlen;
+                    continue;
+                }
+            }
+            ++i;
+        }
+
+        if (hid != HidKind::NONE) {
+            // Bit 0 de _STA = presente; se _STA constante indicar ausente (0), ignora stub de desktop
+            if (has_const_sta && (sta_val & 0x01u) == 0) {
+                if (out.disabled_count < 32) ++out.disabled_count;
+            } else {
+                record_hid(hid, out);
+            }
+        }
+    }
+} // namespace aml_detail
+
+// v1.8: Parser estrutural de escopos AML (DeviceOp 0x5B 0x82 + PkgLength + _HID + _STA).
+// Evita falsos positivos em desktops cujo DSDT declara stubs PNP0C0A/PNP0C09 com _STA == 0.
 inline void scan_aml_power(const uint8_t* aml, size_t len, PowerDevices& out) {
     if (!aml || len < 4) return;
     out.scanned_aml = true;
-    // EISA compressed PNP IDs (little-endian):
-    //   PNP0C0A -> 41 D0 0C 0A, PNP0C09 -> 41 D0 0C 09, PNP0C0D -> 41 D0 0C 0D
+    bool found_device_op = false;
+    for (size_t i = 0; i + 3 <= len;) {
+        if (aml[i] == 0x5B && aml[i + 1] == 0x82) {
+            uint32_t plen = 0;
+            size_t pb = aml_detail::decode_pkg_len(aml + i + 2, len - (i + 2), plen);
+            if (pb > 0 && plen >= pb && i + 2 + plen <= len) {
+                found_device_op = true;
+                out.used_scope_parser = true;
+                aml_detail::parse_device_scope(aml + i + 2 + pb, plen - pb, out, 0);
+                i += 2 + plen;
+                continue;
+            }
+        }
+        ++i;
+    }
+    if (found_device_op) return;
+
+    // Fallback compativel apenas para fragmentos AML sinteticos sem DeviceOp.
     static constexpr uint8_t EISA_BAT[4] = {0x41, 0xD0, 0x0C, 0x0A};
     static constexpr uint8_t EISA_EC[4]  = {0x41, 0xD0, 0x0C, 0x09};
     static constexpr uint8_t EISA_LID[4] = {0x41, 0xD0, 0x0C, 0x0D};
@@ -309,3 +484,4 @@ inline PowerDevices scan_power_devices(uint64_t rsdp_addr) {
 }
 
 } // namespace acpi
+

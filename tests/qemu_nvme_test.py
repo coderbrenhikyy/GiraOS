@@ -113,3 +113,4 @@ check("QEMU chegou ao fim do roteiro (firmware)", r.returncode == 0)
 fails = results.count(False)
 print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))
 sys.exit(1 if fails else 0)
+

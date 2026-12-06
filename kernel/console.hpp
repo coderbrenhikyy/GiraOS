@@ -98,3 +98,4 @@ private:
     kbuf*    capture_ = nullptr;
     bool     capture_echo_ = false;
 };
+

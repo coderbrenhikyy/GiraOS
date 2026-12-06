@@ -555,3 +555,4 @@ inline bool decode_jpeg(const uint8_t* d, size_t n, Image& im, const char** err)
 }
 
 } // namespace img
+

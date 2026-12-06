@@ -96,6 +96,7 @@ public:
     KHEAP_NOASAN void free(void* p) {
         if (!p || !owns(p)) return;
         Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
+        if (!block_ok(b)) return;   // [SEGURANCA-v2.2] P-04: cabecalho sem assinatura (interior/corrompido): ignora
         if (!is_used(b)) return; // double free ignorado com seguranca
 #if KHEAP_ASAN
         // quarentena: o bloco fica envenenado por um tempo antes de voltar ao uso, para que
@@ -133,7 +134,7 @@ public:
         }
         // Coalesce com o anterior (footer)
         if (reinterpret_cast<uint8_t*>(b) > base_) {
-            uint64_t prev_sz = *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) - FTR) & ~1ULL;
+            uint64_t prev_sz = *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) - FTR) & SIZE_FIELD & ~1ULL;  // [SEGURANCA-v2.2] P-04: mascara a assinatura
             Block* pv = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) - prev_sz);
             if (prev_sz && !is_used(pv)) { remove_free(pv); sz += prev_sz; b = pv; }
         }
@@ -145,6 +146,26 @@ public:
         if (!p) return alloc(n);
         if (n == 0) { free(p); return nullptr; }
         if (static_cast<uint64_t>(n) > MAX_ALLOC) return nullptr;
+// [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-02: realloc() aceitava qualquer ponteiro (pilha, estatico, bloco ja
+        // liberado) e lia o "cabecalho" 16 bytes antes dele como se fosse um
+        // bloco do heap: ressuscitava blocos liberados (UAF) e copiava um
+        // tamanho arbitrario. Agora so aceita blocos vivos deste heap.
+        // [SEGURANCA-v2.2 2026-12-06] P-04: A-02 nao bastava para ponteiros
+        // INTERIORES de um bloco vivo (p+8, p+16...): o "cabecalho" lido 16
+        // bytes antes era lixo do proprio payload, mas is_used() podia dar
+        // verdadeiro por acaso e o realloc copiava um tamanho arbitrario.
+        // Agora o cabecalho carrega uma assinatura (MAGIC) espelhada no
+        // rodape, e block_ok() exige alinhamento de 16, tamanho sao e
+        // cabecalho == rodape antes de aceitar o ponteiro.
+        if (!owns(p)) return nullptr;
+        {
+            const Block* b0 = reinterpret_cast<const Block*>(static_cast<uint8_t*>(p) - HDR);
+            if (!block_ok(b0)) return nullptr;         // interior, corrompido ou fora da arena
+            if (!is_used(b0)) return nullptr;   // bloco livre (double-free via realloc)
+#if KHEAP_ASAN
+            if (!(b0->pad & LIVE) || (b0->pad & QBIT)) return nullptr;  // em quarentena
+#endif
+        }
         size_t cur = usable_size(p);
         Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
         if (n <= cur) return p;
@@ -198,7 +219,9 @@ public:
 
     // Bytes utilizaveis do bloco (com ASan: exatamente os pedidos).
     KHEAP_NOASAN size_t usable_size(void* p) const {
+        if (!p || !owns(p)) return 0;   // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-02: sem owns() lia cabecalho alheio
         const Block* b = reinterpret_cast<const Block*>(static_cast<uint8_t*>(p) - HDR);
+        if (!block_ok(b) || !is_used(b)) return 0;   // [SEGURANCA-v2.2] P-04: cabecalho sem assinatura
 #if KHEAP_ASAN
         return b->pad & SIZE_MASK;
 #else
@@ -235,9 +258,8 @@ public:
         uint64_t used = 0;
         while (p < end_) {
             const Block* b = reinterpret_cast<const Block*>(p);
+            if (!block_ok(b)) return false;   // [SEGURANCA-v2.2] P-04: assinatura/alinhamento/tamanho/rodape
             size_t sz = size_of(b);
-            if (sz < MIN_BLOCK || p + sz > end_) return false;
-            if ((*reinterpret_cast<const uint64_t*>(p + sz - FTR) & ~1ULL) != sz) return false;
             if (is_used(b)) used += sz;
             p += sz;
         }
@@ -248,15 +270,39 @@ private:
     struct Block { uint64_t size_flags; uint64_t pad; Block* next; Block* prev; };
     // campo 'pad' do cabecalho: tamanho pedido + marcas (vivo / em quarentena, so com ASan)
     static constexpr uint64_t QBIT = 1ULL << 63, LIVE = 1ULL << 62, SIZE_MASK = (1ULL << 48) - 1;
+    // [SEGURANCA-v2.2 2026-12-06] P-04: assinatura estrutural de bloco. Os
+    // bits 48..63 de size_flags (e do rodape, que espelha size_flags)
+    // carregam MAGIC; os bits 0..47 carregam o tamanho (+ bit 0 = vivo).
+    // Tamanhos de bloco sao multiplos de 16 e a arena tem < 2^48 bytes, logo
+    // a assinatura nao rouba nenhum bit util. Um ponteiro interior (p+8,
+    // p+16...) ou um cabecalho corrompido quase nunca apresenta a assinatura
+    // no cabecalho E no rodape ao mesmo tempo, com tamanho sao e alinhamento.
+    static constexpr uint64_t MAGIC = 0x6B48ULL << 48;   // "kH"
+    static constexpr uint64_t SIZE_FIELD = (1ULL << 48) - 1;
     static constexpr uint64_t MAX_ALLOC = 1ULL << 40;
     static constexpr size_t HDR = 16, FTR = 8, MIN_BLOCK = 48;
     static constexpr int NBINS = 32;
 
-    KHEAP_NOASAN static size_t size_of(const Block* b) { return b->size_flags & ~1ULL; }
+    KHEAP_NOASAN static size_t size_of(const Block* b) { return static_cast<size_t>(b->size_flags & SIZE_FIELD & ~1ULL); }
     KHEAP_NOASAN static bool is_used(const Block* b) { return b->size_flags & 1ULL; }
+    // Valida a estrutura de um bloco apontado por 'b': endereco alinhado e
+    // dentro da arena, assinatura presente, tamanho multiplo de 16 dentro
+    // dos limites e rodape identico ao cabecalho. Nao diz se o bloco esta
+    // vivo (ver is_used()) nem se esta em quarentena (ver pad, com ASan).
+    KHEAP_NOASAN bool block_ok(const Block* b) const {
+        if (!b || !base_) return false;
+        uintptr_t a = reinterpret_cast<uintptr_t>(b);
+        uintptr_t lo = reinterpret_cast<uintptr_t>(base_), hi = reinterpret_cast<uintptr_t>(end_);
+        if ((a & 15) || a < lo || a + MIN_BLOCK > hi) return false;
+        if ((b->size_flags & ~SIZE_FIELD) != MAGIC) return false;
+        size_t sz = size_of(b);
+        if (sz < MIN_BLOCK || (sz & 15) || a + sz > hi) return false;
+        if (*reinterpret_cast<const uint64_t*>(a + sz - FTR) != b->size_flags) return false;
+        return true;
+    }
     KHEAP_NOASAN static void set_size(Block* b, size_t sz, bool used) {
-        b->size_flags = sz | (used ? 1ULL : 0ULL);
-        *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) + sz - FTR) = sz | (used ? 1ULL : 0ULL);
+        b->size_flags = (sz & SIZE_FIELD) | (used ? 1ULL : 0ULL) | MAGIC;
+        *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) + sz - FTR) = b->size_flags;
     }
     KHEAP_NOASAN static int bin_for(size_t sz) {
         // Bins 0..15: tamanhos exatos de 48 a 288 em passo de 16 bytes (O(1) exact-fit).
@@ -394,9 +440,23 @@ struct kvec {
         memmove(static_cast<void*>(data + i), data + i + 1, (size - i - 1) * sizeof(T));
         --size;
     }
-    T& operator[](size_t i) { return data[i]; }
-    const T& operator[](size_t i) const { return data[i]; }
-    T& back() { return data[size - 1]; }
+    // [SEGURANCA-v2.2 2026-12-06] P-05: decisao — GUARDA fail-fast, nao
+    // invariante apenas documentada. operator[]/back() sem limite liam
+    // memoria fora do vetor em silencio (o mesmo defeito de S-04 em outro
+    // lugar). O custo da guarda e uma comparacao por acesso, com o desvio
+    // quase sempre previsto; em troca, um acesso fora do limite para o
+    // programa na hora (mesma politica de KHeap::report_bad_free) em vez
+    // de corromper memoria. Quem precisa de falha recuperavel usa at()
+    // (nullptr fora do limite) ou try_back().
+    T& operator[](size_t i) { if (i >= size) __builtin_trap(); return data[i]; }
+    const T& operator[](size_t i) const { if (i >= size) __builtin_trap(); return data[i]; }
+    T& back() { if (size == 0) __builtin_trap(); return data[size - 1]; }
+    const T& back() const { if (size == 0) __builtin_trap(); return data[size - 1]; }
+    T* at(size_t i) { return i < size ? data + i : nullptr; }
+    const T* at(size_t i) const { return i < size ? data + i : nullptr; }
+    T* try_back() { return size ? data + size - 1 : nullptr; }
+    const T* try_back() const { return size ? data + size - 1 : nullptr; }
+    bool empty() const { return size == 0; }
     void clear() { size = 0; }
     void release() { g_kheap.free(data); data = nullptr; size = cap = 0; }
 };
@@ -445,3 +505,4 @@ struct kbuf {
     void clear() { size = 0; if (data) data[0] = '\0'; }
     void release() { g_kheap.free(data); data = nullptr; size = cap = 0; }
 };
+

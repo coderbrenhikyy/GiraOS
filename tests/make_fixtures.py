@@ -684,3 +684,4 @@ run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--f
      "--efi", os.path.join(sd, "efi.bin"), "--size-mb", "36", "--out", os.path.join(sd, "giraos-rpi.img")])
 run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--verify", os.path.join(sd, "giraos-rpi.img")])
 print("fixtures geradas em", OUT)
+

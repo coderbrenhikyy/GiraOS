@@ -1582,3 +1582,4 @@ inline void FormaApp::render_panel(Ui& ui, Rect r) {
         ui.button({x + (w + ui.px(6)) / 2, y, (w - ui.px(6)) / 2, ui.px(28)}, "Excluir", Hit::APP, app_ctrl(WIN_FORMA, C_DEL), Ui::Btn::DANGER, gfont::ICON_TRASH);
     }
 }
+

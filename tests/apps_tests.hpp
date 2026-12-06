@@ -563,3 +563,4 @@ void test_apps_showcase(Sim& s) {
     CHECK(uf >= 0 && kstd::starts_with(fs.node(uf).content, "uso 1"), "uso: dados gravados em /disco/uso/tempo.txt");
     close_all();
 }
+

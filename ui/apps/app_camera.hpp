@@ -478,3 +478,4 @@ inline void CameraApp::render(Ui& ui, Rect b, bool focused) {
                                           "Zoom óptico: lente fixa", "Panorâmica: sem sensor de movimento", "Captura por gestos: não implementada"};
     for (const char* s : NA) { if (y + ui.px(18) > rp.bottom()) break; g.text(x, y, s, t.text3, ui.font(Type::caption), w); y += ui.px(17); }
 }
+

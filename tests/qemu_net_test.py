@@ -55,6 +55,11 @@ try:
             "send dns example.com", "wait 8",
             "send web https://example.com/", "wait 25",
             "shot internet",
+            # v1.9: o historico e verificado com o servidor TLS local (deterministico);
+            # example.com depende da Internet real e de proxies de inspecao TLS no caminho.
+            "send navegador https://10.0.2.2:%s/" % ports["qemu"], "wait 25",
+            "shot navegador_local",
+            "key f4", "wait 2",
             "send navegador https://example.com/", "wait 30",
             "shot navegador_internet",
             "key f4", "wait 2",            # F4 devolve o foco ao Terminal (a serial digita na janela em foco)
@@ -109,3 +114,4 @@ for name, pat in info:
     print("  [info] %s: %s" % (name, (m[-1].strip().splitlines()[0] if m else "sem resposta")))
 print("%d verificacoes, %d falhas (serial: %s)" % (len(checks) + len(checks_out) + 1, fails, os.path.join(out, arch + "_serial.log")))
 sys.exit(1 if fails else 0)
+

@@ -13,8 +13,12 @@
 #include "../virtio_input.hpp"
 #include "../xhci.hpp"
 #include "../nvme.hpp"
+#include "../ahci.hpp"
+#include "../../kernel/fat32_rw.hpp"
 #include "../net_native.hpp"
 #include "../../kernel/kthread.hpp"
+#include "../../kernel/cache_tune.hpp"  // [INTEGRACAO v2.2] cache::detect() no boot
+#include "../gpu.hpp"  // [INTEGRACAO v2.2] gpu::detect()/enumerate() no boot
 
 namespace {
 constexpr uint32_t UART_DR = 0x00;
@@ -154,16 +158,21 @@ void input_thread_main(void*) {
 } // namespace
 
 namespace hal {
+void early_traps(const BootInfo& bi);   // kernel_arm64.cpp
 void init(const BootInfo& info) {
     g_fw_mode = info.boot_mode == BootMode::FIRMWARE && info.efi_system_table != 0;
     // Modo nativo: mascara IRQ/FIQ/SError/Debug (sem vetores proprios).
     // Modo firmware: o timer e o USB do firmware dependem de IRQs.
     if (!g_fw_mode) asm volatile("msr daifset, #0xf" ::: "memory");
+    early_traps(info);   // v1.13: excecao precoce vira panico legivel (ESR/ELR/FAR)
     asm volatile("dsb sy\n\tisb" ::: "memory");
     cpu::detect(false);
     {
+        // [INTEGRACAO v2.2] Boot: cache L1/L2/L3 detectada por MRS/CTR +
+        // soc::tune() aplicado de uma vez (cache_tune::configure_from_detected).
+        // Se a deteccao falhar, o tune cai para os defaults seguros.
         uint32_t zva = (info.dczid & 0x10) ? 0u : (4u << (info.dczid & 0xF));
-        soc::configure(soc::core_class((info.midr >> 24) & 0xFF, (info.midr >> 4) & 0xFFF), false, false, zva);
+        cache_tune::configure_from_detected(soc::core_class((info.midr >> 24) & 0xFF, (info.midr >> 4) & 0xFFF), false, false, zva);
     }
     uint64_t frq = 0;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frq));
@@ -204,9 +213,23 @@ void init(const BootInfo& info) {
         if (g_pl011_base) { kstd::strcat_safe(tmp, " + ", sizeof(tmp)); kstd::strcat_safe(tmp, g_bus_desc, sizeof(tmp)); }
         kstd::strcpy_safe(g_bus_desc, tmp, sizeof(g_bus_desc));
         if (fw::diagnostic()[0]) { serial_write("[GiraOS] HID USB: "); serial_write(fw::diagnostic()); serial_write("\n"); }
+        // [INTEGRACAO v2.2] Modo firmware: sem acesso PCI direto; a GPU e
+        // o framebuffer GOP do firmware (detect com acesso nulo).
+        gpu::detect(nullptr, info.fb.base_addr != 0);
         return;
     }
     if (pci::ConfigAccess* pa = pci::system_access(info)) {
+        // [INTEGRACAO v2.2] Boot: enumeracao real da GPU por PCI (com
+        // fallback GOP quando nao ha GPU PCI). gpu::detect() preenche
+        // gpu::info(); a lista completa fica em gpu::enumerate().
+        gpu::detect(pa, info.fb.base_addr != 0);
+        {
+            char gl[160];
+            gpu::format_gpu(gl, sizeof gl);
+            serial_write("[GiraOS] GPU: ");
+            serial_write(gl);
+            serial_write("\n");
+        }
         if (g_vin.init(*pa)) {
             char v[64];
             g_vin.describe(v, sizeof(v));
@@ -224,11 +247,63 @@ void init(const BootInfo& info) {
         serial_write("[GiraOS] NVMe nativo: ");
         serial_write(g_nvme.desc);
         serial_write("\n");
+        for (int i = 0; i < g_nvme.n; ++i) {
+            if (!g_nvme.c[i].ready()) continue;
+            char nm[16] = "nvme0";
+            nm[4] = static_cast<char>('0' + i);
+            auto rd_fn = [](void* ctx, uint64_t lba, uint32_t cnt, void* buf) -> bool {
+                return static_cast<nvme::Controller*>(ctx)->read(lba, cnt, buf);
+            };
+            auto wr_fn = [](void* ctx, uint64_t lba, uint32_t cnt, const void* buf) -> bool {
+                return static_cast<nvme::Controller*>(ctx)->write(lba, cnt, buf);
+            };
+            auto fl_fn = [](void* ctx) -> bool { return static_cast<nvme::Controller*>(ctx)->flush();
+            };
+            block::manager().register_device(
+                nm, g_nvme.c[i].model, g_nvme.c[i].serial, block::BusType::NVME,
+                g_nvme.c[i].lba_bytes ? g_nvme.c[i].lba_bytes : 512,
+                g_nvme.c[i].blocks, false, false, false,
+                &g_nvme.c[i], rd_fn, wr_fn, fl_fn);
+        }
+        ahci::bus().init(*pa, false, 0);
+        serial_write("[GiraOS] AHCI/SATA nativo: ");
+        serial_write(ahci::bus().desc);
+        serial_write("\n");
+        fat32::BootPartId bid{};
+        bid.sig_type = info.boot_part_sig_type;
+        memcpy(bid.sig, info.boot_part_sig, 16);
+        bid.start_lba = info.boot_part_start;
+        if (fat32::auto_mount_native_boot(bid)) {
+            serial_write("[GiraOS] Persistencia nativa FAT32 R/W: ativa (ESP de boot)\n");
+        } else if (bid.sig_type) {
+            serial_write("[GiraOS] Persistencia nativa: particao de boot nao encontrada entre os discos nativos\n");
+        }
+        if (info.data_part_valid && fat32::auto_mount_native_data(info.data_part_sig)) {
+            serial_write("[GiraOS] /disco nativo: particao GiraOS Data montada\n");
+        }
         if (g_usb.n) kstd::strcat_safe(g_bus_desc, " + USB xHCI", sizeof(g_bus_desc));
     }
 }
 
 const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+int usb_devices(UsbDevRecord* out, int cap) {
+    int k = 0;
+    for (int c = 0; c < g_usb.n; ++c) {
+        const xhci::Controller& x = g_usb.c[c];
+        for (int i = 0; i < x.n_usb_info; ++i) {
+            const auto& u = x.usb_info[i];
+            int nif = u.nif ? u.nif : 1;
+            for (int f = 0; f < nif && k < cap; ++f) {
+                UsbDevRecord& r = out[k++];
+                r.vid = u.vid; r.pid = u.pid; r.dev_class = u.cls; r.dev_sub = u.sub; r.dev_proto = u.proto;
+                r.if_class = u.nif ? u.ifc[f][0] : 0; r.if_sub = u.nif ? u.ifc[f][1] : 0; r.if_proto = u.nif ? u.ifc[f][2] : 0;
+                r.if_num = static_cast<uint8_t>(f); r.reserved = 0;
+            }
+        }
+    }
+    return k;
+}
+
 const char* usb_status() {
     static char buf[320];
     if (g_fw_mode) return "modo firmware: o USB e do driver do UEFI";
@@ -237,9 +312,15 @@ const char* usb_status() {
 }
 nvme::Bus* nvme_bus() { return (!g_fw_mode && g_nvme.n) ? &g_nvme : nullptr; }
 const char* nvme_status() { return g_fw_mode ? "modo firmware: o disco NVMe e do driver do UEFI" : g_nvme.desc; }
-bool can_write_boot_volume()  { return g_fw_mode && fw::can_write(); }
-bool write_boot_file(const char* path, const void* data, size_t size) { return can_write_boot_volume() && fw::write_file(path, data, size); }
-bool delete_boot_file(const char* path) { return can_write_boot_volume() && fw::delete_file(path); }
+bool can_write_boot_volume()  { return (g_fw_mode && fw::can_write()) || (!g_fw_mode && fat32::native_boot_ready()); }
+bool write_boot_file(const char* path, const void* data, size_t size) {
+    if (g_fw_mode) return fw::can_write() && fw::write_file(path, data, size);
+    return fat32::native_boot_write(path, data, size);
+}
+bool delete_boot_file(const char* path) {
+    if (g_fw_mode) return fw::can_write() && fw::delete_file(path);
+    return fat32::native_boot_delete(path);
+}
 const char* cpu_features()    { return cpu::features().summary; }
 
 // v1.3: threads_start/thread_create/thread_reap/idle/kernel_status ficam em
@@ -317,3 +398,4 @@ size_t entropy(uint8_t* out, size_t n) {
 }
 } // namespace hal
 #endif
+

@@ -287,7 +287,10 @@ void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
 //   modo=auto|nativo|firmware   resolucao=2560x1440   escala=100|125|150|200
 //   teclado=abnt2|us   (layout inicial, se nada foi salvo na NVRAM)
 enum class CfgMode { AUTO, NATIVE, FIRMWARE };
-struct BootCfg { CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0, flags = 0; };
+struct BootCfg {
+    CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0, flags = 0;
+    uint8_t data_guid[16]{}; bool has_data_guid = false;   // v1.9: dados=<GUID>
+};
 
 uint32_t parse_u32(const char*& p) {
     uint32_t v = 0;
@@ -318,6 +321,20 @@ void parse_cfg(const char* txt, BootCfg& c) {
         } else if (kstd::streq(key, "teclado")) {
             if (memcmp(p, "us", 2) == 0 || memcmp(p, "US", 2) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_US;
             else if (memcmp(p, "abnt", 4) == 0 || memcmp(p, "ABNT", 4) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_ABNT2;
+        } else if (kstd::streq(key, "dados")) {
+            // GUID unico da particao "GiraOS Data" (8-4-4-4-12, gravado pelo instalador)
+            static constexpr int order[16] = {3,2,1,0, 5,4, 7,6, 8,9, 10,11,12,13,14,15};
+            uint8_t g[16]{}; int nib = 0; bool ok = true;
+            for (int pos = 0; pos < 36 && ok; ++pos) {
+                char ch = p[pos];
+                if (pos == 8 || pos == 13 || pos == 18 || pos == 23) { ok = ch == '-'; continue; }
+                int v = (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : (ch >= 'A' && ch <= 'F') ? ch - 'A' + 10 : -1;
+                if (v < 0) { ok = false; break; }
+                uint8_t& b = g[order[nib / 2]];
+                b = (nib & 1) ? static_cast<uint8_t>(b | v) : static_cast<uint8_t>(v << 4);
+                ++nib;
+            }
+            if (ok && nib == 32) { memcpy(c.data_guid, g, 16); c.has_data_guid = true; }
         } else if (kstd::streq(key, "rotacao")) {
             uint32_t deg = parse_u32(p);
             uint32_t q = deg == 90 ? 1 : deg == 180 ? 2 : deg == 270 ? 3 : 0;
@@ -337,6 +354,126 @@ void read_cfg(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootCfg& cfg) {
         char buf[1024];
         uintptr_t n = sizeof(buf) - 1;
         if (f->Read(f, &n, buf) == EFI_SUCCESS) { buf[n] = 0; parse_cfg(buf, cfg); }
+        f->Close(f);
+    }
+    root->Close(root);
+}
+
+// v1.9: inventario USB pelo firmware. Cada handle USB_IO e uma interface; guarda o
+// descritor de dispositivo (VID:PID, classe) e o da interface. Nao transfere nada no
+// barramento alem do que o proprio firmware ja leu (os descritores ficam em cache).
+void read_usb_inventory(EFI_BOOT_SERVICES* bs, BootInfo& info) {
+    info.usb_fw_count = 0;
+    uintptr_t n = 0;
+    EFI_HANDLE* hs = nullptr;
+    if (bs->LocateHandleBuffer(2 /* ByProtocol */, &EfiGuid::USB_IO, nullptr, &n, &hs) != EFI_SUCCESS || !hs) return;
+    for (uintptr_t i = 0; i < n && info.usb_fw_count < MAX_USB_RECORDS; ++i) {
+        void* p = nullptr;
+        if (bs->HandleProtocol(hs[i], &EfiGuid::USB_IO, &p) != EFI_SUCCESS || !p) continue;
+        auto* io = static_cast<EFI_USB_IO_PROTOCOL*>(p);
+        EFI_USB_DEVICE_DESCRIPTOR dd{};
+        EFI_USB_INTERFACE_DESCRIPTOR id{};
+        if (!io->UsbGetDeviceDescriptor || io->UsbGetDeviceDescriptor(io, &dd) != EFI_SUCCESS) continue;
+        bool has_if = io->UsbGetInterfaceDescriptor && io->UsbGetInterfaceDescriptor(io, &id) == EFI_SUCCESS;
+        UsbDevRecord& r = info.usb_fw[info.usb_fw_count++];
+        r.vid = dd.IdVendor; r.pid = dd.IdProduct;
+        r.dev_class = dd.DeviceClass; r.dev_sub = dd.DeviceSubClass; r.dev_proto = dd.DeviceProtocol;
+        r.if_class = has_if ? id.InterfaceClass : 0; r.if_sub = has_if ? id.InterfaceSubClass : 0;
+        r.if_proto = has_if ? id.InterfaceProtocol : 0; r.if_num = has_if ? id.InterfaceNumber : 0; r.reserved = 0;
+    }
+    bs->FreePool(hs);
+}
+
+// v1.8.1: le o proprio carregador (\EFI\BOOT\BOOTX64.EFI) para o instalador.
+// O ImageBase do LOADED_IMAGE e a imagem ja relocada na RAM, nao o arquivo PE
+// original; por isso o arquivo e relido do volume de boot.
+// v1.9: percorre o EFI_DEVICE_PATH do volume de boot e copia o no "Hard Drive Media"
+// (tipo 0x04, subtipo 0x01; UEFI 2.10 secao 10.3.5.1): inicio, tamanho e assinatura.
+struct HdNode { uint8_t sig_type = 0; uint8_t sig[16]{}; uint64_t start = 0, size = 0; };
+
+bool read_hd_node(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, HdNode& out) {
+    out = HdNode{};
+    if (!device) return false;
+    void* dp = nullptr;
+    if (bs->HandleProtocol(device, &EfiGuid::DEVICE_PATH, &dp) != EFI_SUCCESS || !dp) return false;
+    const uint8_t* n = static_cast<const uint8_t*>(dp);
+    for (int guard = 0; guard < 64; ++guard) {
+        uint8_t type = n[0], sub = n[1];
+        uint16_t len = static_cast<uint16_t>(n[2] | (n[3] << 8));
+        if (type == 0x7F && sub == 0xFF) break;          // fim do caminho
+        if (len < 4) break;                               // no malformado: para
+        if (type == 0x04 && sub == 0x01 && len >= 42) {
+            uint8_t sig_type = n[41];                     // 0x01 MBR, 0x02 GUID
+            if (sig_type == 0x01 || sig_type == 0x02) {
+                for (int i = 7; i >= 0; --i) { out.start = (out.start << 8) | n[8 + i]; out.size = (out.size << 8) | n[16 + i]; }
+                for (int i = 0; i < 16; ++i) out.sig[i] = n[24 + i];
+                out.sig_type = sig_type;
+            }
+        }
+        n += len;
+    }
+    return out.sig_type != 0;
+}
+
+void read_boot_partition_id(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootInfo& info) {
+    HdNode h{};
+    info.boot_part_sig_type = 0;
+    if (!read_hd_node(bs, device, h)) return;
+    memcpy(info.boot_part_sig, h.sig, 16);
+    info.boot_part_sig_type = h.sig_type;
+    info.boot_part_start = h.start;
+    info.boot_part_size = h.size;
+}
+
+// v1.9: procura, entre os volumes FAT que o firmware montou, a particao GPT com o GUID
+// unico pedido (no HD do device path). Devolve o handle SFS ou nullptr.
+EFI_HANDLE find_partition_handle(EFI_BOOT_SERVICES* bs, const uint8_t guid[16]) {
+    uintptr_t n = 0;
+    EFI_HANDLE* hs = nullptr;
+    if (bs->LocateHandleBuffer(2 /* ByProtocol */, &EfiGuid::SIMPLE_FS, nullptr, &n, &hs) != EFI_SUCCESS || !hs) return nullptr;
+    EFI_HANDLE found = nullptr;
+    for (uintptr_t i = 0; i < n && !found; ++i) {
+        HdNode h{};
+        if (read_hd_node(bs, hs[i], h) && h.sig_type == 2 && memcmp(h.sig, guid, 16) == 0) found = hs[i];
+    }
+    bs->FreePool(hs);
+    return found;
+}
+
+// v1.8.1: le o proprio carregador (\\EFI\\BOOT\\BOOTX64.EFI) para o instalador.
+// O ImageBase do LOADED_IMAGE e a imagem ja relocada na RAM, nao o arquivo PE
+// original; por isso o arquivo e relido do volume de boot.
+void read_boot_efi(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootInfo& info) {
+#if defined(__x86_64__)
+    static const char16_t* const NAMES[] = {u"\\EFI\\BOOT\\BOOTX64.EFI"};
+#else
+    static const char16_t* const NAMES[] = {u"\\EFI\\BOOT\\BOOTAA64.EFI"};
+#endif
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
+    if (!device || bs->HandleProtocol(device, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) return;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) return;
+    EFI_FILE_PROTOCOL* f = nullptr;
+    if (root->Open(root, &f, reinterpret_cast<const uint16_t*>(NAMES[0]), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) {
+        uint64_t size = 0;
+        if (f->SetPosition(f, ~0ULL) == EFI_SUCCESS && f->GetPosition(f, &size) == EFI_SUCCESS &&
+            size >= 512 && size <= (64ULL << 20) && f->SetPosition(f, 0) == EFI_SUCCESS) {
+            void* buf = nullptr;
+            if (bs->AllocatePool(EfiMem::LOADER_DATA, static_cast<uintptr_t>(size), &buf) == EFI_SUCCESS && buf) {
+                uint64_t got = 0;
+                while (got < size) {
+                    uintptr_t n = static_cast<uintptr_t>(size - got);
+                    if (f->Read(f, &n, static_cast<uint8_t*>(buf) + got) != EFI_SUCCESS || n == 0) break;
+                    got += n;
+                }
+                if (got == size) {
+                    info.boot_efi_image = reinterpret_cast<uintptr_t>(buf);
+                    info.boot_efi_size = size;
+                } else {
+                    bs->FreePool(buf);
+                }
+            }
+        }
         f->Close(f);
     }
     root->Close(root);
@@ -695,6 +832,9 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     // 2. giraos.cfg (opcional) e CPU/firmware.
     BootCfg cfg;
     read_cfg(bs, boot_dev, cfg);
+    read_boot_efi(bs, boot_dev, g_boot_info);
+    read_boot_partition_id(bs, boot_dev, g_boot_info);
+    read_usb_inventory(bs, g_boot_info);
     if (cfg.w >= 640 && cfg.h >= 480) { g_max_w = cfg.w; g_max_h = cfg.h; }
     g_boot_info.cfg_ui_scale = cfg.scale;
     g_boot_info.cfg_flags = cfg.flags;
@@ -753,7 +893,18 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
     // 6. Volume de boot -> DiskEntry[] (copiado para /disco pelo kernel).
     con_print(SystemTable, u"[GiraOS Elite] Importando arquivos do volume de boot...\r\n");
-    ingest_boot_volume(bs, boot_dev, g_boot_info);
+    // v1.9: /disco vem da particao "GiraOS Data" quando o giraos.cfg a indica e o
+    // firmware a montou; senao, do proprio volume de boot (comportamento anterior).
+    EFI_HANDLE disk_dev = boot_dev;
+    if (cfg.has_data_guid) {
+        if (EFI_HANDLE h = find_partition_handle(bs, cfg.data_guid)) {
+            disk_dev = h;
+            g_boot_info.efi_data_device = reinterpret_cast<uintptr_t>(h);
+            memcpy(g_boot_info.data_part_sig, cfg.data_guid, 16);
+            g_boot_info.data_part_valid = 1;
+        }
+    }
+    ingest_boot_volume(bs, disk_dev, g_boot_info);
 
     // 7. Modo de operacao.
     uint32_t reason = 0;
@@ -806,3 +957,4 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     if (pool_ok) bs->FreePool(map_buf);
     return EFI_LOAD_ERROR;
 }
+

@@ -26,3 +26,5 @@ SystemStats&        kernel_stats();
 const DiskImportResult& kernel_disk_import();
 MemoryManager&      kernel_mm();
 audio::Player&      kernel_player();
+Settings&           kernel_settings();
+

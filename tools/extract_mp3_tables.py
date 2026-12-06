@@ -79,3 +79,4 @@ with open(out_path, "w") as f:
         f.write("    {T%d, %d, %d},\n" % (t, len(tb[2]), tb[1]) if tb else "    {nullptr, 0, 0},\n")
     f.write("};\nconstexpr int32_t INTWINBASE[257] = {" + ",".join(str(v) for v in intwin) + "};\n}\n")
 print("ok", out_path)
+
