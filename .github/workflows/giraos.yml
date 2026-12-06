@@ -9,7 +9,7 @@ name: GiraOS Elite CI & Release Artifacts
 #
 # NOTA DE HONESTIDADE: estes jobs NAO foram executados aqui — clang/lld,
 # mingw e QEMU nao estao instalados neste ambiente (ver
-# RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
+# docs/RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
 # pela primeira vez; um job vermelho no CI e um resultado, nao uma
 # surpresa — ele aponta exatamente o que falta instalar ou corrigir.
 
@@ -17,7 +17,6 @@ on:
   push:
     branches:
       - main
-      - ccr-1980f371-zt7ee6
     tags:
       - "v*"
   pull_request:
@@ -27,15 +26,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Agrupa por branch real (head_ref no PR, ref_name no push): sem isso,
+  # push e PR do mesmo head caiam em grupos diferentes e rodavam em
+  # duplicata. So cancela runs em PR; um push na main nunca mata uma run
+  # em voo (ex.: a que gera os artefatos 4K).
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-artifacts:
     name: Build 4 Archs (-Werror) & Bootable Images
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
+        # TODO(auditoria C2): fixar no SHA do commit da release v4
+        # (actions/checkout@<sha-40-hex> # v4.x.y) em todas as
+        # ocorrencias de @v4 deste arquivo; nao usar SHA inventado.
         uses: actions/checkout@v4
 
       - name: Install cross-compilation & image toolchain
@@ -50,6 +57,8 @@ jobs:
       - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
         run: |
           VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
+          if [ -z "$VER" ]; then echo "GIRAOS_VERSAO nao encontrada em include/versao.hpp" >&2; exit 1; fi
+          case "$VER" in [0-9]*.[0-9]*) ;; *) echo "versao invalida: '$VER'" >&2; exit 1;; esac
           echo "GIRAOS_VER=$VER" >> "$GITHUB_ENV"
           mkdir -p dist/EFI/x86_64 dist/EFI/arm64 dist/EFI/armv7
 
@@ -76,6 +85,7 @@ jobs:
           name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
           path: dist/
           retention-days: 90
+          if-no-files-found: error
 
       - name: Upload raw EFI build tree for QEMU verification
         uses: actions/upload-artifact@v4
@@ -86,10 +96,12 @@ jobs:
             build/arm64/EFI/BOOT/BOOTAA64.EFI
             build/armv7/EFI/BOOT/BOOTARM.EFI
           retention-days: 7
+          if-no-files-found: error
 
   simulator-asan-ubsan:
     name: Host Simulator (ASan + UBSan + Native ELFs + Exports)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -98,7 +110,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs
+            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs dosfstools
 
       - name: Generate real media, binary & reference fixtures
         run: |
@@ -122,6 +134,11 @@ jobs:
           TLS_PID=$!
           trap 'kill $TLS_PID 2>/dev/null || true' EXIT
           for _ in $(seq 100); do [[ -f "$FIX/tls/portas.txt" ]] && break; sleep 0.1; done
+          if [[ ! -f "$FIX/tls/portas.txt" ]]; then
+            echo "tls_server.py nao subiu em 10s (portas.txt ausente)" >&2
+            kill $TLS_PID 2>/dev/null || true
+            exit 1
+          fi
 
           echo "=== Unit tests (ASan + UBSan) ==="
           ./build/host/giraos_sim unit "$FIX"
@@ -129,9 +146,16 @@ jobs:
           echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
           g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
           mkdir -p audit_out && ./build/host/installer_audit
-          if command -v fsck.fat >/dev/null 2>&1; then
-            for img in audit_out/*.img; do [ -f "$img" ] && echo "fsck: $img" || true; done
-          fi
+          # Validacao independente das imagens FAT: falha de verdade se
+          # alguma imagem estiver corrompida (antes este laco so imprimia
+          # o nome do arquivo e nunca executava o fsck).
+          shopt -s nullglob
+          imgs=(audit_out/*.img)
+          if [[ ${#imgs[@]} -eq 0 ]]; then echo "nenhuma imagem .img em audit_out/" >&2; exit 1; fi
+          for img in "${imgs[@]}"; do
+            echo "fsck: $img"
+            fsck.fat -n "$img" || exit 1
+          done
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -167,6 +191,7 @@ jobs:
     name: QEMU Real UEFI Hardware Boot (v1.4 + v1.5 + v1.7 x86_64/ARM64/ARMv7)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -200,11 +225,13 @@ jobs:
           name: giraos-qemu-verification
           path: build/qemu/
           retention-days: 14
+          if-no-files-found: error
 
 
   cross-toolchain:
     name: Cross Toolchain Check (clang/lld + mingw-w64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -224,6 +251,8 @@ jobs:
 
       - name: Freestanding smoke check with clang (UEFI target, -Werror)
         run: |
+          # O arquivo de teste e gerado em cada step (nao herdado do
+          # /tmp de outro step): reordenar steps nao quebra o proximo.
           cat > /tmp/perf_fs_check.cpp <<'EOF'
           #include "kernel/perf_profiler.hpp"
           #include "kernel/perf_bench.hpp"
@@ -239,6 +268,15 @@ jobs:
 
       - name: Freestanding smoke check with mingw-w64 (syntax + -Werror)
         run: |
+          cat > /tmp/perf_fs_check.cpp <<'EOF'
+          #include "kernel/perf_profiler.hpp"
+          #include "kernel/perf_bench.hpp"
+          #include "kernel/perf_overload.hpp"
+          #include "kernel/perf_overload_v22.hpp"
+          #include "kernel/crc32_hw.hpp"
+          #include "ui/perf_panel.hpp"
+          int main(){return 0;}
+          EOF
           x86_64-w64-mingw32-g++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
             -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check_mingw.o
           echo FREESTANDING-MINGW-OK
@@ -256,12 +294,19 @@ jobs:
             echo "FALHA: cache_el1_boot.hpp compilou em x86_64 (devia recusar)"
             exit 1
           fi
-          grep -q "so para o boot ARM64" /tmp/arm64_guard.err && echo ARM64-GUARD-OK
+          if grep -qF "so para o boot ARM64" /tmp/arm64_guard.err; then
+            echo ARM64-GUARD-OK
+          else
+            echo "FALHA: guarda ARM64 recusou, mas com mensagem inesperada:" >&2
+            cat /tmp/arm64_guard.err >&2
+            exit 1
+          fi
 
   qemu-boot-v22:
     name: QEMU Real UEFI Boot v2.2 (W^X + ARM64 emergency stacks)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -289,10 +334,12 @@ jobs:
           name: giraos-qemu-boot-v22
           path: build/qemu/v22/
           retention-days: 14
+          if-no-files-found: error
 
   perf-v22:
     name: Performance v2.2 (CRC32 HW + partitioned overload, host)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -307,6 +354,8 @@ jobs:
           g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=undefined -I. \
             tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests
+          # detect_leaks=0 desliga o LeakSanitizer: documentar o motivo
+          # aqui quando houver um (ex.: falso positivo conhecido) ou remover.
           ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests
 
       - name: Freestanding check (perf headers, incl. crc32_hw + overload v22)
@@ -329,13 +378,15 @@ jobs:
           mkdir -p build/perf-v22
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. \
             tests/run_perf_v22.cpp -o /tmp/run_perf_v22
+          # Mesmo pin de CPU nos 4 perfis: sem ele os perfis nao sao
+          # comparaveis (migracao de CPU afeta cada perfil de forma diferente).
           taskset -c 0 /tmp/run_perf_v22 --profile minimo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-minimo.log 2>&1
-          /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-medio.log 2>&1
-          /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-maximo.log 2>&1
-          /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-host.log 2>&1
           cat build/perf-v22/perf-*.log
 
@@ -346,6 +397,7 @@ jobs:
           name: giraos-perf-v22
           path: build/perf-v22/
           retention-days: 30
+          if-no-files-found: error
 
   screenshots-videos-4k:
     name: Screenshots & Videos 4K (QEMU real, BOOTX64.EFI v2.2)
@@ -355,6 +407,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Probe KVM availability (informativo; QEMU hoje roda so em TCG)
+        run: |
+          if [ -e /dev/kvm ]; then ls -l /dev/kvm; echo "kvm=presente"; else echo "kvm=ausente (TCG)"; fi
 
       - name: Download compiled EFI binaries
         uses: actions/download-artifact@v4
@@ -403,3 +459,4 @@ jobs:
           name: giraos-screenshots-4k-v22
           path: screenshots-4k/
           retention-days: 90
+          if-no-files-found: error

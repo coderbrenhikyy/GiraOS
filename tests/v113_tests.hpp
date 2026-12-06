@@ -258,9 +258,18 @@ void test_v113_showcase(Sim& s) {
         }
         m.release();
     }
-    printf("    [diag] MP4 %ux%u, %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
-           vw, vh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
-    CHECK(is_mp4 && vw == 682 && vh == 384 && vframes >= 15 && bad == 0, "v1.13 MP4: 1366x768 vira 682x384 H.264 e todos os quadros decodificam no leitor do GiraOS");
+    // Expectativa a partir do tamanho real da tela (o showcase roda a 1280x720,
+    // nao a 1366x768): mesma regra do gravador, s = teto(max(L, A) / 960).
+    int32_t sw = static_cast<int32_t>(g.width()), sh = static_cast<int32_t>(g.height());
+    int32_t sc = (sw > sh ? sw : sh) + 959; sc /= 960; if (sc < 1) sc = 1;
+    uint32_t ew = (static_cast<uint32_t>(sw) / static_cast<uint32_t>(sc)) & ~1u;
+    uint32_t eh = (static_cast<uint32_t>(sh) / static_cast<uint32_t>(sc)) & ~1u;
+    printf("    [diag] MP4 %ux%u (esperado %ux%u pela regra do gravador), %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
+           vw, vh, ew, eh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
+    // Regra do gravador (ui/screen_rec.hpp, scale_for): s = teto(max(L, A) / 960);
+    // saida = (L/s) x (A/s) arredondada para par no MP4. 1366x768 vira 682x384,
+    // 1280x720 vira 640x360 — a expectativa segue o tamanho real da tela.
+    CHECK(is_mp4 && vw == ew && vh == eh && vframes >= 15 && bad == 0, "v1.13 MP4: tela vira H.264 pela regra teto(max/960) com arredondamento par (1366x768 vira 682x384) e todos os quadros decodificam no leitor do GiraOS");
     CHECK(arate == 48000 && vdur > 2.2 && vdur < 4.5 && kmath::fabs(adur - vdur) < 0.2 && cap > 24000, "v1.13 MP4: faixa FLAC 48 kHz com o som do sistema, sincronizada com o video (|dA-dV| < 0,2 s)");
 
     // --- gravacao de area (Win+Shift+R)

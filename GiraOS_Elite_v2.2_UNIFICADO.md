@@ -1,17 +1,17 @@
 # GiraOS Elite v2.2 — Consolidação Unificada
 
-> Documento único gerado a partir da árvore unificada `GiraOS/` da versão 2.2 (v2.1 + fosso de integração fechado, dívida de segurança zerada, drivers reais btusb/ath9k_htc, hash por hardware e compositor 4K/8K, CI/QEMU e checklist de hardware físico preparados, e teclado virtual integrado ao desktop (fix v2.2, 2026-12-06).
+> Documento único gerado a partir da árvore unificada `GiraOS/` da versão 2.2 (v2.1 + fosso de integração fechado, dívida de segurança zerada, drivers reais btusb/ath9k_htc, hash por hardware e compositor 4K/8K, CI/QEMU e checklist de hardware físico preparados).
 > O conteúdo textual de todos os arquivos foi incorporado integralmente, preservando caminhos e ordem alfabética.
 > Antes do código vêm: histórico do que foi alterado e corrigido em cada versão, teoremas e cálculos, resultados de testes, opinião técnica e limites.
 > Arquivos binários estão catalogados ao final com tamanho e SHA-256.
 
 ## Índice
 
-- Arquivos no pacote: **450**
-- Arquivos textuais incorporados: **363**
+- Arquivos no pacote: **453**
+- Arquivos textuais incorporados: **366**
 - Arquivos binários catalogados: **87**
-- Conteúdo textual incorporado: **9.236.227 bytes**
-- Arquivos novos na v2.2 (em relação à v2.1): **27**; arquivos alterados: **32**
+- Conteúdo textual incorporado: **9.267.595 bytes**
+- Arquivos novos na v2.2 (em relação à v2.1): **30**; arquivos alterados: **35**
 
 ### Partes do documento
 
@@ -84,6 +84,7 @@
 - [`GiraOS/boot/uefi_boot.cpp`](#giraosbootuefi_bootcpp)
 - [`GiraOS/build.sh`](#giraosbuildsh)
 - [`GiraOS/docs/CHECKLIST-HARDWARE-FISICO-v2.2.md`](#giraosdocschecklist-hardware-fisico-v22md)
+- [`GiraOS/docs/DECISAO-WIFI-ATH9K-HTC.md`](#giraosdocsdecisao-wifi-ath9k-htcmd)
 - [`GiraOS/docs/ESTADO-v1.10.md`](#giraosdocsestado-v110md)
 - [`GiraOS/docs/ESTADO-v1.11.md`](#giraosdocsestado-v111md)
 - [`GiraOS/docs/ESTADO-v1.12.md`](#giraosdocsestado-v112md)
@@ -99,6 +100,7 @@
 - [`GiraOS/docs/ESTADO-v2.1.md`](#giraosdocsestado-v21md)
 - [`GiraOS/docs/ESTADO-v2.2.md`](#giraosdocsestado-v22md)
 - [`GiraOS/docs/MANIFESTO-FIRMWARE.md`](#giraosdocsmanifesto-firmwaremd)
+- [`GiraOS/docs/RELATORIO-DESEMPENHO-v2.2.md`](#giraosdocsrelatorio-desempenho-v22md)
 - [`GiraOS/docs/licencas/OFL-inter.txt`](#giraosdocslicencasofl-intertxt)
 - [`GiraOS/docs/licencas/OFL-jetbrains-mono.txt`](#giraosdocslicencasofl-jetbrains-monotxt)
 - [`GiraOS/docs/licencas/OFL-source-serif-4.txt`](#giraosdocslicencasofl-source-serif-4txt)
@@ -205,6 +207,7 @@
 - [`GiraOS/kernel/photo/upscale.hpp`](#giraoskernelphotoupscalehpp)
 - [`GiraOS/kernel/photo/upscale2.hpp`](#giraoskernelphotoupscale2hpp)
 - [`GiraOS/kernel/runtime.cpp`](#giraoskernelruntimecpp)
+- [`GiraOS/kernel/runtime_rt.cpp`](#giraoskernelruntime_rtcpp)
 - [`GiraOS/kernel/sched.hpp`](#giraoskernelschedhpp)
 - [`GiraOS/kernel/system.hpp`](#giraoskernelsystemhpp)
 - [`GiraOS/kernel/vfs.hpp`](#giraoskernelvfshpp)
@@ -488,7 +491,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   (não implementados), persistência das chaves SSP.
 - **Wi-Fi ath9k_htc.** Família escolhida: **ath9k_htc / AR9271 (USB
   0x0CF3:0x9271)** — decisão documentada em
-  `DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
+  `docs/DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
   redistribuível). Driver (`net/wifi_ath9k_htc.hpp`) + carregamento e
   verificação de firmware em `/disco/firmware` (SHA-256 pinado,
   `net/fw_verify.hpp`); o instalador deve colocar
@@ -585,7 +588,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   recebem caracteres, `touch_mode=2` nunca mostra, `touch_mode=1`
   mostra sem toque, sem foco não mostra, Ocultar esconde até tocar no
   campo. Suíte completa: 58 grupos (57 da v2.2 + `vkeyboard`),
-  3.020 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
+  3.026 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
   `installer_audit` 23/23. A versão segue **2.2** (nota "teclado
   virtual integrado"). A cena 05 passou a ser essencial no job de
   capturas 4K (`work/github-v2.2/capturas/capture_4k.py`).
@@ -637,7 +640,7 @@ Ver Parte D do documento final. Resumo: `arch/hash_accel.hpp`,
 `vkeyboard::should_show()` é verdadeiro (toque + foco em campo de texto,
 respeitando `Settings.touch_mode`), e roteia toques nas teclas ao campo
 focado. Novo grupo de testes `vkeyboard`: 48/0; suíte total 58 grupos,
-3.020 verificações, 0 falhas. README v2.2, workflow com o job de capturas
+3.026 verificações, 0 falhas. README v2.2, workflow com o job de capturas
 4K e `tools/capture_4k.py` foram incorporados à árvore canônica (antes
 existiam só no staging de publicação).
 
@@ -1951,7 +1954,7 @@ Ambiente de validação: g++ 13.3.0, host AMD EPYC 9D25, 4 vCPUs, sem clang/lld/
 | `keyboard` | 12 | 0 |
 | `hid` | 11 | 0 |
 | `xhci` | 23 | 0 |
-| `nvme_unit` | 0 | 0 |
+| `nvme` | 6 | 0 |
 | `soc` | 6 | 0 |
 | `vfs` | 19 | 0 |
 | `sched` | 8 | 0 |
@@ -2003,9 +2006,9 @@ Ambiente de validação: g++ 13.3.0, host AMD EPYC 9D25, 4 vCPUs, sem clang/lld/
 | `perf` | 112 | 0 |
 | `vkeyboard` | 48 | 0 |
 
-**Total: 58 grupos, 3020 verificações aprovadas, 0 falhas, 0 erros de sanitizador.**
+**Total: 58 grupos, 3026 verificações aprovadas, 0 falhas, 0 erros de sanitizador.**
 
-Grupos da v2.1 preservados: `cache` 71, `cpu_gpu` 81, `drivers` 190, `goose` 181, `video` 165, `photo` 108, `cache_cpu` 166, `gpu` 123, `drivers_extra` 164, `editores` 179, `goose_glue` 57, `perf` 112. Novo na v2.2: `ide` 20 (18 + 2 CHECKs da guarda P-01). Novo no fix do teclado virtual (v2.2, 2026-12-06): `vkeyboard` 48 — integracao do teclado virtual ao DesktopEnvironment (ver Parte A, §2.6).
+Grupos da v2.1 preservados: `cache` 71, `cpu_gpu` 81, `drivers` 190, `goose` 181, `video` 165, `photo` 108, `cache_cpu` 166, `gpu` 123, `drivers_extra` 164, `editores` 179, `goose_glue` 57, `perf` 112. Novo na v2.2: `ide` 20 (18 + 2 CHECKs da guarda P-01).
 
 ## Outros testes
 
@@ -2023,7 +2026,7 @@ Grupos da v2.1 preservados: `cache` 71, `cpu_gpu` 81, `drivers` 190, `goose` 181
 
 # Parte D — Arquivos novos e alterados
 
-## Arquivos novos na v2.2 (27)
+## Arquivos novos na v2.2 (30)
 
 Arquivos que não existiam na v2.1: integração dos editores, persistência, btusb/ath9k_htc, hash por hardware, compositor 4K/8K, CI/QEMU, checklist de hardware e testes novos.
 
@@ -2032,10 +2035,13 @@ Arquivos que não existiam na v2.1: integração dos editores, persistência, bt
 - `GiraOS/arch/hash_accel.hpp`
 - `GiraOS/arch/virtio_gpu_real.hpp`
 - `GiraOS/docs/CHECKLIST-HARDWARE-FISICO-v2.2.md`
+- `GiraOS/docs/DECISAO-WIFI-ATH9K-HTC.md`
 - `GiraOS/docs/ESTADO-v2.2.md`
+- `GiraOS/docs/RELATORIO-DESEMPENHO-v2.2.md`
 - `GiraOS/kernel/crc32_hw.hpp`
 - `GiraOS/kernel/perf_overload_v22.hpp`
 - `GiraOS/kernel/photo/catalog_store.hpp`
+- `GiraOS/kernel/runtime_rt.cpp`
 - `GiraOS/net/bt_profiles.hpp`
 - `GiraOS/net/wifi_ath9k_htc.hpp`
 - `GiraOS/rerun_medicoes_v22.sh`
@@ -2055,7 +2061,7 @@ Arquivos que não existiam na v2.1: integração dos editores, persistência, bt
 - `GiraOS/tools/qemu_verify_v22.py`
 - `GiraOS/ui/apps/app_video_editor_ui.hpp`
 
-## Arquivos alterados na v2.2 (32)
+## Arquivos alterados na v2.2 (35)
 
 Arquivos presentes na v2.1 cujo conteúdo na v2.2 difere (integração, correções da auditoria e drivers). O detalhe de cada mudança está em RELATORIO-FUSAO-v2.2.md.
 
@@ -2065,6 +2071,7 @@ Arquivos presentes na v2.1 cujo conteúdo na v2.2 difere (integração, correç�
 - `GiraOS/arch/host/hal_host.cpp`
 - `GiraOS/arch/virtio_gpu.hpp`
 - `GiraOS/arch/x86_64/hal_x86.cpp`
+- `GiraOS/build.sh`
 - `GiraOS/include/versao.hpp`
 - `GiraOS/kernel/audio/studio.hpp`
 - `GiraOS/kernel/audio/vorbis.hpp`
@@ -2080,9 +2087,11 @@ Arquivos presentes na v2.1 cujo conteúdo na v2.2 difere (integração, correç�
 - `GiraOS/tests/drivers_extra_tests.hpp`
 - `GiraOS/tests/host_sim.cpp`
 - `GiraOS/tests/installer_audit.cpp`
+- `GiraOS/tests/v113_tests.hpp`
 - `GiraOS/ui/app_connect_drivers.hpp`
 - `GiraOS/ui/apps/app_browser.hpp`
 - `GiraOS/ui/apps/app_connect.hpp`
+- `GiraOS/ui/apps/app_photo_editor.hpp`
 - `GiraOS/ui/compositor_accel.hpp`
 - `GiraOS/ui/desktop.hpp`
 - `GiraOS/ui/desktop_render.hpp`
@@ -2108,7 +2117,7 @@ name: GiraOS Elite CI & Release Artifacts
 #
 # NOTA DE HONESTIDADE: estes jobs NAO foram executados aqui — clang/lld,
 # mingw e QEMU nao estao instalados neste ambiente (ver
-# RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
+# docs/RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
 # pela primeira vez; um job vermelho no CI e um resultado, nao uma
 # surpresa — ele aponta exatamente o que falta instalar ou corrigir.
 
@@ -2116,7 +2125,6 @@ on:
   push:
     branches:
       - main
-      - ccr-1980f371-zt7ee6
     tags:
       - "v*"
   pull_request:
@@ -2126,15 +2134,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Agrupa por branch real (head_ref no PR, ref_name no push): sem isso,
+  # push e PR do mesmo head caiam em grupos diferentes e rodavam em
+  # duplicata. So cancela runs em PR; um push na main nunca mata uma run
+  # em voo (ex.: a que gera os artefatos 4K).
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-artifacts:
     name: Build 4 Archs (-Werror) & Bootable Images
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
+        # TODO(auditoria C2): fixar no SHA do commit da release v4
+        # (actions/checkout@<sha-40-hex> # v4.x.y) em todas as
+        # ocorrencias de @v4 deste arquivo; nao usar SHA inventado.
         uses: actions/checkout@v4
 
       - name: Install cross-compilation & image toolchain
@@ -2149,6 +2165,8 @@ jobs:
       - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
         run: |
           VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
+          if [ -z "$VER" ]; then echo "GIRAOS_VERSAO nao encontrada em include/versao.hpp" >&2; exit 1; fi
+          case "$VER" in [0-9]*.[0-9]*) ;; *) echo "versao invalida: '$VER'" >&2; exit 1;; esac
           echo "GIRAOS_VER=$VER" >> "$GITHUB_ENV"
           mkdir -p dist/EFI/x86_64 dist/EFI/arm64 dist/EFI/armv7
 
@@ -2175,6 +2193,7 @@ jobs:
           name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
           path: dist/
           retention-days: 90
+          if-no-files-found: error
 
       - name: Upload raw EFI build tree for QEMU verification
         uses: actions/upload-artifact@v4
@@ -2185,10 +2204,12 @@ jobs:
             build/arm64/EFI/BOOT/BOOTAA64.EFI
             build/armv7/EFI/BOOT/BOOTARM.EFI
           retention-days: 7
+          if-no-files-found: error
 
   simulator-asan-ubsan:
     name: Host Simulator (ASan + UBSan + Native ELFs + Exports)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -2197,7 +2218,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs
+            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs dosfstools
 
       - name: Generate real media, binary & reference fixtures
         run: |
@@ -2221,6 +2242,11 @@ jobs:
           TLS_PID=$!
           trap 'kill $TLS_PID 2>/dev/null || true' EXIT
           for _ in $(seq 100); do [[ -f "$FIX/tls/portas.txt" ]] && break; sleep 0.1; done
+          if [[ ! -f "$FIX/tls/portas.txt" ]]; then
+            echo "tls_server.py nao subiu em 10s (portas.txt ausente)" >&2
+            kill $TLS_PID 2>/dev/null || true
+            exit 1
+          fi
 
           echo "=== Unit tests (ASan + UBSan) ==="
           ./build/host/giraos_sim unit "$FIX"
@@ -2228,9 +2254,16 @@ jobs:
           echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
           g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
           mkdir -p audit_out && ./build/host/installer_audit
-          if command -v fsck.fat >/dev/null 2>&1; then
-            for img in audit_out/*.img; do [ -f "$img" ] && echo "fsck: $img" || true; done
-          fi
+          # Validacao independente das imagens FAT: falha de verdade se
+          # alguma imagem estiver corrompida (antes este laco so imprimia
+          # o nome do arquivo e nunca executava o fsck).
+          shopt -s nullglob
+          imgs=(audit_out/*.img)
+          if [[ ${#imgs[@]} -eq 0 ]]; then echo "nenhuma imagem .img em audit_out/" >&2; exit 1; fi
+          for img in "${imgs[@]}"; do
+            echo "fsck: $img"
+            fsck.fat -n "$img" || exit 1
+          done
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -2266,6 +2299,7 @@ jobs:
     name: QEMU Real UEFI Hardware Boot (v1.4 + v1.5 + v1.7 x86_64/ARM64/ARMv7)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -2299,11 +2333,13 @@ jobs:
           name: giraos-qemu-verification
           path: build/qemu/
           retention-days: 14
+          if-no-files-found: error
 
 
   cross-toolchain:
     name: Cross Toolchain Check (clang/lld + mingw-w64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -2323,6 +2359,8 @@ jobs:
 
       - name: Freestanding smoke check with clang (UEFI target, -Werror)
         run: |
+          # O arquivo de teste e gerado em cada step (nao herdado do
+          # /tmp de outro step): reordenar steps nao quebra o proximo.
           cat > /tmp/perf_fs_check.cpp <<'EOF'
           #include "kernel/perf_profiler.hpp"
           #include "kernel/perf_bench.hpp"
@@ -2338,6 +2376,15 @@ jobs:
 
       - name: Freestanding smoke check with mingw-w64 (syntax + -Werror)
         run: |
+          cat > /tmp/perf_fs_check.cpp <<'EOF'
+          #include "kernel/perf_profiler.hpp"
+          #include "kernel/perf_bench.hpp"
+          #include "kernel/perf_overload.hpp"
+          #include "kernel/perf_overload_v22.hpp"
+          #include "kernel/crc32_hw.hpp"
+          #include "ui/perf_panel.hpp"
+          int main(){return 0;}
+          EOF
           x86_64-w64-mingw32-g++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
             -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check_mingw.o
           echo FREESTANDING-MINGW-OK
@@ -2355,12 +2402,19 @@ jobs:
             echo "FALHA: cache_el1_boot.hpp compilou em x86_64 (devia recusar)"
             exit 1
           fi
-          grep -q "so para o boot ARM64" /tmp/arm64_guard.err && echo ARM64-GUARD-OK
+          if grep -qF "so para o boot ARM64" /tmp/arm64_guard.err; then
+            echo ARM64-GUARD-OK
+          else
+            echo "FALHA: guarda ARM64 recusou, mas com mensagem inesperada:" >&2
+            cat /tmp/arm64_guard.err >&2
+            exit 1
+          fi
 
   qemu-boot-v22:
     name: QEMU Real UEFI Boot v2.2 (W^X + ARM64 emergency stacks)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -2388,10 +2442,12 @@ jobs:
           name: giraos-qemu-boot-v22
           path: build/qemu/v22/
           retention-days: 14
+          if-no-files-found: error
 
   perf-v22:
     name: Performance v2.2 (CRC32 HW + partitioned overload, host)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -2406,6 +2462,8 @@ jobs:
           g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=undefined -I. \
             tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests
+          # detect_leaks=0 desliga o LeakSanitizer: documentar o motivo
+          # aqui quando houver um (ex.: falso positivo conhecido) ou remover.
           ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests
 
       - name: Freestanding check (perf headers, incl. crc32_hw + overload v22)
@@ -2428,13 +2486,15 @@ jobs:
           mkdir -p build/perf-v22
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. \
             tests/run_perf_v22.cpp -o /tmp/run_perf_v22
+          # Mesmo pin de CPU nos 4 perfis: sem ele os perfis nao sao
+          # comparaveis (migracao de CPU afeta cada perfil de forma diferente).
           taskset -c 0 /tmp/run_perf_v22 --profile minimo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-minimo.log 2>&1
-          /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-medio.log 2>&1
-          /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-maximo.log 2>&1
-          /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
+          taskset -c 0 /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-host.log 2>&1
           cat build/perf-v22/perf-*.log
 
@@ -2445,6 +2505,7 @@ jobs:
           name: giraos-perf-v22
           path: build/perf-v22/
           retention-days: 30
+          if-no-files-found: error
 
   screenshots-videos-4k:
     name: Screenshots & Videos 4K (QEMU real, BOOTX64.EFI v2.2)
@@ -2454,6 +2515,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Probe KVM availability (informativo; QEMU hoje roda so em TCG)
+        run: |
+          if [ -e /dev/kvm ]; then ls -l /dev/kvm; echo "kvm=presente"; else echo "kvm=ausente (TCG)"; fi
 
       - name: Download compiled EFI binaries
         uses: actions/download-artifact@v4
@@ -2502,6 +2567,7 @@ jobs:
           name: giraos-screenshots-4k-v22
           path: screenshots-4k/
           retention-days: 90
+          if-no-files-found: error
 ```
 
 ## `GiraOS/.gitignore`
@@ -20781,7 +20847,7 @@ mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/r
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   -fno-stack-protector -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
-SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
+SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/runtime_rt.cpp kernel/main.cpp"
 
 echo "=== [1/4] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
@@ -21050,6 +21116,100 @@ Cache ARM64: <fonte> L1d=... L1i=... L2=... L3=... linha=... B; bloco_copia=... 
 - [ ] Se algo crashar: foto do panico + ultimas 50 linhas do log
       serial antes de qualquer reboot (o panico some com o reboot).
 ````
+
+## `GiraOS/docs/DECISAO-WIFI-ATH9K-HTC.md`
+
+```markdown
+# DECISAO-WIFI-ATH9K-HTC — Escolha da família Wi-Fi (GiraOS v2.2)
+
+Data: 2026-12-06. Frente DRIVERS.
+
+## Decisão
+**Uma família: ath9k_htc, chip AR9271 (USB, VID:PID 0x0CF3:0x9271),
+802.11n 2,4 GHz 1x1, firmware `ath9k_htc/htc_9271-1.4.0.fw`.**
+
+## Por que ath9k_htc (e não as outras)
+
+| família | transporte | firmware | por que não |
+|---|---|---|---|
+| **ath9k_htc (AR9271)** | USB bulk | redistribuível, aberto | **escolhida** |
+| iwlwifi (Intel AX210 etc.) | PCIe + MSI-X | ucode proprietário grande | PCIe/MSI-X + maquinaria 802.11ax completa; ucode fechado e volumoso |
+| rtw88 / rtw89 (Realtek) | PCIe/USB | firmware proprietário | driver maior, menos documentado para host |
+| mt76 (MediaTek) | PCIe/USB | firmware proprietário | idem; mais variantes de chip |
+
+Critérios que decidiram:
+1. **Firmware redistribuível e aberto.** O firmware do AR9271 é
+   distribuído no linux-firmware (`ath9k_htc/htc_9271-1.4.0.fw`)
+   sob as licenças `LICENCE.atheros_firmware` e
+   `LICENCE.open-ath9k-htc-firmware` (projeto
+   open-ath9k-htc-firmware) — firmware aberto, redistribuível sem
+   acordo com o fabricante. O iwlwifi exige ucode proprietário da
+   Intel, grande e com mais restrições.
+2. **Soft-MAC.** O ath9k_htc é soft-MAC: o host faz o MLME 802.11
+   (autenticação, associação, varredura) e o firmware só faz o
+   resto. O GiraOS já tem MLME em `net/wifi_assoc.hpp` — o driver
+   novo reaproveita isso em vez de reimplementar uma máquina de
+   estados 802.11ax.
+3. **Transporte mais simples que o GiraOS pode falar.** USB bulk
+   (o xHCI já existe; falta só bulk — o mesmo trabalho que o
+   Bluetooth USB precisa). PCIe + MSI-X do iwlwifi é um salto
+   maior de infraestrutura.
+4. **Um chip, não uma família de chips.** AR9271 é um único chip
+   bem documentado, com o firmware v1.4.0 estável há anos. O
+   escopo é deliberadamente estreito: um driver-esqueleto correto
+   para um chip vale mais que três drivers incompletos.
+
+## Limite honesto
+802.11n 1x1 (até ~150 Mbps teóricos), 2,4 GHz apenas. **Não é
+Wi-Fi 6.** iwlwifi daria Wi-Fi 6E, mas ao custo de todo o resto
+acima. Se o GiraOS precisar de Wi-Fi 6 depois, o caminho é outro
+driver — este não vira iwlwifi por evolução incremental.
+
+## Protocolo (verificado contra fontes do kernel Linux, 2026-12-06)
+- `htc_hst.h`: quadro HTC de 8 bytes (endpoint_id, flags,
+  `payload_len` BE16, control[4]); mensagem HTC Ready
+  (message_id/credits/credit_size BE16, max_endpoints).
+- `ath9k/wmi.h`: `wmi_cmd_hdr` (command_id BE16, seq_no BE16);
+  IDs ECHO 0x0001, GET_FW_VERSION 0x0003, ATH_INIT 0x0006,
+  START_RECV 0x000C, evento TGT_RDY 0x1001.
+- Tag de TX USB: 0x697e (`ATH_USB_TX_STREAM_MODE_TAG`).
+- Download do firmware em blocos EP0 de 512 bytes; o dispositivo
+  **re-enumera** depois do download (some e volta) — a enumeração
+  USB precisa tratar isso.
+- Tamanho do firmware v1.4.0: ~51.008 bytes segundo um projeto de
+  engenharia reversa de terceiros — **indicativo apenas**; o driver
+  não depende desse tamanho (só dos limites de `fwverify`).
+
+## Firmware e verificação
+- O blob vai em `/disco/firmware/ath9k_htc/htc_9271-1.4.0.fw` e o
+  SHA-256 dele no manifesto `/disco/firmware/manifest.txt`.
+- A verificação usa `net/fw_verify.hpp` (`fwverify::verify`) com
+  **SHA-256 fixado do manifesto**; sem fixação o driver recusa
+  (UNPINNED), com divergência recusa (HASH_MISMATCH).
+- **O hash SHA-256 do blob real NÃO está embutido em nenhum
+  arquivo desta frente** — ninguém mediu o blob real aqui. O
+  operador deve fixá-lo com `sha256sum` de uma cópia confiável do
+  linux-firmware (procedimento em `INTEGRACAO-DRIVERS-v2.2.md`,
+  §3). Os testes fixam o hash do blob **falso**, provando o fluxo
+  sem inventar o hash real.
+- A checagem de sanidade do blob é só por limites de tamanho
+  (`fwverify`); não há magic verificado — documentado como limite.
+
+## O que foi implementado e o que falta
+- Implementado: detecção por VID:PID, verificação de firmware com
+  hash fixado, download em blocos de 512, handshake HTC/WMI
+  (Ready → ECHO → versão → TGT_RDY), parse de beacon/probe-response
+  (SSID, canal, RSN/WPA), builders de Authentication/Association
+  Request, quadros de dados EAPOL via `wifiassoc::RadioBackend`,
+  estados DETECTED → … → READY → SCANNING/ASSOCIATING/ASSOCIATED/
+  FAILED. Tudo testado no simulador com `FakeHtcUsb` (ver
+  `RELATORIO-DRIVERS-v2.2.md`, §2.1).
+- **NÃO TESTADO** (só validável em hardware/QEMU): datapath 802.11
+  real (TX/RX de RF, calibração, tabelas de taxa, AMPDU, roaming),
+  associação real contra um AP, download real do firmware com
+  re-enumeração USB. O RSSI fica em -100/desconhecido (o layout do
+  cabeçalho de status RX não foi implementado — nunca inventado).
+```
 
 ## `GiraOS/docs/ESTADO-v1.10.md`
 
@@ -24262,7 +24422,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   (não implementados), persistência das chaves SSP.
 - **Wi-Fi ath9k_htc.** Família escolhida: **ath9k_htc / AR9271 (USB
   0x0CF3:0x9271)** — decisão documentada em
-  `DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
+  `docs/DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
   redistribuível). Driver (`net/wifi_ath9k_htc.hpp`) + carregamento e
   verificação de firmware em `/disco/firmware` (SHA-256 pinado,
   `net/fw_verify.hpp`); o instalador deve colocar
@@ -24359,7 +24519,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   recebem caracteres, `touch_mode=2` nunca mostra, `touch_mode=1`
   mostra sem toque, sem foco não mostra, Ocultar esconde até tocar no
   campo. Suíte completa: 58 grupos (57 da v2.2 + `vkeyboard`),
-  3.020 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
+  3.026 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
   `installer_audit` 23/23. A versão segue **2.2** (nota "teclado
   virtual integrado"). A cena 05 passou a ser essencial no job de
   capturas 4K (`work/github-v2.2/capturas/capture_4k.py`).
@@ -24411,7 +24571,7 @@ Ver Parte D do documento final. Resumo: `arch/hash_accel.hpp`,
 `vkeyboard::should_show()` é verdadeiro (toque + foco em campo de texto,
 respeitando `Settings.touch_mode`), e roteia toques nas teclas ao campo
 focado. Novo grupo de testes `vkeyboard`: 48/0; suíte total 58 grupos,
-3.020 verificações, 0 falhas. README v2.2, workflow com o job de capturas
+3.026 verificações, 0 falhas. README v2.2, workflow com o job de capturas
 4K e `tools/capture_4k.py` foram incorporados à árvore canônica (antes
 existiam só no staging de publicação).
 ```
@@ -24528,6 +24688,82 @@ existe em nenhum dos dois caminhos), `EMPTY` (tamanho zero),
   módulo entrega o mecanismo e o formato, não os blobs. Os blobs e seus
   hashes entram no instalador da v2.1 (§3 do procedimento acima).
 ````
+
+## `GiraOS/docs/RELATORIO-DESEMPENHO-v2.2.md`
+
+```markdown
+# RELATÓRIO DE DESEMPENHO — GiraOS Elite v2.2
+
+Data: 2026-12-06. Coordenador: GiraAssist, para Henrique (GitHub `coderbrenhikyy`).
+Detalhe, CSVs e logs: `work/v2.2/modules/desempenho/RELATORIO-DESEMPENHO-v2.2.md`
+e `evidence/`. Os números finais da suíte integrada estão em
+RELATORIO-TESTES-v2.2.md (rodada do coordenador).
+
+## 1. Resultados medidos (frente de desempenho, host AMD EPYC 9D25)
+
+- **Suíte unitária `giraos_sim` (ASan+UBSan, processo único): 2.976
+  verificações, 0 falhas, 102,3 s, exit 0** (v2.1: 2.009/75 na rodada
+  cronometrada — a diferença é fixture completa + TLS com servidor
+  rodando; ver §3). **57 grupos cronometrados, 136,4 s.**
+- **Cenário boot-to-desktop: 58/0 nas 3 resoluções, exit 0, 26–32 s**
+  (v2.1: 56/2, exit 1, 121–209 s). 24 PPMs gravados em 640×480.
+- **CRC-32C por hardware (SSE4.2): 13,4–14,3 ms, 4,4–4,6 GB/s em 8
+  execuções — ganho 29×–48× sobre o escalar.** Testes v2.2: 188/0;
+  harness: 300/0 por rodada.
+- **5 suítes dos módulos: 938/0** (idem v2.1); **installer_audit: 23/23,
+  0 defeitos.**
+- Nenhuma regressão v2.1→v2.2 nos proxies (memcpy 3,2–4,5 ms,
+  compositor 1080p 1,1–3,1 ms, export 125–180 ms, import 382–472 ms);
+  benches de memória/disco variam ±30% entre rodadas.
+
+## 2. Correção de diagnóstico: CRC-32C, não IEEE
+
+A instrução SSE4.2 calcula **CRC-32C, não IEEE** (prova:
+`"123456789"` → `0xE3069283`). A recomendação G-04 da v2.1 estava
+incompleta. Medido (-O2, mediana de 3, 64 MiB, sink volátil): CRC32C
+escalar 0,080 GB/s → SSE4.2 3,478 GB/s (**43,5×**); SHA-256 software
+0,045 GB/s → SHA-NI 0,300 GB/s (**6,7×**); CRC IEEE slicing-by-8
+0,339 GB/s (**4,33×** sobre o byte-a-byte de 0,078 GB/s).
+
+## 3. Por que a v2.1 marcava 75 falhas (e a v2.2 não)
+
+- As 22 falhas da rodada cronometrada v2.1 eram infra, não código:
+  20 do TLS (servidor de teste não rodando → re-execução 69/0) e 2 do
+  forge (`build/forge/` inexistente no CWD → 49/0). Scripts corrigidos.
+- **P-01 (crash `ide`) era dependente de fixture, não defeito puro de
+  código:** com as fixtures completadas, `ide` passa 18/0. O código
+  seguia sem guarda de nulo em `active_tab()` (latente) — a guarda foi
+  implementada na v2.2 pela frente de integração.
+- A suíte verde depende de fixtures completas — sem elas, ~50 falhas voltam.
+
+## 4. Teste máximo — veredito NÃO reproduzível neste host
+
+O mesmo código é APROVADO numa rodada e REPROVADO na seguinte (MEDIO
+3,57×→1,24×; MAXIMO 1,35×→4,12×; HOST 1,27×→5,49×). Estabelecido:
+sobrevivência sem crash/OOM e RSS dentro da arena nas 8 execuções.
+O critério (3× sobre base de ~1,5 ms) **não serve como porta de
+release em host compartilhado** — exige host dedicado ou critério por
+percentil.
+
+## 5. Medições quebradas da v2.1 (estado final)
+
+- Freestanding: **corrigida**. Boot-to-desktop: **corrigida**.
+- Suíte dos editores: `run_tests.sh` (em `work/modules/editores/`)
+  estava sem +x — `chmod +x` aplicado; suíte 179/0.
+- `tests/run_perf.cpp` **não compila** (conflito `include/types.hpp`
+  com a libc) — substituído por `tests/run_perf_v22.cpp`.
+- Build do sim: primeira tentativa morreu após 14 min por `/tmp`
+  (tmpfs 512 MiB) cheio; corrigido com `TMPDIR` em disco.
+
+## 6. NÃO TESTADO AQUI
+
+QEMU/CI/hardware físico e o caminho ARM64 (CRC e cache): clang/lld/
+mingw/QEMU ausentes. Entregue e validado sem execução: CI com 6 jobs
+(YAML validado), `tools/qemu_boot_v22.sh` (dry-run exit 2), 
+`tools/qemu_verify_v22.py` (lógica validada com logs sintéticos),
+`docs/CHECKLIST-HARDWARE-FISICO-v2.2.md`, guarda `#error` do header
+ARM64 verificada. Tempos são do host (proxy), não do sistema real.
+```
 
 ## `GiraOS/docs/licencas/OFL-inter.txt`
 
@@ -69140,6 +69376,388 @@ int _fltused = 0;
 
 ```
 
+## `GiraOS/kernel/runtime_rt.cpp`
+
+```cpp
+// GiraOS Elite — rotinas de runtime de inteiros de 128 bits + atexit (freestanding).
+//
+// Por que este arquivo existe
+// ---------------------------
+// O link freestanding UEFI (clang++, -nostdlib, lld-link, -subsystem:efi_application)
+// falhava no alvo x86_64 (CI, run 47705510031) com:
+//   lld-link: error: undefined symbol: __divti3
+//   lld-link: error: undefined symbol: __udivti3
+//   lld-link: error: undefined symbol: atexit
+// O codigo v2.2 usa divisao de __int128 em kernel/media/editor.hpp (Timeline) e
+// kernel/media/broadcast.hpp (pts * 90000 / ts), e o kernel freestanding nao linka
+// compiler-rt nem libgcc. Este arquivo fornece as rotinas que faltam, com o mesmo
+// nome e a mesma assinatura que o compiler-rt/libgcc, para os 4 alvos do build.sh
+// (x86_64, ARM64, ARMv7 e RISC-V). Ele entra em SOURCES_COMMON.
+//
+// Regras de implementacao (para o proprio arquivo nao gerar chamadas a rotinas
+// de runtime — seria recursao infinita no link):
+//   * __int128 / unsigned __int128 aparecem SOMENTE nos tipos dos parametros e
+//     dos retornos. Dentro das funcoes tudo e decomposto em membros uint64_t
+//     (struct U128 { lo, hi }) e, na multiplicacao, em membros uint32_t.
+//   * Nenhuma expressao com '/' ou '%' sobre tipos de 64 bits: no ARMv7 (32 bits)
+//     isso chamaria __divdi3/__udivdi3, que tambem nao existem no alvo.
+//   * Nenhuma divisao de 128 bits dentro das implementacoes: a divisao e feita
+//     por divisao longa bit a bit (128 iteracoes de shift, comparacao e
+//     subtracao sobre uint64_t).
+//   * Nenhuma multiplicacao 64x64: a multiplicacao usa produtos 32x32 -> 64
+//     (umull no ARM, mul no x86_64/AArch64/RISC-V), como faz o proprio compiler-rt.
+//   * Nenhuma chamada a memcpy/memset: a conversao entre __int128 e U128 usa
+//     uniao (type-punning suportado por GCC/Clang, mesmo padrao do compiler-rt).
+//   * Assume little-endian (todos os 4 alvos sao LE); verificado em tempo de
+//     compilacao abaixo.
+//
+// Divisao por zero
+// ----------------
+// Dividir por zero e comportamento indefinido em C e no compiler-rt. Aqui as
+// funcoes de divisao/modulo retornam 0 nesse caso (quociente 0 e resto 0), em
+// vez de travar o kernel. Documentado e coberto pelo harness de teste.
+//
+// Contagem de shift fora de [0, 128)
+// ----------------------------------
+// Tambem e indefinido em C. Aqui: __ashlti3/__lshrti3 retornam 0 para qualquer
+// contagem fora do intervalo; __ashrti3 retorna -1 se o operando for negativo
+// e 0 caso contrario (o mesmo que "deslocar tudo para fora", igual a semantica
+// do libgcc para contagens grandes).
+//
+// atexit / __cxa_atexit
+// ----------------------
+// No-ops que retornam 0. O kernel nunca sai, entao destrutores de objetos
+// estaticos nunca rodam; registrar um destrutor seria apenas vazar a entrada.
+// O __cxa_atexit existe para os alvos ELF (RISC-V) e o atexit para o codigo
+// gerado pelo compilador (_GLOBAL__sub_I_*) nos alvos UEFI.
+//
+// Verificacao: work/github-v2.2/fix-build/test_runtime_rt.cpp confronta cada
+// funcao contra a aritmetica nativa de __int128 do hospedeiro (valores
+// aleatorios + bordas). O teste no CI real (clang/lld, 4 alvos) fica para o
+// coordenador: este arquivo nunca foi compilado com clang neste ambiente.
+
+#include <cstdint>
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "runtime_rt.cpp assume little-endian (todos os alvos GiraOS sao LE)"
+#endif
+#endif
+
+namespace {
+
+// Um __int128 decomposto em dois membros de 64 bits. A uniao abaixo converte
+// entre as duas representacoes sem nenhuma chamada de funcao.
+struct U128 {
+    std::uint64_t lo;
+    std::uint64_t hi;
+};
+
+union U128Bits {
+    unsigned __int128 v;
+    U128 w;
+};
+
+U128 to_u128(unsigned __int128 v) {
+    U128Bits b;
+    b.v = v;
+    return b.w;
+}
+
+unsigned __int128 from_u128(U128 w) {
+    U128Bits b;
+    b.w = w;
+    return b.v;
+}
+
+// Negacao (complemento de dois) so com aritmetica de 64 bits.
+// -x = ~x + 1; o carry para o membro alto existe se e somente se lo era 0.
+U128 neg_u128(U128 a) {
+    U128 r;
+    r.lo = static_cast<std::uint64_t>(0) - a.lo;
+    r.hi = ~a.hi + ((r.lo == 0) ? std::uint64_t{1} : std::uint64_t{0});
+    return r;
+}
+
+// Subtracao com borrow, so com aritmetica de 64 bits.
+U128 sub_u128(U128 a, U128 b) {
+    U128 r;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - ((a.lo < b.lo) ? std::uint64_t{1} : std::uint64_t{0});
+    return r;
+}
+
+// Divisao longa bit a bit (128 iteracoes). Devolve o quociente; se rem_out nao
+// for nulo, recebe o resto. Divisor zero: quociente 0 e resto 0 (ver cabecalho).
+//
+// Invariante: apos cada iteracao o resto parcial R satisfaz R < d, logo antes
+// do proximo shift vale R < d e o valor deslocado 2*R + bit < 2*d + 1 <= 2^129 - 1,
+// ou seja, cabe em 128 bits + 1 bit de carry (rem_carry). Quando rem_carry e 1,
+// o resto verdadeiro e >= 2^128 > d, entao a subtracao sempre acontece; e nesse
+// caso o membro baixo do resto e < d (senao R - d seria >= 2^128, contradizendo
+// R < 2*d + 1), de modo que a subtracao de 128 bits com wrap produz exatamente
+// R - d e o carry zera. Sem esse bit extra, divisores > 2^127 dariam quociente
+// errado.
+U128 udivmod128(U128 n, U128 d, U128* rem_out) {
+    U128 q{0, 0};
+    U128 rem{0, 0};
+    std::uint64_t rem_carry = 0;
+    if (d.lo == 0 && d.hi == 0) {
+        if (rem_out != nullptr) {
+            *rem_out = rem;
+        }
+        return q;
+    }
+    for (int i = 127; i >= 0; --i) {
+        rem_carry = rem.hi >> 63;
+        rem.hi = (rem.hi << 1) | (rem.lo >> 63);
+        std::uint64_t bit = 0;
+        if (i >= 64) {
+            bit = (n.hi >> (i - 64)) & std::uint64_t{1};
+        } else {
+            bit = (n.lo >> i) & std::uint64_t{1};
+        }
+        rem.lo = (rem.lo << 1) | bit;
+        bool ge = (rem_carry != 0) || (rem.hi > d.hi) ||
+                  (rem.hi == d.hi && rem.lo >= d.lo);
+        if (ge) {
+            rem = sub_u128(rem, d);
+            rem_carry = 0;
+            if (i >= 64) {
+                q.hi |= (std::uint64_t{1} << (i - 64));
+            } else {
+                q.lo |= (std::uint64_t{1} << i);
+            }
+        }
+    }
+    if (rem_out != nullptr) {
+        *rem_out = rem;
+    }
+    return q;
+}
+
+// Multiplicacao 128x128 -> 128 (bits baixos) por membros de 32 bits.
+// Cada acumulador cur = r + a*b + carry satisfaz cur <= 2^64 - 1:
+//   r <= 2^32 - 1, a*b <= (2^32 - 1)^2 = 2^64 - 2^33 + 1 e, por inducao,
+//   carry = cur >> 32 <= 2^32 - 1. Logo nao ha overflow de uint64_t e o
+//   produto 32x32 -> 64 nunca vira uma multiplicacao 64x64.
+U128 mul128(U128 a, U128 b) {
+    std::uint32_t al[4] = {
+        static_cast<std::uint32_t>(a.lo),
+        static_cast<std::uint32_t>(a.lo >> 32),
+        static_cast<std::uint32_t>(a.hi),
+        static_cast<std::uint32_t>(a.hi >> 32),
+    };
+    std::uint32_t bl[4] = {
+        static_cast<std::uint32_t>(b.lo),
+        static_cast<std::uint32_t>(b.lo >> 32),
+        static_cast<std::uint32_t>(b.hi),
+        static_cast<std::uint32_t>(b.hi >> 32),
+    };
+    std::uint32_t r[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) {
+        std::uint64_t carry = 0;
+        for (int j = 0; j < 4 - i; ++j) {
+            std::uint64_t cur = static_cast<std::uint64_t>(r[i + j]) +
+                                static_cast<std::uint64_t>(al[i]) * bl[j] + carry;
+            r[i + j] = static_cast<std::uint32_t>(cur);
+            carry = cur >> 32;
+        }
+    }
+    U128 out;
+    out.lo = static_cast<std::uint64_t>(r[0]) |
+             (static_cast<std::uint64_t>(r[1]) << 32);
+    out.hi = static_cast<std::uint64_t>(r[2]) |
+             (static_cast<std::uint64_t>(r[3]) << 32);
+    return out;
+}
+
+}  // namespace
+
+extern "C" {
+
+// --- divisao / modulo (assinaturas identicas as do compiler-rt/libgcc) ---
+
+unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b) {
+    return from_u128(udivmod128(to_u128(a), to_u128(b), nullptr));
+}
+
+unsigned __int128 __umodti3(unsigned __int128 a, unsigned __int128 b) {
+    U128 rem{0, 0};
+    (void)udivmod128(to_u128(a), to_u128(b), &rem);
+    return from_u128(rem);
+}
+
+__int128 __divti3(__int128 a, __int128 b) {
+    U128 ua = to_u128(static_cast<unsigned __int128>(a));
+    U128 ub = to_u128(static_cast<unsigned __int128>(b));
+    bool neg_a = (ua.hi >> 63) != 0;
+    bool neg_b = (ub.hi >> 63) != 0;
+    if (ub.lo == 0 && ub.hi == 0) {
+        return 0;  // divisao por zero: 0 (ver cabecalho)
+    }
+    if (neg_a) {
+        ua = neg_u128(ua);
+    }
+    if (neg_b) {
+        ub = neg_u128(ub);
+    }
+    U128 q = udivmod128(ua, ub, nullptr);
+    if (neg_a != neg_b) {
+        q = neg_u128(q);
+    }
+    return static_cast<__int128>(from_u128(q));
+}
+
+__int128 __modti3(__int128 a, __int128 b) {
+    U128 ua = to_u128(static_cast<unsigned __int128>(a));
+    U128 ub = to_u128(static_cast<unsigned __int128>(b));
+    bool neg_a = (ua.hi >> 63) != 0;
+    bool neg_b = (ub.hi >> 63) != 0;
+    if (ub.lo == 0 && ub.hi == 0) {
+        return 0;  // divisao por zero: 0 (ver cabecalho)
+    }
+    if (neg_a) {
+        ua = neg_u128(ua);
+    }
+    if (neg_b) {
+        ub = neg_u128(ub);
+    }
+    U128 rem{0, 0};
+    (void)udivmod128(ua, ub, &rem);
+    if (neg_a) {
+        rem = neg_u128(rem);
+    }
+    return static_cast<__int128>(from_u128(rem));
+}
+
+// Divisao+modulo combinadas (mesma assinatura do compiler-rt/libgcc). O
+// clang nao costuma emitir estas, mas o GCC sim quando quociente e resto do
+// mesmo par sao usados juntos; defini-las evita um futuro erro de link.
+unsigned __int128 __udivmodti4(unsigned __int128 a, unsigned __int128 b,
+                               unsigned __int128* rem) {
+    U128 r{0, 0};
+    U128 q = udivmod128(to_u128(a), to_u128(b), &r);
+    if (rem != nullptr) {
+        *rem = from_u128(r);
+    }
+    return from_u128(q);
+}
+
+__int128 __divmodti4(__int128 a, __int128 b, __int128* rem) {
+    U128 ua = to_u128(static_cast<unsigned __int128>(a));
+    U128 ub = to_u128(static_cast<unsigned __int128>(b));
+    bool neg_a = (ua.hi >> 63) != 0;
+    bool neg_b = (ub.hi >> 63) != 0;
+    U128 q{0, 0};
+    U128 r{0, 0};
+    if (ub.lo != 0 || ub.hi != 0) {
+        if (neg_a) {
+            ua = neg_u128(ua);
+        }
+        if (neg_b) {
+            ub = neg_u128(ub);
+        }
+        q = udivmod128(ua, ub, &r);
+        if (neg_a != neg_b) {
+            q = neg_u128(q);
+        }
+        if (neg_a) {
+            r = neg_u128(r);
+        }
+    }
+    if (rem != nullptr) {
+        *rem = static_cast<__int128>(from_u128(r));
+    }
+    return static_cast<__int128>(from_u128(q));
+}
+
+// --- multiplicacao (o resultado em bits e o mesmo com sinal ou sem) ---
+
+__int128 __multi3(__int128 a, __int128 b) {
+    U128 r = mul128(to_u128(static_cast<unsigned __int128>(a)),
+                    to_u128(static_cast<unsigned __int128>(b)));
+    return static_cast<__int128>(from_u128(r));
+}
+
+// --- shifts (contagem fora de [0, 128): ver cabecalho) ---
+
+__int128 __ashlti3(__int128 a, int b) {
+    if (b < 0 || b >= 128) {
+        return 0;
+    }
+    if (b == 0) {
+        return a;
+    }
+    U128 u = to_u128(static_cast<unsigned __int128>(a));
+    U128 r;
+    if (b < 64) {
+        r.hi = (u.hi << b) | (u.lo >> (64 - b));
+        r.lo = u.lo << b;
+    } else {
+        r.hi = u.lo << (b - 64);
+        r.lo = 0;
+    }
+    return static_cast<__int128>(from_u128(r));
+}
+
+unsigned __int128 __lshrti3(unsigned __int128 a, int b) {
+    if (b < 0 || b >= 128) {
+        return 0;
+    }
+    if (b == 0) {
+        return a;
+    }
+    U128 u = to_u128(a);
+    U128 r;
+    if (b < 64) {
+        r.lo = (u.lo >> b) | (u.hi << (64 - b));
+        r.hi = u.hi >> b;
+    } else {
+        r.lo = u.hi >> (b - 64);
+        r.hi = 0;
+    }
+    return from_u128(r);
+}
+
+__int128 __ashrti3(__int128 a, int b) {
+    U128 u = to_u128(static_cast<unsigned __int128>(a));
+    bool neg = (u.hi >> 63) != 0;
+    if (b < 0 || b >= 128) {
+        return neg ? -1 : 0;
+    }
+    if (b == 0) {
+        return a;
+    }
+    U128 r;
+    if (b < 64) {
+        r.lo = (u.lo >> b) | (u.hi << (64 - b));
+        r.hi = (u.hi >> b) |
+               (neg ? (~std::uint64_t{0} << (64 - b)) : std::uint64_t{0});
+    } else if (b == 64) {
+        r.lo = u.hi;
+        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+    } else {
+        r.lo = (u.hi >> (b - 64)) |
+               (neg ? (~std::uint64_t{0} << (128 - b)) : std::uint64_t{0});
+        r.hi = neg ? ~std::uint64_t{0} : std::uint64_t{0};
+    }
+    return static_cast<__int128>(from_u128(r));
+}
+
+// --- fim de programa (o kernel nunca sai) ---
+
+int atexit(void (*)(void)) {
+    return 0;
+}
+
+int __cxa_atexit(void (*)(void*), void*, void*) {
+    return 0;
+}
+
+}  // extern "C"
+```
+
 ## `GiraOS/kernel/sched.hpp`
 
 ```cpp
@@ -78610,24 +79228,35 @@ inline const char* validate(const Der* chain, int count, const char* host, int64
 #   * unit completo: com `timeout 900` — na v2.1 ele travava no grupo
 #     `fuzz` sob carga e nunca terminava; aqui o timeout e registrado
 #     como INCONCLUSIVO, nao como aprovado.
-set -u
+set -uo pipefail
+RC=0
+# Sem `set -e`: cada passo registra seu exit e a coleta continua; uma
+# falha nao pode virar "DONE" com exit 0 (achado A-3). `marca $?` apos
+# cada passo acumula RC; no fim o script sai com RC (0 = tudo OK).
+marca() { [[ "$1" -ne 0 ]] && RC=1; }
 MODULO="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$MODULO/evidence}"
 SIM="$OUT/build/host/giraos_sim"
-FIX="${FIX_V21:-$HOME/workspace/giraos-unificado/src-v2.1/build/fixtures}"
+# Fixtures resolvidas a partir da raiz do repo (diretorio deste
+# script): <raiz-do-workspace>/src-v2.1/build/fixtures, com fallback para
+# build/fixtures dentro da propria arvore; falha explicita se ausente.
+FIX="${FIX_V21:-$MODULO/../src-v2.1/build/fixtures}"
+[[ -d "$FIX" ]] || FIX="$MODULO/build/fixtures"
 mkdir -p "$OUT"
 [[ -x /tmp/run_perf_v22_o2 ]] || { echo "binario -O2 ausente: rodar run_all_v22.sh antes" >&2; exit 2; }
-taskset -c 0 /tmp/run_perf_v22_o2 --profile minimo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-minimo.log" 2>&1; echo "minimo exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv"
-/tmp/run_perf_v22_o2 --profile medio --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-medio.log" 2>&1; echo "medio exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv"
-/tmp/run_perf_v22_o2 --profile maximo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-maximo.log" 2>&1; echo "maximo exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv"
-/tmp/run_perf_v22_o2 --profile host --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-host.log" 2>&1; echo "host exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv"
+[[ -d "$FIX" ]] || { echo "ERRO: fixtures ausentes: $FIX (defina FIX_V21)" >&2; exit 2; }
+taskset -c 0 /tmp/run_perf_v22_o2 --profile minimo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-minimo.log" 2>&1; ec=$?; echo "minimo exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv" || { echo "CSV minimo ausente" >&2; RC=1; }
+/tmp/run_perf_v22_o2 --profile medio --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-medio.log" 2>&1; ec=$?; echo "medio exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv" || { echo "CSV medio ausente" >&2; RC=1; }
+/tmp/run_perf_v22_o2 --profile maximo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-maximo.log" 2>&1; ec=$?; echo "maximo exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv" || { echo "CSV maximo ausente" >&2; RC=1; }
+/tmp/run_perf_v22_o2 --profile host --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-host.log" 2>&1; ec=$?; echo "host exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv" || { echo "CSV host ausente" >&2; RC=1; }
 mkdir -p build/forge
-TLS_SERVER="${TLS_SERVER:-$HOME/workspace/giraos-unificado/src-v2.2/tests/tls_server.py}"
-[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$HOME/workspace/giraos-unificado/src-v2.1/tests/tls_server.py"
+TLS_SERVER="${TLS_SERVER:-$MODULO/tests/tls_server.py}"
+[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$MODULO/../src-v2.1/tests/tls_server.py"
+[[ -f "$TLS_SERVER" ]] || { echo "ERRO: tls_server.py ausente (nem $MODULO/tests/tls_server.py nem $MODULO/../src-v2.1/tests/tls_server.py)" >&2; exit 2; }
 rm -f "$FIX/tls/portas.txt"
 python3 "$TLS_SERVER" "$FIX/tls" > "$OUT/tls-server.log" 2>&1 &
 TLS_PID=$!
@@ -78640,15 +79269,18 @@ if [[ -x "$SIM" && -d "$FIX" ]]; then
     s=$(date +%s.%N)
     timeout 600 "$SIM" scenario "$OUT/screens-$1x$2" "$1" "$2" "$1" 1 "$FIX" > "$OUT/scenario-$1x$2.log" 2>&1
     ec=$?; e=$(date +%s.%N)
-    python3 -c "print(f'scenario $1x$2 exit=$ec tempo={$e-$s:.2f}s')"
+    python3 -c "print(f'scenario $1x$2 exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
   done
   s=$(date +%s.%N); timeout 900 "$SIM" unit "$FIX" > "$OUT/unit-full.log" 2>&1; ec=$?; e=$(date +%s.%N)
-  python3 -c "print(f'unit-full exit=$ec tempo={$e-$s:.2f}s (124=timeout: INCONCLUSIVO, nao aprovado)')"
+  python3 -c "print(f'unit-full exit=$ec tempo={$e-$s:.2f}s (124=timeout: INCONCLUSIVO, nao aprovado)')"; marca $ec
 else
   echo "sim/fixtures ausentes: SIM=$SIM FIX=$FIX (cenario e unit pulados)"
 fi
-s=$(date +%s.%N); ( cd "$HOME/workspace/giraos-unificado/work/modules/editores" && sh ./run_tests.sh ) > "$OUT/mod-editores.log" 2>&1; ec=$?; e=$(date +%s.%N)
-python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"
+EDITORES_DIR="${MODULOS_V21:-$MODULO/../../work/modules}/editores"
+[[ -d "$EDITORES_DIR" ]] || { echo "ERRO: modulos editores ausentes: $EDITORES_DIR (defina MODULOS_V21)" >&2; exit 2; }
+s=$(date +%s.%N); ( cd "$EDITORES_DIR" && sh ./run_tests.sh ) > "$OUT/mod-editores.log" 2>&1; ec=$?; e=$(date +%s.%N)
+python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
+if [[ $RC -ne 0 ]]; then echo "FALHOU (rc=$RC) -> $OUT" >&2; exit "$RC"; fi
 echo DONE
 ```
 
@@ -78688,19 +79320,38 @@ echo DONE
 #      original continua sem +x — a correcao definitiva e `chmod +x`
 #      nele, fora desta frente; ver RELATORIO, secao 4.)
 #
-# Variaveis de ambiente:
-#   SRC_V22        arvore src-v2.2 (modo overlay). Padrao: ~/workspace/giraos-unificado/src-v2.2
+# Variaveis de ambiente (todos os padroes sao relativos a raiz do repo —
+# o diretorio deste script — nunca caminhos absolutos desta maquina):
+#   SRC_V22        arvore src-v2.2 (modo overlay). Padrao: a propria
+#                  arvore (quando o script esta nela) ou ../../../src-v2.2
+#                  (quando roda da pasta do modulo); falha com exit 2 se
+#                  nao encontrada.
 #   FIX_V21        fixtures (reuso das fixtures v2.1, geradas sem clang — ver RELATORIO).
-#                  Padrao: ~/workspace/giraos-unificado/src-v2.1/build/fixtures
+#                  Padrao: <raiz-do-workspace>/src-v2.1/build/fixtures.
+#   MODULOS_V21    modulos v2.1 (passo 5). Padrao:
+#                  <raiz-do-workspace>/work/modules; falha com exit 2 se
+#                  ausente (ou PULAR_MODULOS=1).
 #   CENARIO_RES    resolucoes do cenario, ex.: "640 480 1366 768 1920 1080".
 #                  Padrao: "640 480" (rapido); "640 480 1366 768 1920 1080" (completo).
 #   PULAR_CENARIO=1  pula o passo 4 (cenario ASan, 2-3 min por resolucao).
 #   PULAR_MODULOS=1  pula o passo 5 (suites dos 5 modulos v2.1).
-set -u
+set -uo pipefail
+RC=0
+# Sem `set -e`: cada passo registra seu exit e a coleta continua; uma
+# falha nao pode virar "DONE" com exit 0 (achado A-3). `marca $?` apos
+# cada passo acumula RC; no fim o script sai com RC (0 = tudo OK).
+marca() { [[ "$1" -ne 0 ]] && RC=1; }
 MODULO="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$MODULO/evidence}"
-SRC_V22="${SRC_V22:-$HOME/workspace/giraos-unificado/src-v2.2}"
-FIX_V21="${FIX_V21:-$HOME/workspace/giraos-unificado/src-v2.1/build/fixtures}"
+# Caminhos relativos a raiz do repo (diretorio deste script): num clone
+# limpo ou no CI os caminhos absolutos desta maquina nao existem.
+if [[ -z "${SRC_V22:-}" ]]; then
+    if [[ -f "$MODULO/kernel/main.cpp" ]]; then SRC_V22="$MODULO";
+    elif [[ -f "$MODULO/../../../src-v2.2/kernel/main.cpp" ]]; then SRC_V22="$(cd "$MODULO/../../../src-v2.2" && pwd)";
+    else echo "ERRO: SRC_V22 nao definido e arvore src-v2.2 nao encontrada a partir de $MODULO (defina SRC_V22)" >&2; exit 2; fi
+fi
+WORK_ROOT="$(cd "$(dirname "$SRC_V22")" && pwd)"
+FIX_V21="${FIX_V21:-$WORK_ROOT/src-v2.1/build/fixtures}"
 mkdir -p "$OUT"
 
 # --- resolve a arvore a testar (repo integrado ou overlay) -----------------
@@ -78740,15 +79391,15 @@ ASAN="-std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra 
 echo "== 1. Correcao (ASan+UBSan, unitario v2.2) =="
 $CXX $ASAN -I. tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests \
     > "$OUT/asan-v22-tests.log" 2>&1
-echo "compilacao testes-v22 exit=$?"
+ec=$?; echo "compilacao testes-v22 exit=$ec"; marca $ec
 ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests > "$OUT/asan-v22.log" 2>&1
-echo "asan testes-v22 exit=$? (ver $OUT/asan-v22.log)"
+ec=$?; echo "asan testes-v22 exit=$ec (ver $OUT/asan-v22.log)"; marca $ec
 $CXX $ASAN -pthread -I. tests/run_perf_v22.cpp -o /tmp/run_perf_v22_asan \
     > "$OUT/asan-v22-harness.log" 2>&1
-echo "compilacao harness-asan exit=$?"
+ec=$?; echo "compilacao harness-asan exit=$ec"; marca $ec
 ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_asan --profile host --reps 1 \
     --duracao-ms 500 --out "$OUT" > "$OUT/asan-v22-run.log" 2>&1
-echo "asan harness exit=$? (ver $OUT/asan-v22-run.log)"
+ec=$?; echo "asan harness exit=$ec (ver $OUT/asan-v22-run.log)"; marca $ec
 
 echo "== 2. Freestanding (heredoc; inclui variante com include duplo) =="
 cat > /tmp/perf_fs_check_v22.cpp <<'EOF'
@@ -78762,7 +79413,7 @@ int main(){return 0;}
 EOF
 $CXX -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror -I. \
     -c /tmp/perf_fs_check_v22.cpp -o /tmp/perf_fs_check_v22.o \
-    > "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-OK || { echo FREESTANDING-FALHOU; cat "$OUT/freestanding.log"; }
+    > "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-OK || { echo FREESTANDING-FALHOU; RC=1; cat "$OUT/freestanding.log"; }
 cat > /tmp/perf_fs_check_v22_dup.cpp <<'EOF'
 #include "kernel/perf_bench.hpp"
 #include "kernel/perf_bench.hpp"
@@ -78778,22 +79429,23 @@ int main(){return 0;}
 EOF
 $CXX -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror -I. \
     -c /tmp/perf_fs_check_v22_dup.cpp -o /tmp/perf_fs_check_v22_dup.o \
-    >> "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-DUPLO-OK || { echo FREESTANDING-DUPLO-FALHOU; cat "$OUT/freestanding.log"; }
+    >> "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-DUPLO-OK || { echo FREESTANDING-DUPLO-FALHOU; RC=1; cat "$OUT/freestanding.log"; }
 
 echo "== 3. Tempos -O2, todos os perfis (MINIMO com taskset -c 0) =="
-$CXX -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. tests/run_perf_v22.cpp -o /tmp/run_perf_v22_o2
+$CXX -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. tests/run_perf_v22.cpp -o /tmp/run_perf_v22_o2 \
+    || { echo "compilacao -O2 FALHOU" >&2; RC=1; }
 taskset -c 0 /tmp/run_perf_v22_o2 --profile minimo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-minimo.log" 2>&1
-echo "minimo exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv"
+ec=$?; echo "minimo exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv" || { echo "CSV minimo ausente" >&2; RC=1; }
 /tmp/run_perf_v22_o2 --profile medio --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-medio.log" 2>&1
-echo "medio exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv"
+ec=$?; echo "medio exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv" || { echo "CSV medio ausente" >&2; RC=1; }
 /tmp/run_perf_v22_o2 --profile maximo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-maximo.log" 2>&1
-echo "maximo exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv"
+ec=$?; echo "maximo exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv" || { echo "CSV maximo ausente" >&2; RC=1; }
 /tmp/run_perf_v22_o2 --profile host --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-host.log" 2>&1
-echo "host exit=$?"
-cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv"
+ec=$?; echo "host exit=$ec"; marca $ec
+cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv" || { echo "CSV host ausente" >&2; RC=1; }
 cat "$OUT/perf-minimo.csv" "$OUT/perf-medio.csv" "$OUT/perf-maximo.csv" "$OUT/perf-host.csv" \
     | grep -v "^bench," | sort > "$OUT/perf-todos.csv"
 echo "perf-todos.csv: $(wc -l < "$OUT/perf-todos.csv") linhas (4 perfis)"
@@ -78802,7 +79454,7 @@ echo "== 4. giraos_sim: build ASan + cenario (boot-to-desktop proxy, cronometrad
 mkdir -p "$OUT/build/host" "$OUT/screens"
 $CXX $ASAN -I. kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp tests/sock_bridge.cpp \
     -o "$OUT/build/host/giraos_sim" > "$OUT/build-sim.log" 2>&1
-echo "build giraos_sim exit=$? (ver $OUT/build-sim.log; TMPDIR=$TMPDIR)"
+ec=$?; echo "build giraos_sim exit=$ec (ver $OUT/build-sim.log; TMPDIR=$TMPDIR)"; marca $ec
 SIM="$OUT/build/host/giraos_sim"
 if [[ "${PULAR_CENARIO:-0}" != 1 && -x "$SIM" && -d "$FIX_V21" ]]; then
     RES="${CENARIO_RES:-640 480}"
@@ -78813,7 +79465,7 @@ if [[ "${PULAR_CENARIO:-0}" != 1 && -x "$SIM" && -d "$FIX_V21" ]]; then
         s=$(date +%s.%N)
         "$SIM" scenario "$OUT/screens-$wx$h" "$w" "$h" "$w" 1 "$FIX_V21" > "$OUT/scenario-$wx$h.log" 2>&1
         ec=$?; e=$(date +%s.%N)
-        python3 -c "print(f'scenario ${w}x${h} exit=$ec tempo={$e-$s:.2f}s')"
+        python3 -c "print(f'scenario ${w}x${h} exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
     done
 else
     echo "cenario pulado (PULAR_CENARIO=1) ou sim/fixtures ausentes: SIM=$SIM FIX=$FIX_V21"
@@ -78821,14 +79473,15 @@ fi
 
 echo "== 5. Suites dos 5 modulos v2.1 (codigo inalterado na v2.2), cronometradas =="
 if [[ "${PULAR_MODULOS:-0}" != 1 ]]; then
-    W="$HOME/workspace/giraos-unificado/work/modules"
-    ( cd "$W/goose-instalador" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_goose_tests_v21 run_goose_tests.cpp && time ASAN_OPTIONS=detect_leaks=0 /tmp/run_goose_tests_v21 ) > "$OUT/mod-goose.log" 2>&1; echo "goose exit=$?"
-    ( cd "$W/cache-cpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_cache_cpu_tests run_cache_cpu_tests.cpp && time /tmp/run_cache_cpu_tests ) > "$OUT/mod-cache.log" 2>&1; echo "cache exit=$?"
-    ( cd "$W/gpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined tests/run_gpu_tests.cpp -o /tmp/gpu_tests && time /tmp/gpu_tests ) > "$OUT/mod-gpu.log" 2>&1; echo "gpu exit=$?"
+    W="${MODULOS_V21:-$WORK_ROOT/work/modules}"
+    [[ -d "$W" ]] || { echo "ERRO: modulos v2.1 ausentes: $W (defina MODULOS_V21 ou PULAR_MODULOS=1)" >&2; exit 2; }
+    ( cd "$W/goose-instalador" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_goose_tests_v21 run_goose_tests.cpp && time ASAN_OPTIONS=detect_leaks=0 /tmp/run_goose_tests_v21 ) > "$OUT/mod-goose.log" 2>&1; ec=$?; echo "goose exit=$ec"; marca $ec
+    ( cd "$W/cache-cpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_cache_cpu_tests run_cache_cpu_tests.cpp && time /tmp/run_cache_cpu_tests ) > "$OUT/mod-cache.log" 2>&1; ec=$?; echo "cache exit=$ec"; marca $ec
+    ( cd "$W/gpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined tests/run_gpu_tests.cpp -o /tmp/gpu_tests && time /tmp/gpu_tests ) > "$OUT/mod-gpu.log" 2>&1; ec=$?; echo "gpu exit=$ec"; marca $ec
     # CORRECAO v2.2 (medicao 3): `sh ./run_tests.sh` — o arquivo nao tem bit +x (exit 126 na v2.1).
     s=$(date +%s.%N); ( cd "$W/editores" && sh ./run_tests.sh ) > "$OUT/mod-editores.log" 2>&1; ec=$?; e=$(date +%s.%N)
-    python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"
-    ( cd "$W/drivers" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_drivers_tests run_drivers_tests.cpp && time /tmp/run_drivers_tests ) > "$OUT/mod-drivers.log" 2>&1; echo "drivers exit=$?"
+    python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
+    ( cd "$W/drivers" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_drivers_tests run_drivers_tests.cpp && time /tmp/run_drivers_tests ) > "$OUT/mod-drivers.log" 2>&1; ec=$?; echo "drivers exit=$ec"; marca $ec
 else
     echo "modulos pulados (PULAR_MODULOS=1)"
 fi
@@ -78836,11 +79489,12 @@ fi
 echo "== 6. Auditoria do instalador (23 cenarios, ASan+UBSan) =="
 $CXX $ASAN -I. tests/installer_audit.cpp tests/audit_bridge.cpp arch/host/hal_host.cpp tests/sock_bridge.cpp \
     -o "$OUT/build/host/installer_audit" > "$OUT/build-audit.log" 2>&1
-echo "build installer_audit exit=$?"
+ec=$?; echo "build installer_audit exit=$ec"; marca $ec
 mkdir -p "$OUT/audit_out" && ( cd "$OUT" && ./build/host/installer_audit ) > "$OUT/installer-audit.log" 2>&1
-echo "installer_audit exit=$? (ver $OUT/installer-audit.log)"
+ec=$?; echo "installer_audit exit=$ec (ver $OUT/installer-audit.log)"; marca $ec
 
-echo "DONE -> $OUT"
+if [[ $RC -ne 0 ]]; then echo "FALHOU (rc=$RC) -> $OUT" >&2; exit "$RC"; fi
+echo "DONE -> $OUT" 
 ```
 
 ## `GiraOS/run_timed_groups_v22.sh`
@@ -78861,7 +79515,10 @@ echo "DONE -> $OUT"
 set -u
 MODULO="$(cd "$(dirname "$0")" && pwd)"
 SIM="${1:-$MODULO/evidence/build/host/giraos_sim}"
-FIX="${2:-$HOME/workspace/giraos-unificado/src-v2.1/build/fixtures}"
+# Fixtures: padrao relativo a raiz do repo (diretorio deste script),
+# com fallback para build/fixtures dentro da propria arvore.
+FIX="${2:-$MODULO/../src-v2.1/build/fixtures}"
+[[ -d "$FIX" ]] || FIX="$MODULO/build/fixtures"
 OUT="${3:-$MODULO/evidence/grupos-tempo.csv}"
 mkdir -p "$(dirname "$OUT")" "$MODULO/evidence/timed-groups"
 [[ -x "$SIM" ]] || { echo "SIM ausente ou sem execucao: $SIM (rodar run_all_v22.sh antes)" >&2; exit 2; }
@@ -78873,8 +79530,8 @@ mkdir -p "$(dirname "$OUT")" "$MODULO/evidence/timed-groups"
 mkdir -p build/forge
 TLS_DIR="$FIX/tls"
 rm -f "$TLS_DIR/portas.txt"
-TLS_SERVER="${TLS_SERVER:-$HOME/workspace/giraos-unificado/src-v2.2/tests/tls_server.py}"
-[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$HOME/workspace/giraos-unificado/src-v2.1/tests/tls_server.py"
+TLS_SERVER="${TLS_SERVER:-$MODULO/tests/tls_server.py}"
+[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$MODULO/../src-v2.1/tests/tls_server.py"
 python3 "$TLS_SERVER" "$TLS_DIR" > "$MODULO/evidence/tls-server.log" 2>&1 &
 TLS_PID=$!
 trap 'kill $TLS_PID 2>/dev/null || true' EXIT
@@ -100754,9 +101411,18 @@ void test_v113_showcase(Sim& s) {
         }
         m.release();
     }
-    printf("    [diag] MP4 %ux%u, %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
-           vw, vh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
-    CHECK(is_mp4 && vw == 682 && vh == 384 && vframes >= 15 && bad == 0, "v1.13 MP4: 1366x768 vira 682x384 H.264 e todos os quadros decodificam no leitor do GiraOS");
+    // Expectativa a partir do tamanho real da tela (o showcase roda a 1280x720,
+    // nao a 1366x768): mesma regra do gravador, s = teto(max(L, A) / 960).
+    int32_t sw = static_cast<int32_t>(g.width()), sh = static_cast<int32_t>(g.height());
+    int32_t sc = (sw > sh ? sw : sh) + 959; sc /= 960; if (sc < 1) sc = 1;
+    uint32_t ew = (static_cast<uint32_t>(sw) / static_cast<uint32_t>(sc)) & ~1u;
+    uint32_t eh = (static_cast<uint32_t>(sh) / static_cast<uint32_t>(sc)) & ~1u;
+    printf("    [diag] MP4 %ux%u (esperado %ux%u pela regra do gravador), %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
+           vw, vh, ew, eh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
+    // Regra do gravador (ui/screen_rec.hpp, scale_for): s = teto(max(L, A) / 960);
+    // saida = (L/s) x (A/s) arredondada para par no MP4. 1366x768 vira 682x384,
+    // 1280x720 vira 640x360 — a expectativa segue o tamanho real da tela.
+    CHECK(is_mp4 && vw == ew && vh == eh && vframes >= 15 && bad == 0, "v1.13 MP4: tela vira H.264 pela regra teto(max/960) com arredondamento par (1366x768 vira 682x384) e todos os quadros decodificam no leitor do GiraOS");
     CHECK(arate == 48000 && vdur > 2.2 && vdur < 4.5 && kmath::fabs(adur - vdur) < 0.2 && cap > 24000, "v1.13 MP4: faixa FLAC 48 kHz com o som do sistema, sincronizada com o video (|dA-dV| < 0,2 s)");
 
     // --- gravacao de area (Win+Shift+R)
@@ -105566,7 +106232,9 @@ VIDEOS: por que screendump em loop (e nao VNC nem gravacao nativa)
 
 SAIDA (dentro de --out)
 -----------------------
-  NN-nome.png            print 4K da cena (so se OK)
+  NN-nome.png            print 4K da cena (se OK; em caso de falha de
+                         video o print e preservado para pericia, com a
+                         cena marcada FALHOU)
   NN-nome.mp4            video da cena (so se OK; o boot tem video proprio)
   01-boot.mp4            video do boot (power-on ate o desktop)
   x86_64_serial.log      log serial completo do QEMU
@@ -105636,7 +106304,13 @@ class Hmp:
 
     def cmd(self, c):
         self.s.sendall((c + "\n").encode())
-        return self._read_prompt()
+        resp = self._read_prompt()
+        # Erros do monitor nao podem ser descartados em silencio: um
+        # `sendkey` com tecla invalida, por exemplo, falhava sem deixar
+        # rastro e so o PNG final denunciava.
+        if b"error:" in resp or b"unknown command" in resp:
+            raise RuntimeError(f"HMP {c!r} falhou: {resp.decode(errors='replace').strip()}")
+        return resp
 
 
 class Qmp:
@@ -105772,8 +106446,11 @@ SCENES = [
          kind="core", verify=None,
          passos=[("key", "shift-f11"), ("wait", 3.0)],
          video=6, video_during=[(2.0, "mouse", "60 0"), (4.0, "mouse", "-60 0")]),
+    # 04-shell: "Processadores" e emitido SO pelo shell (ui/shell.hpp,
+    # cmd_sys, kv("Processadores", ...)); o boot ja emite "Video"
+    # (kernel/main.cpp:75, GOP.Blt), por isso "Video" nao provava nada.
     dict(id="04-shell", titulo="Terminal GiraShell (sys/mem)",
-         kind="core", verify="Video",
+         kind="core", verify="Processadores",
          passos=[("key", "f4"), ("wait", 1.0), ("send", "sys"), ("wait", 2.0)],
          video=8, video_during=[(1.0, "send", "mem"), (4.5, "wait", 0.5)]),
     dict(id="05-teclado-virtual", titulo="Teclado virtual (toque num campo de texto)",
@@ -105921,9 +106598,25 @@ class Sessao:
         ppm = png_path[:-4] + ".ppm"
         try:
             self.hmp.cmd("screendump " + ppm)
-            time.sleep(0.4)
-            if not os.path.exists(ppm):
-                return False, "screendump nao gerou PPM"
+            # Um PPM 4K (~25 MiB) sob TCG carregado pode levar mais que
+            # 0,4 s para aparecer: aguardar com polling (teto 30 s,
+            # tamanho estavel) em vez de um sleep fixo, para nao reprovar
+            # cenas por uma corrida de escrita.
+            fim = time.time() + 30
+            tam_ant, estavel_desde = -1, None
+            while time.time() < fim:
+                if os.path.exists(ppm):
+                    tam = os.path.getsize(ppm)
+                    if tam == tam_ant and tam > 0:
+                        if estavel_desde is None:
+                            estavel_desde = time.time()
+                        elif time.time() - estavel_desde > 0.5:
+                            break
+                    else:
+                        tam_ant, estavel_desde = tam, None
+                time.sleep(0.2)
+            else:
+                return False, "screendump nao gerou PPM em 30s"
             try:
                 from PIL import Image
                 Image.open(ppm).save(png_path)
@@ -105968,7 +106661,10 @@ class Sessao:
         self.log("QEMU: " + " ".join(cmd))
         with open(self.qemu_log_path, "a") as f:
             f.write("video_device=" + self.video_device + "\n" + " ".join(cmd) + "\n")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # Saida do QEMU vai para arquivo, nao para PIPE: um PIPE nunca
+        # drenado durante a run bloqueia o QEMU ao encher (~64 KiB).
+        self._qemu_out = open(self.qemu_log_path, "a")
+        self.proc = subprocess.Popen(cmd, stdout=self._qemu_out, stderr=subprocess.STDOUT)
         self.hmp = Hmp(mon)
 
     def stop(self):
@@ -105982,11 +106678,10 @@ class Sessao:
                 self.proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        if self.proc is not None and self.proc.stdout:
-            out = self.proc.stdout.read().decode(errors="replace")
-            if out.strip():
-                with open(self.qemu_log_path, "a") as f:
-                    f.write(out[-4000:])
+            self.proc.wait(timeout=10)
+        if getattr(self, "_qemu_out", None) is not None:
+            self._qemu_out.close()
+            self._qemu_out = None
         if self.ser_fd is not None:
             os.close(self.ser_fd)
             self.ser_fd = None
@@ -106093,8 +106788,9 @@ def rodar_cena(sessao, cena, args):
                 executar_op(sessao, op, passo[1] if len(passo) > 1 else None)
         if cena.get("verify"):
             if not sessao.serial_has_since(cena["verify"], marca_serial):
-                # `verify` fraco (ex.: "Video" depois de `sys`): so um aviso
-                # se a substring nao apareceu; o PNG continua valendo.
+                # `verify` nao apareceu na serial apos a cena: so um aviso;
+                # o PNG continua valendo. (O verify da 04-shell e
+                # "Processadores", emitido so pelo shell apos `sys`.)
                 res["motivo"] = f"aviso: serial nao mostrou '{cena['verify']}' apos a cena; "
         png = os.path.join(args.out, cena["id"] + ".png")
         ok, detalhe = sessao.screendump_png(png)
@@ -106327,7 +107023,10 @@ def main():
         return 2
 
     os.makedirs(args.out, exist_ok=True)
-    cenas = [c for c in SCENES if not args.only or c["id"] == args.only]
+    # --only 01-boot: o boot nao esta em SCENES (e gerado por
+    # gravar_boot); aceita-lo como alias em vez de "cena desconhecida".
+    so_boot = args.only == "01-boot"
+    cenas = [c for c in SCENES if not args.only or so_boot or c["id"] == args.only]
     if args.only and not cenas:
         print(f"[capture_4k] cena desconhecida: {args.only}", file=sys.stderr)
         print(scene_table(), file=sys.stderr)
@@ -106349,7 +107048,10 @@ def main():
             try:
                 boot = gravar_boot(sessao, args)
                 resultados = [boot]
-                if boot["status"] != "OK" and boot["mp4"] is None:
+                # Qualquer falha de boot tenta o proximo dispositivo: antes,
+                # um boot com mp4 presente mas splash falho seguia adiante
+                # numa sessao cujo boot ja tinha falhado.
+                if boot["status"] != "OK":
                     sessao.log(f"boot falhou com {device}: {boot['motivo']}")
                     continue  # proximo dispositivo (ou fim)
                 # Desktop + prova de resolucao (usa a cena 02 como base).
@@ -106367,12 +107069,23 @@ def main():
                         p = os.path.join(args.out, artefato)
                         if os.path.exists(p):
                             os.remove(p)
+                    # Os arquivos foram apagados: nao podem seguir
+                    # referenciados em results.json / INDEX.md.
+                    for r in resultados:
+                        if r.get("png") in ("01-boot-splash.png",):
+                            r["png"] = None
+                        if r.get("mp4") in ("01-boot.mp4",):
+                            r["mp4"] = None
                     for r in resultados:
                         r["status"] = "FALHOU"
                         r["motivo"] = f"resolucao 4K nao confirmada ({device}): {det_res}"
                     continue
                 video_device_usado = device
                 resolucao_detalhe = det_res
+                if so_boot:
+                    # So o boot foi pedido: encerrar a sessao aqui, sem
+                    # rodar as cenas.
+                    break
                 # As cenas rodam na mesma sessao; a 02-desktop ja tem o
                 # desktop aberto pelo verificar_resolucao (F4+sys). Reabre
                 # a cena 02 do zero e segue a lista.
@@ -107877,7 +108590,7 @@ if __name__ == '__main__':
 # PREPARACAO v2.2 (tarefa 1): comandos exatos para rodar cada boot UEFI
 # real e verificar W^X + pilhas de emergencia ARM64. NAO EXECUTADO AQUI:
 # qemu-system-*, OVMF/AAVMF, clang/lld e mingw NAO estao instalados neste
-# ambiente (ver RELATORIO-DESEMPENHO-v2.2.md, secao 1). Este script falha
+# ambiente (ver docs/RELATORIO-DESEMPENHO-v2.2.md, secao 1). Este script falha
 # com exit 2 e lista o que falta quando a toolchain esta ausente — ele
 # nunca afirma um boot que nao aconteceu.
 #
@@ -118267,7 +118980,7 @@ public:
     enum : int32_t {
         C_TAB = 1, C_COMPARE = 20, C_UNDO, C_REDO, C_RESET, C_AUTO_TONE, C_EXPORT, C_ZOOM_IN, C_ZOOM_OUT, C_ZOOM_FIT,
         C_UPSCALE2, C_UPSCALE4, C_HEAL_APPLY, C_HEAL_CLEAR, C_REDEYE_AUTO, C_LAYER_ADD, C_LAYER_DEL, C_LAYER_UP, C_LAYER_DOWN,
-        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE,
+        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE, C_OPEN = 42,
         C_SL = 100, C_SLR = 200, C_HSL = 300, C_PRESET = 500, C_HIST = 600, C_LAYER = 700, C_BLEND = 800,
         C_CURVE_DRAG = 900, C_CURVE_S = 901, C_CURVE_RESET = 902
     };
@@ -118517,6 +119230,7 @@ public:
             case C_TOOL_BRUSH: tool_ = T_BRUSH; set_status("Pincel: arraste sobre a foto para pintar a mascara da camada."); redraw(); break;
             case C_TOOL_HEAL: tool_ = T_HEAL; set_status("Retoque: pinte a mancha e use Aplicar retoque."); redraw(); break;
             case C_TOOL_REDEYE: tool_ = T_REDEYE; set_status("Olhos vermelhos: clique no olho ou use o automatico."); redraw(); break;
+            case C_OPEN: if (env_.desk) env_.desk->open_app(WIN_EXPLORER); redraw(); break;
             default: break;
         }
     }
@@ -118569,6 +119283,13 @@ public:
             g.text(body.x + ui.px(16), body.y + ui.px(16), "Editor de Foto — abra uma imagem (PNG, JPEG, BMP, PPM, QOI, GIF).",
                    t.text, ui.font(Type::body), body.w - ui.px(32));
             if (error_[0]) g.text(body.x + ui.px(16), body.y + ui.px(40), error_, t.text3, ui.font(Type::body), body.w - ui.px(32));
+            // Estado vazio com acao: sem este botao o app nao expoe nenhum controle
+            // focavel ao Tab (v1.13 foco por teclado) e o usuario nao tem como abrir
+            // uma imagem a nao ser pelo Explorador de Arquivos.
+            ui.button({body.x + ui.px(16), body.y + ui.px(72), ui.px(180), ui.px(34)}, "Abrir imagem",
+                      Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_OPEN), Ui::Btn::PRIMARY);
+            g.text(body.x + ui.px(16), body.y + ui.px(116), "Abre o Explorador de Arquivos para escolher uma imagem.",
+                   t.text3, ui.font(Type::caption), body.w - ui.px(32));
             return;
         }
         int32_t th = ui.px(42);

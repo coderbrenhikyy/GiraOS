@@ -13,7 +13,10 @@
 set -u
 MODULO="$(cd "$(dirname "$0")" && pwd)"
 SIM="${1:-$MODULO/evidence/build/host/giraos_sim}"
-FIX="${2:-$HOME/workspace/giraos-unificado/src-v2.1/build/fixtures}"
+# Fixtures: padrao relativo a raiz do repo (diretorio deste script),
+# com fallback para build/fixtures dentro da propria arvore.
+FIX="${2:-$MODULO/../src-v2.1/build/fixtures}"
+[[ -d "$FIX" ]] || FIX="$MODULO/build/fixtures"
 OUT="${3:-$MODULO/evidence/grupos-tempo.csv}"
 mkdir -p "$(dirname "$OUT")" "$MODULO/evidence/timed-groups"
 [[ -x "$SIM" ]] || { echo "SIM ausente ou sem execucao: $SIM (rodar run_all_v22.sh antes)" >&2; exit 2; }
@@ -25,8 +28,8 @@ mkdir -p "$(dirname "$OUT")" "$MODULO/evidence/timed-groups"
 mkdir -p build/forge
 TLS_DIR="$FIX/tls"
 rm -f "$TLS_DIR/portas.txt"
-TLS_SERVER="${TLS_SERVER:-$HOME/workspace/giraos-unificado/src-v2.2/tests/tls_server.py}"
-[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$HOME/workspace/giraos-unificado/src-v2.1/tests/tls_server.py"
+TLS_SERVER="${TLS_SERVER:-$MODULO/tests/tls_server.py}"
+[[ -f "$TLS_SERVER" ]] || TLS_SERVER="$MODULO/../src-v2.1/tests/tls_server.py"
 python3 "$TLS_SERVER" "$TLS_DIR" > "$MODULO/evidence/tls-server.log" 2>&1 &
 TLS_PID=$!
 trap 'kill $TLS_PID 2>/dev/null || true' EXIT

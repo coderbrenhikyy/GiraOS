@@ -36,7 +36,7 @@ public:
     enum : int32_t {
         C_TAB = 1, C_COMPARE = 20, C_UNDO, C_REDO, C_RESET, C_AUTO_TONE, C_EXPORT, C_ZOOM_IN, C_ZOOM_OUT, C_ZOOM_FIT,
         C_UPSCALE2, C_UPSCALE4, C_HEAL_APPLY, C_HEAL_CLEAR, C_REDEYE_AUTO, C_LAYER_ADD, C_LAYER_DEL, C_LAYER_UP, C_LAYER_DOWN,
-        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE,
+        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE, C_OPEN = 42,
         C_SL = 100, C_SLR = 200, C_HSL = 300, C_PRESET = 500, C_HIST = 600, C_LAYER = 700, C_BLEND = 800,
         C_CURVE_DRAG = 900, C_CURVE_S = 901, C_CURVE_RESET = 902
     };
@@ -286,6 +286,7 @@ public:
             case C_TOOL_BRUSH: tool_ = T_BRUSH; set_status("Pincel: arraste sobre a foto para pintar a mascara da camada."); redraw(); break;
             case C_TOOL_HEAL: tool_ = T_HEAL; set_status("Retoque: pinte a mancha e use Aplicar retoque."); redraw(); break;
             case C_TOOL_REDEYE: tool_ = T_REDEYE; set_status("Olhos vermelhos: clique no olho ou use o automatico."); redraw(); break;
+            case C_OPEN: if (env_.desk) env_.desk->open_app(WIN_EXPLORER); redraw(); break;
             default: break;
         }
     }
@@ -338,6 +339,13 @@ public:
             g.text(body.x + ui.px(16), body.y + ui.px(16), "Editor de Foto — abra uma imagem (PNG, JPEG, BMP, PPM, QOI, GIF).",
                    t.text, ui.font(Type::body), body.w - ui.px(32));
             if (error_[0]) g.text(body.x + ui.px(16), body.y + ui.px(40), error_, t.text3, ui.font(Type::body), body.w - ui.px(32));
+            // Estado vazio com acao: sem este botao o app nao expoe nenhum controle
+            // focavel ao Tab (v1.13 foco por teclado) e o usuario nao tem como abrir
+            // uma imagem a nao ser pelo Explorador de Arquivos.
+            ui.button({body.x + ui.px(16), body.y + ui.px(72), ui.px(180), ui.px(34)}, "Abrir imagem",
+                      Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_OPEN), Ui::Btn::PRIMARY);
+            g.text(body.x + ui.px(16), body.y + ui.px(116), "Abre o Explorador de Arquivos para escolher uma imagem.",
+                   t.text3, ui.font(Type::caption), body.w - ui.px(32));
             return;
         }
         int32_t th = ui.px(42);

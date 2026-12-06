@@ -4,7 +4,7 @@
 # PREPARACAO v2.2 (tarefa 1): comandos exatos para rodar cada boot UEFI
 # real e verificar W^X + pilhas de emergencia ARM64. NAO EXECUTADO AQUI:
 # qemu-system-*, OVMF/AAVMF, clang/lld e mingw NAO estao instalados neste
-# ambiente (ver RELATORIO-DESEMPENHO-v2.2.md, secao 1). Este script falha
+# ambiente (ver docs/RELATORIO-DESEMPENHO-v2.2.md, secao 1). Este script falha
 # com exit 2 e lista o que falta quando a toolchain esta ausente — ele
 # nunca afirma um boot que nao aconteceu.
 #

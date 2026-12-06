@@ -96,7 +96,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   (não implementados), persistência das chaves SSP.
 - **Wi-Fi ath9k_htc.** Família escolhida: **ath9k_htc / AR9271 (USB
   0x0CF3:0x9271)** — decisão documentada em
-  `DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
+  `docs/DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
   redistribuível). Driver (`net/wifi_ath9k_htc.hpp`) + carregamento e
   verificação de firmware em `/disco/firmware` (SHA-256 pinado,
   `net/fw_verify.hpp`); o instalador deve colocar
@@ -193,7 +193,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   recebem caracteres, `touch_mode=2` nunca mostra, `touch_mode=1`
   mostra sem toque, sem foco não mostra, Ocultar esconde até tocar no
   campo. Suíte completa: 58 grupos (57 da v2.2 + `vkeyboard`),
-  3.020 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
+  3.026 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
   `installer_audit` 23/23. A versão segue **2.2** (nota "teclado
   virtual integrado"). A cena 05 passou a ser essencial no job de
   capturas 4K (`work/github-v2.2/capturas/capture_4k.py`).
@@ -245,6 +245,6 @@ Ver Parte D do documento final. Resumo: `arch/hash_accel.hpp`,
 `vkeyboard::should_show()` é verdadeiro (toque + foco em campo de texto,
 respeitando `Settings.touch_mode`), e roteia toques nas teclas ao campo
 focado. Novo grupo de testes `vkeyboard`: 48/0; suíte total 58 grupos,
-3.020 verificações, 0 falhas. README v2.2, workflow com o job de capturas
+3.026 verificações, 0 falhas. README v2.2, workflow com o job de capturas
 4K e `tools/capture_4k.py` foram incorporados à árvore canônica (antes
 existiam só no staging de publicação).

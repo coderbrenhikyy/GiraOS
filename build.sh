@@ -14,7 +14,7 @@ mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/r
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
   -fno-stack-protector -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
-SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
+SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/runtime_rt.cpp kernel/main.cpp"
 
 echo "=== [1/4] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \

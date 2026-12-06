@@ -109,7 +109,9 @@ VIDEOS: por que screendump em loop (e nao VNC nem gravacao nativa)
 
 SAIDA (dentro de --out)
 -----------------------
-  NN-nome.png            print 4K da cena (so se OK)
+  NN-nome.png            print 4K da cena (se OK; em caso de falha de
+                         video o print e preservado para pericia, com a
+                         cena marcada FALHOU)
   NN-nome.mp4            video da cena (so se OK; o boot tem video proprio)
   01-boot.mp4            video do boot (power-on ate o desktop)
   x86_64_serial.log      log serial completo do QEMU
@@ -179,7 +181,13 @@ class Hmp:
 
     def cmd(self, c):
         self.s.sendall((c + "\n").encode())
-        return self._read_prompt()
+        resp = self._read_prompt()
+        # Erros do monitor nao podem ser descartados em silencio: um
+        # `sendkey` com tecla invalida, por exemplo, falhava sem deixar
+        # rastro e so o PNG final denunciava.
+        if b"error:" in resp or b"unknown command" in resp:
+            raise RuntimeError(f"HMP {c!r} falhou: {resp.decode(errors='replace').strip()}")
+        return resp
 
 
 class Qmp:
@@ -315,8 +323,11 @@ SCENES = [
          kind="core", verify=None,
          passos=[("key", "shift-f11"), ("wait", 3.0)],
          video=6, video_during=[(2.0, "mouse", "60 0"), (4.0, "mouse", "-60 0")]),
+    # 04-shell: "Processadores" e emitido SO pelo shell (ui/shell.hpp,
+    # cmd_sys, kv("Processadores", ...)); o boot ja emite "Video"
+    # (kernel/main.cpp:75, GOP.Blt), por isso "Video" nao provava nada.
     dict(id="04-shell", titulo="Terminal GiraShell (sys/mem)",
-         kind="core", verify="Video",
+         kind="core", verify="Processadores",
          passos=[("key", "f4"), ("wait", 1.0), ("send", "sys"), ("wait", 2.0)],
          video=8, video_during=[(1.0, "send", "mem"), (4.5, "wait", 0.5)]),
     dict(id="05-teclado-virtual", titulo="Teclado virtual (toque num campo de texto)",
@@ -464,9 +475,25 @@ class Sessao:
         ppm = png_path[:-4] + ".ppm"
         try:
             self.hmp.cmd("screendump " + ppm)
-            time.sleep(0.4)
-            if not os.path.exists(ppm):
-                return False, "screendump nao gerou PPM"
+            # Um PPM 4K (~25 MiB) sob TCG carregado pode levar mais que
+            # 0,4 s para aparecer: aguardar com polling (teto 30 s,
+            # tamanho estavel) em vez de um sleep fixo, para nao reprovar
+            # cenas por uma corrida de escrita.
+            fim = time.time() + 30
+            tam_ant, estavel_desde = -1, None
+            while time.time() < fim:
+                if os.path.exists(ppm):
+                    tam = os.path.getsize(ppm)
+                    if tam == tam_ant and tam > 0:
+                        if estavel_desde is None:
+                            estavel_desde = time.time()
+                        elif time.time() - estavel_desde > 0.5:
+                            break
+                    else:
+                        tam_ant, estavel_desde = tam, None
+                time.sleep(0.2)
+            else:
+                return False, "screendump nao gerou PPM em 30s"
             try:
                 from PIL import Image
                 Image.open(ppm).save(png_path)
@@ -511,7 +538,10 @@ class Sessao:
         self.log("QEMU: " + " ".join(cmd))
         with open(self.qemu_log_path, "a") as f:
             f.write("video_device=" + self.video_device + "\n" + " ".join(cmd) + "\n")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # Saida do QEMU vai para arquivo, nao para PIPE: um PIPE nunca
+        # drenado durante a run bloqueia o QEMU ao encher (~64 KiB).
+        self._qemu_out = open(self.qemu_log_path, "a")
+        self.proc = subprocess.Popen(cmd, stdout=self._qemu_out, stderr=subprocess.STDOUT)
         self.hmp = Hmp(mon)
 
     def stop(self):
@@ -525,11 +555,10 @@ class Sessao:
                 self.proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        if self.proc is not None and self.proc.stdout:
-            out = self.proc.stdout.read().decode(errors="replace")
-            if out.strip():
-                with open(self.qemu_log_path, "a") as f:
-                    f.write(out[-4000:])
+            self.proc.wait(timeout=10)
+        if getattr(self, "_qemu_out", None) is not None:
+            self._qemu_out.close()
+            self._qemu_out = None
         if self.ser_fd is not None:
             os.close(self.ser_fd)
             self.ser_fd = None
@@ -636,8 +665,9 @@ def rodar_cena(sessao, cena, args):
                 executar_op(sessao, op, passo[1] if len(passo) > 1 else None)
         if cena.get("verify"):
             if not sessao.serial_has_since(cena["verify"], marca_serial):
-                # `verify` fraco (ex.: "Video" depois de `sys`): so um aviso
-                # se a substring nao apareceu; o PNG continua valendo.
+                # `verify` nao apareceu na serial apos a cena: so um aviso;
+                # o PNG continua valendo. (O verify da 04-shell e
+                # "Processadores", emitido so pelo shell apos `sys`.)
                 res["motivo"] = f"aviso: serial nao mostrou '{cena['verify']}' apos a cena; "
         png = os.path.join(args.out, cena["id"] + ".png")
         ok, detalhe = sessao.screendump_png(png)
@@ -870,7 +900,10 @@ def main():
         return 2
 
     os.makedirs(args.out, exist_ok=True)
-    cenas = [c for c in SCENES if not args.only or c["id"] == args.only]
+    # --only 01-boot: o boot nao esta em SCENES (e gerado por
+    # gravar_boot); aceita-lo como alias em vez de "cena desconhecida".
+    so_boot = args.only == "01-boot"
+    cenas = [c for c in SCENES if not args.only or so_boot or c["id"] == args.only]
     if args.only and not cenas:
         print(f"[capture_4k] cena desconhecida: {args.only}", file=sys.stderr)
         print(scene_table(), file=sys.stderr)
@@ -892,7 +925,10 @@ def main():
             try:
                 boot = gravar_boot(sessao, args)
                 resultados = [boot]
-                if boot["status"] != "OK" and boot["mp4"] is None:
+                # Qualquer falha de boot tenta o proximo dispositivo: antes,
+                # um boot com mp4 presente mas splash falho seguia adiante
+                # numa sessao cujo boot ja tinha falhado.
+                if boot["status"] != "OK":
                     sessao.log(f"boot falhou com {device}: {boot['motivo']}")
                     continue  # proximo dispositivo (ou fim)
                 # Desktop + prova de resolucao (usa a cena 02 como base).
@@ -910,12 +946,23 @@ def main():
                         p = os.path.join(args.out, artefato)
                         if os.path.exists(p):
                             os.remove(p)
+                    # Os arquivos foram apagados: nao podem seguir
+                    # referenciados em results.json / INDEX.md.
+                    for r in resultados:
+                        if r.get("png") in ("01-boot-splash.png",):
+                            r["png"] = None
+                        if r.get("mp4") in ("01-boot.mp4",):
+                            r["mp4"] = None
                     for r in resultados:
                         r["status"] = "FALHOU"
                         r["motivo"] = f"resolucao 4K nao confirmada ({device}): {det_res}"
                     continue
                 video_device_usado = device
                 resolucao_detalhe = det_res
+                if so_boot:
+                    # So o boot foi pedido: encerrar a sessao aqui, sem
+                    # rodar as cenas.
+                    break
                 # As cenas rodam na mesma sessao; a 02-desktop ja tem o
                 # desktop aberto pelo verificar_resolucao (F4+sys). Reabre
                 # a cena 02 do zero e segue a lista.
