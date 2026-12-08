@@ -375,7 +375,7 @@ void test_input_thread() {
     using namespace inq_t;
     printf("-- Thread de entrada: EventQueue entre threads reais, prioridade e protecao\n");
     static EventQueue q;                             // 10 KB: fora da pilha
-    q = EventQueue{};
+    q.head = 0; q.tail = 0;
     Spsc s{&q, 300000, 0, 0, 0, 0};
     int made = bridge_run_threads(2, spsc_worker, &s);
     CHECK(made == 2, "entrada: produtor e consumidor em 2 threads POSIX reais");
@@ -430,3 +430,4 @@ void test_input_thread() {
     kthread_t::reset();
     CHECK(!kt::available(), "entrada: simulador volta ao modo cooperativo");
 }
+

@@ -47,7 +47,7 @@ struct Driver {
                 v.dev.cfg_w8(0, 1); v.dev.cfg_w8(1, 0);
                 uint8_t n = v.dev.cfg8(2);
                 uint8_t k = 0;
-                for (; k < n && k + 1 < sizeof(v.name); ++k) v.name[k] = static_cast<char>(v.dev.cfg8(8 + k));
+                for (; k < n && static_cast<size_t>(k) + 1u < sizeof(v.name); ++k) v.name[k] = static_cast<char>(v.dev.cfg8(8 + k));
                 v.name[k] = 0;
                 v.dev.cfg_w8(0, 0x11); v.dev.cfg_w8(1, 3); // EV_BITS, EV_ABS
                 v.absolute = v.dev.cfg8(2) != 0;
@@ -135,6 +135,9 @@ struct Driver {
     void poll(Ps2KeyboardDecoder& kbd, EventQueue& q) {
         for (int i = 0; i < count; ++i) {
             Dev& v = devs[i];
+            // [T-09] coerencia DMA: o dispositivo escreve o anel usado e os eventos.
+            hal::dma_invalidate(v.q, sizeof(*v.q));
+            hal::dma_invalidate(v.bufs, sizeof(Event) * virtio::QSIZE);
             virtio::mb();
             uint16_t used = *reinterpret_cast<volatile uint16_t*>(&v.q->used_idx);
             uint16_t n = v.dev.qsize(0);
@@ -169,3 +172,4 @@ struct Driver {
     }
 };
 } // namespace virtio_input
+

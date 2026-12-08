@@ -178,7 +178,7 @@ inline bool load_pe(const uint8_t* d, size_t n, GuestMem& m, Program& P) {
             }
         }
     }
-    if (ndirs > 5) { // realocacoes (carregado na ImageBase preferida: apenas contadas)
+    if (ndirs > 5 && optsz >= 160) { // realocacoes (carregado na ImageBase preferida: apenas contadas)
         uint32_t rel = u32(opt + 112 + 40), relsz = u32(opt + 112 + 44);
         for (uint64_t o = 0; rel && o + 8 <= relsz && static_cast<uint64_t>(rel) + o + 8 <= size_img;) {
             uint32_t blk = u32(img + rel + o + 4);
@@ -264,6 +264,21 @@ public:
 
     void emit(const char* s, size_t n) { out.append(s, n); }
 
+    // Verdadeiro se o no for /disco/certificados, /disco/drivers ou estiver dentro de um deles.
+    bool is_protected(int node) const {
+        static const char* const roots[2] = {"/disco/certificados", "/disco/drivers"};
+        for (const char* r : roots) {
+            int pr = fs->resolve(r, 0);
+            if (pr < 0) continue;
+            int cur = node;
+            for (int depth = 0; cur >= 0 && depth < 64; ++depth) {
+                if (cur == pr) return true;
+                cur = fs->node(cur).parent_idx;
+            }
+        }
+        return false;
+    }
+
     // ---------------- Linux / Darwin ----------------
     int64_t sys_write(int64_t fd, uint64_t buf, uint64_t len) {
         if (len > (16u << 20)) return -22;
@@ -272,10 +287,12 @@ public:
         if (fd == 1 || fd == 2) { emit(reinterpret_cast<const char*>(p), len); return static_cast<int64_t>(len); }
         if (fd < 0 || fd >= 32 || !fds[fd].used || fds[fd].node < 0 || !fds[fd].write) return -9;
         Fd& f = fds[fd];
+        if (is_protected(f.node)) return -13;
+        if (f.off > OmniFS::MAX_FILE_BYTES || len > OmniFS::MAX_FILE_BYTES - f.off) return -27;   // EFBIG
         const OmniNode& nd = fs->node(f.node);
         kbuf merged;
         merged.append(nd.content, kstd::min_u64(f.off, nd.size_bytes));
-        while (merged.size < f.off) merged.push(0);
+        while (merged.size < f.off) { if (!merged.push(0)) { merged.release(); return -12; } }
         merged.append(p, len);
         if (f.off + len < nd.size_bytes) merged.append(nd.content + f.off + len, nd.size_bytes - f.off - len);
         fs->write_bin(f.node, merged.data, merged.size, false);
@@ -302,10 +319,12 @@ public:
         if (node < 0 && create) {
             char leaf[64];
             int parent = fs->resolve_parent(path, cwd, leaf, sizeof(leaf));
-            if (parent >= 0) node = fs->create(parent, leaf, false);
+            if (parent >= 0 && !(is_protected(parent))) node = fs->create(parent, leaf, false);
+            else if (parent >= 0) return -13;
         }
         if (node < 0) return -2;
         if (fs->node(node).is_dir) return -21;
+        if ((wr || create || trunc) && is_protected(node)) return -13;   // EACCES: certificados/drivers somente leitura
         if (trunc && wr) fs->write(node, "", false);
         for (int i = 3; i < 32; ++i) if (!fds[i].used) { fds[i] = {node, 0, true, wr}; return i; }
         return -24;
@@ -437,7 +456,8 @@ public:
             bool left = false, zero = false;
             while (*f == '-' || *f == '0') { if (*f == '-') left = true; else zero = true; ++f; }
             int width = 0;
-            while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
+            while (*f >= '0' && *f <= '9') { if (width < 4096) width = width * 10 + (*f - '0'); ++f; }
+            if (width > 4096) width = 4096;
             int lng = 0;
             while (*f == 'l' || *f == 'h' || *f == 'z') { if (*f == 'l') ++lng; ++f; }
             char tmp[400];
@@ -640,3 +660,4 @@ inline RunResult run_native(const uint8_t* d, size_t n, OmniFS& fs, int cwd, uin
     return R;
 }
 } // namespace compat
+

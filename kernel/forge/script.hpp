@@ -1544,3 +1544,4 @@ inline void Compiler::stmt(Node* n) {
     }
 }
 } // namespace forge
+

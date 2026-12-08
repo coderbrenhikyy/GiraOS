@@ -628,3 +628,4 @@ inline Engine& engine() {
 }
 
 } // namespace gfont
+

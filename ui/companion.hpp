@@ -133,11 +133,14 @@ struct CompanionSettings {
     uint8_t  size = 2;             // 1..3
     uint8_t  hotkey = 0;           // sempre com Shift: 0 F11, 1 F12, 2 F6, 3 F7 (teclas de funcao: nao atrapalha digitar maiusculas)
     uint16_t break_minutes = 50;   // bilhete de pausa depois de tantos minutos de uso continuo
+    bool     memes = true;         // v1.8: traz bilhetes/memes interativos divertidos
+    bool     playful_nudge = false;// v1.8: modo brincalhao (cutuca o cursor opcionalmente)
+    uint8_t  hat = 1;              // v1.8: 0=nenhum, 1=coroa elite, 2=cartola, 3=bone dev
 };
 
 class Companion {
 public:
-    enum State : uint8_t { OFF, WALK, IDLE, SLEEP, FETCH, DELIVER, CHASE, FLEE };
+    enum State : uint8_t { OFF, WALK, IDLE, SLEEP, FETCH, DELIVER, CHASE, FLEE, HONK_DANCE, FETCH_MEME, PEEK_EDGE };
     static constexpr int MAX_PRINTS = 48;
     static constexpr int MAX_NOTES = 3;
     struct Print { float x, y; uint32_t born; int8_t side; };
@@ -157,6 +160,31 @@ public:
     char   talk_text[24] = "";
     bool   carrying = false;
     char   pending[120] = "";
+    uint32_t honk_count = 0;
+    uint32_t poke_streak = 0;
+    uint64_t last_poke_ms = 0;
+
+    // v1.8: Memes e bilhetes interativos do Gaspar (Desktop Goose turbinado)
+    void bring_random_meme() {
+        static constexpr const char* MEMES[8] = {
+            "Qua! Compilou com -Werror de primeira? Nao acredito!",
+            "Aviso do Gaspar: salve seu codigo no /disco antes do cafe!",
+            "Ring 0 sem pânico: ate o ganso respeita paginas de guarda.",
+            "Dica pro: ACEScct + Kodak 2383 no Revela fica cinema puro!",
+            "Honk! Voce ja bebeu agua hoje, engenheiro(a)?",
+            "Gaspar invadiu a area de trabalho. Pague 1 pao para continuar.",
+            "FAT32 nativo em NVMe: agora minhas pegadas sao persistentes!",
+            "Modo Turbo: Shift+F11 liga/desliga o ganso a qualquer hora."
+        };
+        uint32_t idx = rand() % 8u;
+        kstd::strcpy_safe(pending, MEMES[idx], sizeof(pending));
+        if (active()) { enter(FETCH_MEME); fetch_target(); }
+    }
+    void celebrate_honk() {
+        ++honk_count;
+        say("HONK!");
+        if (active()) enter(HONK_DANCE);
+    }
 
     static const char* hotkey_name(uint8_t k) { static constexpr const char* N[4] = {"F11", "F12", "F6", "F7"}; return N[k & 3]; }
     bool matches_hotkey(const InputEvent& ev) const {
@@ -175,7 +203,11 @@ public:
             enter(WALK);
         }
     }
-    void poke() {                                          // clicado: foge
+    void poke() {                                          // clicado: foge ou faz danca do Honk!
+        ++honk_count;
+        if (now - last_poke_ms < 900) ++poke_streak; else poke_streak = 1;
+        last_poke_ms = now;
+        if (poke_streak >= 3) { poke_streak = 0; celebrate_honk(); return; }
         say("Quá!");
         enter(FLEE);
         float d = x - tx;
@@ -187,6 +219,13 @@ public:
         kstd::strcpy_safe(pending, text, sizeof(pending));
         if (active()) { enter(FETCH); fetch_target(); }
     }
+    // v2.6: comandos usados pelo ganso do Instalador (travessuras roteirizadas).
+    void walk_to(float px_, float py_) { tx = px_; ty = py_; enter(WALK); }
+    void hold_at(float px_, float py_) { x = tx = px_; y = ty = py_; if (st != PEEK_EDGE) enter(PEEK_EDGE); }
+    void shout(const char* s) { say(s); }
+    void dance() { if (active()) enter(HONK_DANCE); }
+    void nap_at(float px_, float py_) { tx = px_; ty = py_; if (st != SLEEP) enter(SLEEP); }
+    bool at_target() const { return arrived(); }
     void close_note(int i) { if (i >= 0 && i < MAX_NOTES) notes[i].on = false; }
     int notes_open() const { int n = 0; for (const auto& nt : notes) n += nt.on; return n; }
 
@@ -230,7 +269,8 @@ public:
                 mult = 3.0f;
                 if (arrived() || now_ms - state_t0 > 2500) { pick_target(walk); enter(WALK); }
                 break;
-            case FETCH:                                    // vai ate a borda buscar o bilhete
+            case FETCH_MEME:
+            case FETCH:                                    // vai ate a borda buscar o bilhete/meme
                 mult = 1.4f;
                 if (arrived()) { carrying = true; tx = static_cast<float>(walk.x + walk.w / 2 + static_cast<int32_t>(rand() % 200) - 100); ty = static_cast<float>(walk.y + walk.h / 2); enter(DELIVER); }
                 break;
@@ -242,6 +282,14 @@ public:
                     if (cfg.talk) say("Quá!");
                     enter(IDLE);
                 }
+                break;
+            case HONK_DANCE:
+                phase += dt * 14.0f;
+                if ((static_cast<uint32_t>(now_ms / 180) & 1u) == 0) facing = 1; else facing = -1;
+                if (now_ms - state_t0 > 2200) { pick_target(walk); enter(WALK); }
+                break;
+            case PEEK_EDGE:
+                if (now_ms - state_t0 > 2600) { pick_target(walk); enter(WALK); }
                 break;
             case SLEEP: break;
             default: break;
@@ -424,3 +472,4 @@ private:
         g.fill_poly(pts, 16, c);
     }
 };
+

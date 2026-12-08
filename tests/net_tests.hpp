@@ -147,13 +147,17 @@ void test_net_dns_parser() {
     CHECK(parse_a(loop, 49, 0x1234, "www.giraos.test", ip, ttl) == Result::MALFORMED, "DNS: ponteiro para frente recusado");
     loop[33] = 0x45;                                       // rotulo de tipo reservado (0x40)
     CHECK(parse_a(loop, 49, 0x1234, "www.giraos.test", ip, ttl) == Result::MALFORMED, "DNS: rotulo de tipo reservado recusado");
-    // escada de ponteiros sempre para tras: limite de saltos
-    uint8_t lad[64] = {1, 'a', 0};
-    size_t pos = 3;
-    for (int k = 0; k < 20; ++k) { net::wr16(lad + pos, static_cast<uint16_t>(0xC000 | (k == 0 ? 0 : pos - 2))); pos += 2; }
+    // escada de ponteiros sempre para tras: limite de saltos.
+    // O rotulo-base fica no offset 12 (>= HDR): ponteiros para dentro do
+    // cabecalho (< 12) sao recusados por read_name (endurecimento
+    // deliberado), entao a escada nao pode comecar no offset 0.
+    uint8_t lad[64] = {};
+    lad[12] = 1; lad[13] = 'a'; lad[14] = 0;
+    size_t pos = 15;
+    for (int k = 0; k < 20; ++k) { net::wr16(lad + pos, static_cast<uint16_t>(0xC000 | (k == 0 ? 12 : pos - 2))); pos += 2; }
     size_t nx = 0;
     CHECK(read_name(lad, pos, pos - 2, n, sizeof(n), &nx) == Err::LOOP, "DNS: mais de 16 saltos de compressao recusados");
-    CHECK(read_name(lad, pos, 3 + 2 * 9, n, sizeof(n), &nx) == Err::OK && kstd::streq(n, "a") && nx == 3 + 2 * 9 + 2, "DNS: 10 saltos validos aceitos");
+    CHECK(read_name(lad, pos, 15 + 2 * 9, n, sizeof(n), &nx) == Err::OK && kstd::streq(n, "a") && nx == 15 + 2 * 9 + 2, "DNS: 10 saltos validos aceitos");
     // NXDOMAIN, TC, SERVFAIL, nao-resposta
     uint8_t q[128];
     size_t ql = build_query(q, sizeof(q), 7, "x.test");
@@ -710,3 +714,4 @@ void test_net() {
     test_net_url();
     test_net_tcp_http();
 }
+

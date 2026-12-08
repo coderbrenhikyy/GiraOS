@@ -7,6 +7,11 @@ presentes no sistema (libmp3lame: struct ht[] resolvida pelas realocacoes ELF;
 libmpg123: intwinbase[257]) apenas para evitar erros de digitacao. O decodificador
 do GiraOS nao depende dessas bibliotecas: o header gerado e versionado no projeto.
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import re, struct, subprocess, sys
 LAME = "/usr/lib/x86_64-linux-gnu/libmp3lame.so.0"
 MPG = "/usr/lib/x86_64-linux-gnu/libmpg123.so.0"
@@ -21,7 +26,7 @@ def segs(lib):
         s.append((g("VirtualAddress"), g("Offset"), g("FileSize")))
     return s
 
-d = open(LAME, "rb").read()
+d = _gira_read(LAME, "rb")
 S = segs(LAME)
 v2o = lambda v: next(v - va + of for va, of, sz in S if va <= v < va + sz)
 o2v = lambda o: next(o - of + va for va, of, sz in S if of <= o < of + sz)
@@ -60,7 +65,7 @@ for t in range(34):
         entries.append((code, clen, val))
     tables.append((xlen, LINBITS[t], entries))
 
-m = open(MPG, "rb").read()
+m = _gira_read(MPG, "rb")
 pat = b"".join(struct.pack("<q", v) for v in [0,-1,-1,-1,-1,-1,-1,-2,-2,-2,-2,-3])
 wo = m.find(pat)
 assert wo >= 0
@@ -79,3 +84,4 @@ with open(out_path, "w") as f:
         f.write("    {T%d, %d, %d},\n" % (t, len(tb[2]), tb[1]) if tb else "    {nullptr, 0, 0},\n")
     f.write("};\nconstexpr int32_t INTWINBASE[257] = {" + ",".join(str(v) for v in intwin) + "};\n}\n")
 print("ok", out_path)
+

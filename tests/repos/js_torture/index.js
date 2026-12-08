@@ -25,3 +25,4 @@ while (k < 5) {
 }
 console.log(s);
 console.log(7 % 3, 2 * 3 + 1, 10 / 4);
+

@@ -325,3 +325,4 @@ void test_browser_fuzz(Sim& s) {
     CHECK(iters == 80 && kheap().check(), "fuzz: 80 paginas HTML corrompidas interpretadas, diagramadas e desenhadas pelo Navegador sem falha de memoria");
     close_all();
 }
+

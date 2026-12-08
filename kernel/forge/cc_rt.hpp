@@ -66,9 +66,24 @@ int ispunct(int c) { return isprint(c) && !isalnum(c) && c != ' '; }
 int toupper(int c) { return islower(c) ? c - 32 : c; }
 int tolower(int c) { return isupper(c) ? c + 32 : c; }
 
-int abs(int v) { return v < 0 ? -v : v; }
-long labs(long v) { return v < 0 ? -v : v; }
-long atol(const char* s) { long r = 0; int neg = 0; while (isspace(*s)) s++; if (*s == '-' || *s == '+') { neg = *s == '-'; s++; } while (isdigit(*s)) r = r * 10 + (*s++ - '0'); return neg ? -r : r; }
+// [S-08] strtol com saturacao (estilo libc): acumula a magnitude em unsigned
+// long; digitos longos vindos do programa convidado nao estouram `long` (UB).
+static const long kLongMax = 9223372036854775807L;
+static const long kLongMin = (-9223372036854775807L - 1);
+static long strtol_sat(const char* s, char** end, int base, int neg) {
+    unsigned long acc = 0; int over = 0;
+    const char* p = s;
+    for (;; ++p) { int d; if (isdigit(*p)) d = *p - '0'; else if (isalpha(*p)) d = tolower(*p) - 'a' + 10; else break; if (d >= base) break;
+        if (!over) { if (acc > (0xFFFFFFFFFFFFFFFFul - (unsigned long)d) / (unsigned long)base) over = 1; else acc = acc * (unsigned long)base + (unsigned long)d; } }
+    if (end) *end = (char*)p;
+    if (over) return neg ? kLongMin : kLongMax;
+    if (neg) { if (acc >= 9223372036854775808ul) return kLongMin; return -(long)acc; }
+    if (acc > 9223372036854775807ul) return kLongMax;
+    return (long)acc;
+}
+int abs(int v) { return v == (-2147483647 - 1) ? (-2147483647 - 1) : (v < 0 ? -v : v); }  // [S-08] abs(INT_MIN) e UB
+long labs(long v) { return v == kLongMin ? kLongMin : (v < 0 ? -v : v); }  // [S-08]
+long atol(const char* s) { int neg = 0; while (isspace(*s)) s++; if (*s == '-' || *s == '+') { neg = *s == '-'; s++; } return strtol_sat(s, 0, 10, neg);  /* NULL = 0 neste runtime C */ }  // [S-08]
 int atoi(const char* s) { return (int)atol(s); }
 long strtol(const char* s, char** end, int base) {
     long r = 0; int neg = 0;
@@ -76,9 +91,8 @@ long strtol(const char* s, char** end, int base) {
     if (*s == '-' || *s == '+') { neg = *s == '-'; s++; }
     if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { s += 2; base = 16; }
     if (base == 0) base = s[0] == '0' ? 8 : 10;
-    for (;; s++) { int d; if (isdigit(*s)) d = *s - '0'; else if (isalpha(*s)) d = tolower(*s) - 'a' + 10; else break; if (d >= base) break; r = r * base + d; }
-    if (end) *end = (char*)s;
-    return neg ? -r : r;
+    (void)r;
+    return strtol_sat(s, end, base, neg);  // [S-08]
 }
 
 static unsigned long __rand_state = 1;
@@ -215,3 +229,4 @@ long __cout_long(long os, long v) { char t[24]; int n = 0; unsigned long u = v <
 long __cout_bool(long os, long v) { return __cout_str(os, v ? "1" : "0"); }
 )GIRA";
 } // namespace forge::cc
+

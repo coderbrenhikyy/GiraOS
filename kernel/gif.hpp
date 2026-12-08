@@ -5,6 +5,18 @@
 // 3 (volta ao quadro anterior), atrasos por quadro e contagem de repeticao NETSCAPE2.0.
 // O tocador decodifica um quadro por vez sobre uma tela RGBA: memoria proporcional ao
 // tamanho da imagem, nao ao numero de quadros. Incluido por image.hpp (use image.hpp).
+// v4.5 L1: inclui <new> — usa placement new e dependia de include transitivo.
+// Placement new: a arvore nao usa <new> (freestanding) e define o
+// operador uma unica vez em kernel/audio/decoder.hpp. gif.hpp tambem
+// precisa dele (decode_gif, linha ~312), mas nem toda TU inclui o
+// decoder — sem isto, `new (mem) GifPlayer()` nao compila. A guarda
+// GIRA_PLACEMENT_NEW evita a redefinicao quando os dois headers estao
+// na mesma TU (foi o que quebrou o giraos_sim: <new> + decoder.hpp
+// definiam o mesmo operador; <new> nao pode ser usado aqui).
+#ifndef GIRA_PLACEMENT_NEW_DEFINED
+#define GIRA_PLACEMENT_NEW_DEFINED
+inline void* operator new(size_t, void* p) noexcept { return p; }
+#endif
 
 namespace img {
 
@@ -129,6 +141,7 @@ private:
                 if (p >= n_) break;
                 ++p;                                   // tamanho minimo do codigo LZW
                 bool ok = skip_sub(p);
+                if (count_ >= 4096) break;             // limite rigido contra GIF hostil com milhares de quadros
                 ++count_;                              // quadro truncado ainda conta (decodifica o que houver)
                 delays_.push(static_cast<uint16_t>(pend_delay));
                 pend_delay = 0;
@@ -324,3 +337,4 @@ inline bool decode_gif(const uint8_t* d, size_t n, Image& im, const char** err) 
 }
 
 } // namespace img
+

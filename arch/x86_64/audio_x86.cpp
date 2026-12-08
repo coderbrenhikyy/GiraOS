@@ -2,6 +2,7 @@
 // GiraOS Elite 1.0 — audio x86_64: PCI por portas 0xCF8/0xCFC, AC'97 (I/O) e Intel HDA (MMIO).
 #include "../hal.hpp"
 #include "../hda.hpp"
+#include "../pci_access.hpp"
 
 namespace {
 inline void outl(uint16_t p, uint32_t v) { asm volatile("outl %0, %1" :: "a"(v), "Nd"(p)); }
@@ -110,8 +111,20 @@ constinit char            g_status[96] = "audio nao inicializado";
 
 namespace hal {
 void audio_init(const BootInfo&) {
-    pci::Device d;
-    if (pci::find(g_cfg, 0x04, 0x03, d)) { // Intel HDA
+    pci::Device d{};
+    pci::Device pch_hda{}, fallback_hda{};
+    bool has_pch = false, has_fallback = false;
+    pci::for_each(g_cfg, [&](const pci::Device& cand) {
+        if (cand.cls != 0x04 || cand.subcls != 0x03) return;
+        // Intel Broadwell/Haswell HDMI HDA fica em 00:03.0 (8086:160C / 0A0C / 0C0C);
+        // o codec analogico/alto-falantes internos (ALC3234 no Inspiron 5558) fica no PCH HDA (00:1B.0).
+        const bool is_igpu_hdmi = (cand.vendor == 0x8086u) &&
+            (cand.device == 0x160Cu || cand.device == 0x0A0Cu || cand.device == 0x0C0Cu || (cand.bus == 0 && cand.dev == 3));
+        if (!is_igpu_hdmi && !has_pch) { pch_hda = cand; has_pch = true; }
+        else if (!has_fallback) { fallback_hda = cand; has_fallback = true; }
+    });
+    if (has_pch || has_fallback) {
+        d = has_pch ? pch_hda : fallback_hda;
         pci::enable(g_cfg, d);
         if (g_hda.init(static_cast<uintptr_t>(d.bar[0]))) { g_sink = &g_hda; kstd::strcpy_safe(g_status, g_hda.name(), sizeof(g_status)); return; }
         kstd::strcpy_safe(g_status, "HDA: ", sizeof(g_status));
@@ -129,3 +142,4 @@ audio::Sink* audio_sink() { return g_sink; }
 const char* audio_status() { return g_status; }
 } // namespace hal
 #endif
+

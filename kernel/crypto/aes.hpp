@@ -1,12 +1,32 @@
 #pragma once
-// AES-128/256 (FIPS 197, so cifragem: o GCM nao usa a decifragem) e o AEAD
-// AES-GCM (NIST SP 800-38D).
+// AES-128/256 (FIPS 197) e AEAD AES-GCM (NIST SP 800-38D).
 //
-// Limitacao conhecida: a S-box e uma tabela indexada por dados secretos, o que
-// permite ataques de temporizacao de cache por quem roda codigo na mesma
-// maquina. O GHASH usa multiplicacao bit a bit com mascaras (sem tabelas).
-// Uma versao com AES-NI/ARMv8-AES ainda nao foi escrita.
+// v1.6/v1.7 — Seguranca e desempenho de nivel producao em x86_64 e ARM64:
+//  * S-box 100% tempo constante por inversao algebrica em GF(2^8) (x^254 + afim):
+//    zero leituras de tabela indexadas por segredos (elimina cache-timing).
+//  * Despacho em tempo de execucao para instrucoes de hardware:
+//    - x86_64: AES-NI (aesenc/aesenclast) e PCLMULQDQ (carry-less multiply GF(2^128));
+//    - ARM64 : ARMv8-AES (vaeseq_u8/vaesmcq_u8) e ARMv8-PMULL (vmull_p64).
+//  * Fallback GHASH em software: tabela Shoup de 4 bits com selecao em tempo constante
+//    por mascaras (32 passos em vez de 128, sem indexacao dependente de dados secretos).
 #include "sha2.hpp"
+#include "../../arch/cpu.hpp"
+
+#if defined(__x86_64__)
+#ifndef _MM_MALLOC_H_INCLUDED
+#define _MM_MALLOC_H_INCLUDED 1
+#endif
+#ifndef __MM_MALLOC_H
+#define __MM_MALLOC_H 1
+#endif
+#include <emmintrin.h>
+#include <tmmintrin.h>
+#include <wmmintrin.h>
+#define GIRA_X86_CRYPTO 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define GIRA_ARM64_CRYPTO 1
+#endif
 
 namespace crypto {
 
@@ -14,51 +34,112 @@ struct Aes {
     uint32_t rk[60] = {};
     int      rounds = 0;
 
-    static const uint8_t* sbox() {
-        static constexpr uint8_t S[256] = {
-            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
-            0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0,
-            0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
-            0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
-            0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e,
-            0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16};
-        return S;
+    // Multiplicacao em GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x1B), 100% tempo constante.
+    static inline uint8_t gf_mul(uint8_t a, uint8_t b) {
+        uint8_t p = 0;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t m = static_cast<uint8_t>(0u - (b & 1u));
+            p ^= static_cast<uint8_t>(a & m);
+            uint8_t hi = static_cast<uint8_t>(0u - ((a >> 7) & 1u));
+            a = static_cast<uint8_t>((a << 1) ^ (0x1Bu & hi));
+            b >>= 1;
+        }
+        return p;
     }
-    static uint32_t sub_word(uint32_t w) {
-        const uint8_t* S = sbox();
-        return static_cast<uint32_t>(S[w >> 24]) << 24 | static_cast<uint32_t>(S[(w >> 16) & 255]) << 16 | static_cast<uint32_t>(S[(w >> 8) & 255]) << 8 | S[w & 255];
+    // Quadrado em GF(2^8) e linear (x^(2k) mod 0x11B): 100% tempo constante e sem laco.
+    static inline uint8_t gf_sq(uint8_t a) {
+        return static_cast<uint8_t>(
+            ((0u - ((a >> 0) & 1u)) & 0x01u) ^
+            ((0u - ((a >> 1) & 1u)) & 0x04u) ^
+            ((0u - ((a >> 2) & 1u)) & 0x10u) ^
+            ((0u - ((a >> 3) & 1u)) & 0x40u) ^
+            ((0u - ((a >> 4) & 1u)) & 0x1Bu) ^
+            ((0u - ((a >> 5) & 1u)) & 0x6Cu) ^
+            ((0u - ((a >> 6) & 1u)) & 0xABu) ^
+            ((0u - ((a >> 7) & 1u)) & 0x9Au));
     }
+    static inline uint8_t rotl8(uint8_t x, int r) { return static_cast<uint8_t>((x << r) | (x >> (8 - r))); }
+
+    // S-box FIPS 197 em tempo constante: inverso multiplicativo x^254 em GF(2^8) + transformacao afim.
+    static inline uint8_t ct_sbox(uint8_t x) {
+        uint8_t x2   = gf_sq(x);
+        uint8_t x3   = gf_mul(x2, x);
+        uint8_t x6   = gf_sq(x3);
+        uint8_t x12  = gf_sq(x6);
+        uint8_t x15  = gf_mul(x12, x3);
+        uint8_t x30  = gf_sq(x15);
+        uint8_t x60  = gf_sq(x30);
+        uint8_t x120 = gf_sq(x60);
+        uint8_t x240 = gf_sq(x120);
+        uint8_t x252 = gf_mul(x240, x12);
+        uint8_t inv  = gf_mul(x252, x2); // x^254: 0 -> 0, x != 0 -> x^(-1)
+        return static_cast<uint8_t>(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63u);
+    }
+
+    // S-box inversa FIPS 197 em tempo constante: afim inversa + x^254 em GF(2^8).
+    static inline uint8_t ct_inv_sbox(uint8_t y) {
+        uint8_t x    = static_cast<uint8_t>(rotl8(y, 1) ^ rotl8(y, 3) ^ rotl8(y, 6) ^ 0x05u);
+        uint8_t x2   = gf_sq(x);
+        uint8_t x3   = gf_mul(x2, x);
+        uint8_t x6   = gf_sq(x3);
+        uint8_t x12  = gf_sq(x6);
+        uint8_t x15  = gf_mul(x12, x3);
+        uint8_t x30  = gf_sq(x15);
+        uint8_t x60  = gf_sq(x30);
+        uint8_t x120 = gf_sq(x60);
+        uint8_t x240 = gf_sq(x120);
+        uint8_t x252 = gf_mul(x240, x12);
+        return gf_mul(x252, x2);
+    }
+
+    static inline uint32_t sub_word(uint32_t w) {
+        return (static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w >> 24))) << 24) |
+               (static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w >> 16))) << 16) |
+               (static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w >> 8)))  << 8)  |
+                static_cast<uint32_t>(ct_sbox(static_cast<uint8_t>(w)));
+    }
+
     bool set_key(const uint8_t* key, size_t len) {
         int nk = len == 16 ? 4 : len == 32 ? 8 : 0;
         if (!nk) return false;
         rounds = nk + 6;
-        for (int i = 0; i < nk; ++i) rk[i] = static_cast<uint32_t>(key[4 * i]) << 24 | static_cast<uint32_t>(key[4 * i + 1]) << 16 | static_cast<uint32_t>(key[4 * i + 2]) << 8 | key[4 * i + 3];
+        for (int i = 0; i < nk; ++i) {
+            rk[i] = (static_cast<uint32_t>(key[4 * i]) << 24) |
+                    (static_cast<uint32_t>(key[4 * i + 1]) << 16) |
+                    (static_cast<uint32_t>(key[4 * i + 2]) << 8) |
+                     static_cast<uint32_t>(key[4 * i + 3]);
+        }
         uint32_t rcon = 1;
         for (int i = nk; i < 4 * (rounds + 1); ++i) {
             uint32_t t = rk[i - 1];
             if (i % nk == 0) {
                 t = sub_word((t << 8) | (t >> 24)) ^ (rcon << 24);
-                rcon = (rcon << 1) ^ ((rcon >> 7) * 0x11b);
-            } else if (nk == 8 && i % nk == 4) t = sub_word(t);
+                rcon = (rcon << 1) ^ ((rcon >> 7) * 0x11bu);
+            } else if (nk == 8 && i % nk == 4) {
+                t = sub_word(t);
+            }
             rk[i] = rk[i - nk] ^ t;
         }
         return true;
     }
-    static uint8_t xt(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ ((x >> 7) * 0x1b)); }
-    void encrypt(const uint8_t in[16], uint8_t out[16]) const {
-        const uint8_t* S = sbox();
+
+    void clear() noexcept {
+        secure_zero(rk, sizeof(rk));
+        rounds = 0;
+    }
+
+    static inline uint8_t xt(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ ((x >> 7) * 0x1bu)); }
+
+    // Caminho 100% software em tempo constante (ARM64, ARMv7, RISC-V e x86_64 sem AES-NI).
+    void encrypt_sw(const uint8_t in[16], uint8_t out[16]) const {
         uint8_t s[16];
         for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ (rk[i / 4] >> (24 - 8 * (i % 4))));
+        uint8_t t[16]{};
         for (int r = 1; r <= rounds; ++r) {
-            uint8_t t[16];
-            for (int c = 0; c < 4; ++c)                        // SubBytes + ShiftRows
-                for (int row = 0; row < 4; ++row) t[4 * c + row] = S[s[4 * ((c + row) % 4) + row]];
-            if (r != rounds) {                                 // MixColumns
+            for (int c = 0; c < 4; ++c)
+                for (int row = 0; row < 4; ++row)
+                    t[4 * c + row] = ct_sbox(s[4 * ((c + row) % 4) + row]);
+            if (r != rounds) {
                 for (int c = 0; c < 4; ++c) {
                     uint8_t* a = t + 4 * c;
                     uint8_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], all = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
@@ -71,60 +152,433 @@ struct Aes {
             for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(t[i] ^ (rk[4 * r + i / 4] >> (24 - 8 * (i % 4))));
         }
         memcpy(out, s, 16);
-        wipe(s, sizeof(s));
+        secure_zero(t, sizeof(t));
+        secure_zero(s, sizeof(s));
+    }
+
+    // Decifragem AES em software 100% tempo constante (para CBC, RFC 3394 Key Unwrap, HLS AES-128).
+    void decrypt_sw(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t s[16];
+        for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ (rk[4 * rounds + i / 4] >> (24 - 8 * (i % 4))));
+        uint8_t t[16]{};
+        for (int r = rounds - 1; r >= 0; --r) {
+            for (int c = 0; c < 4; ++c)
+                for (int row = 0; row < 4; ++row)
+                    t[4 * ((c + row) % 4) + row] = ct_inv_sbox(s[4 * c + row]);
+            for (int i = 0; i < 16; ++i) t[i] = static_cast<uint8_t>(t[i] ^ (rk[4 * r + i / 4] >> (24 - 8 * (i % 4))));
+            if (r > 0) {
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t* a = t + 4 * c;
+                    s[4 * c + 0] = static_cast<uint8_t>(gf_mul(a[0], 0x0Eu) ^ gf_mul(a[1], 0x0Bu) ^ gf_mul(a[2], 0x0Du) ^ gf_mul(a[3], 0x09u));
+                    s[4 * c + 1] = static_cast<uint8_t>(gf_mul(a[0], 0x09u) ^ gf_mul(a[1], 0x0Eu) ^ gf_mul(a[2], 0x0Bu) ^ gf_mul(a[3], 0x0Du));
+                    s[4 * c + 2] = static_cast<uint8_t>(gf_mul(a[0], 0x0Du) ^ gf_mul(a[1], 0x09u) ^ gf_mul(a[2], 0x0Eu) ^ gf_mul(a[3], 0x0Bu));
+                    s[4 * c + 3] = static_cast<uint8_t>(gf_mul(a[0], 0x0Bu) ^ gf_mul(a[1], 0x0Du) ^ gf_mul(a[2], 0x09u) ^ gf_mul(a[3], 0x0Eu));
+                }
+            } else {
+                memcpy(s, t, 16);
+            }
+        }
+        memcpy(out, s, 16);
+        secure_zero(t, sizeof(t));
+        secure_zero(s, sizeof(s));
+    }
+
+#if defined(GIRA_X86_CRYPTO)
+    static inline __m128i load_rk_ni(const uint32_t* w) {
+        return _mm_set_epi32(
+            static_cast<int>(__builtin_bswap32(w[3])),
+            static_cast<int>(__builtin_bswap32(w[2])),
+            static_cast<int>(__builtin_bswap32(w[1])),
+            static_cast<int>(__builtin_bswap32(w[0])));
+    }
+
+    __attribute__((target("aes,sse2"))) void encrypt_ni(const uint8_t in[16], uint8_t out[16]) const {
+        __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        m = _mm_xor_si128(m, load_rk_ni(rk));
+        for (int r = 1; r < rounds; ++r) m = _mm_aesenc_si128(m, load_rk_ni(rk + 4 * r));
+        m = _mm_aesenclast_si128(m, load_rk_ni(rk + 4 * rounds));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
+    }
+
+    __attribute__((target("aes,sse2"))) void decrypt_ni(const uint8_t in[16], uint8_t out[16]) const {
+        __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        m = _mm_xor_si128(m, load_rk_ni(rk + 4 * rounds));
+        for (int r = rounds - 1; r >= 1; --r)
+            m = _mm_aesdec_si128(m, _mm_aesimc_si128(load_rk_ni(rk + 4 * r)));
+        m = _mm_aesdeclast_si128(m, load_rk_ni(rk));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
+    }
+
+    __attribute__((target("aes,sse2"))) void ctr_ni(const uint8_t j0[16], const uint8_t* in, uint8_t* out, size_t n) const {
+        __m128i k[15];
+        for (int r = 0; r <= rounds; ++r) k[r] = load_rk_ni(rk + 4 * r);
+        uint8_t cb[16], ks[16];
+        memcpy(cb, j0, 16);
+        while (n) {
+            for (int i = 15; i >= 12; --i) if (++cb[i]) break;
+            __m128i m = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cb)), k[0]);
+            for (int r = 1; r < rounds; ++r) m = _mm_aesenc_si128(m, k[r]);
+            m = _mm_aesenclast_si128(m, k[rounds]);
+            if (n >= 16) {
+                __m128i pt = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_xor_si128(pt, m));
+                in += 16; out += 16; n -= 16;
+            } else {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(ks), m);
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
+                n = 0;
+            }
+        }
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
+        secure_zero(k, sizeof(k));
+    }
+#elif defined(GIRA_ARM64_CRYPTO)
+    static inline uint8x16_t load_rk_arm64(const uint32_t* w) {
+        uint8_t b[16];
+        for (int i = 0; i < 4; ++i) {
+            b[4 * i + 0] = static_cast<uint8_t>(w[i] >> 24);
+            b[4 * i + 1] = static_cast<uint8_t>(w[i] >> 16);
+            b[4 * i + 2] = static_cast<uint8_t>(w[i] >> 8);
+            b[4 * i + 3] = static_cast<uint8_t>(w[i]);
+        }
+        return vld1q_u8(b);
+    }
+
+    __attribute__((target("aes"))) void encrypt_arm64(const uint8_t in[16], uint8_t out[16]) const {
+        uint8x16_t st = vld1q_u8(in);
+        for (int r = 0; r < rounds - 1; ++r) st = vaesmcq_u8(vaeseq_u8(st, load_rk_arm64(rk + 4 * r)));
+        st = vaeseq_u8(st, load_rk_arm64(rk + 4 * (rounds - 1)));
+        st = veorq_u8(st, load_rk_arm64(rk + 4 * rounds));
+        vst1q_u8(out, st);
+    }
+
+    __attribute__((target("aes"))) void decrypt_arm64(const uint8_t in[16], uint8_t out[16]) const {
+        uint8x16_t st = vld1q_u8(in);
+        st = vaesimcq_u8(vaesdq_u8(st, load_rk_arm64(rk + 4 * rounds)));
+        for (int r = rounds - 1; r >= 2; --r)
+            st = vaesimcq_u8(vaesdq_u8(st, vaesimcq_u8(load_rk_arm64(rk + 4 * r))));
+        st = vaesdq_u8(st, vaesimcq_u8(load_rk_arm64(rk + 4)));
+        st = veorq_u8(st, load_rk_arm64(rk));
+        vst1q_u8(out, st);
+    }
+
+    __attribute__((target("aes"))) void ctr_arm64(const uint8_t j0[16], const uint8_t* in, uint8_t* out, size_t n) const {
+        uint8x16_t k[15];
+        for (int r = 0; r <= rounds; ++r) k[r] = load_rk_arm64(rk + 4 * r);
+        uint8_t cb[16], ks[16];
+        memcpy(cb, j0, 16);
+        while (n) {
+            for (int i = 15; i >= 12; --i) if (++cb[i]) break;
+            uint8x16_t st = vld1q_u8(cb);
+            for (int r = 0; r < rounds - 1; ++r) st = vaesmcq_u8(vaeseq_u8(st, k[r]));
+            st = vaeseq_u8(st, k[rounds - 1]);
+            st = veorq_u8(st, k[rounds]);
+            if (n >= 16) {
+                uint8x16_t pt = vld1q_u8(in);
+                vst1q_u8(out, veorq_u8(pt, st));
+                in += 16; out += 16; n -= 16;
+            } else {
+                vst1q_u8(ks, st);
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
+                n = 0;
+            }
+        }
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
+        secure_zero(k, sizeof(k));
+    }
+#endif
+
+    static inline bool& hw_accel_enabled() { static bool on = true; return on; }
+    static inline bool use_aesni() {
+#if defined(GIRA_X86_CRYPTO)
+        return hw_accel_enabled() && cpu::features().aes;
+#elif defined(GIRA_ARM64_CRYPTO)
+        return hw_accel_enabled() && cpu::features().arm_aes;
+#else
+        return false;
+#endif
+    }
+    static inline bool use_pclmul() {
+#if defined(GIRA_X86_CRYPTO)
+        return hw_accel_enabled() && cpu::features().pclmul && cpu::features().ssse3;
+#elif defined(GIRA_ARM64_CRYPTO)
+        return hw_accel_enabled() && cpu::features().arm_pmull;
+#else
+        return false;
+#endif
+    }
+    static inline const char* hw_aes_label() {
+#if defined(GIRA_X86_CRYPTO)
+        if (use_aesni()) return use_pclmul() ? "AES-NI + PCLMULQDQ (hardware)" : "AES-NI (hardware) + Shoup 4-bit CT";
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) return use_pclmul() ? "ARMv8-AES + PMULL (hardware)" : "ARMv8-AES (hardware) + Shoup 4-bit CT";
+#endif
+        return "CT GF(2^8) S-box + Shoup 4-bit CT (software)";
+    }
+
+    void encrypt(const uint8_t in[16], uint8_t out[16]) const {
+#if defined(GIRA_X86_CRYPTO)
+        if (use_aesni()) { encrypt_ni(in, out); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) { encrypt_arm64(in, out); return; }
+#endif
+        encrypt_sw(in, out);
+    }
+    void decrypt(const uint8_t in[16], uint8_t out[16]) const {
+#if defined(GIRA_X86_CRYPTO)
+        if (use_aesni()) { decrypt_ni(in, out); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (use_aesni()) { decrypt_arm64(in, out); return; }
+#endif
+        decrypt_sw(in, out);
     }
 };
 
 struct AesGcm {
     static constexpr size_t TAG = 16;
 
-    // Multiplicacao em GF(2^128) (GCM, bits refletidos), sem desvios dependentes de dados.
-    static void gmul(uint8_t x[16], const uint8_t h[16]) {
-        uint64_t zh = 0, zl = 0;
-        uint64_t vh = 0, vl = 0;
-        for (int i = 0; i < 8; ++i) { vh = (vh << 8) | h[i]; vl = (vl << 8) | h[8 + i]; }
-        for (int i = 0; i < 128; ++i) {
-            uint64_t bit = (x[i / 8] >> (7 - (i % 8))) & 1;
-            uint64_t m = 0 - bit;
-            zh ^= vh & m; zl ^= vl & m;
-            uint64_t lsb = vl & 1;
+    // Tabela Shoup de 4 bits (H * 0..15 em GF(2^128) refletido), consultada em tempo constante.
+    struct GHashTable {
+        uint64_t mh[16] = {};
+        uint64_t ml[16] = {};
+
+        static inline void mul_x(uint64_t& vh, uint64_t& vl) {
+            uint64_t lsb = vl & 1ULL;
             vl = (vl >> 1) | (vh << 63);
-            vh = (vh >> 1) ^ (0xE100000000000000ULL & (0 - lsb));
+            vh = (vh >> 1) ^ (0xE100000000000000ULL & (0ULL - lsb));
         }
-        for (int i = 0; i < 8; ++i) { x[i] = static_cast<uint8_t>(zh >> (56 - 8 * i)); x[8 + i] = static_cast<uint8_t>(zl >> (56 - 8 * i)); }
+
+        void init(const uint8_t h[16]) {
+            uint64_t vh = 0, vl = 0;
+            for (int i = 0; i < 8; ++i) { vh = (vh << 8) | h[i]; vl = (vl << 8) | h[8 + i]; }
+            mh[0] = 0; ml[0] = 0;
+            // bit 3 (0x8) = H*1, bit 2 (0x4) = H*x, bit 1 (0x2) = H*x^2, bit 0 (0x1) = H*x^3
+            mh[8] = vh; ml[8] = vl;
+            mul_x(vh, vl); mh[4] = vh; ml[4] = vl;
+            mul_x(vh, vl); mh[2] = vh; ml[2] = vl;
+            mul_x(vh, vl); mh[1] = vh; ml[1] = vl;
+            for (int i = 2; i < 16; i <<= 1) {
+                for (int j = 1; j < i; ++j) {
+                    mh[i + j] = mh[i] ^ mh[j];
+                    ml[i + j] = ml[i] ^ ml[j];
+                }
+            }
+        }
+
+        // Multiplica x por H em 32 passos de 4 bits, 100% tempo constante (varredura mascarada de 16 entradas).
+        void mul_sw(uint8_t x[16]) const {
+            uint64_t zh = 0, zl = 0;
+            for (int byte_i = 15; byte_i >= 0; --byte_i) {
+                uint8_t b = x[byte_i];
+                for (int half = 0; half < 2; ++half) {
+                    uint32_t nib = half == 0 ? static_cast<uint32_t>(b & 0xFu) : static_cast<uint32_t>(b >> 4);
+                    // Multiplica acumulador por x^4 antes de somar (para nibbles menos significativos primeiro)
+                    if (byte_i != 15 || half != 0) {
+                        uint64_t r = zl & 0xFULL;
+                        zl = (zl >> 4) | (zh << 60);
+                        zh = (zh >> 4)
+                           ^ ((0ULL - ((r >> 0) & 1ULL)) & 0x1C20000000000000ULL)
+                           ^ ((0ULL - ((r >> 1) & 1ULL)) & 0x3840000000000000ULL)
+                           ^ ((0ULL - ((r >> 2) & 1ULL)) & 0x7080000000000000ULL)
+                           ^ ((0ULL - ((r >> 3) & 1ULL)) & 0xE100000000000000ULL);
+                    }
+                    uint64_t th = 0, tl = 0;
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        uint64_t m = 0ULL - static_cast<uint64_t>(j == nib);
+                        th ^= mh[j] & m;
+                        tl ^= ml[j] & m;
+                    }
+                    zh ^= th;
+                    zl ^= tl;
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                x[i]     = static_cast<uint8_t>(zh >> (56 - 8 * i));
+                x[8 + i] = static_cast<uint8_t>(zl >> (56 - 8 * i));
+            }
+        }
+    };
+
+#if defined(GIRA_X86_CRYPTO)
+    // Multiplicacao em GF(2^128) (GCM refletido) com instrucao de hardware PCLMULQDQ (Intel/Gueron).
+    __attribute__((target("pclmul,sse2,ssse3")))
+    static void gmul_pclmul(uint8_t x[16], const uint8_t h[16]) {
+        const __m128i bswap = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        __m128i a = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x)), bswap);
+        __m128i b = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h)), bswap);
+
+        __m128i tmp3 = _mm_clmulepi64_si128(a, b, 0x00);
+        __m128i tmp4 = _mm_clmulepi64_si128(a, b, 0x10);
+        __m128i tmp5 = _mm_clmulepi64_si128(a, b, 0x01);
+        __m128i tmp6 = _mm_clmulepi64_si128(a, b, 0x11);
+
+        tmp4 = _mm_xor_si128(tmp4, tmp5);
+        tmp5 = _mm_slli_si128(tmp4, 8);
+        tmp4 = _mm_srli_si128(tmp4, 8);
+        tmp3 = _mm_xor_si128(tmp3, tmp5);
+        tmp6 = _mm_xor_si128(tmp6, tmp4);
+
+        // Desloca produto de 256 bits por 1 bit (convencao refletida do GCM)
+        __m128i tmp7 = _mm_srli_epi32(tmp3, 31);
+        __m128i tmp8 = _mm_srli_epi32(tmp6, 31);
+        tmp3 = _mm_slli_epi32(tmp3, 1);
+        tmp6 = _mm_slli_epi32(tmp6, 1);
+
+        __m128i tmp9 = _mm_srli_si128(tmp7, 12);
+        tmp8 = _mm_slli_si128(tmp8, 4);
+        tmp7 = _mm_slli_si128(tmp7, 4);
+        tmp3 = _mm_or_si128(tmp3, tmp7);
+        tmp6 = _mm_or_si128(tmp6, tmp8);
+        tmp6 = _mm_or_si128(tmp6, tmp9);
+
+        // Reducao modular por x^128 + x^7 + x^2 + x + 1
+        tmp7 = _mm_slli_epi32(tmp3, 31);
+        tmp8 = _mm_slli_epi32(tmp3, 30);
+        tmp9 = _mm_slli_epi32(tmp3, 25);
+        tmp7 = _mm_xor_si128(tmp7, tmp8);
+        tmp7 = _mm_xor_si128(tmp7, tmp9);
+        tmp8 = _mm_srli_si128(tmp7, 4);
+        tmp7 = _mm_slli_si128(tmp7, 12);
+        tmp3 = _mm_xor_si128(tmp3, tmp7);
+
+        __m128i tmp2 = _mm_srli_epi32(tmp3, 1);
+        tmp4 = _mm_srli_epi32(tmp3, 2);
+        tmp5 = _mm_srli_epi32(tmp3, 7);
+        tmp2 = _mm_xor_si128(tmp2, tmp4);
+        tmp2 = _mm_xor_si128(tmp2, tmp5);
+        tmp2 = _mm_xor_si128(tmp2, tmp8);
+        tmp3 = _mm_xor_si128(tmp3, tmp2);
+        tmp6 = _mm_xor_si128(tmp6, tmp3);
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(x), _mm_shuffle_epi8(tmp6, bswap));
     }
-    static void ghash_update(uint8_t y[16], const uint8_t h[16], const uint8_t* d, size_t n) {
+#elif defined(GIRA_ARM64_CRYPTO)
+    static inline uint8x16_t bswap128_arm64(uint8x16_t v) {
+        v = vrev64q_u8(v);
+        return vextq_u8(v, v, 8);
+    }
+
+    // Multiplicacao em GF(2^128) (GCM refletido) com instrucao de hardware ARMv8 PMULL (vmull_p64).
+    __attribute__((target("aes")))
+    static void gmul_arm64_pmull(uint8_t x[16], const uint8_t h[16]) {
+        uint64x2_t a64 = vreinterpretq_u64_u8(bswap128_arm64(vld1q_u8(x)));
+        uint64x2_t b64 = vreinterpretq_u64_u8(bswap128_arm64(vld1q_u8(h)));
+        poly64_t a_lo = static_cast<poly64_t>(vgetq_lane_u64(a64, 0));
+        poly64_t a_hi = static_cast<poly64_t>(vgetq_lane_u64(a64, 1));
+        poly64_t b_lo = static_cast<poly64_t>(vgetq_lane_u64(b64, 0));
+        poly64_t b_hi = static_cast<poly64_t>(vgetq_lane_u64(b64, 1));
+
+        uint64x2_t p00 = vreinterpretq_u64_p128(vmull_p64(a_lo, b_lo));
+        uint64x2_t p01 = vreinterpretq_u64_p128(vmull_p64(a_lo, b_hi));
+        uint64x2_t p10 = vreinterpretq_u64_p128(vmull_p64(a_hi, b_lo));
+        uint64x2_t p11 = vreinterpretq_u64_p128(vmull_p64(a_hi, b_hi));
+        uint64x2_t mid = veorq_u64(p01, p10);
+
+        uint64_t r0 = vgetq_lane_u64(p00, 0);
+        uint64_t r1 = vgetq_lane_u64(p00, 1) ^ vgetq_lane_u64(mid, 0);
+        uint64_t r2 = vgetq_lane_u64(p11, 0) ^ vgetq_lane_u64(mid, 1);
+        uint64_t r3 = vgetq_lane_u64(p11, 1);
+
+        // Desloca produto de 256 bits por 1 bit (convencao refletida do GCM)
+        r3 = (r3 << 1) | (r2 >> 63);
+        r2 = (r2 << 1) | (r1 >> 63);
+        r1 = (r1 << 1) | (r0 >> 63);
+        r0 = (r0 << 1);
+
+        // Reducao modular exata por x^128 + x^7 + x^2 + x + 1 (em 2 passos de 64 bits)
+        r1 ^= (r0 << 63) ^ (r0 << 62) ^ (r0 << 57);
+        r2 ^= r0 ^ (r0 >> 1) ^ (r0 >> 2) ^ (r0 >> 7);
+        r2 ^= (r1 << 63) ^ (r1 << 62) ^ (r1 << 57);
+        r3 ^= r1 ^ (r1 >> 1) ^ (r1 >> 2) ^ (r1 >> 7);
+
+        uint64x2_t out64 = vcombine_u64(vcreate_u64(r2), vcreate_u64(r3));
+        vst1q_u8(x, bswap128_arm64(vreinterpretq_u8_u64(out64)));
+    }
+#endif
+
+    // Multiplicacao em GF(2^128) (interface compativel com chamadas diretas).
+    static void gmul(uint8_t x[16], const uint8_t h[16]) {
+#if defined(GIRA_X86_CRYPTO)
+        if (Aes::use_pclmul()) { gmul_pclmul(x, h); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_pclmul()) { gmul_arm64_pmull(x, h); return; }
+#endif
+        GHashTable tab;
+        tab.init(h);
+        tab.mul_sw(x);
+        wipe(&tab, sizeof(tab));
+    }
+
+    static void ghash_update(uint8_t y[16], const uint8_t h[16], const GHashTable* tab, const uint8_t* d, size_t n) {
+#if defined(GIRA_X86_CRYPTO)
+        if (Aes::use_pclmul()) {
+            while (n) {
+                size_t take = n < 16 ? n : 16;
+                for (size_t i = 0; i < take; ++i) y[i] ^= d[i];
+                gmul_pclmul(y, h);
+                d += take; n -= take;
+            }
+            return;
+        }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_pclmul()) {
+            while (n) {
+                size_t take = n < 16 ? n : 16;
+                for (size_t i = 0; i < take; ++i) y[i] ^= d[i];
+                gmul_arm64_pmull(y, h);
+                d += take; n -= take;
+            }
+            return;
+        }
+#endif
+        (void)h;
         while (n) {
             size_t take = n < 16 ? n : 16;
             for (size_t i = 0; i < take; ++i) y[i] ^= d[i];
-            gmul(y, h);
+            tab->mul_sw(y);
             d += take; n -= take;
         }
     }
+
     static void ctr(const Aes& a, const uint8_t j0[16], const uint8_t* in, uint8_t* out, size_t n) {
+#if defined(GIRA_X86_CRYPTO)
+        if (Aes::use_aesni()) { a.ctr_ni(j0, in, out, n); return; }
+#elif defined(GIRA_ARM64_CRYPTO)
+        if (Aes::use_aesni()) { a.ctr_arm64(j0, in, out, n); return; }
+#endif
         uint8_t cb[16], ks[16];
         memcpy(cb, j0, 16);
         while (n) {
             for (int i = 15; i >= 12; --i) if (++cb[i]) break;    // inc32
-            a.encrypt(cb, ks);
+            a.encrypt_sw(cb, ks);
             size_t take = n < 16 ? n : 16;
             for (size_t i = 0; i < take; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
             in += take; out += take; n -= take;
         }
-        wipe(ks, sizeof(ks));
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
     }
+
     static void tag_of(const Aes& a, const uint8_t j0[16], const uint8_t* aad, size_t alen, const uint8_t* ct, size_t clen, uint8_t tag[16]) {
         uint8_t h[16] = {}, y[16] = {}, lens[16];
         a.encrypt(h, h);
-        ghash_update(y, h, aad, alen);
-        ghash_update(y, h, ct, clen);
+        GHashTable tab;
+        if (!Aes::use_pclmul()) tab.init(h);
+        ghash_update(y, h, &tab, aad, alen);
+        ghash_update(y, h, &tab, ct, clen);
         uint64_t ab = uint64_t(alen) * 8, cb = uint64_t(clen) * 8;
         for (int i = 0; i < 8; ++i) { lens[i] = static_cast<uint8_t>(ab >> (56 - 8 * i)); lens[8 + i] = static_cast<uint8_t>(cb >> (56 - 8 * i)); }
-        ghash_update(y, h, lens, 16);
+        ghash_update(y, h, &tab, lens, 16);
         uint8_t ek[16];
         a.encrypt(j0, ek);
         for (int i = 0; i < 16; ++i) tag[i] = static_cast<uint8_t>(y[i] ^ ek[i]);
-        wipe(h, sizeof(h));
+        secure_zero(h, sizeof(h));
+        secure_zero(y, sizeof(y));
+        secure_zero(lens, sizeof(lens));
+        secure_zero(&tab, sizeof(tab));
+        secure_zero(ek, sizeof(ek));
     }
     static void j0_of(const uint8_t iv[12], uint8_t j0[16]) { memcpy(j0, iv, 12); j0[12] = j0[13] = j0[14] = 0; j0[15] = 1; }
 
@@ -135,7 +589,8 @@ struct AesGcm {
         j0_of(iv, j0);
         ctr(a, j0, pt, out, n);
         tag_of(a, j0, aad, alen, out, n, out + n);
-        wipe(&a, sizeof(a));
+        secure_zero(j0, sizeof(j0));
+        secure_zero(&a, sizeof(a));
         return true;
     }
     static bool open(const uint8_t* key, size_t klen, const uint8_t iv[12], const uint8_t* aad, size_t alen, const uint8_t* in, size_t n, uint8_t* out) {
@@ -148,9 +603,81 @@ struct AesGcm {
         tag_of(a, j0, aad, alen, in, clen, tag);
         bool ok = ct_equal(tag, in + clen, 16);
         if (ok) ctr(a, j0, in, out, clen);
-        wipe(&a, sizeof(a));
+        secure_zero(j0, sizeof(j0));
+        secure_zero(tag, sizeof(tag));
+        secure_zero(&a, sizeof(a));
         return ok;
     }
 };
 
+// AES-CBC (128/256 bits) com suporte opcional a preenchimento PKCS#7 (usado por HLS AES-128).
+struct AesCbc {
+    static bool encrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
+                        const uint8_t* pt, size_t n, uint8_t* out, size_t* out_len = nullptr, bool pkcs7 = false) {
+        if (!pkcs7 && (n % 16) != 0) return false;
+        Aes a;
+        if (!a.set_key(key, klen)) return false;
+        uint8_t prev[16], blk[16]{};
+        memcpy(prev, iv, 16);
+        size_t full = (n / 16) * 16;
+        for (size_t off = 0; off < full; off += 16) {
+            for (int i = 0; i < 16; ++i) blk[i] = static_cast<uint8_t>(pt[off + i] ^ prev[i]);
+            a.encrypt(blk, out + off);
+            memcpy(prev, out + off, 16);
+        }
+        size_t total = full;
+        if (pkcs7) {
+            size_t rem = n - full;
+            uint8_t pad = static_cast<uint8_t>(16 - rem);
+            for (size_t i = 0; i < rem; ++i) blk[i] = pt[full + i];
+            for (size_t i = rem; i < 16; ++i) blk[i] = pad;
+            for (int i = 0; i < 16; ++i) blk[i] ^= prev[i];
+            a.encrypt(blk, out + full);
+            total = full + 16;
+        }
+        if (out_len) *out_len = total;
+        wipe(blk, sizeof(blk));
+        wipe(&a, sizeof(a));
+        wipe(prev, sizeof(prev));
+        return true;
+    }
+
+    static bool decrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
+                        const uint8_t* ct, size_t n, uint8_t* out, size_t* out_len = nullptr, bool pkcs7 = false) {
+        if (n == 0 || (n % 16) != 0) return false;
+        Aes a;
+        if (!a.set_key(key, klen)) return false;
+        uint8_t prev[16], cur[16], dec[16]{};
+        memcpy(prev, iv, 16);
+        for (size_t off = 0; off < n; off += 16) {
+            memcpy(cur, ct + off, 16); // permite in-place (out == ct)
+            a.decrypt(cur, dec);
+            for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
+            memcpy(prev, cur, 16);
+        }
+        wipe(dec, sizeof(dec));
+        wipe(&a, sizeof(a));
+        wipe(prev, sizeof(prev));
+        wipe(cur, sizeof(cur));
+        size_t total = n;
+        if (pkcs7) {
+            uint8_t pad = out[n - 1];
+            uint8_t bad = static_cast<uint8_t>((pad == 0) | (pad > 16));
+            uint8_t check_n = bad ? 0 : pad;
+            for (uint8_t i = 0; i < 16; ++i) {
+                uint8_t mask = static_cast<uint8_t>(0u - static_cast<uint8_t>(i < check_n));
+                bad |= static_cast<uint8_t>((out[n - 1 - i] ^ pad) & mask);
+            }
+            if (bad) {
+                wipe(out, n);
+                return false;
+            }
+            total = n - pad;
+        }
+        if (out_len) *out_len = total;
+        return true;
+    }
+};
+
 } // namespace crypto
+

@@ -248,7 +248,14 @@ public:
     Screen screen() const { return scr_; }
     int unlocked() const { return unlocked_; }
     bool release_seen() const { return release_seen_; }
+    float best_time(int level) const { return (level >= 0 && level < plat::LEVELS) ? best_[level] : 0.0f; }
     void start(int level) { w_.lives = 3; w_.seeds = 0; w_.load(level); scr_ = PLAY; last_ = 0; acc_ = 0; }
+    void click(int32_t ctrl, int32_t, int32_t) override {
+        if (ctrl >= 10 && ctrl < 10 + plat::LEVELS) {
+            int lv = ctrl - 10;
+            if (lv == 0 || lv <= unlocked_) { start(lv); if (env_.desk) env_.desk->request_redraw(); }
+        }
+    }
 
     bool wants_key_up() const override { return true; }
     bool key(const InputEvent& ev) override {
@@ -270,6 +277,10 @@ public:
             repeat_[k] = repeat;
             if (scr_ != PLAY) return true;
             return true;
+        }
+        if (scr_ == TITLE && ev.key == Key::CHAR && ev.cp >= '1' && ev.cp <= '0' + plat::LEVELS) {
+            int lv = static_cast<int>(ev.cp - '1');
+            if (lv == 0 || lv <= unlocked_) { start(lv); return true; }
         }
         if (ev.key == Key::ESC) { if (scr_ == PLAY) scr_ = PAUSE; else if (scr_ == PAUSE) { scr_ = PLAY; last_ = 0; } return true; }
         if (ev.key == Key::ENTER) {
@@ -325,6 +336,19 @@ private:
     int      unlocked_ = 0;
     bool     loaded_ = false;
 
+    static void fmt_clock(char* out, size_t n, float sec) {
+        out[0] = 0;
+        if (sec < 0) sec = 0;
+        uint64_t cs = static_cast<uint64_t>(sec * 100.0f + 0.5f);
+        uint64_t m = cs / 6000, s = (cs / 100) % 60, c = cs % 100;
+        if (m < 10) kstd::strcat_safe(out, "0", n);
+        kstd::cat_u64(out, m, n); kstd::strcat_safe(out, ":", n);
+        if (s < 10) kstd::strcat_safe(out, "0", n);
+        kstd::cat_u64(out, s, n); kstd::strcat_safe(out, ".", n);
+        if (c < 10) kstd::strcat_safe(out, "0", n);
+        kstd::cat_u64(out, c, n);
+    }
+
     void save() {
         if (!env_.fs) return;
         kbuf b;
@@ -344,11 +368,27 @@ private:
         if (!env_.fs) return;
         int f = env_.fs->resolve("/disco/jogos/pipo.txt", OmniFS::ROOT);
         if (f < 0) return;
-        const char* t = env_.fs->node(f).content;
-        const char* p = nullptr;
-        for (const char* q = t; *q && !p; ++q) if (kstd::starts_with(q, "liberadas ")) p = q;
-        int64_t v = 0;
-        if (p && kstd::parse_i64(p + 10, v)) unlocked_ = kstd::clamp_i32(static_cast<int32_t>(v), 0, plat::LEVELS);
+        const char* q = env_.fs->node(f).content;
+        while (*q) {
+            const char* eol = q;
+            while (*eol && *eol != '\n') ++eol;
+            if (kstd::starts_with(q, "liberadas ")) {
+                int64_t v = 0;
+                if (kstd::parse_i64(q + 10, v)) unlocked_ = kstd::clamp_i32(static_cast<int32_t>(v), 0, plat::LEVELS);
+            } else if (kstd::starts_with(q, "recorde ")) {
+                const char* p = q + 8;
+                int64_t idx = -1, ms = 0;
+                while (*p == ' ') ++p;
+                if (*p >= '0' && *p <= '9') {
+                    idx = *p - '0';
+                    ++p;
+                    while (*p == ' ') ++p;
+                    if (idx >= 0 && idx < plat::LEVELS && kstd::parse_i64(p, ms) && ms > 0)
+                        best_[idx] = static_cast<float>(ms) / 1000.0f;
+                }
+            }
+            q = *eol ? eol + 1 : eol;
+        }
     }
     void draw_block(Compositor& g, float x, float y, float s, char c, bool top_open, bool right_open, int tx);
     void draw_pipo(Compositor& g, float x, float y, float s);
@@ -468,9 +508,9 @@ inline void PlatformApp::render(Ui& ui, Rect b, bool focused) {
     }
     draw_pipo(g, sx(w_.px), sy(w_.py), s);
     g.set_clip(saved);
-    // painel
+    // painel + cronometro speedrun
     Font hud = ui.font(Font{14, Weight::BOLD, false});
-    char t[96] = "Sementes ";
+    char t[128] = "Sementes ";
     kstd::cat_u64(t, static_cast<uint64_t>(w_.seeds), sizeof(t));
     kstd::strcat_safe(t, "   Vidas ", sizeof(t));
     kstd::cat_u64(t, static_cast<uint64_t>(w_.lives > 0 ? w_.lives : 0), sizeof(t));
@@ -479,20 +519,43 @@ inline void PlatformApp::render(Ui& ui, Rect b, bool focused) {
     if (scr_ != TITLE) {
         g.fill_round({b.x + ui.px(10), b.y + ui.px(10), g.text_width(t, hud) + ui.px(24), ui.px(30)}, ui.px(8), rgba(0, 0, 0, 120));
         g.text(b.x + ui.px(22), b.y + ui.px(16), t, rgba(255, 255, 255), hud);
+        char clk[32];
+        fmt_clock(clk, sizeof(clk), w_.time);
+        Font cf = ui.font(Font{14, Weight::BOLD, true, gfont::Family::UI, true});
+        int32_t cw = g.text_width(clk, cf) + ui.px(24);
+        g.fill_round({b.right() - cw - ui.px(10), b.y + ui.px(10), cw, ui.px(30)}, ui.px(8), rgba(0, 0, 0, 130));
+        g.text_center({b.right() - cw - ui.px(10), b.y + ui.px(10), cw, ui.px(30)}, clk, rgba(255, 230, 120), cf);
     }
     auto banner = [&](const char* title, const char* sub) {
-        Rect r = {b.x + b.w / 2 - ui.px(260), b.y + b.h / 2 - ui.px(70), ui.px(520), ui.px(140)};
-        g.fill_round(r, ui.px(16), rgba(0, 0, 0, 160));
-        g.text_center({r.x, r.y + ui.px(18), r.w, ui.px(44)}, title, rgba(255, 255, 255), ui.font(Font{28, Weight::BOLD, false}));
-        g.text_center({r.x, r.y + ui.px(76), r.w, ui.px(40)}, sub, rgba(235, 235, 245), ui.font(Type::body));
+        Rect r = {b.x + b.w / 2 - ui.px(260), b.y + b.h / 2 - ui.px(84), ui.px(520), ui.px(168)};
+        g.fill_round(r, ui.px(16), rgba(0, 0, 0, 170));
+        g.text_center({r.x, r.y + ui.px(16), r.w, ui.px(42)}, title, rgba(255, 255, 255), ui.font(Font{28, Weight::BOLD, false}));
+        g.text_center({r.x, r.y + ui.px(64), r.w, ui.px(30)}, sub, rgba(235, 235, 245), ui.font(Type::body));
+        return r;
     };
-    if (scr_ == TITLE) banner("Pipo e o Vale dos Ventos", "Enter: começar   ←→ andar   Espaço pular   X correr   Esc pausa");
-    else if (scr_ == PAUSE) banner("Pausa", "Enter ou Esc para continuar");
+    if (scr_ == TITLE) {
+        Rect r = banner("Pipo e o Vale dos Ventos", "Enter: começar   ←→ andar   Espaço pular   X correr   Esc pausa");
+        int32_t bw = ui.px(154), gap = ui.px(10), bx0 = r.x + (r.w - (bw * plat::LEVELS + gap * (plat::LEVELS - 1))) / 2;
+        for (int i = 0; i < plat::LEVELS; ++i) {
+            bool open = i == 0 || i <= unlocked_;
+            Rect br = {bx0 + i * (bw + gap), r.y + ui.px(106), bw, ui.px(44)};
+            bool hv = open && ui.hot(br, Hit::APP, app_ctrl(WIN_PLATFORM, 10 + i));
+            g.fill_round(br, ui.px(8), open ? (hv ? rgba(255, 255, 255, 55) : rgba(255, 255, 255, 28)) : rgba(255, 255, 255, 12));
+            char lb[48] = "Fase "; kstd::cat_u64(lb, static_cast<uint64_t>(i + 1), sizeof(lb));
+            if (!open) kstd::strcat_safe(lb, " (bloq.)", sizeof(lb));
+            g.text_center({br.x, br.y + ui.px(4), br.w, ui.px(18)}, lb, open ? rgba(255, 255, 255) : rgba(160, 160, 175), ui.font(Type::body_bold));
+            char rec[32] = "—";
+            if (best_[i] > 0) fmt_clock(rec, sizeof(rec), best_[i]);
+            g.text_center({br.x, br.y + ui.px(23), br.w, ui.px(16)}, rec, open ? rgba(255, 224, 120) : rgba(130, 130, 145), ui.font(Type::caption));
+        }
+    } else if (scr_ == PAUSE) banner("Pausa", "Enter ou Esc para continuar");
     else if (scr_ == CLEAR) {
+        char clk[32]; fmt_clock(clk, sizeof(clk), w_.time);
         char sub[96] = "Tempo ";
-        kstd::cat_u64(sub, static_cast<uint64_t>(w_.time), sizeof(sub));
-        kstd::strcat_safe(sub, " s · Enter: próxima fase", sizeof(sub));
+        kstd::strcat_safe(sub, clk, sizeof(sub));
+        kstd::strcat_safe(sub, " · Enter: próxima fase", sizeof(sub));
         banner("Fase concluída!", sub);
     } else if (scr_ == OVER) banner("Fim de jogo", "Enter: tentar de novo");
     else if (scr_ == WIN) banner("Você atravessou o Vale dos Ventos!", "Enter: voltar ao início");
 }
+

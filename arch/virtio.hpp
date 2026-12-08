@@ -2,6 +2,7 @@
 // Transporte virtio 1.x sobre PCI ("modern") + fila virtqueue dividida.
 // Usado por virtio-input (teclado/tablet) e virtio-net. Memoria das filas
 // vem de buffers estaticos (identidade fisica = virtual sob UEFI).
+#include "hal.hpp"  // [S-05] setup_queue() limpa a fila para o dispositivo (dma_clean)
 #include "pci_access.hpp"
 
 namespace virtio {
@@ -87,6 +88,11 @@ public:
         uint16_t n = max < QSIZE ? max : QSIZE;
         w16(0x18, n);
         memset(&q, 0, sizeof(q));
+        // [S-05/H-01] A fila zerada tem de CHEGAR ao dispositivo: num DMA
+        // nao-coerente (ARM64) o memset pode ficar so na cache da CPU e o
+        // dispositivo ler descritores/avail velhos. Clean da fila inteira
+        // (uma pagina alignas(4096)) antes de entregar os enderecos.
+        hal::dma_clean(&q, sizeof(q));
         qsize_[qi & 3] = n;
         w64(0x20, reinterpret_cast<uintptr_t>(&q.desc[0]));
         w64(0x28, reinterpret_cast<uintptr_t>(&q.avail_flags));
@@ -129,3 +135,4 @@ private:
     uint32_t  features_lo_ = 0;
 };
 } // namespace virtio
+

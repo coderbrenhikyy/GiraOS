@@ -8,8 +8,9 @@ namespace fat {
 
 struct MountResult {
     bool     ok = false;
+    bool     truncated = false;
     uint32_t fat_bits = 0;
-    uint32_t files = 0, dirs = 0;
+    uint32_t files = 0, dirs = 0, skipped = 0;
     uint64_t bytes = 0;
     char     label[12] = {0};
     const char* error = nullptr;
@@ -51,10 +52,12 @@ public:
         root_dir_sectors_ = (root_ents * 32 + bps_ - 1) / bps_;
         fat_start_ = reserved;
         fat_size_ = fatsz;
-        data_start_ = reserved + nfats * fatsz + root_dir_sectors_;
-        root_start_ = reserved + nfats * fatsz;
+        uint64_t root_s64 = static_cast<uint64_t>(reserved) + static_cast<uint64_t>(nfats) * fatsz;
+        uint64_t data_s64 = root_s64 + root_dir_sectors_;
+        if (data_s64 >= total || root_s64 > 0xFFFFFFFFULL || data_s64 > 0xFFFFFFFFULL) { err = "geometria invalida"; return false; }
+        data_start_ = static_cast<uint32_t>(data_s64);
+        root_start_ = static_cast<uint32_t>(root_s64);
         root_entries_ = root_ents;
-        if (total <= data_start_) { err = "geometria invalida"; return false; }
         clusters_ = (total - data_start_) / spc_;
         bits_ = clusters_ < 4085 ? 12 : (clusters_ < 65525 ? 16 : 32);
         root_cluster_ = bits_ == 32 ? rd32(44) : 0;
@@ -67,10 +70,18 @@ public:
     uint32_t bits() const { return bits_; }
     const char* label() const { return label_; }
 
+    static constexpr uint64_t MAX_IMPORT_BYTES = 64ULL << 20;
+
     // Copia toda a arvore para `dest` no OmniFS.
     void import_into(OmniFS& fs, int dest, MountResult& r) {
         r.fat_bits = bits_;
-        walk(fs, dest, bits_ == 32 ? root_cluster_ : 0, 0, r);
+        if (!fs.is_valid(dest) || !fs.node(dest).is_dir) return;
+        uint32_t seen[34]{};
+        // Tabela hash aberta global para impedir grafos DAG exponenciais (ex.: 16^32 visitas em 33 clusters).
+        uint32_t* visited = static_cast<uint32_t*>(kmalloc(VISIT_BUCKETS * sizeof(uint32_t)));
+        if (visited) memset(visited, 0, VISIT_BUCKETS * sizeof(uint32_t));
+        walk(fs, dest, bits_ == 32 ? root_cluster_ : 0, 0, seen, visited, r);
+        kfree(visited);
     }
 
 private:
@@ -99,47 +110,77 @@ private:
 
     bool valid_cluster(uint32_t c) const { return c >= 2 && c < clusters_ + 2; }
 
-    // Le uma cadeia de clusters (ate max_bytes) para um buffer do KHeap.
+    // Le uma cadeia de clusters (ate max_bytes, limitado a size_ e OmniFS::MAX_FILE_BYTES) para o KHeap.
     uint8_t* read_chain(uint32_t first, uint64_t max_bytes, uint64_t& got) const {
         got = 0;
+        uint64_t hard_cap = kstd::min_u64(size_, OmniFS::MAX_FILE_BYTES);
+        if (max_bytes > hard_cap) max_bytes = hard_cap;
         uint64_t csize = static_cast<uint64_t>(spc_) * bps_;
-        uint64_t cap = max_bytes ? max_bytes : csize * 4;
+        if (csize == 0 || csize > hard_cap) return nullptr;
+        uint64_t cap = kstd::min_u64(max_bytes ? max_bytes : csize * 4, kstd::min_u64(hard_cap, csize * 4));
+        if (cap < csize) cap = csize;
         uint8_t* buf = static_cast<uint8_t*>(kmalloc(cap + 1));
         if (!buf) return nullptr;
         uint32_t c = first;
         uint32_t guard = 0;
         while (valid_cluster(c) && guard++ < clusters_) {
             uint64_t off = cluster_offset(c);
-            if (off + csize > size_) break;
+            if (off > size_ || csize > size_ - off) break;
             uint64_t take = csize;
-            if (max_bytes && got + take > max_bytes) take = max_bytes - got;
-            if (!max_bytes && got + take > cap) {
-                cap *= 2;
-                uint8_t* nb = static_cast<uint8_t*>(g_kheap.realloc(buf, cap + 1));
+            uint64_t lim = max_bytes ? max_bytes : hard_cap;
+            if (got + take > lim) take = lim - got;
+            if (take == 0) break;
+            if (got + take > cap) {
+                uint64_t ncap = cap * 2;
+                if (ncap < got + take) ncap = got + take;
+                if (ncap > lim) ncap = lim;
+                uint8_t* nb = static_cast<uint8_t*>(g_kheap.realloc(buf, ncap + 1));
                 if (!nb) break;
                 buf = nb;
+                cap = ncap;
             }
             memcpy(buf + got, img_ + off, take);
             got += take;
-            if (max_bytes && got >= max_bytes) break;
+            if (got >= lim) break;
             c = next_cluster(c);
         }
         return buf;
     }
 
-    void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, MountResult& r) {
-        if (depth > 32) return;
+    static constexpr uint32_t MAX_DIRS = 16384;
+    static constexpr uint32_t VISIT_BUCKETS = 32768; // potencia de 2 >= 2 * MAX_DIRS
+
+    static bool mark_visited_global(uint32_t* visited, uint32_t cluster) {
+        if (!visited || cluster < 2) return true;
+        uint32_t mask = VISIT_BUCKETS - 1;
+        uint32_t h = (cluster * 2654435761u) & mask;
+        for (uint32_t step = 0; step < VISIT_BUCKETS; ++step) {
+            uint32_t slot = visited[(h + step) & mask];
+            if (slot == cluster) return false; // ja visitado por outro pai (DAG)
+            if (slot == 0) { visited[(h + step) & mask] = cluster; return true; }
+        }
+        return false;
+    }
+
+    void walk(OmniFS& fs, int dest, uint32_t cluster, int depth, uint32_t* seen, uint32_t* visited, MountResult& r) {
+        if (depth > 32) { r.truncated = true; return; }
+        if (r.dirs >= MAX_DIRS) { r.truncated = true; return; }
+        if (cluster != 0) {
+            for (int i = 0; i < depth; ++i) if (seen[i] == cluster) return; // impede ciclo de ancestrais
+            if (!mark_visited_global(visited, cluster)) return;             // impede grafo DAG exponencial
+            seen[depth] = cluster;
+        }
         uint8_t* dir = nullptr;
         uint64_t len = 0;
         if (cluster == 0) { // raiz fixa FAT12/16
             uint64_t off = static_cast<uint64_t>(root_start_) * bps_;
             len = static_cast<uint64_t>(root_entries_) * 32;
-            if (off + len > size_) return;
+            if (off > size_ || len > size_ - off) return;
             dir = static_cast<uint8_t*>(kmalloc(len + 1));
             if (!dir) return;
             memcpy(dir, img_ + off, len);
         } else {
-            dir = read_chain(cluster, 0, len);
+            dir = read_chain(cluster, kstd::min_u64(size_, 2ULL << 20), len);
             if (!dir) return;
         }
         uint16_t lfn[260];
@@ -152,11 +193,12 @@ private:
             uint8_t attr = e[11];
             if (attr == 0x0F) { // entrada de nome longo
                 int seq = e[0] & 0x1F;
+                if (seq < 1 || seq > 20) { lfn_valid = false; continue; }
                 if (e[0] & 0x40) { lfn_len = seq * 13; if (lfn_len > 255) lfn_len = 255; memset(lfn, 0, sizeof(lfn)); lfn_valid = true; }
                 static constexpr int POS[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
                 for (int k = 0; k < 13; ++k) {
                     int idx = (seq - 1) * 13 + k;
-                    if (idx < 255) lfn[idx] = static_cast<uint16_t>(e[POS[k]] | (e[POS[k] + 1] << 8));
+                    if (idx >= 0 && idx < 255) lfn[idx] = static_cast<uint16_t>(e[POS[k]] | (e[POS[k] + 1] << 8));
                 }
                 continue;
             }
@@ -183,20 +225,47 @@ private:
             uint32_t first = static_cast<uint32_t>(e[26] | (e[27] << 8)) | (static_cast<uint32_t>(e[20] | (e[21] << 8)) << 16);
             uint32_t fsize = static_cast<uint32_t>(e[28] | (e[29] << 8) | (e[30] << 16)) | (static_cast<uint32_t>(e[31]) << 24);
             if (attr & 0x10) {
+                if (r.dirs >= MAX_DIRS) { r.truncated = true; ++r.skipped; continue; }
                 int d = fs.find_child(dest, name);
                 if (d < 0) d = fs.create(dest, name, true);
-                if (d < 0) continue;
+                if (d < 0 || !fs.node(d).is_dir) { ++r.skipped; continue; }
                 ++r.dirs;
-                if (valid_cluster(first)) walk(fs, d, first, depth + 1, r);
+                if (valid_cluster(first)) walk(fs, d, first, depth + 1, seen, visited, r);
             } else {
+                // Nunca importa silenciosamente uma copia parcial de arquivo > 48 MiB.
+                if (static_cast<uint64_t>(fsize) > OmniFS::MAX_FILE_BYTES) {
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "arquivo acima de 48 MiB ignorado";
+                    continue;
+                }
+                if (r.bytes >= MAX_IMPORT_BYTES || static_cast<uint64_t>(fsize) > MAX_IMPORT_BYTES - r.bytes) {
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "limite total de importacao excedido";
+                    continue;
+                }
                 uint64_t got = 0;
                 uint8_t* data = nullptr;
                 if (fsize && valid_cluster(first)) data = read_chain(first, fsize, got);
+                if (got > MAX_IMPORT_BYTES - r.bytes) {
+                    kfree(data);
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "limite total de importacao excedido";
+                    continue;
+                }
                 int f = fs.find_child(dest, name);
-                if (f < 0) f = fs.create_bin(dest, name, false, data ? data : reinterpret_cast<const uint8_t*>(""), got);
-                else fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false);
+                bool ok = false;
+                if (f < 0) {
+                    f = fs.create_bin(dest, name, false, data ? data : reinterpret_cast<const uint8_t*>(""), got);
+                    ok = (f >= 0);
+                } else {
+                    ok = (fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false) == FsError::OK);
+                }
                 kfree(data);
-                if (f >= 0) { ++r.files; r.bytes += got; }
+                if (ok) { ++r.files; r.bytes += got; }
+                else ++r.skipped;
             }
         }
         kfree(dir);
@@ -229,14 +298,15 @@ inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
     if (disco < 0 || !bi.disk_entries) return r;
     const auto* e = reinterpret_cast<const DiskEntry*>(bi.disk_entries);
     for (uint32_t i = 0; i < bi.disk_entry_count; ++i) {
+        if (e[i].path[0] == '/' || e[i].path[0] == '\\') { ++r.skipped; continue; }
         char dir[240], leaf[64];
         kstd::strcpy_safe(dir, e[i].path, sizeof(dir));
         char* slash = nullptr;
         for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
         int parent = disco;
-        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs(disco, dir); }
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs_rel(disco, dir); }
         else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
-        if (parent < 0 || !leaf[0]) { ++r.skipped; continue; }
+        if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.skipped; continue; }
         if (e[i].is_dir) {
             if (fs.find_child(parent, leaf) < 0 && fs.add_node(parent, leaf, true, false, "") >= 0) ++r.dirs;
             continue;
@@ -250,3 +320,4 @@ inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
     r.skipped += bi.disk_skipped;
     return r;
 }
+

@@ -35,6 +35,7 @@ public:
 
     StopReason run(uint64_t budget) {
         stop = StopReason::RUNNING;
+        budget_ = budget;
         while (stop == StopReason::RUNNING) {
             if (executed >= budget) { stop = StopReason::BUDGET; break; }
             if (hooks && hooks->is_thunk(s.rip)) {
@@ -66,6 +67,8 @@ private:
     uint64_t fetch64() { uint64_t v = mem->rd<uint64_t>(s.rip); s.rip += 8; return v; }
 
     uint8_t rex_ = 0;
+    uint64_t start_rip_ = 0, budget_ = 0;
+    static constexpr int64_t INT64_MIN_ = -9223372036854775807LL - 1;
     bool opsz16_ = false;
     int seg_ = 0; // 0 nenhum, 1 fs, 2 gs
     int rep_ = 0; // 0, 0xF2, 0xF3
@@ -234,6 +237,7 @@ private:
 
     void step() {
         uint64_t start = s.rip;
+        start_rip_ = start;
         rex_ = 0; opsz16_ = false; seg_ = 0; rep_ = 0;
         uint8_t op;
         for (;;) {
@@ -371,9 +375,11 @@ private:
     }
 
     void imul3(int dst, int64_t a, int64_t b, int sz) {
-        __int128 full = static_cast<__int128>(a) * b;
-        int64_t r = sext(static_cast<uint64_t>(full), sz);
-        s.cf = s.of = static_cast<__int128>(r) != full;
+        int64_t hi = 0; uint64_t lo = 0;
+        kstd::imul128(a, b, hi, lo);
+        int64_t r = sext(lo, sz);
+        int64_t rhi = r < 0 ? -1LL : 0LL;
+        s.cf = s.of = (static_cast<uint64_t>(r) != lo) || (rhi != hi);
         set_reg(dst, sz, static_cast<uint64_t>(r));
     }
 
@@ -397,15 +403,19 @@ private:
                     return;
                 }
                 if (sub == 4) {
-                    unsigned __int128 p = static_cast<unsigned __int128>(get_reg(0, sz)) * v;
-                    if (sz == 8) { set_reg(0, 8, static_cast<uint64_t>(p)); set_reg(2, 8, static_cast<uint64_t>(p >> 64)); }
-                    else { set_reg(0, sz, static_cast<uint64_t>(p) & m); set_reg(2, sz, static_cast<uint64_t>(p >> (sz * 8)) & m); }
+                    uint64_t hi = 0, lo = 0;
+                    kstd::umul128(get_reg(0, sz), v, hi, lo);
+                    if (sz == 8) { set_reg(0, 8, lo); set_reg(2, 8, hi); }
+                    else { set_reg(0, sz, lo & m); set_reg(2, sz, (lo >> (sz * 8)) & m); }
                     s.cf = s.of = get_reg(2, sz) != 0;
                 } else {
-                    __int128 p = static_cast<__int128>(sext(get_reg(0, sz), sz)) * sext(v, sz);
-                    if (sz == 8) { set_reg(0, 8, static_cast<uint64_t>(p)); set_reg(2, 8, static_cast<uint64_t>(p >> 64)); }
-                    else { set_reg(0, sz, static_cast<uint64_t>(p) & m); set_reg(2, sz, static_cast<uint64_t>(p >> (sz * 8)) & m); }
-                    s.cf = s.of = static_cast<__int128>(sext(static_cast<uint64_t>(p), sz)) != p;
+                    int64_t hi = 0; uint64_t lo = 0;
+                    kstd::imul128(sext(get_reg(0, sz), sz), sext(v, sz), hi, lo);
+                    if (sz == 8) { set_reg(0, 8, lo); set_reg(2, 8, static_cast<uint64_t>(hi)); }
+                    else { set_reg(0, sz, lo & m); set_reg(2, sz, (lo >> (sz * 8)) & m); }
+                    int64_t r = sext(lo, sz);
+                    int64_t rhi = r < 0 ? -1LL : 0LL;
+                    s.cf = s.of = (static_cast<uint64_t>(r) != lo) || (rhi != hi);
                 }
                 return;
             }
@@ -419,29 +429,39 @@ private:
                     return;
                 }
                 if (sub == 6) {
-                    unsigned __int128 a = (static_cast<unsigned __int128>(get_reg(2, sz)) << (sz * 8)) | get_reg(0, sz);
                     if (sz == 8 && get_reg(2, 8) >= v) { stop = StopReason::FAULT; return; }
                     uint64_t q, r;
                     if (sz == 8) udiv128(get_reg(2, 8), get_reg(0, 8), v, q, r);
-                    else { uint64_t aa = static_cast<uint64_t>(a); q = aa / v; r = aa % v; }
+                    else { uint64_t aa = (get_reg(2, sz) << (sz * 8)) | get_reg(0, sz); q = aa / v; r = aa % v; }
                     set_reg(0, sz, q); set_reg(2, sz, r);
                 } else {
                     int64_t sv = sext(v, sz);
                     if (sz == 8) {
                         uint64_t hi = get_reg(2, 8), lo = get_reg(0, 8);
                         bool neg_a = static_cast<int64_t>(hi) < 0;
+                        if (sv == INT64_MIN_) { stop = StopReason::FAULT; return; }          // negacao de INT64_MIN estoura
                         if (neg_a) { lo = ~lo + 1; hi = ~hi + (lo == 0 ? 1 : 0); }
-                        uint64_t av = static_cast<uint64_t>(sv < 0 ? -sv : sv);
+                        uint64_t av = sv < 0 ? static_cast<uint64_t>(-sv) : static_cast<uint64_t>(sv);
                         if (hi >= av) { stop = StopReason::FAULT; return; }
                         uint64_t q, r;
                         udiv128(hi, lo, av, q, r);
-                        int64_t qs = (neg_a != (sv < 0)) ? -static_cast<int64_t>(q) : static_cast<int64_t>(q);
-                        int64_t rs = neg_a ? -static_cast<int64_t>(r) : static_cast<int64_t>(r);
+                        bool neg_q = neg_a != (sv < 0);
+                        if (q > (neg_q ? (1ULL << 63) : ((1ULL << 63) - 1))) { stop = StopReason::FAULT; return; }   // quociente nao cabe
+                        int64_t qs = static_cast<int64_t>(neg_q ? 0 - q : q);
+                        int64_t rs = static_cast<int64_t>(neg_a ? 0 - r : r);
                         set_reg(0, 8, static_cast<uint64_t>(qs)); set_reg(2, 8, static_cast<uint64_t>(rs));
                     } else {
                         int64_t a = static_cast<int64_t>((get_reg(2, sz) << (sz * 8)) | get_reg(0, sz));
                         a = sext(static_cast<uint64_t>(a), sz * 2);
-                        set_reg(0, sz, static_cast<uint64_t>(a / sv)); set_reg(2, sz, static_cast<uint64_t>(a % sv));
+                        if (sv == -1) {
+                            if (a == sext(1ULL << (sz * 16 - 1), sz * 2)) { stop = StopReason::FAULT; return; }   // INT_MIN / -1
+                            a = -a;
+                            sv = 1;
+                        }
+                        int64_t qq = a / sv, qr = a % sv;
+                        int64_t lim = static_cast<int64_t>(1) << (sz * 8 - 1);
+                        if (qq < -lim || qq >= lim) { stop = StopReason::FAULT; return; }   // quociente nao cabe
+                        set_reg(0, sz, static_cast<uint64_t>(qq)); set_reg(2, sz, static_cast<uint64_t>(qr));
                     }
                 }
                 return;
@@ -493,8 +513,14 @@ private:
                 }
             }
             if (mem->fault()) return;
+            if (rep_) {
+                s.r[1] -= 1;                                     // rcx decrementa por iteracao (retomavel)
+                if (i + 1 < count) {
+                    ++executed;                                  // cada iteracao consome orcamento
+                    if (executed >= budget_) { s.rip = start_rip_; stop = StopReason::BUDGET; return; }
+                }
+            }
         }
-        if (rep_) s.r[1] = 0;
     }
 
     void two_byte(int sz) {
@@ -552,3 +578,4 @@ private:
     }
 };
 } // namespace compat
+

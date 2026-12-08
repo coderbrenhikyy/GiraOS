@@ -272,3 +272,4 @@ inline bool build_dir(OmniFS& fs, int dir, Console& con, int* app_node = nullptr
     return true;
 }
 } // namespace apps
+

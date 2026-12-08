@@ -34,3 +34,4 @@ class Contador:
 
     def __str__(self):
         return f"{self.nome}={self.total}"
+

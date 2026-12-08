@@ -29,12 +29,37 @@ inline bool persist_to_boot_volume(OmniFS& fs, const BootInfo* info, int node) {
     return hal::write_boot_file(rel, n.content, static_cast<size_t>(n.size_bytes));
 }
 
+// Persiste bytes diretamente sob o diretorio relativo do volume de boot (ex.: "imagens", "desenho_1.png").
+inline bool persist_bytes_to_boot_volume(const BootInfo* info, const char* subdir, const char* name, const void* data, size_t size) {
+    if (!info || !hal::can_write_boot_volume() || !name || !*name) return false;
+    char rel[300];
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
+    if (subdir && *subdir) {
+        kstd::strcat_safe(rel, subdir, sizeof(rel));
+        size_t rl = kstd::strlen(rel);
+        if (rl && rel[rl - 1] != '/') kstd::strcat_safe(rel, "/", sizeof(rel));
+    }
+    kstd::strcat_safe(rel, name, sizeof(rel));
+    return hal::write_boot_file(rel, data, size);
+}
+
+// Remove um arquivo correspondente sob /disco/... no volume de boot quando gravavel.
+inline bool delete_from_boot_volume(const BootInfo* info, const char* vfs_path) {
+    if (!info || !hal::can_write_boot_volume() || !vfs_path || !kstd::starts_with(vfs_path, "/disco/")) return false;
+    char rel[300];
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
+    kstd::strcat_safe(rel, vfs_path + 7, sizeof(rel));
+    return hal::delete_boot_file(rel);
+}
+
 enum WinId : uint8_t {
     WIN_EXPLORER = 0, WIN_TASKS = 1, WIN_TERMINAL = 2, WIN_IDE = 3, WIN_PLAYER = 4,
     WIN_SETTINGS = 5, WIN_CALC = 6, WIN_NOTES = 7, WIN_CALENDAR = 8, WIN_PAINT = 9,
     WIN_IMAGES = 10, WIN_BROWSER = 11, WIN_GAME = 12, WIN_ABOUT = 13,
-    WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16, WIN_CAMERA = 17, WIN_STUDIO = 18, WIN_PLATFORM = 19, WIN_USAGE = 20,
-    WIN_COUNT = 21
+    WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16, WIN_CAMERA = 17, WIN_STUDIO = 18, WIN_PLATFORM = 19, WIN_USAGE = 20, WIN_INSTALLER = 21, WIN_CONNECT = 22,
+    WIN_VEDITOR = 23, WIN_PHOTO_EDITOR = 24,
+    WIN_CLIMA = 25, WIN_CONTATOS = 26, WIN_TELEFONE = 27, WIN_MENSAGENS = 28, WIN_LANTERNA = 29, WIN_ANCORAGEM = 30,   // v2.6
+    WIN_COUNT = 31
 };
 
 struct AppInfo {
@@ -48,12 +73,12 @@ struct AppInfo {
 
 inline const AppInfo& app_info(int id) {
     static constexpr AppInfo APPS[WIN_COUNT] = {
-        {"Arquivos", "Arquivos", "explorador pastas finder files arquivos disco", gfont::ICON_FOLDER, {96, 176, 255, 255}, {22, 104, 232, 255}, 900, 560},
+        {"Arquivos", "Arquivos", "explorador pastas gerenciador files arquivos disco", gfont::ICON_FOLDER, {96, 176, 255, 255}, {22, 104, 232, 255}, 900, 560},
         {"Monitor", "Monitor do Sistema", "tarefas processos cpu memoria desempenho task manager", gfont::ICON_CHIP, {96, 224, 150, 255}, {22, 150, 92, 255}, 760, 520},
         {"Terminal", "Terminal — GiraShell", "shell console comandos bash prompt", gfont::ICON_TERMINAL, {84, 84, 96, 255}, {24, 24, 30, 255}, 760, 460},
         {"GiraStudio", "GiraStudio — IDE", "ide codigo programar compilar editor c python javascript", gfont::ICON_CODE, {126, 116, 255, 255}, {64, 56, 214, 255}, 1180, 720},
         {"Música", "Música", "musica player audio mp3 flac ogg tocar som equalizador", gfont::ICON_MUSIC, {255, 112, 150, 255}, {228, 40, 92, 255}, 1020, 660},
-        {"Ajustes", "Configurações", "configuracoes ajustes preferencias tema papel parede rede som teclado", gfont::ICON_SETTINGS, {176, 176, 186, 255}, {98, 98, 112, 255}, 880, 600},
+        {"Configurações", "Configurações", "configuracoes ajustes preferencias tema papel parede rede som teclado", gfont::ICON_SETTINGS, {176, 176, 186, 255}, {98, 98, 112, 255}, 880, 600},
         {"Calculadora", "Calculadora", "calculadora conta matematica calc", gfont::ICON_CALCULATOR, {255, 184, 64, 255}, {240, 118, 20, 255}, 340, 520},
         {"Notas", "Notas", "notas texto editor bloco anotacoes", gfont::ICON_NOTE, {255, 222, 96, 255}, {244, 168, 28, 255}, 760, 520},
         {"Calendário", "Calendário", "calendario data agenda relogio dia mes", gfont::ICON_CALENDAR, {255, 106, 96, 255}, {222, 48, 52, 255}, 760, 560},
@@ -70,6 +95,17 @@ inline const AppInfo& app_info(int id) {
         {"Estúdio", "Estúdio — criação musical", "musica estudio compor daw piano roll sequenciador sintetizador trautonio bateria mixer wav", gfont::ICON_PIANO, {255, 140, 200, 255}, {150, 60, 220, 255}, 1240, 760},
         {"Pipo", "Pipo e o Vale dos Ventos", "jogo plataforma pipo pular aventura 2.5d fases", gfont::ICON_GAMEPAD, {120, 220, 255, 255}, {40, 120, 230, 255}, 1100, 640},
         {"Tempo de uso", "Tempo de uso e companheiro", "tempo de uso bem-estar limite pausa ganso companheiro gaspar mascote", gfont::ICON_HOURGLASS, {140, 230, 190, 255}, {30, 150, 120, 255}, 820, 680},
+        {"Instalar SO", "Instalar GiraOS Elite", "instalar instalador disco ssd nvme sata gpt fat32 efi setup", gfont::ICON_DOWNLOAD, {88, 190, 255, 255}, {28, 92, 224, 255}, 980, 660},
+        {"Conectividade", "Central de Conectividade", "bateria energia wifi wi-fi rede bluetooth radio fm am estacao icecast tv televisao iptv canal hls m3u sintonizador",
+         gfont::ICON_WIFI, {120, 200, 255, 255}, {60, 90, 230, 255}, 1180, 760},
+        {"Editor de Vídeo", "Editor de Vídeo", "video edicao editor montagem multicam cor grading exportar mp4", gfont::ICON_FILM, {74, 127, 165, 255}, {30, 52, 68, 255}, 1280, 780},
+        {"Editor de Foto", "Editor de Foto", "foto edicao editor revelacao cor upscaling retoque", gfont::ICON_IMAGE, {150, 150, 160, 255}, {60, 60, 70, 255}, 1280, 780},
+        {"Clima", "Clima — Fusão GiraOS", "clima tempo previsao chuva temperatura alerta inmet vento umidade meteorologia", gfont::ICON_WEATHER, {110, 190, 255, 255}, {30, 100, 220, 255}, 1060, 720},
+        {"Contatos", "Contatos", "contatos agenda pessoas telefone email icloud google carddav vcard csv importar exportar", gfont::ICON_CONTACTS, {255, 170, 110, 255}, {226, 96, 50, 255}, 940, 640},
+        {"Telefone", "Telefone", "telefone ligar chamada discador teclado historico ussd recarga saldo", gfont::ICON_PHONE, {110, 230, 140, 255}, {30, 170, 80, 255}, 760, 680},
+        {"Mensagens", "Mensagens", "mensagens sms rcs chat conversa texto giralink", gfont::ICON_MESSAGE, {120, 230, 150, 255}, {36, 160, 90, 255}, 980, 680},
+        {"Lanterna", "Lanterna", "lanterna luz flash led sos estroboscopio", gfont::ICON_FLASHLIGHT, {255, 220, 120, 255}, {230, 150, 30, 255}, 560, 600},
+        {"Ancoragem", "Ancoragem e Roteador", "hotspot roteador ancoragem compartilhar internet tethering usb bluetooth wifi dados moveis 4g 5g operadora chip", gfont::ICON_HOTSPOT, {150, 140, 255, 255}, {80, 60, 220, 255}, 980, 680},
     };
     return APPS[(id >= 0 && id < WIN_COUNT) ? id : 0];
 }
@@ -124,3 +160,4 @@ protected:
     void redraw() const { if (env_.desk) env_.desk->request_redraw(); }
     AppEnv env_{};
 };
+

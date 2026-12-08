@@ -23,6 +23,8 @@
 #include "../../kernel/kmath.hpp"
 #include "../../kernel/media/source.hpp"
 #include "../../kernel/media/h264_enc.hpp"
+#include "../../kernel/media/fx.hpp"
+#include "../../kernel/photo/ciencia26.hpp"
 #include "../../kernel/media/mp4.hpp"
 #include "../../kernel/audio/flac_enc.hpp"
 #include "../../kernel/audio/player.hpp"
@@ -273,6 +275,7 @@ struct Clip {
     int32_t fade_in = 0, fade_out = 0;  // audio (quadros)
     int16_t speed = 100;                // %, 25..400 (o audio acompanha, com mudanca de tom)
     bool    muted = false;
+    bool    estab = false;              // v2.6: estabilizacao (tabela por fonte, RTS)
     float   volume = 1.0f;              // 0..2
     float   opacity = 1.0f, scale = 0.42f, px = 0.80f, py = -0.75f;   // V2: imagem sobre imagem
     Grade   grade{};
@@ -296,7 +299,7 @@ inline uint32_t mix_px(uint32_t a, uint32_t b, int32_t t256) {
 class RevelaApp final : public App {
 public:
     enum Page : uint8_t { P_CLIP = 0, P_COLOR = 1, P_FILM = 2, P_EXPORT = 3 };
-    enum Scope : uint8_t { S_WAVE = 0, S_VECTOR = 1, S_HIST = 2 };
+    enum Scope : uint8_t { S_WAVE = 0, S_VECTOR = 1, S_HIST = 2, S_PARADE = 3 };
     enum Fmt : uint8_t { F_MP4 = 0, F_GVQ = 1, F_WAV = 2, F_FLAC = 3 };
     static constexpr int MAXSRC = 24, MAXCLIPS = 64, UNDO = 32;
 
@@ -339,6 +342,13 @@ public:
     // edicao
     int  add_media(int node, int track = -1, int32_t at = -1);
     bool split_at_playhead();
+    int  detectar_cortes();          // v2.6: divide o clipe nos cortes de cena (twin comparison)
+    bool alternar_estab();           // v2.6: estabiliza o clipe (estimate_shift + Kalman RTS)
+    bool analisar_estab(int src);
+    struct Estab { float* cx = nullptr; float* cy = nullptr; int n = 0; float zoom = 1.0f; float tremor = 0, residual = 0;
+                   void release() { if (cx) kfree(cx); if (cy) kfree(cy); cx = cy = nullptr; n = 0; } };
+    Estab estab_[24]{};
+    const Estab* estab_de(int src) const { return src >= 0 && src < 24 && estab_[src].n ? &estab_[src] : nullptr; }
     bool delete_selected(bool ripple = true);
     bool nudge_selected(int dir);                       // troca de lugar com o vizinho (reorganizar)
     bool move_selected_to(int32_t start);
@@ -376,7 +386,7 @@ private:
         C_PLAY = 1, C_PREV, C_NEXT, C_START, C_END, C_COMPARE, C_RULER, C_PAGE = 10, C_SCOPE = 20,
         C_WHEEL = 100, C_WHEEL_M = 110, C_WHEEL_R = 120, C_PARAM = 130, C_STOCK = 160, C_FPARAM = 170, C_PRINT = 190,
         C_EXP_LUT = 200, C_EXP_FRAME, C_EXPORT, C_RESET_ALL, C_COPY_GRADE, C_CANCEL, C_SAVE, C_UNDO, C_REDO,
-        C_SPLIT = 220, C_DELETE, C_LEFT, C_RIGHT, C_ZIN, C_ZOUT, C_ZFIT, C_TO_V2, C_TO_V1, C_TO_A, C_DUP, C_MUTE,
+        C_SPLIT = 220, C_DELETE, C_LEFT, C_RIGHT, C_ZIN, C_ZOUT, C_ZFIT, C_TO_V2, C_TO_V1, C_TO_A, C_DUP, C_MUTE, C_CORTES, C_ESTAB,
         C_TR = 240, C_FMT = 250, C_RES = 260, C_QUAL = 270, C_FPS = 280, C_TMUTE = 290, C_ISL = 300,
         C_TLBG = 400, C_CLIP = 1000, C_TRIM_L = 1100, C_TRIM_R = 1200, C_MEDIA = 1300
     };
@@ -388,15 +398,16 @@ private:
     int open_source(int node) {
         int s = find_source(node);
         if (s >= 0 && lib_[s].alive()) return s;
-        if (s >= 0) lib_[s].release();
+        if (s >= 0) { lib_[s].release(); estab_[s].release(); }
         if (s < 0) for (int i = 0; i < MAXSRC; ++i) if (!lib_[i].valid() && !source_in_use(i)) { s = i; break; }
         if (s < 0) { gc_sources(); for (int i = 0; i < MAXSRC; ++i) if (!lib_[i].valid()) { s = i; break; } }
         if (s < 0) return -1;
+        estab_[s].release();
         if (!lib_[s].open(*env_.fs, node, ++src_uid_)) { last_err_ = lib_[s].error; lib_[s].release(); return -1; }
         return s;
     }
     bool source_in_use(int s) const { for (const auto& c : clip_) if (c.used && c.src == s) return true; return false; }
-    void gc_sources() { for (int i = 0; i < MAXSRC; ++i) if (lib_[i].valid() && !source_in_use(i)) lib_[i].release(); }
+    void gc_sources() { for (int i = 0; i < MAXSRC; ++i) if (lib_[i].valid() && !source_in_use(i)) { lib_[i].release(); estab_[i].release(); } }
     double src_seconds(const revela::Clip& c, int32_t local) const { return (c.in + static_cast<double>(local) * c.speed / 100.0) / fps(); }
     // quantos quadros do projeto a fonte ainda tem a partir de 'in' (velocidade 100%); fotos: sem limite
     int32_t src_room(const revela::Clip& c) const {
@@ -600,6 +611,8 @@ private:
     // controles com area de arrasto
     Rect wheel_r_[3]{}, wheel_m_r_[3]{}, param_r_[8]{}, fparam_r_[8]{}, isl_r_[ISL]{};
     int32_t media_scroll_ = 0;
+    int     shuttle_ = 1;                   // velocidade J/K/L (-2, -1, 1, 2)
+    int32_t in_mark_ = -1, out_mark_ = -1;  // marcadores de loop I / O
     char out_path_[128] = "";
 };
 
@@ -704,6 +717,105 @@ inline bool RevelaApp::split_at_playhead() {
     clip_[ni] = b;
     sel_ = ni;
     touch();
+    return true;
+}
+// ======================================================================= v2.6: cortes e estabilizacao
+// Corta o clipe selecionado (ou o da agulha em V1) em cada corte seco de cena.
+// Analise nos proxies (rapida); dissolves sao relatados, nao cortados.
+inline int RevelaApp::detectar_cortes() {
+    int ci = sel_ >= 0 && clip_[sel_].used && revela::is_video_track(clip_[sel_].track) ? sel_ : clip_at(revela::V1, head_);
+    if (ci < 0 || clip_[ci].src < 0 || lib_[clip_[ci].src].kind == media::Kind::IMAGE) { notify("Selecione um clipe de vídeo", Tone::WARN); return 0; }
+    ciencia::DetectorCortes det; det.reset();
+    const revela::Clip c0 = clip_[ci];
+    for (int32_t l = 0; l <= c0.len; ++l) {
+        img::Image hold;
+        const img::Image* im = frame_of(c0, l < c0.len ? l : c0.len - 1, true, hold);
+        if (im && im->px) det.quadro(ciencia::assinatura(im->px, im->w, im->h));
+        hold.release();
+    }
+    int feitos = 0;
+    if (det.ncortes) {
+        push_undo();
+        int32_t salva_head = head_;
+        for (int i = det.ncortes - 1; i >= 0; --i) {        // de tras para frente: os indices continuam validos
+            int32_t t = c0.start + det.cortes[i];
+            if (t <= c0.start || t >= c0.start + c0.len) continue;
+            sel_ = ci; head_ = t;
+            int ni = alloc_clip(); if (ni < 0) break;
+            revela::Clip& a = clip_[ci]; revela::Clip b = a;
+            int32_t cut = t - a.start;
+            b.start = t; b.len = a.len - cut; b.in = a.in + cut * a.speed / 100; b.tr = revela::TR_NONE; b.uid = ++clip_uid_; b.fade_in = 0;
+            a.len = cut; a.fade_out = 0; clip_[ni] = b;
+            ++feitos;
+        }
+        head_ = salva_head; sel_ = ci;
+        touch();
+    }
+    char m[128] = "";
+    kstd::cat_u64(m, static_cast<uint64_t>(feitos), sizeof(m));
+    kstd::strcat_safe(m, feitos == 1 ? " corte de cena encontrado" : " cortes de cena encontrados", sizeof(m));
+    if (det.ngrad) { kstd::strcat_safe(m, "; ", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(det.ngrad), sizeof(m)); kstd::strcat_safe(m, det.ngrad == 1 ? " transição gradual (mantida)" : " transições graduais (mantidas)", sizeof(m)); }
+    notify(m, feitos ? Tone::OK : Tone::NORMAL);
+    return feitos;
+}
+inline bool RevelaApp::analisar_estab(int src) {
+    if (src < 0 || src >= MAXSRC || !lib_[src].valid() || lib_[src].kind == media::Kind::IMAGE) return false;
+    media::Source& S = lib_[src];
+    int n = S.frames; if (n < 2) return false; if (n > 4000) n = 4000;
+    Estab& e = estab_[src]; e.release();
+    float* zx = static_cast<float*>(kmalloc(sizeof(float) * 4 * static_cast<size_t>(n)));
+    uint32_t* prev = nullptr; int32_t pw = 0, ph = 0;
+    if (!zx) return false;
+    float* zy = zx + n; float* sx = zy + n; float* sy = sx + n;
+    float ax = 0, ay = 0, escala = 1.0f, conf_soma = 0;
+    for (int f = 0; f < n; ++f) {
+        const img::Image* im = S.proxy(f);
+        if (!im || !im->px) { zx[f] = ax; zy[f] = ay; continue; }
+        if (!prev) { pw = im->w; ph = im->h; prev = static_cast<uint32_t*>(kmalloc(static_cast<size_t>(pw) * ph * 4)); if (!prev) break; escala = static_cast<float>(S.w) / static_cast<float>(pw); }
+        else if (im->w == pw && im->h == ph) {
+            int32_t dx = 0, dy = 0; float cf = 0;
+            int32_t ms = kstd::clamp_i32(pw / 24, 2, 8);
+            if (vfx::estimate_shift(prev, im->px, pw, ph, ms, dx, dy, cf) && cf > 0.05f) { ax -= static_cast<float>(dx); ay -= static_cast<float>(dy); conf_soma += cf; }
+        }
+        if (im->w == pw && im->h == ph) for (size_t i = 0, k = static_cast<size_t>(pw) * ph; i < k; ++i) prev[i] = im->px[i];
+        zx[f] = ax; zy[f] = ay;
+    }
+    if (prev) kfree(prev);
+    bool ok = ciencia::suavizar_rts(zx, n, 0.002f, 4.0f, sx) && ciencia::suavizar_rts(zy, n, 0.002f, 4.0f, sy);
+    if (ok) {
+        e.cx = static_cast<float*>(kmalloc(sizeof(float) * static_cast<size_t>(n)));
+        e.cy = static_cast<float*>(kmalloc(sizeof(float) * static_cast<size_t>(n)));
+        if (!e.cx || !e.cy) { e.release(); ok = false; }
+    }
+    if (ok) {
+        float mgx = 0.05f * pw, mgy = 0.05f * ph;   // margem de recorte: 5% por lado
+        double t2 = 0, r2 = 0;
+        for (int f = 0; f < n; ++f) {
+            float cx = ciencia::cf_clamp(sx[f] - zx[f], -mgx, mgx), cy = ciencia::cf_clamp(sy[f] - zy[f], -mgy, mgy);
+            e.cx[f] = cx * escala; e.cy[f] = cy * escala;
+            if (f) { float jx = zx[f] - zx[f - 1], jy = zy[f] - zy[f - 1]; float kx = sx[f] - sx[f - 1], ky = sy[f] - sy[f - 1]; t2 += jx * jx + jy * jy; r2 += kx * kx + ky * ky; }
+        }
+        e.n = n; e.zoom = 1.0f / 0.90f;
+        e.tremor = static_cast<float>(kmath::sqrt(t2 / (n - 1)) * escala); e.residual = static_cast<float>(kmath::sqrt(r2 / (n - 1)) * escala);
+    }
+    kfree(zx);
+    (void)conf_soma;
+    return ok;
+}
+inline bool RevelaApp::alternar_estab() {
+    revela::Clip* c = sel_clip();
+    if (!c || !revela::is_video_track(c->track) || c->src < 0 || lib_[c->src].kind == media::Kind::IMAGE) { notify("Selecione um clipe de vídeo", Tone::WARN); return false; }
+    push_undo();
+    if (c->estab) { c->estab = false; touch(); notify("Estabilização desligada", Tone::NORMAL); return true; }
+    if (!estab_de(c->src) && !analisar_estab(c->src)) { notify("Não foi possível analisar o movimento (memória ou quadros)", Tone::ERR); return false; }
+    c->estab = true; touch();
+    const Estab* e = estab_de(c->src);
+    char m[128] = "Estabilizado: tremor ";
+    kstd::cat_u64(m, static_cast<uint64_t>(e->tremor * 10 + 0.5f) / 10, sizeof(m)); kstd::strcat_safe(m, ",", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(e->tremor * 10 + 0.5f) % 10, sizeof(m));
+    kstd::strcat_safe(m, " px/quadro -> ", sizeof(m));
+    kstd::cat_u64(m, static_cast<uint64_t>(e->residual * 10 + 0.5f) / 10, sizeof(m)); kstd::strcat_safe(m, ",", sizeof(m)); kstd::cat_u64(m, static_cast<uint64_t>(e->residual * 10 + 0.5f) % 10, sizeof(m));
+    kstd::strcat_safe(m, " (Kalman RTS, recorte 5%)", sizeof(m));
+    notify(m, Tone::OK);
     return true;
 }
 inline bool RevelaApp::delete_selected(bool ripple_v1) {
@@ -855,6 +967,12 @@ inline void RevelaApp::place(const img::Image& im, uint32_t* dst, int32_t W, int
         float tt = c.len > 1 ? revela::clampf(static_cast<float>(local) / (c.len - 1), 0, 1) : 0;
         s /= 1.0f + 0.10f * tt;
         cx += im.w * 0.04f * (tt - 0.5f);
+    }
+    if (c.estab && lib_[c.src].kind != media::Kind::IMAGE) {
+        if (const Estab* e = estab_de(c.src)) {
+            int32_t f = lib_[c.src].frame_at(src_seconds(c, local));
+            if (f >= 0 && f < e->n) { cx += e->cx[f]; cy += e->cy[f]; s /= e->zoom; }
+        }
     }
     float wx = 0, wy = 0, br = 1.0f;
     if (fx && film_.amount > 0) {
@@ -1208,8 +1326,23 @@ inline void RevelaApp::tick(uint64_t now_ms) {
     if (job_) { step_export(job_->W >= 1280 ? 1 : 3); return; }   // poucos quadros por tique: a interface segue respondendo
     if (!playing_) return;
     if (!play_t0_) { play_t0_ = now_ms; return; }
-    int32_t f = play_from_ + static_cast<int32_t>((now_ms - play_t0_) * static_cast<uint64_t>(fps()) / 1000);
-    if (f >= total_frames()) { head_ = kstd::max_i32(0, total_frames() - 1); stop_play(); dirty_frame_ = true; return; }
+    int32_t sp = shuttle_ == 0 ? 1 : shuttle_;
+    int64_t delta = static_cast<int64_t>((now_ms - play_t0_) * static_cast<uint64_t>(fps()) / 1000) * sp;
+    int32_t f = play_from_ + static_cast<int32_t>(delta);
+    int32_t total = total_frames();
+    if (in_mark_ >= 0 && out_mark_ > in_mark_ && out_mark_ < total) {
+        if (sp > 0 && f > out_mark_) {
+            head_ = in_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true;
+            if (sp == 1) { restart_audio(); play_t0_ = now_ms; }
+            return;
+        }
+        if (sp < 0 && f < in_mark_) {
+            head_ = out_mark_; play_from_ = head_; play_t0_ = now_ms; dirty_frame_ = true;
+            return;
+        }
+    }
+    if (sp > 0 && f >= total) { head_ = kstd::max_i32(0, total - 1); stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }
+    if (sp < 0 && f <= 0) { head_ = 0; stop_play(); shuttle_ = 1; dirty_frame_ = true; return; }
     if (f != head_) { head_ = f; dirty_frame_ = true; }
 }
 
@@ -1468,7 +1601,7 @@ inline bool RevelaApp::save_project(char* path, size_t pn) {
         fx(c.volume); fx(c.opacity); fx(c.scale); fx(c.px); fx(c.py);
         const revela::Grade& g = c.grade;
         for (int k = 0; k < 3; ++k) { fx(g.lift[k]); fx(g.gamma[k]); fx(g.gain[k]); }
-        fx(g.lift_m); fx(g.gamma_m); fx(g.gain_m); fx(g.exposure); fx(g.temp); fx(g.tint); fx(g.contrast); fx(g.pivot); fx(g.sat);
+        fx(g.lift_m); fx(g.gamma_m); fx(g.gain_m); fx(g.exposure); fx(g.temp); fx(g.tint); fx(g.contrast); fx(g.pivot); fx(g.sat); num(c.estab);
         b.push('\n');
     }
     bool ok = write_out("/usuarios/admin/Videos", "projeto_", ".revela", b.data, b.size, out_path_) >= 0;
@@ -1528,6 +1661,7 @@ inline bool RevelaApp::load_project(int node) {
             for (int k = 0; k < 3; ++k) { c.grade.lift[k] = rf(); c.grade.gamma[k] = rf(); c.grade.gain[k] = rf(); }
             c.grade.lift_m = rf(); c.grade.gamma_m = rf(); c.grade.gain_m = rf(); c.grade.exposure = rf(); c.grade.temp = rf(); c.grade.tint = rf();
             c.grade.contrast = rf(); c.grade.pivot = rf(); c.grade.sat = rf();
+            c.estab = rd() != 0;
             c.uid = ++clip_uid_;
             if (ci >= 0 && src >= 0 && src < MAXSRC && remap[src] >= 0 && c.len > 0 && c.start >= 0) { c.src = static_cast<int8_t>(remap[src]); clip_[ci] = c; ++loaded; }
         }
@@ -1540,6 +1674,7 @@ inline bool RevelaApp::load_project(int node) {
     fit_ = true;
     dirty_frame_ = true;
     redraw();
+    for (int i = 0; i < MAXCLIPS; ++i) if (clip_[i].used && clip_[i].estab && clip_[i].src >= 0 && !estab_de(clip_[i].src)) analisar_estab(clip_[i].src);
     return loaded > 0;
 }
 inline bool RevelaApp::open_node(int node) {
@@ -1564,11 +1699,31 @@ inline bool RevelaApp::key(const InputEvent& ev) {
         if (ctrl && c == 's') { save_project(nullptr, 0); return true; }
         if (ctrl && c == 'd') { duplicate_selected(); return true; }
         if (ctrl) return false;
-        if (ev.cp == ' ') { set_playing(!playing_); return true; }
+        if (ev.cp == ' ') { shuttle_ = 1; set_playing(!playing_); return true; }
         if (c == 's' || c == 'b') { split_at_playhead(); return true; }
         if (c == 'c') { set_compare(!compare_); return true; }
-        if (c == 'k') { stop_play(); return true; }
-        if (c == 'l') { play(); return true; }
+        if (c == 'i') { in_mark_ = head_; if (out_mark_ >= 0 && out_mark_ <= in_mark_) out_mark_ = -1; redraw(); return true; }
+        if (c == 'o') { out_mark_ = head_; if (in_mark_ < 0 || in_mark_ >= out_mark_) in_mark_ = 0; redraw(); return true; }
+        if (c == 'x' && shift) { in_mark_ = out_mark_ = -1; redraw(); return true; }
+        if (c == 'k') { shuttle_ = 1; stop_play(); return true; }
+        if (c == 'j') {
+            if (!playing_) { shuttle_ = -1; play(); if (audio_on_ && pl_) { pl_->stop(); audio_on_ = false; } }
+            else {
+                shuttle_ = shuttle_ > 1 ? 1 : (shuttle_ == 1 ? -1 : -2);
+                play_from_ = head_; play_t0_ = now_;
+                if (audio_on_ && pl_) { pl_->stop(); audio_on_ = false; }
+            }
+            redraw(); return true;
+        }
+        if (c == 'l') {
+            if (!playing_) { shuttle_ = 1; play(); }
+            else {
+                shuttle_ = shuttle_ < -1 ? -1 : (shuttle_ == -1 ? 1 : 2);
+                play_from_ = head_; play_t0_ = now_;
+                if (shuttle_ != 1 && audio_on_ && pl_) { pl_->stop(); audio_on_ = false; }
+            }
+            redraw(); return true;
+        }
         return false;
     }
     int32_t step = shift ? fps() : 1;
@@ -1599,7 +1754,7 @@ inline void RevelaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     auto mark = [this, gi]() { if (gi >= 0) ++clip_[gi].gver; ++edit_seq_; dirty_frame_ = true; };
     revela::Clip* sc = sel_clip();
     switch (ctrl) {
-        case C_PLAY: set_playing(!playing_); return;
+        case C_PLAY: shuttle_ = 1; set_playing(!playing_); return;
         case C_PREV: if (playing_) stop_play(); seek(head_ - 1); return;
         case C_NEXT: if (playing_) stop_play(); seek(head_ + 1); return;
         case C_START: seek(0); return;
@@ -1628,13 +1783,15 @@ inline void RevelaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         case C_TO_V1: if (first) { set_track(revela::V1); } return;
         case C_TO_A: if (first && sc) { set_track(sc->track == revela::A1 ? revela::A2 : revela::A1); } return;
         case C_MUTE: if (first && sc) { push_undo(); sc->muted = !sc->muted; touch(); } return;
+        case C_CORTES: if (first) detectar_cortes(); return;
+        case C_ESTAB: if (first) alternar_estab(); return;
         case C_PRINT: if (first) { film_.print = !film_.print; ++film_ver_; ++edit_seq_; dirty_frame_ = true; } return;
         case C_RESET_ALL: if (first && g) { *g = revela::Grade{}; mark(); } return;
         case C_COPY_GRADE: if (first && g) { for (auto& c : clip_) if (c.used && revela::is_video_track(c.track)) { c.grade = *g; ++c.gver; } ++edit_seq_; dirty_frame_ = true; } return;
         default: break;
     }
     if (ctrl >= C_PAGE && ctrl < C_PAGE + 4) { page_ = static_cast<Page>(ctrl - C_PAGE); return; }
-    if (ctrl >= C_SCOPE && ctrl < C_SCOPE + 3) { scope_ = static_cast<Scope>(ctrl - C_SCOPE); dirty_frame_ = true; return; }
+    if (ctrl >= C_SCOPE && ctrl < C_SCOPE + 4) { scope_ = static_cast<Scope>(ctrl - C_SCOPE); dirty_frame_ = true; return; }
     if (ctrl >= C_TR && ctrl < C_TR + static_cast<int32_t>(revela::TR_COUNT)) { if (first) { set_transition(ctrl - C_TR, 0); } return; }
     if (ctrl >= C_FMT && ctrl < C_FMT + 4) { fmt_ = static_cast<uint8_t>(ctrl - C_FMT); return; }
     if (ctrl >= C_RES && ctrl < C_RES + 4) { res_i_ = static_cast<uint8_t>(ctrl - C_RES); return; }
@@ -2027,12 +2184,12 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
     Compositor& g = *ui.g;
     g.fill_rect(r, rgba(26, 26, 31));
     g.vline(r.x, r.y, r.bottom(), rgba(255, 255, 255, 14));
-    static constexpr const char* SC[3] = {"Onda", "Vetor", "Histog."};
-    Rect seg = {r.x + ui.px(12), r.y + ui.px(10), r.w - ui.px(24), ui.px(28)};
+    static constexpr const char* SC[4] = {"Onda", "Vetor", "Hist.", "Parade"};
+    Rect seg = {r.x + ui.px(10), r.y + ui.px(10), r.w - ui.px(20), ui.px(28)};
     g.fill_round(seg, ui.px(7), rgba(255, 255, 255, 14));
-    int32_t w3 = seg.w / 3;
-    for (int i = 0; i < 3; ++i) {
-        Rect c = {seg.x + i * w3 + ui.px(2), seg.y + ui.px(2), w3 - ui.px(4), seg.h - ui.px(4)};
+    int32_t w4 = seg.w / 4;
+    for (int i = 0; i < 4; ++i) {
+        Rect c = {seg.x + i * w4 + ui.px(2), seg.y + ui.px(2), w4 - ui.px(4), seg.h - ui.px(4)};
         bool hv = ui.hot(c, Hit::APP, app_ctrl(WIN_REVELA, C_SCOPE + i));
         if (scope_ == i) g.fill_round(c, ui.px(5), rgba(255, 255, 255, 38));
         else if (hv) g.fill_round(c, ui.px(5), rgba(255, 255, 255, 14));
@@ -2048,12 +2205,17 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
     if (!scope_px_) return;
     g.blit(sr.x, sr.y, scope_px_, sw_, sh_, sw_);
     int32_t aw = kstd::min_i32(sw_, 512), ah = kstd::min_i32(sh_, 320);
-    if (scope_ == S_WAVE) {
+    if (scope_ == S_WAVE || scope_ == S_PARADE) {
         for (int k = 0; k <= 4; ++k) {
             int32_t y = sr.y + (ah - 1) * k / 4;
             g.hline(sr.x, sr.x + aw, y, rgba(255, 255, 255, 30));
             char lb[8] = ""; kstd::cat_u64(lb, static_cast<uint64_t>(100 - k * 25), sizeof(lb));
             g.text(sr.x + ui.px(2), y - ui.px(6), lb, rgba(255, 255, 255, 90), ui.font(Font{9, Weight::REGULAR, false}));
+        }
+        if (scope_ == S_PARADE) {
+            int32_t cw = aw / 3;
+            g.vline(sr.x + cw, sr.y, sr.y + ah, rgba(255, 255, 255, 28));
+            g.vline(sr.x + cw * 2, sr.y, sr.y + ah, rgba(255, 255, 255, 28));
         }
     } else if (scope_ == S_VECTOR) {
         int32_t sz = kstd::min_i32(aw, ah);
@@ -2075,9 +2237,10 @@ inline void RevelaApp::render_scopes(Ui& ui, Rect r) {
         gfont::sincos_deg(123.0f, sn, cs);
         g.line(cx, cy, cx + cs * R, cy - sn * R, 1.0f, rgba(255, 200, 150, 60));
     }
-    char lm[48] = "Luma média ";
+    char lm[80] = "Luma média ";
     kstd::cat_u64(lm, luma_mean_ * 100 / 255, sizeof(lm));
     kstd::strcat_safe(lm, " IRE", sizeof(lm));
+    if (in_mark_ >= 0 && out_mark_ > in_mark_) kstd::strcat_safe(lm, " · Loop I/O", sizeof(lm));
     g.text(sr.x, r.bottom() - ui.px(22), lm, rgba(150, 150, 160), ui.font(Type::caption));
 }
 
@@ -2090,6 +2253,7 @@ inline void RevelaApp::compute_scopes() {
     uint64_t lsum = 0;
     int32_t step = kstd::max_i32(1, (pw_ * ph_) / 60000);
     uint32_t hist[3][256]{};
+    int32_t cw = kstd::max_i32(1, aw / 3);
     for (int32_t i = 0; i < pw_ * ph_; i += step) {
         uint32_t p = prev_[i];
         int32_t r = (p >> 16) & 255, gg = (p >> 8) & 255, b = p & 255;
@@ -2100,6 +2264,15 @@ inline void RevelaApp::compute_scopes() {
             int32_t x = (i % pw_) * aw / pw_;
             int32_t y = (255 - l) * (ah - 1) / 255;
             acc[y * aw + x]++;
+        } else if (scope_ == S_PARADE) {
+            int32_t cx = (i % pw_) * cw / pw_;
+            if (cx >= cw) cx = cw - 1;
+            int32_t yr = (255 - r) * (ah - 1) / 255;
+            int32_t yg = (255 - gg) * (ah - 1) / 255;
+            int32_t yb = (255 - b) * (ah - 1) / 255;
+            acc[yr * aw + cx]++;
+            if (cw + cx < aw) acc[yg * aw + cw + cx]++;
+            if (cw * 2 + cx < aw) acc[yb * aw + cw * 2 + cx]++;
         } else if (scope_ == S_VECTOR) {
             int32_t cb = (-43 * r - 85 * gg + 128 * b) >> 8, cr = (128 * r - 107 * gg - 21 * b) >> 8;
             int32_t sz = kstd::min_i32(aw, ah);
@@ -2136,8 +2309,15 @@ inline void RevelaApp::compute_scopes() {
             uint32_t a = acc[y * aw + x];
             if (!a) continue;
             float v = revela::clampf(0.25f + 0.75f * gfont::fsqrt(static_cast<float>(a) / mx), 0, 1);
-            uint32_t gch = static_cast<uint32_t>(v * 235.0f), rb = static_cast<uint32_t>(v * 150.0f);
-            scope_px_[y * sw_ + x] = 0xFF000000u | (rb << 16) | (gch << 8) | (rb + 20 > 255 ? 255 : rb + 20);
+            if (scope_ == S_PARADE) {
+                uint32_t hi = static_cast<uint32_t>(v * 245.0f), lo = static_cast<uint32_t>(v * 56.0f);
+                if (x < cw) scope_px_[y * sw_ + x] = 0xFF000000u | (hi << 16) | (lo << 8) | lo;
+                else if (x < cw * 2) scope_px_[y * sw_ + x] = 0xFF000000u | (lo << 16) | (hi << 8) | lo;
+                else scope_px_[y * sw_ + x] = 0xFF000000u | (lo << 16) | (lo << 8) | hi;
+            } else {
+                uint32_t gch = static_cast<uint32_t>(v * 235.0f), rb = static_cast<uint32_t>(v * 150.0f);
+                scope_px_[y * sw_ + x] = 0xFF000000u | (rb << 16) | (gch << 8) | (rb + 20 > 255 ? 255 : rb + 20);
+            }
         }
 }
 
@@ -2150,7 +2330,8 @@ inline void RevelaApp::render_timeline(Ui& ui, Rect r) {
     int32_t bh = ui.px(28), by = r.y + ui.px(6), bx = r.x + ui.px(10);
     struct B { const char* l; int32_t c; uint16_t ic; };
     revela::Clip* sc = sel_clip();
-    const B tools[] = {{"Dividir", C_SPLIT, gfont::ICON_SPLIT}, {"Excluir", C_DELETE, gfont::ICON_TRASH}, {"Duplicar", C_DUP, gfont::ICON_COPY}};
+    const B tools[] = {{"Dividir", C_SPLIT, gfont::ICON_SPLIT}, {"Excluir", C_DELETE, gfont::ICON_TRASH}, {"Duplicar", C_DUP, gfont::ICON_COPY},
+                       {"Cortes de cena", C_CORTES, gfont::ICON_FILM}, {sc && sc->estab ? "Estabilizado" : "Estabilizar", C_ESTAB, gfont::ICON_APERTURE}};
     for (const B& b : tools) {
         int32_t w = g.text_width(b.l, ui.font(Type::caption)) + ui.px(40);
         ui.button({bx, by, w, bh}, b.l, Hit::APP, app_ctrl(WIN_REVELA, b.c), Ui::Btn::SUBTLE, b.ic);
@@ -2601,3 +2782,4 @@ inline void RevelaApp::render_export(Ui& ui, Rect r) {
         g.text(card.x + ui.px(14), card.y + ui.px(54), m, rgba(150, 200, 150), ui.font(Type::caption), card.w - ui.px(28));
     }
 }
+

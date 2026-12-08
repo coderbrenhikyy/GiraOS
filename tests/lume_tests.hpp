@@ -620,3 +620,4 @@ void test_lume_showcase(Sim& s) {
     CHECK(kheap().check(), "lume: heap integro");
     close_all();
 }
+

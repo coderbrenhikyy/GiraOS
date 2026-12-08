@@ -40,13 +40,19 @@ public:
         };
 
         uint64_t best_base = 0, best_bytes = 0;
-        for (uint32_t i = 0; i < info.region_count; ++i) {
+        const uint32_t rcount = info.region_count > MAX_MEM_REGIONS
+            ? static_cast<uint32_t>(MAX_MEM_REGIONS)
+            : info.region_count;
+        for (uint32_t i = 0; i < rcount; ++i) {
             if (!info.regions[i].usable) continue;
+            const uint64_t rbase = info.regions[i].base;
+            const uint64_t rpages = info.regions[i].pages;
+            if (rpages == 0 || rpages > (~uint64_t{0} - rbase) / PAGE_SIZE) continue;
             // Subtrai todas as exclusoes, gerando ate MAX_PIECES pedacos livres.
             constexpr int MAX_PIECES = 16;
             Range pieces[MAX_PIECES];
             int n = 1;
-            pieces[0] = {info.regions[i].base, info.regions[i].base + info.regions[i].pages * PAGE_SIZE};
+            pieces[0] = {rbase, rbase + rpages * PAGE_SIZE};
             for (const Range& ex : excl) {
                 if (ex.end <= ex.start) continue;
                 int m = n;
@@ -88,6 +94,7 @@ public:
     void* alloc(size_t size, size_t align = 64, bool zero = true) {
         if (!heap_base_ || size == 0) return nullptr;
         if (align == 0 || (align & (align - 1)) != 0) align = 64; // exige potencia de 2
+        if (heap_offset_ > ~static_cast<size_t>(0) - (align - 1)) return nullptr;
         size_t aligned = (heap_offset_ + (align - 1)) & ~(align - 1);
         if (aligned > heap_cap_ || size > heap_cap_ - aligned) return nullptr;
         void* ptr = heap_base_ + aligned;
@@ -170,3 +177,4 @@ private:
     size_t   heap_offset_  = 0;
     size_t   peak_         = 0;
 };
+

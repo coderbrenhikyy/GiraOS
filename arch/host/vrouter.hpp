@@ -174,6 +174,7 @@ private:
         uint8_t  small[2048] = {};
         size_t   small_len = 0;
         bool     big = false;
+        const uint8_t* ext = nullptr;     // v1.9: resposta crua fornecida pelo teste (rota de arquivos)
         size_t   resp_len = 0;            // total que o servidor vai mandar
         size_t   reset_at = 0;            // >0: manda RST ao atingir este deslocamento
         // modo ponte (porta 443): bytes do servidor real ainda nao confirmados pelo cliente
@@ -184,6 +185,11 @@ private:
         uint8_t  proxy_buf[65536] = {};
     };
     Tcp tcp_[4];
+public:
+    // v1.9: o teste pode servir respostas cruas (devolve nullptr para cair nas rotas fixas).
+    const uint8_t* (*file_route)(void* ctx, const char* path, size_t* len) = nullptr;
+    void* file_route_ctx = nullptr;
+private:
     Q q_[QCAP];
     uint64_t seq_ = 0;
     uint16_t ip_id_ = 0x100;
@@ -356,6 +362,7 @@ private:
 
     uint8_t resp_byte(const Tcp& t, size_t o) const {
         if (t.proxy) return t.proxy_buf[o - t.proxy_base];
+        if (t.ext) return t.ext[o];
         if (o < t.head_len) return t.head[o];
         o -= t.head_len;
         return t.big ? big_byte(o) : t.small[o];
@@ -377,6 +384,13 @@ private:
         bool chunked = false, no_length = false;
         size_t declared = 0;
         t.big = false;
+        t.ext = nullptr;
+        // v1.9: rota de arquivos do teste (radio ICY, HLS, TS): resposta crua completa (cabecalho + corpo)
+        if (get && host_ok && file_route) {
+            size_t n = 0;
+            const uint8_t* raw = file_route(file_route_ctx, path, &n);
+            if (raw) { t.ext = raw; t.head_len = 0; t.small_len = 0; t.resp_len = n; t.responding = true; return; }
+        }
         if (!get || !host_ok) { status = "400 Bad Request"; body = "<html><title>400</title><h1>Requisicao invalida</h1></html>"; }
         else if (kstd::streq(path, "/")) body = "<html><head><title>Servidor de teste do GiraOS</title></head><body>"
                  "<h1>Ol\xc3\xa1 pela rede!</h1><p>Esta p\xc3\xa1gina veio por TCP e HTTP do roteador virtual.</p>"
@@ -683,3 +697,4 @@ private:
 };
 
 } // namespace vnet
+

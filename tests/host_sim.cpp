@@ -20,10 +20,29 @@
 #include "../kernel/audio/aac.hpp"
 #include "../kernel/audio/m4a.hpp"
 #include "../kernel/compat/compat.hpp"
+// v2.1 (M3): os headers de desempenho declaram `namespace perf` e DEVEM ser
+// incluidos aqui, em escopo global, ANTES do `namespace {` (linha 59). Se
+// fossem incluidos primeiro dentro do namespace anonimo (via
+// perf_stress_tests.hpp), criariam um {anonimo}::perf distinto do ::perf
+// ja criado por shell.hpp -> shell_perf.hpp -> perf_profiler.hpp, e
+// perf_overload.hpp nao enxergaria `Perfil` (erro de compilacao).
+#include "../kernel/perf_bench.hpp"
+#include "../kernel/perf_overload.hpp"
+#include "../kernel/perf_profiler.hpp"
+#include "../ui/perf_panel.hpp"
+// [GPU-HD5500] intel_hd5500_boot.hpp declara `namespace intel_gpu` e DEVE ser
+// incluido aqui, em escopo global, ANTES do `namespace {` (linha 69) — mesmo
+// motivo dos headers de desempenho acima. Se fosse incluido primeiro dentro
+// do namespace anonimo (via gpu_hd5500_linked_tests.hpp), `intel_gpu` viraria
+// um namespace novo e vazio la dentro (intel_hd5500.hpp ja foi consumido pelo
+// #pragma once no nivel superior) e nada compilaria. O include dentro do
+// header de testes vira no-op pelo #pragma once.
+#include "../arch/intel_hd5500_boot.hpp"
 
 extern "C" {
 void* malloc(size_t);
 void  free(void*);
+void* memcpy(void*, const void*, size_t);
 int   printf(const char*, ...);
 char* getenv(const char*);
 int   fflush(void*);
@@ -33,6 +52,7 @@ int   close(int);
 long  read(int, void*, size_t);
 }
 
+namespace hal { extern UsbDevRecord g_host_usb[MAX_USB_RECORDS]; extern int g_host_usb_n; }
 static const char* g_fixtures = "build/fixtures";
 
 // Le um arquivo do hospedeiro para um kbuf (fixtures reais).
@@ -816,6 +836,9 @@ void test_compositor_primitives() {
     g.fill_rect(0, 0, 199, 101, Palette::ACCENT_RED);
     CHECK(g.pixel(25, 25) != g.pack(Palette::ACCENT_RED) && g.pixel(5, 5) == g.pack(Palette::ACCENT_RED), "clip respeitado");
     g.reset_clip();
+    // Fundo preto puro (0,0,0): isola a formula do blend — OLED_BLACK
+    // (13,17,23) deslocaria o resultado para 134/136.
+    g.fill_rect(0, 0, 199, 101, Color{0, 0, 0, 255});
     g.fill_rect(0, 0, 199, 101, Color{255, 255, 255, 128});
     Color c = g.unpack(g.pixel(150, 90));
     CHECK(c.r == 128 && c.g == 128, "blend 50% exato");
@@ -1152,8 +1175,18 @@ void test_ide() {
     ctx.fs = &fs;
     st.init(ctx);
     int dir = fs.resolve("/disco/repos/c_app", 0);
-    st.open_workspace(dir);
-    CHECK(st.tab_count() == 1 && kstd::streq(fs.node(st.active_tab()->node).name, "main.c"), "IDE abre o ponto de entrada do projeto");
+    // [INTEGRACAO v2.2 / P-01] Sem fixtures o diretorio nao existe, o
+    // workspace nao abre nenhuma aba e active_tab() e nullptr: o CHECK
+    // abaixo dereferenciava o nulo e o UBSan abortava o simulador
+    // (host_sim.cpp:1169, "member access within null pointer of type
+    // 'const struct Tab'"). Falhar limpo aqui, sem dereferenciar.
+    CHECK(dir >= 0, "IDE: /disco/repos/c_app presente (fixtures carregadas)");
+    if (dir < 0) return;
+    bool opened = st.open_workspace(dir);
+    CHECK(opened && st.active_tab(), "IDE abre o workspace (ao menos uma aba)");
+    if (!st.active_tab()) return;
+    const ide::Tab* at0 = st.active_tab();
+    CHECK(st.tab_count() == 1 && kstd::streq(fs.node(at0->node).name, "main.c"), "IDE abre o ponto de entrada do projeto");
     auto sym = [&](const char* nm, const char* kind) { for (size_t i = 0; i < st.symbols().size; ++i) if (kstd::streq(st.symbols()[i].name, nm) && kstd::streq(st.symbols()[i].kind, kind)) return true; return false; };
     CHECK(sym("fib", "funcao") && sym("main", "funcao") && sym("mdc", "funcao") && sym("soma_primos", "funcao") && sym("LIMITE", "macro"), "indice de simbolos do projeto");
     auto k = [&](Key key, uint8_t mods = 0, uint32_t cp = 0) { InputEvent e = make_key(key, mods, cp); st.handle_key(e); };
@@ -1494,6 +1527,7 @@ void boot_sim(Sim& s) {
     kernel_init(&bi);
 }
 
+bool click_hit(const Sim& s, Hit k, int32_t arg, uint8_t button);
 int scenario(Sim& s) {
     boot_sim(s);
     DesktopEnvironment& d = kernel_desktop();
@@ -1741,6 +1775,29 @@ int scenario(Sim& s) {
     host_push(cw); run_ms(60);
     host_push(cw); run_ms(60);
 
+    // v1.9: Conectividade (bateria, Wi-Fi, Bluetooth, radio, TV) pelo terminal e pela janela
+    key(Key::F4);
+    cmd("wifi");
+    CHECK(console_has("=== Wi-Fi ==="), "terminal: wifi lista adaptadores Wi-Fi detectados");
+    cmd("bt");
+    CHECK(console_has("=== Bluetooth ==="), "terminal: bt lista adaptadores Bluetooth detectados");
+    cmd("radio status");
+    CHECK(console_has("Internet ==="), "terminal: radio status");
+    cmd("conectividade");
+    run_ms(300);
+    CHECK(d.focused_window() == WIN_CONNECT, "conectividade abre a janela Conectividade");
+    {
+        static const char* const tabs[] = {"12_conect_bateria", "12_conect_wifi", "12_conect_bt", "12_conect_radio", "12_conect_tv"};
+        bool all = true;
+        for (int t = 0; t < 5; ++t) {
+            all = click_hit(s, Hit::APP, app_ctrl(WIN_CONNECT, ConnectApp::C_TAB + t), 1) && all;
+            run_ms(200);
+            shot(s, tabs[t]);
+        }
+        CHECK(all, "Conectividade: as 5 abas respondem ao clique");
+    }
+    host_push(cw); run_ms(60);
+
     // Tema
     key(Key::F4);
     cmd("tema violeta");
@@ -1924,6 +1981,24 @@ void test_profile_photo(Sim& s) {
 #include "kthread_tests.hpp"
 #include "xhci_tests.hpp"
 #include "simd_tests.hpp"
+#include "v111_tests.hpp"
+#include "v112_tests.hpp"
+#include "v113_tests.hpp"
+#include "telephony_tests.hpp"
+#include "contacts_tests.hpp"
+#include "clima_tests.hpp"
+#include "apps26_tests.hpp"
+#include "imaging26_tests.hpp"
+#include "installer26_tests.hpp"
+
+// Leitor por caminho absoluto/relativo ao repositorio (fixtures versionadas em tests/fixtures).
+static bool ler_repo(const char* p, kbuf& out) {
+    int fd = open(p, 0);
+    if (fd < 0) return false;
+    out.clear(); char t[65536]; long n;
+    while ((n = read(fd, t, sizeof(t))) > 0) out.append(t, static_cast<size_t>(n));
+    close(fd); return true;
+}
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2213,7 +2288,11 @@ int showcase(Sim& s) {
     CHECK(has_c(d.browser().title(), "Servidor n"), "dominio inexistente: pagina de erro");
     d.browser().type_address("servidor.giraos.test/sobre");
     for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
-    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre"), "endereco digitado sem http:// recebe o esquema");
+    // O Navegador usa https:// por padrao desde a v2.6/HTTPS (ui/apps/app_browser.hpp:
+    // submit_address poe "https://" salvo "localhost"); o teste fixava "http://",
+    // que era o padrao da v2.2. A intencao do CHECK e "endereco sem esquema recebe
+    // um esquema" — o esquema agora e https.
+    CHECK(kstd::streq(d.browser().url(), "https://servidor.giraos.test/sobre"), "endereco digitado sem esquema recebe https:// (padrao do Navegador)");
     d.browser().navigate("gira://inicio", true);
     settle();
     shot(s, "v18_navegador_inicio");
@@ -2368,7 +2447,19 @@ int showcase(Sim& s) {
         CHECK(f.export_obj(path, sizeof(path)), "forma 3d: exporta OBJ");
         int on = fs.resolve(path, OmniFS::ROOT);
         CHECK(on >= 0 && fs.node(on).size_bytes > 1000 && kstd::starts_with(fs.node(on).content, "# Forma 3D"), "forma 3d: arquivo OBJ valido no VFS");
+        // v1.4: textura procedural (marmore), escultura/deformacao (torcer) e animacao turntable
         f.set_shading(FormaApp::SOLID);
+        f.select(0);
+        f.set_texture(forma::TEX_MARBLE);
+        f.set_deform(forma::DEF_TWIST);
+        f.set_animate(true);
+        run_ms(160);
+        CHECK(f.animating(), "forma 3d v1.4: animacao turntable ativa");
+        f.set_animate(false);
+        settle();
+        shot(s, "v80_forma3d_textura_escultura");
+        f.set_texture(forma::TEX_SOLID);
+        f.set_deform(forma::DEF_NONE);
     }
     // Revela: edicao multifaixa, transicoes, audio, cor, pelicula, escopos e exportacao MP4
     close_all();
@@ -2566,6 +2657,9 @@ int showcase(Sim& s) {
     test_lume_showcase(s);
     test_browser_fuzz(s);
     test_apps_showcase(s);
+    test_v111_showcase(s);
+    test_v112_showcase(s);
+    test_v113_showcase(s);
 
     // Snap lado a lado e Layouts de Snap
     key(Key::F2);
@@ -2578,6 +2672,11 @@ int showcase(Sim& s) {
     shot(s, "v35_snap_lado_a_lado");
     {
         Rect mx = d.hit_rect(Hit::WIN_MAX, WIN_TERMINAL);
+        // O banner "Gravacao de tela" do teste v1.13 (logo acima) ainda esta na
+        // tela quando este bloco comeca: ele vive 3,6 s e cobre o botao verde
+        // (o hover cai em NOTIF, nao em WIN_MAX). Esperar ele expirar antes
+        // de mirar o botao, senao o flyout nunca arma.
+        run_ms(4000);
         if (!mx.empty()) { move_to(s, mx.x + mx.w / 2, mx.y + mx.h / 2); run_ms(800); }
         CHECK(d.popup() == Popup::SNAP, "segurar o mouse no botao verde mostra os Layouts de Snap");
         settle();
@@ -2644,12 +2743,231 @@ int showcase(Sim& s) {
         CHECK(!la.empty() && c && on_screen == (c[(la.w / 2) * la.w + la.w / 2] & 0xFFFFFF), "tela de bloqueio desenha a foto de perfil");
     }
     shot(s, "v49_bloqueio_tema_claro");
+
+    // --- Vitrine v1.4: Pesquisa na pilula inferior, Dispositivos & Drivers, Video->GIF e GIF animado no bloqueio ---
+    key(Key::ENTER);
+    settle();
+    CHECK(d.screen() == SystemScreen::DESKTOP, "v14: desbloqueia para vitrine v1.4");
+    d.settings_app().click(100, 0, 0); // volta ao tema escuro
+    close_all();
+    settle();
+
+    // 1. Aba de pesquisa integrada na pilula inferior (dock)
+    {
+        CHECK(click_hit(s, Hit::DOCK_SEARCH, 0), "v14: clique na aba de pesquisa da pilula inferior");
+        settle();
+        CHECK(d.popup() == Popup::DOCK_SEARCH, "v14: abre painel de pesquisa ancorado na pilula inferior");
+        shot(s, "v81_pilula_pesquisa");
+        type("calc");
+        settle();
+        CHECK(click_hit(s, Hit::DOCK_SEARCH_TAB, 1), "v14: filtro Apps na pesquisa da pilula");
+        settle();
+        shot(s, "v82_pilula_pesquisa_filtro");
+        key(Key::ENTER);
+        settle();
+        CHECK(!d.window_rect(WIN_CALC).empty(), "v14: pesquisa da pilula abre Calculadora");
+        close_all();
+        // Pesquisa direta na Web pela pilula
+        CHECK(click_hit(s, Hit::DOCK_SEARCH, 0), "v14: reabre pesquisa da pilula para busca Web");
+        type("GiraOS");
+        settle();
+        CHECK(click_hit(s, Hit::DOCK_SEARCH_TAB, 4), "v14: aba Web na pesquisa da pilula");
+        settle();
+        key(Key::ENTER);
+        settle();
+        CHECK(!d.window_rect(WIN_BROWSER).empty(), "v14: pesquisa Web pela pilula abriu o Navegador");
+        close_all();
+    }
+
+    // 2. Configuracoes -> Dispositivos e Drivers (deteccao automatica + otimizacao)
+    {
+        d.focus_for_test(WIN_SETTINGS);
+        d.settings_app().go_page(SettingsApp::PAGE_DRIVERS);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 601)), "v14: otimizar local em Dispositivos e Drivers");
+        settle();
+        shot(s, "v83_config_drivers");
+    }
+
+    // 3. Configuracoes -> Conta -> Conversor nativo de Video -> GIF animado para perfil e tela de bloqueio
+    {
+        d.settings_app().go_page(SettingsApp::PAGE_ACCOUNT);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 303)), "v14: abre seletor de video em Configuracoes > Conta");
+        settle();
+        int vid_idx = -1;
+        for (int i = 0; i < 48; ++i) {
+            if (!d.hit_rect(Hit::APP, app_ctrl(WIN_SETTINGS, 400 + i)).empty()) { vid_idx = i; break; }
+        }
+        CHECK(vid_idx >= 0 && click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 400 + vid_idx)), "v14: escolhe video MP4 real para converter em GIF");
+        settle();
+        shot(s, "v84_config_video_gif");
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 320)), "v14: converte video para GIF animado de perfil");
+        settle();
+        int fgif = fs.resolve("/disco/usuario/foto.gif", OmniFS::ROOT);
+        int ugif = fs.resolve("/usuarios/admin/perfil_video.gif", OmniFS::ROOT);
+        CHECK(user_profile().is_animated() && user_profile().frame_count() >= 6 && fgif >= 0 && ugif >= 0,
+              "v14: GIF animado gerado a partir do video, aplicado ao perfil e salvo em /disco/usuario/foto.gif");
+        if (fgif >= 0) {
+            const OmniNode& gn = fs.node(fgif);
+            write_host("build/vitrine/v14_perfil_video.gif", gn.content, static_cast<size_t>(gn.size_bytes));
+        }
+        // Tela de bloqueio exibindo o GIF animado de perfil (verifica animacao real de pixels entre quadros)
+        chord('l', Mod::SUPER);
+        settle();
+        CHECK(d.screen() == SystemScreen::LOCK_SCREEN, "v14: tela de bloqueio com GIF animado");
+        shot(s, "v85_bloqueio_gif_q0");
+        uint32_t fr0 = user_profile().current_frame();
+        Rect la = d.lock_avatar_rect();
+        auto avatar_hash = [&]() -> uint64_t {
+            uint64_t h = 1469598103934665603ULL;
+            for (int32_t y = la.y + 8; y < la.bottom() - 8; y += 3)
+                for (int32_t x = la.x + 8; x < la.right() - 8; x += 3)
+                    h = (h ^ (kernel_compositor().pixel(x, y) & 0xFFFFFFu)) * 1099511628211ULL;
+            return h;
+        };
+        uint64_t h0 = avatar_hash();
+        run_ms(320);
+        uint32_t fr1 = user_profile().current_frame();
+        uint64_t h1 = avatar_hash();
+        CHECK(fr1 != fr0 && h1 != h0, "v14: GIF animado da tela de bloqueio muda de quadro e pixels em tempo real");
+        shot(s, "v86_bloqueio_gif_q1");
+        key(Key::ENTER);
+        settle();
+    }
+
+    // 4. Central de Controle (bloco Rede corrigido + UI v1.4)
+    {
+        close_all();
+        key(Key::F9);
+        settle();
+        shot(s, "v87_central_v14");
+        key(Key::ESC);
+        settle();
+    }
+
+    // --- Vitrine v1.5: Energia & Bateria, Calc Cientifica/Prog, Notas Markdown, Navegador Inspetor, 2048, Revela Parade, Terminal Audit ---
+    {
+        // Volta ao tema escuro para destacar os novos paineis v1.5
+        d.settings_app().click(100, 0, 0);
+        settle();
+
+        // v88: Configuracoes -> Energia e Bateria (testa bateria virtual e perfis reais, depois limpa)
+        close_all();
+        d.focus_for_test(WIN_SETTINGS);
+        d.settings_app().go_page(SettingsApp::PAGE_POWER);
+        power::manager().inject_virtual_battery_for_test(84, true, true, "Celula Li-Ion GiraBook", 58000, 15200);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_SETTINGS, 701)), "v15 vitrine: seleciona perfil Economia (30 Hz)");
+        settle();
+        CHECK(power::manager().saver_mode() && power::manager().target_frame_hz() == 30, "v15 vitrine: modo Economia ativo em 30 Hz");
+        shot(s, "v88_config_energia_v15");
+
+        // v89: Central de Controle com cartao de Energia & Bateria
+        key(Key::F9);
+        settle();
+        shot(s, "v89_central_energia_v15");
+        key(Key::ESC);
+        d.settings_app().click(700, 0, 0);
+        power::manager().clear_virtual_battery_for_test();
+        settle();
+
+        // v90: Calculadora modo Cientifico
+        close_all();
+        d.focus_for_test(WIN_CALC);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_CALC, 201)), "v15 vitrine: Calculadora modo Cientifico");
+        settle();
+        shot(s, "v90_calc_cientifica_v15");
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_CALC, 200)), "v15 vitrine: restaura Calculadora Padrao");
+        settle();
+
+        // v91: Notas com Previa Markdown
+        close_all();
+        d.focus_for_test(WIN_NOTES);
+        settle();
+        chord('m', Mod::CTRL);
+        settle();
+        shot(s, "v91_notas_markdown_v15");
+        chord('m', Mod::CTRL);
+        settle();
+
+        // v92: Navegador com Inspetor de Codigo HTML (Ctrl+U)
+        close_all();
+        d.focus_for_test(WIN_BROWSER);
+        settle();
+        chord('u', Mod::CTRL);
+        settle();
+        shot(s, "v92_navegador_codigo_v15");
+        chord('u', Mod::CTRL);
+        settle();
+
+        // v93: Jogos — 2048
+        close_all();
+        d.focus_for_test(WIN_GAME);
+        settle();
+        CHECK(click_hit(s, Hit::APP, app_ctrl(WIN_GAME, 903)), "v15 vitrine: abre jogo 2048");
+        settle();
+        type("wdas");
+        settle();
+        shot(s, "v93_jogos_2048_v15");
+
+        // v94: Revela com escopo RGB Parade
+        close_all();
+        d.focus_for_test(WIN_REVELA);
+        d.revela().set_page(RevelaApp::P_COLOR);
+        d.revela().click(23, 0, 0); // C_SCOPE + S_PARADE
+        settle();
+        shot(s, "v94_revela_parade_v15");
+
+        // v95: Terminal com comandos 'bateria' e 'audit'
+        close_all();
+        d.focus_for_test(WIN_TERMINAL);
+        settle();
+        type("clear"); key(Key::ENTER);
+        type("bateria"); key(Key::ENTER);
+        type("audit"); key(Key::ENTER);
+        settle();
+        shot(s, "v95_terminal_audit_v15");
+    }
+
     CHECK(kheap().check(), "heap integro apos a vitrine");
     return 0;
 }
 
 #include "net_tests.hpp"
 #include "tls_tests.hpp"
+#include "v14_tests.hpp"
+#include "v15_tests.hpp"
+#include "v16_tests.hpp"
+#include "v17_tests.hpp"
+#include "v18_tests.hpp"
+#include "v19_tests.hpp"
+#include "v20_tests.hpp"
+#include "cache_tests.hpp"
+#include "cpu_gpu_tests.hpp"
+#include "gpu_hd5500_linked_tests.hpp"
+#include "drivers_tests.hpp"
+#include "goose_tests.hpp"
+#include "video_tests.hpp"
+#include "photo_tests.hpp"
+// v2.1 (integracao M1/M2/M3): suites dos modulos fundidos.
+#include "cache_cpu_tests.hpp"
+#include "gpu_tests.hpp"
+#include "drivers_extra_tests.hpp"
+#include "editores_tests.hpp"
+#include "goose_glue_tests.hpp"
+#include "perf_stress_tests.hpp"
+#include "../kernel/crypto/sha2.hpp"
+
+// v2.1: SHA-256 real do kernel para os testes de drivers (verificacao de firmware).
+static void host_sha256_fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+    crypto::Sha256::hash(data, len, out);
+}
+
+void test_v18() {
+    v18_tests::run_all([](bool ok, const char* msg) { CHECK(ok, msg); });
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2669,7 +2987,7 @@ int main(int argc, char** argv) {
         if (want("serial_decoder")) test_serial_decoder();
         if (want("keyboard")) test_keyboard();
         if (want("hid")) test_hid();
-        if (want("xhci")) test_xhci();
+        if (want("xhci")) { test_xhci(); test_usb_msc(); }
         if (want("nvme")) test_nvme_unit();
         if (want("soc")) test_soc();
         if (want("vfs")) test_vfs();
@@ -2698,6 +3016,36 @@ int main(int argc, char** argv) {
         if (want("apps_unit")) test_apps_unit();
         if (want("media")) test_media();
         if (want("fuzz")) test_fuzz();
+        if (want("v14")) test_v14();
+        if (want("v15")) test_v15();
+        if (want("v16")) test_v16();
+        if (want("v17")) test_v17();
+        if (want("v18")) test_v18();
+        if (want("v19")) test_v19();
+        if (want("v20")) test_v20();
+        if (want("v111")) test_v111_unit();
+        if (want("v112")) test_v112_unit();
+        if (want("v113")) test_v113_unit();
+        if (want("cache")) test_cache();
+        if (want("cpu_gpu")) test_cpu_gpu();
+        if (want("gpu_hd5500")) test_gpu_hd5500_linked();
+        if (want("drivers")) test_drivers(host_sha256_fn);
+        if (want("goose")) test_goose();
+        if (want("video")) test_video();
+        if (want("photo")) test_photo_editor();
+        // v2.1 (integracao M1/M2/M3): suites novas dos modulos fundidos.
+        if (want("cache_cpu")) test_cache_cpu();
+        if (want("gpu")) test_gpu();
+        if (want("drivers_extra")) drv_extra::test_drivers_extra(host_sha256_fn);
+        if (want("editores")) edtest::test_editores();
+        if (want("goose_glue")) test_goose_glue();
+        if (want("perf")) perf_test::test_perf();
+        if (want("telefonia")) teltest::test_telephony();
+        if (want("contatos")) contest::test_contacts();
+        if (want("clima")) climatest::test_clima(ler_repo, "tests/fixtures");
+        if (want("apps26")) apps26test::test_apps26();
+        if (want("imagem26")) img26test::test_imaging26();
+        if (want("instalador26")) inst26test::test_installer26();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;
@@ -2726,3 +3074,4 @@ int main(int argc, char** argv) {
     printf("   %d verificacoes aprovadas, %d falhas\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
+

@@ -349,3 +349,4 @@ partir das especificações públicas (Intel SDM, ARM ARM, GIC, PSCI, xHCI 1.2, 
 OFL (Inter, JetBrains Mono, Source Serif 4) e a GiraSans seguem com as licenças em `docs/licencas/`. A
 legenda do vídeo foi desenhada pelo ffmpeg com a DejaVu Sans do sistema (licença permissiva Bitstream Vera);
 o arquivo da fonte não é distribuído.
+

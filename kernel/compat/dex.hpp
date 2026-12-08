@@ -35,9 +35,11 @@ public:
             if (!cd || cd >= n) continue;
             size_t p = cd;
             uint32_t sf = uleb(p), inf = uleb(p), dm = uleb(p), vm = uleb(p);
-            for (uint32_t i = 0; i < sf + inf; ++i) { uleb(p); uleb(p); }
+            uint64_t nf = static_cast<uint64_t>(sf) + inf;
+            for (uint64_t i = 0; i < nf && p < n; ++i) { uleb(p); uleb(p); }
             uint32_t midx = 0;
-            for (uint32_t i = 0; i < dm + vm; ++i) {
+            uint64_t nm = static_cast<uint64_t>(dm) + vm;
+            for (uint64_t i = 0; i < nm && p < n; ++i) {
                 if (i == dm) midx = 0;
                 midx += uleb(p);
                 uint32_t acc = uleb(p), code = uleb(p);
@@ -55,12 +57,15 @@ public:
         return r;
     }
 
-    // String MUTF-8 (para ASCII/BMP basico coincide com UTF-8).
+    // String MUTF-8 (para ASCII/BMP basico coincide com UTF-8); exige terminador NUL dentro do buffer.
     const char* str(uint32_t idx) const {
         if (idx >= strings_n_) return "";
         size_t p = rd32(strings_off_ + idx * 4);
+        if (p >= n_) return "";
         uleb(p);
-        return p < n_ ? reinterpret_cast<const char*>(d_ + p) : "";
+        if (p >= n_) return "";
+        for (size_t q = p; q < n_; ++q) if (d_[q] == 0) return reinterpret_cast<const char*>(d_ + p);
+        return "";
     }
     const char* type(uint32_t idx) const { return idx < types_n_ ? str(rd32(types_off_ + idx * 4)) : ""; }
     const char* method_class(uint32_t m) const { return type(rd16(methods_off_ + m * 8)); }
@@ -156,35 +161,50 @@ public:
         uint32_t insns_n = dex->rd32(c + 12);
         size_t code = c + 16;
         if (code + insns_n * 2ULL > dex->size() || ins > regs || nargs > ins) { fail("code_item invalido"); return false; }
-        uint64_t* r = static_cast<uint64_t*>(kmalloc(sizeof(uint64_t) * (regs + 2)));
+        uint64_t* r = static_cast<uint64_t*>(kmalloc(sizeof(uint64_t) * (static_cast<size_t>(regs) + 2)));
         if (!r) { fail("sem memoria"); return false; }
         for (uint32_t i = 0; i < nargs; ++i) r[regs - ins + i] = args[i];
         uint64_t result = 0;
         size_t pc = 0;
         bool ok = true;
         auto U = [&](size_t i) -> uint32_t { return dex->rd16(code + (pc + i) * 2); };
+        auto rget = [&](uint32_t reg) -> uint64_t {
+            if (reg >= regs) { fail("registrador Dalvik fora dos limites"); ok = false; return 0; }
+            return r[reg];
+        };
+        auto rset = [&](uint32_t reg, uint64_t v) {
+            if (reg >= regs) { fail("registrador Dalvik fora dos limites"); ok = false; return; }
+            r[reg] = v;
+        };
         while (ok) {
             if (++executed > budget) { fail("limite de instrucoes Dalvik"); ok = false; break; }
             if (pc >= insns_n) { fail("PC fora do metodo"); ok = false; break; }
             uint32_t w = U(0);
             uint32_t op = w & 0xFF, AA = w >> 8, A = (w >> 8) & 15, B = w >> 12;
             auto i32 = [&](uint64_t v) { return static_cast<int32_t>(static_cast<uint32_t>(v)); };
-            auto wide = [&](uint32_t reg) { return static_cast<int64_t>((r[reg] & 0xFFFFFFFFULL) | (r[reg + 1] << 32)); };
-            auto set_wide = [&](uint32_t reg, int64_t v) { r[reg] = static_cast<uint64_t>(v) & 0xFFFFFFFFULL; r[reg + 1] = static_cast<uint64_t>(v) >> 32; };
-            auto set32 = [&](uint32_t reg, int32_t v) { r[reg] = static_cast<uint32_t>(v); };
+            auto wide = [&](uint32_t reg) -> int64_t {
+                if (reg + 1 >= regs) { fail("registrador wide Dalvik fora dos limites"); ok = false; return 0; }
+                return static_cast<int64_t>((r[reg] & 0xFFFFFFFFULL) | (r[reg + 1] << 32));
+            };
+            auto set_wide = [&](uint32_t reg, int64_t v) {
+                if (reg + 1 >= regs) { fail("registrador wide Dalvik fora dos limites"); ok = false; return; }
+                r[reg] = static_cast<uint64_t>(v) & 0xFFFFFFFFULL;
+                r[reg + 1] = static_cast<uint64_t>(v) >> 32;
+            };
+            auto set32 = [&](uint32_t reg, int32_t v) { rset(reg, static_cast<uint32_t>(v)); };
             switch (op) {
                 case 0x00:
                     if (w == 0x0100 || w == 0x0200 || w == 0x0300) { fail("pseudo-instrucao executada"); ok = false; }
                     pc += 1; break;
-                case 0x01: case 0x04: case 0x07: r[A] = r[B]; if (op == 0x04) r[A + 1] = r[B + 1]; pc += 1; break;
-                case 0x02: case 0x05: case 0x08: r[AA] = r[U(1)]; if (op == 0x05) r[AA + 1] = r[U(1) + 1]; pc += 2; break;
-                case 0x03: case 0x06: case 0x09: r[U(1)] = r[U(2)]; if (op == 0x06) r[U(1) + 1] = r[U(2) + 1]; pc += 3; break;
-                case 0x0A: case 0x0C: r[AA] = result & (op == 0x0A ? 0xFFFFFFFFULL : ~0ULL); pc += 1; break;
+                case 0x01: case 0x04: case 0x07: rset(A, rget(B)); if (op == 0x04) rset(A + 1, rget(B + 1)); pc += 1; break;
+                case 0x02: case 0x05: case 0x08: { uint32_t s = U(1); rset(AA, rget(s)); if (op == 0x05) rset(AA + 1, rget(s + 1)); pc += 2; break; }
+                case 0x03: case 0x06: case 0x09: { uint32_t d0 = U(1), s0 = U(2); rset(d0, rget(s0)); if (op == 0x06) rset(d0 + 1, rget(s0 + 1)); pc += 3; break; }
+                case 0x0A: case 0x0C: rset(AA, result & (op == 0x0A ? 0xFFFFFFFFULL : ~0ULL)); pc += 1; break;
                 case 0x0B: set_wide(AA, static_cast<int64_t>(result)); pc += 1; break;
-                case 0x0D: r[AA] = 0; pc += 1; break;
+                case 0x0D: rset(AA, 0); pc += 1; break;
                 case 0x0E: ret = 0; kfree(r); return true;
-                case 0x0F: case 0x11: ret = r[AA]; kfree(r); return true;
-                case 0x10: ret = static_cast<uint64_t>(wide(AA)); kfree(r); return true;
+                case 0x0F: case 0x11: { uint64_t rv = rget(AA); if (!ok) break; ret = rv; kfree(r); return true; }
+                case 0x10: { int64_t rv = wide(AA); if (!ok) break; ret = static_cast<uint64_t>(rv); kfree(r); return true; }
                 case 0x12: set32(A, static_cast<int32_t>(static_cast<int64_t>(B << 28) >> 28)); pc += 1; break;
                 case 0x13: set32(AA, static_cast<int16_t>(U(1))); pc += 2; break;
                 case 0x14: set32(AA, static_cast<int32_t>(U(1) | (U(2) << 16))); pc += 3; break;
@@ -193,41 +213,66 @@ public:
                 case 0x17: set_wide(AA, static_cast<int32_t>(U(1) | (U(2) << 16))); pc += 3; break;
                 case 0x18: set_wide(AA, static_cast<int64_t>(static_cast<uint64_t>(U(1)) | (static_cast<uint64_t>(U(2)) << 16) | (static_cast<uint64_t>(U(3)) << 32) | (static_cast<uint64_t>(U(4)) << 48))); pc += 5; break;
                 case 0x19: set_wide(AA, static_cast<int64_t>(static_cast<uint64_t>(U(1)) << 48)); pc += 2; break;
-                case 0x1A: r[AA] = new_string(dex->str(U(1))); pc += 2; break;
-                case 0x1B: r[AA] = new_string(dex->str(U(1) | (U(2) << 16))); pc += 3; break;
-                case 0x1C: r[AA] = 0; pc += 2; break;
+                case 0x1A: rset(AA, new_string(dex->str(U(1)))); pc += 2; break;
+                case 0x1B: rset(AA, new_string(dex->str(U(1) | (U(2) << 16)))); pc += 3; break;
+                case 0x1C: rset(AA, 0); pc += 2; break;
                 case 0x1D: case 0x1E: pc += 1; break;
                 case 0x1F: pc += 2; break;
                 case 0x20: set32(A, 0); pc += 2; break;
-                case 0x21: { Obj* o = obj(r[B]); set32(A, o ? static_cast<int32_t>(o->elems.size) : 0); pc += 1; break; }
+                case 0x21: { Obj* o = obj(rget(B)); if (!ok) break; set32(A, o ? static_cast<int32_t>(o->elems.size) : 0); pc += 1; break; }
                 case 0x22: {
                     const char* t = dex->type(U(1));
                     ObjKind k = kstd::streq(t, "Ljava/lang/StringBuilder;") ? ObjKind::BUILDER : ObjKind::INSTANCE;
-                    r[AA] = new_obj(k, t);
+                    rset(AA, new_obj(k, t));
                     pc += 2;
                     break;
                 }
-                case 0x23: { uint32_t h = new_obj(ObjKind::ARRAY, dex->type(U(1))); int32_t len = i32(r[B]); if (len < 0 || len > (1 << 24)) { fail("tamanho de array invalido"); ok = false; break; } obj(h)->elems.resize(static_cast<size_t>(len)); r[A] = h; pc += 2; break; }
+                case 0x23: {
+                    int32_t len = i32(rget(B));
+                    if (!ok) break;
+                    if (len < 0 || len > (1 << 20)) { fail("tamanho de array invalido"); ok = false; break; }
+                    uint32_t h = new_obj(ObjKind::ARRAY, dex->type(U(1)));
+                    Obj* o = obj(h);
+                    if (!o || !o->elems.resize(static_cast<size_t>(len))) { fail("sem memoria para array"); ok = false; break; }
+                    rset(A, h);
+                    pc += 2;
+                    break;
+                }
                 case 0x24: { // filled-new-array (ate 5 registradores)
                     uint32_t cnt = B, regs2 = U(2);
+                    if (cnt > 5) { fail("filled-new-array > 5 registradores"); ok = false; break; }
                     uint32_t h = new_obj(ObjKind::ARRAY, dex->type(U(1)));
+                    Obj* o = obj(h);
+                    if (!o) { fail("sem memoria para array"); ok = false; break; }
                     uint32_t list[5] = {regs2 & 15, (regs2 >> 4) & 15, (regs2 >> 8) & 15, (regs2 >> 12) & 15, A};
-                    for (uint32_t k = 0; k < cnt && k < 5; ++k) obj(h)->elems.push(i32(r[list[k]]));
+                    for (uint32_t k = 0; k < cnt && ok; ++k) o->elems.push(i32(rget(list[k])));
                     result = h;
                     pc += 3;
                     break;
                 }
-                case 0x26: { // fill-array-data
+                case 0x26: { // fill-array-data (validacao estrita de deslocamento, largura e tamanho)
                     int32_t off = static_cast<int32_t>(U(1) | (U(2) << 16));
-                    size_t t = code + (pc + static_cast<size_t>(off)) * 2;
-                    Obj* o = obj(r[AA]);
+                    int64_t t_rel = static_cast<int64_t>(pc) + static_cast<int64_t>(off);
+                    if (t_rel < 0 || static_cast<uint64_t>(t_rel) * 2ULL + 8ULL > dex->size() - code) {
+                        fail("fill-array-data fora do arquivo"); ok = false; break;
+                    }
+                    size_t t = code + static_cast<size_t>(t_rel) * 2;
+                    Obj* o = obj(rget(AA));
+                    if (!ok) break;
                     uint16_t width = dex->rd16(t + 2);
                     uint32_t size = dex->rd32(t + 4);
+                    if ((width != 1 && width != 2 && width != 4 && width != 8) || size > (1u << 20)) {
+                        fail("fill-array-data invalido"); ok = false; break;
+                    }
+                    uint64_t total_bytes = static_cast<uint64_t>(size) * width;
+                    if (t + 8 > dex->size() || total_bytes > dex->size() - (t + 8)) {
+                        fail("fill-array-data truncado"); ok = false; break;
+                    }
                     if (o) {
-                        o->elems.resize(kstd::max_u64(o->elems.size, size));
+                        if (!o->elems.resize(kstd::max_u64(o->elems.size, size))) { fail("sem memoria para array"); ok = false; break; }
                         for (uint32_t k = 0; k < size; ++k) {
                             int64_t v = 0;
-                            const uint8_t* p = dex->data() + t + 8 + k * width;
+                            const uint8_t* p = dex->data() + t + 8 + static_cast<size_t>(k) * width;
                             if (width == 1) v = static_cast<int8_t>(p[0]); else if (width == 2) v = static_cast<int16_t>(archive::le16(p)); else if (width == 4) v = static_cast<int32_t>(archive::le32(p)); else v = static_cast<int64_t>(archive::le64(p));
                             o->elems[k] = v;
                         }
@@ -241,13 +286,17 @@ public:
                 case 0x2A: pc += static_cast<size_t>(static_cast<int64_t>(static_cast<int32_t>(U(1) | (U(2) << 16)))); break;
                 case 0x2B: case 0x2C: {
                     int32_t off = static_cast<int32_t>(U(1) | (U(2) << 16));
-                    size_t t = code + (pc + static_cast<size_t>(off)) * 2;
+                    int64_t t_rel = static_cast<int64_t>(pc) + static_cast<int64_t>(off);
+                    if (t_rel < 0 || static_cast<uint64_t>(t_rel) * 2ULL + 4ULL > dex->size() - code) { fail("switch fora do arquivo"); ok = false; break; }
+                    size_t t = code + static_cast<size_t>(t_rel) * 2;
                     uint16_t size = dex->rd16(t + 2);
-                    int32_t key = i32(r[AA]);
+                    int32_t key = i32(rget(AA));
+                    if (!ok) break;
                     size_t target = pc + 3;
                     if (op == 0x2B) {
                         int32_t first = static_cast<int32_t>(dex->rd32(t + 4));
-                        if (key >= first && key < first + size) target = pc + static_cast<size_t>(static_cast<int32_t>(dex->rd32(t + 8 + static_cast<size_t>(key - first) * 4)));
+                        if (key >= first && static_cast<uint64_t>(static_cast<int64_t>(key) - first) < size)
+                            target = pc + static_cast<size_t>(static_cast<int32_t>(dex->rd32(t + 8 + static_cast<size_t>(static_cast<int64_t>(key) - first) * 4)));
                     } else {
                         for (uint16_t k = 0; k < size; ++k)
                             if (static_cast<int32_t>(dex->rd32(t + 4 + k * 4)) == key) { target = pc + static_cast<size_t>(static_cast<int32_t>(dex->rd32(t + 4 + size * 4 + k * 4))); break; }
@@ -255,15 +304,18 @@ public:
                     pc = target;
                     break;
                 }
-                case 0x31: { uint32_t b = U(1) & 0xFF, cc = U(1) >> 8; int64_t x = wide(b), y = wide(cc); set32(AA, x < y ? -1 : (x > y ? 1 : 0)); pc += 2; break; }
+                case 0x31: { uint32_t b = U(1) & 0xFF, cc = U(1) >> 8; int64_t x = wide(b), y = wide(cc); if (!ok) break; set32(AA, x < y ? -1 : (x > y ? 1 : 0)); pc += 2; break; }
                 case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37: {
-                    int32_t x = i32(r[A]), y = i32(r[B]);
+                    int32_t x = i32(rget(A)), y = i32(rget(B));
+                    if (!ok) break;
                     bool t = op == 0x32 ? x == y : op == 0x33 ? x != y : op == 0x34 ? x < y : op == 0x35 ? x >= y : op == 0x36 ? x > y : x <= y;
                     pc += t ? static_cast<size_t>(static_cast<int64_t>(static_cast<int16_t>(U(1)))) : 2;
                     break;
                 }
                 case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: {
-                    int64_t x = (op <= 0x39) ? static_cast<int64_t>(r[AA]) : i32(r[AA]);
+                    uint64_t rv = rget(AA);
+                    if (!ok) break;
+                    int64_t x = (op <= 0x39) ? static_cast<int64_t>(rv) : i32(rv);
                     bool t = op == 0x38 ? x == 0 : op == 0x39 ? x != 0 : op == 0x3A ? x < 0 : op == 0x3B ? x >= 0 : op == 0x3C ? x > 0 : x <= 0;
                     pc += t ? static_cast<size_t>(static_cast<int64_t>(static_cast<int16_t>(U(1)))) : 2;
                     break;
@@ -271,29 +323,41 @@ public:
                 case 0x44: case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A:
                 case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: case 0x50: case 0x51: {
                     uint32_t arr = U(1) & 0xFF, idx = U(1) >> 8;
-                    Obj* o = obj(r[arr]);
-                    int32_t i = i32(r[idx]);
+                    Obj* o = obj(rget(arr));
+                    int32_t i = i32(rget(idx));
+                    if (!ok) break;
                     if (!o || i < 0 || static_cast<size_t>(i) >= o->elems.size) { fail("ArrayIndexOutOfBounds"); ok = false; break; }
                     bool put = op >= 0x4B;
                     bool wide_op = op == 0x45 || op == 0x4C;
-                    if (put) o->elems[static_cast<size_t>(i)] = wide_op ? wide(AA) : (op == 0x4D ? static_cast<int64_t>(r[AA]) : i32(r[AA]));
-                    else if (wide_op) set_wide(AA, o->elems[static_cast<size_t>(i)]);
-                    else r[AA] = op == 0x46 ? static_cast<uint64_t>(o->elems[static_cast<size_t>(i)]) : static_cast<uint32_t>(o->elems[static_cast<size_t>(i)]);
+                    if (put) {
+                        int64_t v = wide_op ? wide(AA) : (op == 0x4D ? static_cast<int64_t>(rget(AA)) : i32(rget(AA)));
+                        if (!ok) break;
+                        o->elems[static_cast<size_t>(i)] = v;
+                    } else if (wide_op) set_wide(AA, o->elems[static_cast<size_t>(i)]);
+                    else rset(AA, op == 0x46 ? static_cast<uint64_t>(o->elems[static_cast<size_t>(i)]) : static_cast<uint32_t>(o->elems[static_cast<size_t>(i)]));
                     pc += 2;
                     break;
                 }
                 case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58:
                 case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
-                    Obj* o = obj(r[B]);
+                    Obj* o = obj(rget(B));
+                    if (!ok) break;
                     uint32_t f = U(1);
                     if (!o) { fail("NullPointerException (campo)"); ok = false; break; }
                     bool put = op >= 0x59;
                     bool w2 = op == 0x53 || op == 0x5A;
                     size_t k = 0;
                     for (; k + 1 < o->fields.size; k += 2) if (o->fields[k] == f) break;
-                    if (k + 1 >= o->fields.size) { o->fields.push(f); o->fields.push(0); k = o->fields.size - 2; }
-                    if (put) o->fields[k + 1] = w2 ? static_cast<uint64_t>(wide(A)) : r[A];
-                    else if (w2) set_wide(A, static_cast<int64_t>(o->fields[k + 1])); else r[A] = o->fields[k + 1];
+                    if (k + 1 >= o->fields.size) {
+                        if (!o->fields.push(f) || !o->fields.push(0)) { fail("sem memoria"); ok = false; break; }
+                        k = o->fields.size - 2;
+                    }
+                    if (put) {
+                        uint64_t v = w2 ? static_cast<uint64_t>(wide(A)) : rget(A);
+                        if (!ok) break;
+                        o->fields[k + 1] = v;
+                    } else if (w2) set_wide(A, static_cast<int64_t>(o->fields[k + 1]));
+                    else rset(A, o->fields[k + 1]);
                     pc += 2;
                     break;
                 }
@@ -303,16 +367,23 @@ public:
                     bool put = op >= 0x67;
                     if (!put && kstd::streq(dex->field_class(f), "Ljava/lang/System;") && (kstd::streq(dex->field_name(f), "out") || kstd::streq(dex->field_name(f), "err"))) {
                         if (!stdout_) stdout_ = new_obj(ObjKind::PRINTSTREAM, "Ljava/io/PrintStream;");
-                        r[AA] = stdout_;
+                        rset(AA, stdout_);
                         pc += 2;
                         break;
                     }
                     size_t k = 0;
                     for (; k + 1 < statics_.size; k += 2) if (statics_[k] == f) break;
-                    if (k + 1 >= statics_.size) { statics_.push(f); statics_.push(0); k = statics_.size - 2; }
+                    if (k + 1 >= statics_.size) {
+                        if (!statics_.push(f) || !statics_.push(0)) { fail("sem memoria"); ok = false; break; }
+                        k = statics_.size - 2;
+                    }
                     bool w2 = op == 0x61 || op == 0x68;
-                    if (put) statics_[k + 1] = w2 ? static_cast<uint64_t>(wide(AA)) : r[AA];
-                    else if (w2) set_wide(AA, static_cast<int64_t>(statics_[k + 1])); else r[AA] = statics_[k + 1];
+                    if (put) {
+                        uint64_t v = w2 ? static_cast<uint64_t>(wide(AA)) : rget(AA);
+                        if (!ok) break;
+                        statics_[k + 1] = v;
+                    } else if (w2) set_wide(AA, static_cast<int64_t>(statics_[k + 1]));
+                    else rset(AA, statics_[k + 1]);
                     pc += 2;
                     break;
                 }
@@ -321,11 +392,13 @@ public:
                     bool range = op >= 0x74;
                     uint32_t midx = U(1);
                     uint32_t argc = range ? AA : B;
-                    uint32_t regs_list[256];
+                    if (!range && argc > 5) { fail("invoke com mais de 5 argumentos"); ok = false; break; }
+                    uint32_t regs_list[256]{};
                     if (range) for (uint32_t k = 0; k < argc; ++k) regs_list[k] = U(2) + k;
-                    else { uint32_t g = U(2); uint32_t l[5] = {g & 15, (g >> 4) & 15, (g >> 8) & 15, (g >> 12) & 15, A}; for (uint32_t k = 0; k < argc && k < 5; ++k) regs_list[k] = l[k]; }
-                    uint64_t args[256];
-                    for (uint32_t k = 0; k < argc; ++k) args[k] = r[regs_list[k]];
+                    else { uint32_t g = U(2); uint32_t l[5] = {g & 15, (g >> 4) & 15, (g >> 8) & 15, (g >> 12) & 15, A}; for (uint32_t k = 0; k < argc; ++k) regs_list[k] = l[k]; }
+                    uint64_t args[256]{};
+                    for (uint32_t k = 0; k < argc && ok; ++k) args[k] = rget(regs_list[k]);
+                    if (!ok) break;
                     const Method* target = dex->find_code(midx);
                     if (target) {
                         if (!invoke(*target, args, argc, result, depth + 1)) { ok = false; break; }
@@ -333,38 +406,39 @@ public:
                     pc += 3;
                     break;
                 }
-                case 0x7B: set32(A, -i32(r[B])); pc += 1; break;
-                case 0x7C: set32(A, ~i32(r[B])); pc += 1; break;
-                case 0x7D: set_wide(A, -wide(B)); pc += 1; break;
-                case 0x7E: set_wide(A, ~wide(B)); pc += 1; break;
-                case 0x81: set_wide(A, i32(r[B])); pc += 1; break;
-                case 0x84: set32(A, static_cast<int32_t>(wide(B))); pc += 1; break;
-                case 0x8D: set32(A, static_cast<int8_t>(r[B])); pc += 1; break;
-                case 0x8E: set32(A, static_cast<int32_t>(static_cast<uint16_t>(r[B]))); pc += 1; break;
-                case 0x8F: set32(A, static_cast<int16_t>(r[B])); pc += 1; break;
+                case 0x7B: { int32_t v = i32(rget(B)); if (!ok) break; set32(A, static_cast<int32_t>(-static_cast<uint32_t>(v))); pc += 1; break; }
+                case 0x7C: { int32_t v = i32(rget(B)); if (!ok) break; set32(A, ~v); pc += 1; break; }
+                case 0x7D: { int64_t v = wide(B); if (!ok) break; set_wide(A, static_cast<int64_t>(-static_cast<uint64_t>(v))); pc += 1; break; }
+                case 0x7E: { int64_t v = wide(B); if (!ok) break; set_wide(A, ~v); pc += 1; break; }
+                case 0x81: { int32_t v = i32(rget(B)); if (!ok) break; set_wide(A, v); pc += 1; break; }
+                case 0x84: { int64_t v = wide(B); if (!ok) break; set32(A, static_cast<int32_t>(v)); pc += 1; break; }
+                case 0x8D: { uint64_t v = rget(B); if (!ok) break; set32(A, static_cast<int8_t>(v)); pc += 1; break; }
+                case 0x8E: { uint64_t v = rget(B); if (!ok) break; set32(A, static_cast<int32_t>(static_cast<uint16_t>(v))); pc += 1; break; }
+                case 0x8F: { uint64_t v = rget(B); if (!ok) break; set32(A, static_cast<int16_t>(v)); pc += 1; break; }
                 default:
                     if (op >= 0x90 && op <= 0xAF) { // binop vAA, vBB, vCC
                         uint32_t b = U(1) & 0xFF, cc = U(1) >> 8;
-                        if (op <= 0x9A) { int32_t v; if (!binop32(op - 0x90, i32(r[b]), i32(r[cc]), v)) { ok = false; break; } set32(AA, v); }
-                        else if (op <= 0xA5) { int64_t v; if (!binop64(op - 0x9B, wide(b), wide(cc), v)) { ok = false; break; } set_wide(AA, v); }
+                        if (op <= 0x9A) { int32_t x = i32(rget(b)), y = i32(rget(cc)), v; if (!ok || !binop32(op - 0x90, x, y, v)) { ok = false; break; } set32(AA, v); }
+                        else if (op <= 0xA5) { int64_t x = wide(b), y = wide(cc), v; if (!ok || !binop64(op - 0x9B, x, y, v)) { ok = false; break; } set_wide(AA, v); }
                         else { fail("ponto flutuante Dalvik nao suportado"); ok = false; break; }
                         pc += 2;
                         break;
                     }
                     if (op >= 0xB0 && op <= 0xCF) { // binop/2addr
-                        if (op <= 0xBA) { int32_t v; if (!binop32(op - 0xB0, i32(r[A]), i32(r[B]), v)) { ok = false; break; } set32(A, v); }
-                        else if (op <= 0xC5) { int64_t v; if (!binop64(op - 0xBB, wide(A), wide(B), v)) { ok = false; break; } set_wide(A, v); }
+                        if (op <= 0xBA) { int32_t x = i32(rget(A)), y = i32(rget(B)), v; if (!ok || !binop32(op - 0xB0, x, y, v)) { ok = false; break; } set32(A, v); }
+                        else if (op <= 0xC5) { int64_t x = wide(A), y = wide(B), v; if (!ok || !binop64(op - 0xBB, x, y, v)) { ok = false; break; } set_wide(A, v); }
                         else { fail("ponto flutuante Dalvik nao suportado"); ok = false; break; }
                         pc += 1;
                         break;
                     }
                     if (op >= 0xD0 && op <= 0xD7) { // binop/lit16
                         static constexpr int MAP16[8] = {0, 11, 2, 3, 4, 5, 6, 7};
-                        int32_t v;
+                        int32_t v, bv = i32(rget(B));
+                        if (!ok) break;
                         int32_t lit = static_cast<int16_t>(U(1));
                         int code_op = MAP16[op - 0xD0];
-                        if (code_op == 11) { v = lit - i32(r[B]); }
-                        else if (!binop32(code_op, i32(r[B]), lit, v)) { ok = false; break; }
+                        if (code_op == 11) { v = static_cast<int32_t>(static_cast<uint32_t>(lit) - static_cast<uint32_t>(bv)); }
+                        else if (!binop32(code_op, bv, lit, v)) { ok = false; break; }
                         set32(A, v);
                         pc += 2;
                         break;
@@ -372,11 +446,13 @@ public:
                     if (op >= 0xD8 && op <= 0xE2) { // binop/lit8
                         static constexpr int MAP8[11] = {0, 11, 2, 3, 4, 5, 6, 7, 8, 9, 10};
                         uint32_t b = U(1) & 0xFF;
+                        int32_t bv = i32(rget(b));
+                        if (!ok) break;
                         int32_t lit = static_cast<int8_t>(U(1) >> 8);
                         int code_op = MAP8[op - 0xD8];
                         int32_t v;
-                        if (code_op == 11) v = lit - i32(r[b]);
-                        else if (!binop32(code_op, i32(r[b]), lit, v)) { ok = false; break; }
+                        if (code_op == 11) v = static_cast<int32_t>(static_cast<uint32_t>(lit) - static_cast<uint32_t>(bv));
+                        else if (!binop32(code_op, bv, lit, v)) { ok = false; break; }
                         set32(AA, v);
                         pc += 2;
                         break;
@@ -418,7 +494,10 @@ private:
             case 0: r = static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b)); return true;
             case 1: r = static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b)); return true;
             case 2: r = static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b)); return true;
-            case 3: case 4: if (b == 0) { fail("ArithmeticException: divisao por zero"); return false; } r = k == 3 ? a / b : a % b; return true;
+            case 3: case 4:
+                if (b == 0) { fail("ArithmeticException: divisao por zero"); return false; }
+                if (static_cast<uint64_t>(a) == 0x8000000000000000ULL && b == -1) { r = k == 3 ? a : 0; return true; }
+                r = k == 3 ? a / b : a % b; return true;
             case 5: r = a & b; return true;
             case 6: r = a | b; return true;
             case 7: r = a ^ b; return true;
@@ -449,28 +528,29 @@ private:
             return true;
         }
         if (kstd::streq(cls, "Ljava/io/PrintStream;") && (kstd::streq(name, "println") || kstd::streq(name, "print"))) {
-            if (argc >= 2) append_value(out, p0, a + 1);
+            if (argc >= 2 && (!kstd::streq(p0, "J") || argc >= 3)) append_value(out, p0, a + 1);
             if (kstd::streq(name, "println")) out.push('\n');
             return true;
         }
         if (kstd::streq(cls, "Ljava/lang/StringBuilder;")) {
+            if (argc < 1) { fail("NullPointerException (StringBuilder)"); return false; }
             Obj* sb = obj(a[0]);
             if (!sb) { fail("NullPointerException (StringBuilder)"); return false; }
-            if (kstd::streq(name, "append")) { append_value(sb->text, p0, a + 1); res = a[0]; return true; }
+            if (kstd::streq(name, "append")) { if (argc >= 2 && (!kstd::streq(p0, "J") || argc >= 3)) append_value(sb->text, p0, a + 1); res = a[0]; return true; }
             if (kstd::streq(name, "toString")) { res = new_string(sb->text.c_str(), sb->text.size); return true; }
             if (kstd::streq(name, "length")) { res = static_cast<uint32_t>(kstd::utf8_len(sb->text.c_str())); return true; }
         }
         if (kstd::streq(cls, "Ljava/lang/String;")) {
             Obj* s = argc ? obj(a[0]) : nullptr;
-            if (kstd::streq(name, "valueOf")) { kbuf t; append_value(t, p0, a); res = new_string(t.c_str(), t.size); t.release(); return true; }
+            if (kstd::streq(name, "valueOf")) { if (argc >= 1 && (!kstd::streq(p0, "J") || argc >= 2)) { kbuf t; append_value(t, p0, a); res = new_string(t.c_str(), t.size); t.release(); } return true; }
             if (!s) { fail("NullPointerException (String)"); return false; }
             if (kstd::streq(name, "length")) { res = static_cast<uint32_t>(kstd::utf8_len(s->text.c_str())); return true; }
-            if (kstd::streq(name, "charAt")) { int32_t i = static_cast<int32_t>(a[1]); res = (i >= 0 && static_cast<size_t>(i) < s->text.size) ? static_cast<uint8_t>(s->text.data[i]) : 0; return true; }
-            if (kstd::streq(name, "concat")) { Obj* t = obj(a[1]); kbuf c; c.append(s->text.c_str(), s->text.size); if (t) c.append(t->text.c_str(), t->text.size); res = new_string(c.c_str(), c.size); c.release(); return true; }
-            if (kstd::streq(name, "equals")) { Obj* t = obj(a[1]); res = t && kstd::streq(s->text.c_str(), t->text.c_str()) ? 1 : 0; return true; }
-            if (kstd::streq(name, "toUpperCase")) { uint32_t h = new_string(s->text.c_str(), s->text.size); Obj* o = obj(h); for (size_t i = 0; i < o->text.size; ++i) if (o->text.data[i] >= 'a' && o->text.data[i] <= 'z') o->text.data[i] = static_cast<char>(o->text.data[i] - 32); res = h; return true; }
+            if (kstd::streq(name, "charAt") && argc >= 2) { int32_t i = static_cast<int32_t>(a[1]); res = (i >= 0 && static_cast<size_t>(i) < s->text.size) ? static_cast<uint8_t>(s->text.data[i]) : 0; return true; }
+            if (kstd::streq(name, "concat") && argc >= 2) { Obj* t = obj(a[1]); kbuf c; c.append(s->text.c_str(), s->text.size); if (t) c.append(t->text.c_str(), t->text.size); res = new_string(c.c_str(), c.size); c.release(); return true; }
+            if (kstd::streq(name, "equals") && argc >= 2) { Obj* t = obj(a[1]); res = t && kstd::streq(s->text.c_str(), t->text.c_str()) ? 1 : 0; return true; }
+            if (kstd::streq(name, "toUpperCase")) { uint32_t h = new_string(s->text.c_str(), s->text.size); Obj* o = obj(h); if (o) { for (size_t i = 0; i < o->text.size; ++i) if (o->text.data[i] >= 'a' && o->text.data[i] <= 'z') o->text.data[i] = static_cast<char>(o->text.data[i] - 32); } res = h; return true; }
         }
-        if (kstd::streq(cls, "Ljava/lang/Integer;")) {
+        if (kstd::streq(cls, "Ljava/lang/Integer;") && argc >= 1) {
             if (kstd::streq(name, "parseInt") || kstd::streq(name, "valueOf")) {
                 if (kstd::streq(p0, "I")) { res = a[0]; return true; }
                 Obj* s = obj(a[0]); int64_t v = 0; if (s) kstd::parse_i64(s->text.c_str(), v); res = static_cast<uint32_t>(static_cast<int32_t>(v)); return true;
@@ -478,11 +558,11 @@ private:
             if (kstd::streq(name, "toString")) { char t[24]; kstd::i64_to_str(static_cast<int32_t>(a[0]), t); res = new_string(t); return true; }
             if (kstd::streq(name, "intValue")) { res = a[0]; return true; }
         }
-        if (kstd::streq(cls, "Ljava/lang/Math;")) {
+        if (kstd::streq(cls, "Ljava/lang/Math;") && argc >= 1) {
             int32_t x = static_cast<int32_t>(a[0]), y = argc > 1 ? static_cast<int32_t>(a[1]) : 0;
             if (kstd::streq(name, "max")) { res = static_cast<uint32_t>(x > y ? x : y); return true; }
             if (kstd::streq(name, "min")) { res = static_cast<uint32_t>(x < y ? x : y); return true; }
-            if (kstd::streq(name, "abs")) { res = static_cast<uint32_t>(x < 0 ? -x : x); return true; }
+            if (kstd::streq(name, "abs")) { res = x == static_cast<int32_t>(0x80000000) ? 0x80000000u : static_cast<uint32_t>(x < 0 ? -x : x); return true; }
         }
         if (kstd::streq(cls, "Landroid/util/Log;") && argc >= 2) {
             char lvl = name[0] >= 'a' && name[0] <= 'z' ? static_cast<char>(name[0] - 32) : name[0];
@@ -492,8 +572,8 @@ private:
             return true;
         }
         if (kstd::streq(cls, "Landroid/widget/Toast;")) {
-            if (kstd::streq(name, "makeText") && argc >= 2) { uint32_t h = new_obj(ObjKind::INSTANCE, cls); Obj* t = obj(h); append_value(t->text, "L", a + 1); res = h; return true; }
-            if (kstd::streq(name, "show")) { Obj* t = obj(a[0]); events.append("[Toast] "); if (t) events.append(t->text.c_str(), t->text.size); events.push('\n'); return true; }
+            if (kstd::streq(name, "makeText") && argc >= 2) { uint32_t h = new_obj(ObjKind::INSTANCE, cls); Obj* t = obj(h); if (t) append_value(t->text, "L", a + 1); res = h; return true; }
+            if (kstd::streq(name, "show") && argc >= 1) { Obj* t = obj(a[0]); events.append("[Toast] "); if (t) events.append(t->text.c_str(), t->text.size); events.push('\n'); return true; }
         }
         if (kstd::starts_with(cls, "Landroid/app/")) return true; // setContentView, super.onCreate ...
         --bridged;
@@ -611,3 +691,4 @@ inline DexRun run_apk(const uint8_t* d, size_t n) {
     return R;
 }
 } // namespace dex
+

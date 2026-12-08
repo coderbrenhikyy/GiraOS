@@ -14350,3 +14350,4 @@ inline constexpr OFace FACES[FACE_COUNT] = {
 };
 
 } // namespace gfont::faces
+

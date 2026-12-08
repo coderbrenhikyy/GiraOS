@@ -2,25 +2,70 @@
 // GiraOS Elite 1.0 — tipos primitivos freestanding e utilitarios seguros.
 // size_t vem de sizeof (portavel: PE/UEFI e simulador hospedeiro).
 
-using uint8_t   = unsigned char;
-using uint16_t  = unsigned short;
-using uint32_t  = unsigned int;
-using uint64_t  = unsigned long long;
-using int8_t    = signed char;
-using int16_t   = short;
-using int32_t   = int;
-using int64_t   = long long;
-using size_t    = decltype(sizeof(0));
-using uintptr_t = size_t;
+// [T-23] Usa tipos exatos do compilador (__UINT64_TYPE__/__INT64_TYPE__) para
+// evitar colisao com glibc (<stdint.h>/<stdlib.h>) em builds hospedeiro LP64.
+using uint8_t   = __UINT8_TYPE__;
+using uint16_t  = __UINT16_TYPE__;
+using uint32_t  = __UINT32_TYPE__;
+using uint64_t  = __UINT64_TYPE__;
+using int8_t    = __INT8_TYPE__;
+using int16_t   = __INT16_TYPE__;
+using int32_t   = __INT32_TYPE__;
+using int64_t   = __INT64_TYPE__;
+using size_t    = __SIZE_TYPE__;
+using uintptr_t = __UINTPTR_TYPE__;
 
 static_assert(sizeof(uint64_t) == 8 && sizeof(uint32_t) == 4 && sizeof(uint16_t) == 2, "tipos");
-static_assert(sizeof(void*) == 8, "GiraOS Elite exige 64 bits");
+static_assert(sizeof(void*) == 8 || sizeof(void*) == 4, "GiraOS Elite suporta arquiteturas de 32 e 64 bits");
+
+namespace kstd {
+inline void umul128(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo) {
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 p = static_cast<unsigned __int128>(a) * b;
+    lo = static_cast<uint64_t>(p);
+    hi = static_cast<uint64_t>(p >> 64);
+#else
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+inline void imul128(int64_t a, int64_t b, int64_t& hi, uint64_t& lo) {
+#if defined(__SIZEOF_INT128__)
+    __int128 p = static_cast<__int128>(a) * b;
+    lo = static_cast<uint64_t>(p);
+    hi = static_cast<int64_t>(p >> 64);
+#else
+    bool neg = (a < 0) != (b < 0);
+    uint64_t ua = a < 0 ? (~static_cast<uint64_t>(a) + 1ULL) : static_cast<uint64_t>(a);
+    uint64_t ub = b < 0 ? (~static_cast<uint64_t>(b) + 1ULL) : static_cast<uint64_t>(b);
+    uint64_t uhi = 0, ulo = 0;
+    umul128(ua, ub, uhi, ulo);
+    if (neg) {
+        ulo = ~ulo + 1ULL;
+        uhi = ~uhi + (ulo == 0 ? 1ULL : 0ULL);
+    }
+    lo = ulo;
+    hi = static_cast<int64_t>(uhi);
+#endif
+}
+} // namespace kstd
 
 extern "C" {
-void* memset(void* dest, int val, size_t len);
-void* memcpy(void* dest, const void* src, size_t len);
-void* memmove(void* dest, const void* src, size_t len);
-int   memcmp(const void* a, const void* b, size_t len);
+void* memset(void* dest, int val, size_t len) noexcept;
+inline void secure_zero(void* dst, size_t n) {
+    if (!dst || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+    asm volatile("" ::: "memory");
+}
+
+void* memcpy(void* dest, const void* src, size_t len) noexcept;
+void* memmove(void* dest, const void* src, size_t len) noexcept;
+int   memcmp(const void* a, const void* b, size_t len) noexcept;
 }
 
 namespace kstd {
@@ -136,6 +181,10 @@ inline void cat_u64(char* dst, uint64_t v, size_t max_len) {
     u64_to_str(v, tmp);
     strcat_safe(dst, tmp, max_len);
 }
+inline void cat_i64(char* dst, int64_t v, size_t max_len) {
+    if (v < 0) { strcat_safe(dst, "-", max_len); cat_u64(dst, static_cast<uint64_t>(-(v + 1)) + 1, max_len); }
+    else cat_u64(dst, static_cast<uint64_t>(v), max_len);
+}
 
 // Converte texto decimal (com sinal opcional). Retorna false se invalido.
 inline bool parse_i64(const char* s, int64_t& out) {
@@ -180,20 +229,24 @@ inline uint32_t utf8_next(const char*& s) {
     if (c < 0x80) { s += 1; return c; }
     int extra = 0;
     uint32_t cp = 0;
-    if ((c & 0xE0) == 0xC0)      { extra = 1; cp = c & 0x1F; }
-    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; }
-    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; }
+    uint32_t min_cp = 0;
+    if ((c & 0xE0) == 0xC0)      { extra = 1; cp = c & 0x1F; min_cp = 0x80; }
+    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; min_cp = 0x800; }
+    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; min_cp = 0x10000; }
     else { s += 1; return 0xFFFD; }
     for (int i = 1; i <= extra; ++i) {
         if ((p[i] & 0xC0) != 0x80) { s += i; return 0xFFFD; }
         cp = (cp << 6) | (p[i] & 0x3F);
     }
     s += extra + 1;
+    // [T-14] Rejeita sobrelongos, surrogates UTF-16 (U+D800..U+DFFF) e > U+10FFFF.
+    if (cp < min_cp || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return 0xFFFD;
     return cp;
 }
 
-// Codifica ponto de codigo em UTF-8. Retorna quantidade de bytes (0 se invalido).
+// [T-14] Codifica ponto de codigo em UTF-8 (1 a 4 bytes). Retorna 0 se invalido.
 inline int utf8_encode(uint32_t cp, char* out) {
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return 0;
     if (cp < 0x80) { out[0] = static_cast<char>(cp); return 1; }
     if (cp < 0x800) {
         out[0] = static_cast<char>(0xC0 | (cp >> 6));
@@ -206,6 +259,11 @@ inline int utf8_encode(uint32_t cp, char* out) {
         out[2] = static_cast<char>(0x80 | (cp & 0x3F));
         return 3;
     }
-    return 0;
+    out[0] = static_cast<char>(0xF0 | (cp >> 18));
+    out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return 4;
 }
 } // namespace kstd
+

@@ -36,11 +36,12 @@ struct State {
 // Relatorios de mouse HID (boot protocol) entregues pela transferencia de
 // interrupcao assincrona do firmware. O callback roda em TPL_CALLBACK (timer
 // do firmware) e so escreve no anel; o kernel consome em poll().
+// Anel SPSC com semantica acquire/release (v1.8: corrige reordenacao em ARM64/RISC-V).
 struct HidRing {
     static constexpr uint32_t CAP = 64;
     struct Rep { int16_t dx, dy; int8_t wheel; uint8_t buttons; };
     Rep r[CAP];
-    volatile uint32_t head = 0, tail = 0;
+    uint32_t head = 0, tail = 0;
 };
 inline HidRing& hid_ring() {
     static constinit HidRing h{};
@@ -50,10 +51,11 @@ inline EFI_STATUS hid_mouse_cb(void* data, uintptr_t len, void*, uint32_t status
     if (status != 0 || !data || len < 3) return EFI_SUCCESS;
     const auto* b = static_cast<const uint8_t*>(data);
     HidRing& h = hid_ring();
-    uint32_t t = h.tail, n = (t + 1) % HidRing::CAP;
-    if (n == h.head) return EFI_SUCCESS; // cheio: descarta
+    uint32_t t = __atomic_load_n(&h.tail, __ATOMIC_RELAXED);
+    uint32_t n = (t + 1) % HidRing::CAP;
+    if (n == __atomic_load_n(&h.head, __ATOMIC_ACQUIRE)) return EFI_SUCCESS; // cheio: descarta
     h.r[t] = {static_cast<int8_t>(b[1]), static_cast<int8_t>(b[2]), len >= 4 ? static_cast<int8_t>(b[3]) : static_cast<int8_t>(0), static_cast<uint8_t>(b[0] & 7)};
-    h.tail = n;
+    __atomic_store_n(&h.tail, n, __ATOMIC_RELEASE);
     return EFI_SUCCESS;
 }
 
@@ -65,12 +67,12 @@ inline State& state() {
 // Dispositivos HID genericos (controles, telas de toque, tablets/mouses fora
 // do protocolo boot): descritor de relatorio interpretado por hid::parse.
 struct HidDev {
-    static constexpr int RN = 16, RL = 64;
+    static constexpr int RN = 16, RL = 512; // [T-15] ate 512 B
     EFI_USB_IO_PROTOCOL* io = nullptr;
     hid::Device desc{};
     uint8_t rep[RN][RL]{};
-    uint8_t rlen[RN]{};
-    volatile uint32_t head = 0, tail = 0;
+    uint16_t rlen[RN]{};
+    uint32_t head = 0, tail = 0;
     hid::PadState pad{};
     hid::TouchState touch{};
     hid::PointerState ptr{};
@@ -82,13 +84,18 @@ inline HidDevs& hid_devs() { static constinit HidDevs h{}; return h; }
 inline EFI_STATUS hid_generic_cb(void* data, uintptr_t len, void* ctx, uint32_t status) {
     auto* dv = static_cast<HidDev*>(ctx);
     if (status != 0 || !data || !len || !dv) return EFI_SUCCESS;
-    uint32_t t = dv->tail, n = (t + 1) % HidDev::RN;
-    if (n == dv->head) return EFI_SUCCESS;
-    uintptr_t l = len > static_cast<uintptr_t>(HidDev::RL) ? static_cast<uintptr_t>(HidDev::RL) : len;
+    uint32_t t = __atomic_load_n(&dv->tail, __ATOMIC_RELAXED);
+    uint32_t n = (t + 1) % HidDev::RN;
+    if (n == __atomic_load_n(&dv->head, __ATOMIC_ACQUIRE)) return EFI_SUCCESS;
+    uintptr_t l = len;
+    if (l > static_cast<uintptr_t>(HidDev::RL)) {
+        l = static_cast<uintptr_t>(HidDev::RL);
+        __atomic_fetch_add(&hid::diag().truncated_reports, 1ULL, __ATOMIC_RELAXED);
+    }
     const auto* b = static_cast<const uint8_t*>(data);
     for (uintptr_t i = 0; i < l; ++i) dv->rep[t][i] = b[i];
-    dv->rlen[t] = static_cast<uint8_t>(l);
-    dv->tail = n;
+    dv->rlen[t] = static_cast<uint16_t>(l);
+    __atomic_store_n(&dv->tail, n, __ATOMIC_RELEASE);
     return EFI_SUCCESS;
 }
 
@@ -99,7 +106,8 @@ inline void init(const BootInfo& info) {
     if (info.boot_mode != BootMode::FIRMWARE || !info.efi_system_table) return;
     s.st = reinterpret_cast<EFI_SYSTEM_TABLE*>(static_cast<uintptr_t>(info.efi_system_table));
     s.bs = s.st->BootServices;
-    s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_boot_device));
+    // v1.9: /disco vive na particao de dados quando ela existe (dados=<GUID> no giraos.cfg).
+    s.boot_dev = reinterpret_cast<EFI_HANDLE>(static_cast<uintptr_t>(info.efi_data_device ? info.efi_data_device : info.efi_boot_device));
     s.blt_gop = reinterpret_cast<EFI_GRAPHICS_OUTPUT_PROTOCOL*>(static_cast<uintptr_t>(info.fb.blt_gop));
     EFI_HANDLE in = s.st->ConsoleInHandle;
     s.kin = s.st->ConIn;
@@ -408,11 +416,13 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
         int32_t dx = 0, dy = 0, wh = 0;
         int got = 0;
         uint8_t btn = 0;
-        while (h.head != h.tail) {
-            const HidRing::Rep& r = h.r[h.head];
+        uint32_t hd_idx = __atomic_load_n(&h.head, __ATOMIC_RELAXED);
+        while (hd_idx != __atomic_load_n(&h.tail, __ATOMIC_ACQUIRE)) {
+            const HidRing::Rep& r = h.r[hd_idx];
             if (got && r.buttons != btn) break; // mudanca de botao vira evento proprio
             dx += r.dx; dy += r.dy; wh += r.wheel; btn = r.buttons;
-            h.head = (h.head + 1) % HidRing::CAP;
+            hd_idx = (hd_idx + 1) % HidRing::CAP;
+            __atomic_store_n(&h.head, hd_idx, __ATOMIC_RELEASE);
             ++got;
         }
         if (got) {
@@ -430,9 +440,10 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
         for (int di = 0; di < hd.n; ++di) {
             HidDev& dv = hd.d[di];
             bool got = false;
-            while (dv.head != dv.tail) {
-                const uint8_t* r = dv.rep[dv.head];
-                size_t rl = dv.rlen[dv.head];
+            uint32_t dhd = __atomic_load_n(&dv.head, __ATOMIC_RELAXED);
+            while (dhd != __atomic_load_n(&dv.tail, __ATOMIC_ACQUIRE)) {
+                const uint8_t* r = dv.rep[dhd];
+                size_t rl = dv.rlen[dhd];
                 switch (dv.desc.kind) {
                     case hid::Kind::GAMEPAD: if (hid::decode_pad(dv.desc, r, rl, dv.pad)) { dv.map.update(dv.pad, now_ms, q); got = true; } break;
                     case hid::Kind::TOUCH: if (hid::decode_touch(dv.desc, r, rl, dv.touch)) { dv.gest.update(dv.touch, now_ms, q); got = true; } break;
@@ -445,7 +456,8 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
                         }
                         break;
                 }
-                dv.head = (dv.head + 1) % HidDev::RN;
+                dhd = (dhd + 1) % HidDev::RN;
+                __atomic_store_n(&dv.head, dhd, __ATOMIC_RELEASE);
             }
             if (!got) {
                 if (dv.desc.kind == hid::Kind::GAMEPAD) dv.map.idle(dv.pad, now_ms, q);
@@ -490,20 +502,155 @@ inline void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now, uint64_t 
 }
 
 // ---------------------------------------------------------------- gravacao
+// [T-07] Validacao estrita de caminhos, deny-list de boot, UTF-16 com pares substitutos e gravacao atomica.
+inline char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline bool eq_ci_n(const char* a, size_t n, const char* b) {
+    size_t i = 0;
+    for (; i < n && b[i]; ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    }
+    return i == n && b[i] == 0;
+}
+
+inline bool is_reserved_dos_name(const char* seg, size_t slen) {
+    // Nome base antes do primeiro '.' (FAT trata "CON.txt" como reservado)
+    size_t base_len = 0;
+    while (base_len < slen && seg[base_len] != '.') ++base_len;
+    if (base_len == 3) {
+        if (eq_ci_n(seg, 3, "con") || eq_ci_n(seg, 3, "prn") ||
+            eq_ci_n(seg, 3, "aux") || eq_ci_n(seg, 3, "nul")) return true;
+    }
+    if (base_len == 4) {
+        if ((eq_ci_n(seg, 3, "com") || eq_ci_n(seg, 3, "lpt")) &&
+            seg[3] >= '1' && seg[3] <= '9') return true;
+    }
+    return false;
+}
+
+inline bool is_safe_boot_relpath(const char* path) {
+    if (!path || !*path || path[0] == '/' || path[0] == '\\') return false;
+    const char* p = path;
+    while (*p) {
+        const char* seg = p;
+        while (*p && *p != '/' && *p != '\\') {
+            uint8_t ch = static_cast<uint8_t>(*p);
+            if (ch < 0x20 || ch == ':' || ch == '*' || ch == '?' ||
+                ch == '"' || ch == '<' || ch == '>' || ch == '|') return false;
+            ++p;
+        }
+        size_t slen = static_cast<size_t>(p - seg);
+        if (slen == 0 || (slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) return false;
+        if (seg[slen - 1] == ' ' || seg[slen - 1] == '.') return false;
+        if (is_reserved_dos_name(seg, slen)) return false;
+        if (*p) ++p;
+    }
+    return true;
+}
+
+// [T-07] Deny-list case-insensitive de caminhos criticos de boot (FAT e CI):
+// EFI/**, giraos.cfg e qualquer *.efi. Somente API privilegiada (instalador/OTA) pode gravar la.
+inline bool is_reserved_boot_path(const char* path) {
+    if (!path || !*path) return true;
+    const char* p = path;
+    while (*p == '/' || *p == '\\') ++p;
+    // Primeiro segmento == "EFI" (case-insensitive)
+    const char* seg0 = p;
+    while (*p && *p != '/' && *p != '\\') ++p;
+    size_t seg0_len = static_cast<size_t>(p - seg0);
+    if (eq_ci_n(seg0, seg0_len, "efi")) return true;
+
+    // Ultimo segmento == "giraos.cfg" ou termina com ".efi"
+    const char* last = path;
+    for (const char* q = path; *q; ++q) {
+        if (*q == '/' || *q == '\\') last = q + 1;
+    }
+    size_t llen = kstd::strlen(last);
+    if (eq_ci_n(last, llen, "giraos.cfg")) return true;
+    if (llen >= 4 && eq_ci_n(last + llen - 4, 4, ".efi")) return true;
+    return false;
+}
+
+// [T-07] Conversao UTF-8 -> UTF-16LE com pares substitutos para cp >= 0x10000.
+// Nunca substitui por '?' (evita colisao silenciosa de nomes e sobrescrita).
 inline bool utf8_to_utf16_path(const char* in, uint16_t* out, size_t cap) {
+    if (!in || !out || cap < 2) return false;
     size_t o = 0;
     const char* p = in;
     while (*p == '/') ++p;
     while (*p) {
-        if (o + 2 >= cap) return false;
         uint32_t cp = kstd::utf8_next(p);
+        if (cp == 0xFFFD || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return false;
         if (cp == '/') cp = '\\';
-        if (cp >= 0x10000) cp = '?';
-        out[o++] = static_cast<uint16_t>(cp);
+        if (cp >= 0x10000) {
+            if (o + 3 >= cap) return false;
+            uint32_t u = cp - 0x10000;
+            out[o++] = static_cast<uint16_t>(0xD800 + (u >> 10));
+            out[o++] = static_cast<uint16_t>(0xDC00 + (u & 0x3FF));
+        } else {
+            if (o + 2 >= cap) return false;
+            out[o++] = static_cast<uint16_t>(cp);
+        }
     }
     out[o] = 0;
     return o > 0;
 }
+
+// Protocolo de gravacao atomica (.tmp -> Flush -> .bak -> rename -> limpa .bak) + recuperacao no boot.
+namespace atomic_io {
+template <typename Backend>
+inline bool write_atomic(Backend& fs, const char* path, const void* data, size_t size) {
+    char tmp_path[280], bak_path[280];
+    kstd::strcpy_safe(tmp_path, path, sizeof(tmp_path));
+    kstd::strcat_safe(tmp_path, ".tmp", sizeof(tmp_path));
+    kstd::strcpy_safe(bak_path, path, sizeof(bak_path));
+    kstd::strcat_safe(bak_path, ".bak", sizeof(bak_path));
+
+    // 1. Grava novo conteudo integral em <path>.tmp e faz Flush.
+    fs.remove_file(tmp_path);
+    if (!fs.write_new_and_flush(tmp_path, data, size)) {
+        fs.remove_file(tmp_path);
+        return false;
+    }
+    // 2. Se o alvo ja existe, move para <path>.bak (mantem copia integra em caso de queda).
+    bool had_orig = fs.exists(path);
+    if (had_orig) {
+        fs.remove_file(bak_path);
+        if (!fs.rename_file(path, bak_path)) {
+            fs.remove_file(tmp_path);
+            return false;
+        }
+    }
+    // 3. Promove <path>.tmp -> <path>. Se falhar, restaura <path>.bak.
+    if (!fs.rename_file(tmp_path, path)) {
+        if (had_orig) fs.rename_file(bak_path, path);
+        fs.remove_file(tmp_path);
+        return false;
+    }
+    // 4. Commit concluido: remove <path>.bak.
+    if (had_orig) fs.remove_file(bak_path);
+    return true;
+}
+
+template <typename Backend>
+inline void recover_orphans(Backend& fs, const char* path) {
+    char tmp_path[280], bak_path[280];
+    kstd::strcpy_safe(tmp_path, path, sizeof(tmp_path));
+    kstd::strcat_safe(tmp_path, ".tmp", sizeof(tmp_path));
+    kstd::strcpy_safe(bak_path, path, sizeof(bak_path));
+    kstd::strcat_safe(bak_path, ".bak", sizeof(bak_path));
+
+    // Se o arquivo principal sumiu entre o passo 2 e o passo 3, restaura do .bak.
+    if (!fs.exists(path) && fs.exists(bak_path)) {
+        fs.rename_file(bak_path, path);
+    }
+    // Remove quaisquer .tmp ou .bak orfaos residuais.
+    if (fs.exists(tmp_path)) fs.remove_file(tmp_path);
+    if (fs.exists(path) && fs.exists(bak_path)) fs.remove_file(bak_path);
+}
+} // namespace atomic_io
 
 inline EFI_FILE_PROTOCOL* open_root() {
     State& s = state();
@@ -517,38 +664,114 @@ inline EFI_FILE_PROTOCOL* open_root() {
 
 inline bool can_write() { return active() && state().boot_dev != nullptr; }
 
-// Grava (substitui) um arquivo no volume de boot, criando as pastas do caminho.
-inline bool write_file(const char* path, const void* data, size_t size) {
-    EFI_FILE_PROTOCOL* root = open_root();
-    if (!root) return false;
-    uint16_t p16[260];
-    if (!utf8_to_utf16_path(path, p16, 260)) { root->Close(root); return false; }
-    // Cria as pastas intermediarias.
-    for (size_t i = 0; p16[i]; ++i) {
-        if (p16[i] != '\\') continue;
-        p16[i] = 0;
-        EFI_FILE_PROTOCOL* d = nullptr;
-        if (root->Open(root, &d, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY) == EFI_SUCCESS && d) d->Close(d);
-        p16[i] = '\\';
+struct EfiAtomicBackend {
+    EFI_FILE_PROTOCOL* root;
+
+    static void ensure_parent_dirs(EFI_FILE_PROTOCOL* r, uint16_t* p16) {
+        for (size_t i = 0; p16[i]; ++i) {
+            if (p16[i] != '\\') continue;
+            p16[i] = 0;
+            EFI_FILE_PROTOCOL* d = nullptr;
+            if (r->Open(r, &d, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY) == EFI_SUCCESS && d) d->Close(d);
+            p16[i] = '\\';
+        }
     }
-    // Remove a versao antiga (UEFI nao tem truncamento simples) e recria.
-    EFI_FILE_PROTOCOL* f = nullptr;
-    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && f) f->Delete(f);
-    f = nullptr;
-    bool ok = false;
-    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0) == EFI_SUCCESS && f) {
+    bool exists(const char* path) {
+        uint16_t p16[260];
+        if (!utf8_to_utf16_path(path, p16, 260)) return false;
+        EFI_FILE_PROTOCOL* f = nullptr;
+        if (root->Open(root, &f, p16, EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) {
+            f->Close(f);
+            return true;
+        }
+        return false;
+    }
+    bool remove_file(const char* path) {
+        uint16_t p16[260];
+        if (!utf8_to_utf16_path(path, p16, 260)) return false;
+        EFI_FILE_PROTOCOL* f = nullptr;
+        if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && f) {
+            return f->Delete(f) == EFI_SUCCESS;
+        }
+        return false;
+    }
+    bool write_new_and_flush(const char* path, const void* data, size_t size) {
+        uint16_t p16[260];
+        if (!utf8_to_utf16_path(path, p16, 260)) return false;
+        ensure_parent_dirs(root, p16);
+        EFI_FILE_PROTOCOL* f = nullptr;
+        if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0) != EFI_SUCCESS || !f) return false;
         const auto* b = static_cast<const uint8_t*>(data);
         size_t done = 0;
-        ok = true;
+        bool ok = true;
         while (done < size) {
             uintptr_t chunk = static_cast<uintptr_t>(kstd::min_u64(size - done, 1u << 20));
             if (f->Write(f, &chunk, b + done) != EFI_SUCCESS || chunk == 0) { ok = false; break; }
             done += chunk;
         }
-        if (f->Flush) f->Flush(f);
+        if (ok && f->Flush) {
+            if (f->Flush(f) != EFI_SUCCESS) ok = false;
+        }
         f->Close(f);
+        return ok;
+    }
+    bool rename_file(const char* old_path, const char* new_path) {
+        uint16_t old16[260], new16[260];
+        if (!utf8_to_utf16_path(old_path, old16, 260) || !utf8_to_utf16_path(new_path, new16, 260)) return false;
+        EFI_FILE_PROTOCOL* f = nullptr;
+        if (root->Open(root, &f, old16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) != EFI_SUCCESS || !f) return false;
+        // Extrai apenas o basename para EFI_FILE_INFO::FileName
+        const uint16_t* base16 = new16;
+        for (const uint16_t* q = new16; *q; ++q) if (*q == '\\') base16 = q + 1;
+        size_t blen = 0;
+        while (base16[blen]) ++blen;
+        uint8_t info_buf[sizeof(EFI_FILE_INFO) + 520]{};
+        uintptr_t sz = sizeof(info_buf);
+        bool ok = false;
+        if (f->GetInfo && f->SetInfo &&
+            f->GetInfo(f, &EfiGuid::FILE_INFO, &sz, info_buf) == EFI_SUCCESS) {
+            auto* fi = reinterpret_cast<EFI_FILE_INFO*>(info_buf);
+            for (size_t i = 0; i <= blen; ++i) fi->FileName[i] = base16[i];
+            fi->Size = sizeof(EFI_FILE_INFO) + blen * sizeof(uint16_t);
+            ok = (f->SetInfo(f, &EfiGuid::FILE_INFO, static_cast<uintptr_t>(fi->Size), fi) == EFI_SUCCESS);
+            if (ok && f->Flush) f->Flush(f);
+        }
+        f->Close(f);
+        return ok;
+    }
+};
+
+// API privilegiada (apenas instalador/atualizacao): ainda exige is_safe_boot_relpath.
+inline bool write_file_privileged(const char* path, const void* data, size_t size) {
+    if (!is_safe_boot_relpath(path)) return false;
+    EFI_FILE_PROTOCOL* root = open_root();
+    if (!root) return false;
+    EfiAtomicBackend backend{root};
+    bool ok = atomic_io::write_atomic(backend, path, data, size);
+    root->Close(root);
+    return ok;
+}
+
+// Grava (atomicamente) um arquivo no volume de boot, rejeitando caminhos invalidos e reservados (EFI/**, giraos.cfg, *.efi).
+inline bool write_file(const char* path, const void* data, size_t size) {
+    if (!is_safe_boot_relpath(path) || is_reserved_boot_path(path)) return false;
+    return write_file_privileged(path, data, size);
+}
+
+// Remove um arquivo existente no volume de boot (sem permitir traversal nem caminhos reservados).
+inline bool delete_file(const char* path) {
+    if (!is_safe_boot_relpath(path) || is_reserved_boot_path(path)) return false;
+    EFI_FILE_PROTOCOL* root = open_root();
+    if (!root) return false;
+    uint16_t p16[260];
+    if (!utf8_to_utf16_path(path, p16, 260)) { root->Close(root); return false; }
+    EFI_FILE_PROTOCOL* f = nullptr;
+    bool ok = false;
+    if (root->Open(root, &f, p16, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && f) {
+        ok = (f->Delete(f) == EFI_SUCCESS);
     }
     root->Close(root);
     return ok;
 }
 } // namespace fw
+

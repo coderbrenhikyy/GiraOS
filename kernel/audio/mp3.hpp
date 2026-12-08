@@ -16,8 +16,10 @@ class Mp3Decoder : public Decoder {
 public:
     bool open(const uint8_t* d, size_t n) override {
         d_ = d; n_ = n;
-        static bool tables = false;
-        if (!tables) { build_tables(); tables = true; }
+        build_tables();  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-06: a guarda 'static bool tables' era
+        // uma race (duas threads decodificando no primeiro uso escreviam as
+        // tabelas ao mesmo tempo; confirmado por TSan). A guarda agora vive
+        // dentro de build_tables(), com spinlock atomico.
         size_t p = 0;
         if (n >= 10 && !memcmp(d, "ID3", 3)) {
             uint32_t sz = (static_cast<uint32_t>(d[6] & 0x7F) << 21) | ((d[7] & 0x7F) << 14) | ((d[8] & 0x7F) << 7) | (d[9] & 0x7F);
@@ -80,6 +82,40 @@ public:
         return true;
     }
 
+    // ---------------------------------------------------------------- v1.9: streaming
+    // Modo continuo (radio pela Internet): os bytes chegam aos poucos por stream_feed();
+    // next_block() devolve false quando falta o resto de um quadro (sem pular o cabecalho),
+    // e a sincronizacao inicial exige 3 cabecalhos consecutivos coerentes (taxa, canais e
+    // versao iguais), o que torna um falso sincronismo em dados aleatorios improvavel:
+    // P(falso) <= (2^-11 * 1/3 ...)^2 por posicao.
+    static constexpr size_t STREAM_CAP = 128 * 1024;
+    bool open_stream() {
+        build_tables();  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-06: idem open() (havia DUAS guardas 'tables'
+        // independentes para as mesmas tabelas globais).
+        if (!sbuf_) sbuf_ = static_cast<uint8_t*>(kmalloc(STREAM_CAP));
+        if (!sbuf_) return fail("sem memoria");
+        stream_ = true; synced_ = false;
+        d_ = sbuf_; n_ = end_ = pos_ = first_ = 0;
+        rate_ = 0; src_ch_ = out_ch_ = 2; kbps_ = 0; total_ = 0;
+        if (!pcm_[0].reserve(1152) || !pcm_[1].reserve(1152)) return fail("sem memoria");
+        rewind();
+        return true;
+    }
+    size_t stream_room() const { return stream_ ? STREAM_CAP - (end_ - pos_) : 0; }
+    size_t stream_buffered() const { return stream_ ? end_ - pos_ : 0; }
+    bool   stream_synced() const { return synced_; }
+    uint64_t stream_dropped() const { return dropped_; }
+    // Acrescenta bytes; devolve quantos couberam.
+    size_t stream_feed(const uint8_t* p, size_t n) {
+        if (!stream_ || !sbuf_) return 0;
+        if (pos_) { memmove(sbuf_, sbuf_ + pos_, end_ - pos_); end_ -= pos_; pos_ = 0; }
+        size_t take = kstd::min_u64(n, STREAM_CAP - end_);
+        memcpy(sbuf_ + end_, p, take);
+        end_ += take; n_ = end_;
+        if (!synced_) try_sync();
+        return take;
+    }
+
     bool rewind() override {
         pos_ = first_;
         res_len_ = 0;
@@ -91,13 +127,24 @@ public:
         reset_pending();
         return true;
     }
-    void release() override { pcm_[0].release(); pcm_[1].release(); Decoder::release(); }
+    void release() override { pcm_[0].release(); pcm_[1].release(); if (sbuf_) { kfree(sbuf_); sbuf_ = nullptr; } stream_ = false; Decoder::release(); }
     const char* codec_name() const override { return "MP3 (MPEG-1 Layer III)"; }
     uint32_t frames_ok() const { return frames_ok_; }
 
 protected:
     bool next_block() override {
         Header h;
+        if (stream_) {
+            if (!synced_ && !try_sync()) return false;
+            for (;;) {
+                if (pos_ + 4 > end_) return false;                 // espera mais bytes
+                if (parse_header(d_ + pos_, h) && !h.lsf && h.rate == rate_ && h.channels == src_ch_) {
+                    if (pos_ + h.size > end_) return false;        // quadro incompleto: espera
+                    break;
+                }
+                ++pos_; ++dropped_;                                // lixo/metadado: ressincroniza
+            }
+        }
         while (pos_ + 4 <= end_) {
             if (parse_header(d_ + pos_, h) && pos_ + h.size <= end_ && !h.lsf) break;
             ++pos_;
@@ -247,7 +294,28 @@ private:
     struct Tree { int16_t node[1024][2]; uint16_t count; };
     static Tree* trees() { static Tree t[34]; return t; }
 
+    // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-06: spinlock freestanding (mesmo idioma de __atomic_* ja
+    // usado em kernel/kthread.hpp e kernel/parallel.hpp). As tabelas sao
+    // constantes e a construcao e curta; quem chega depois espera a
+    // construcao terminar em vez de construir junto. Nao chamar a partir
+    // de interrupcao: o construtor roda em contexto de thread.
+    static void tables_lock_acquire(uint32_t& lk) {
+        while (__atomic_exchange_n(&lk, 1u, __ATOMIC_ACQUIRE)) {
+            while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) { }
+        }
+    }
+    static void tables_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
+
     static void build_tables() {
+        static uint32_t lk = 0;
+        static bool ready = false;
+        tables_lock_acquire(lk);
+        if (ready) { tables_lock_release(lk); return; }
+        build_tables_locked();
+        ready = true;
+        tables_lock_release(lk);
+    }
+    static void build_tables_locked() {
         Tree* t = trees();
         for (int i = 0; i < 34; ++i) {
             const mp3tab::Table& tab = mp3tab::TABLES[i];
@@ -295,7 +363,16 @@ private:
     }
 
     // Janela de sintese D[0..511] da norma a partir de intwinbase[0..256].
+    // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-06: build_window() tambem escrevia a tabela global dwin()
+    // sem sincronizacao (rebuild_window_for_tests() a reconstroi quando a
+    // variante muda). Protegida pelo proprio spinlock.
     static void build_window() {
+        static uint32_t wlk = 0;
+        tables_lock_acquire(wlk);
+        build_window_locked();
+        tables_lock_release(wlk);
+    }
+    static void build_window_locked() {
         for (int i = 0; i < 512; ++i) {
             int idx = i <= 256 ? i : 512 - i;
             double v = mp3tab::INTWINBASE[idx] / 65536.0;
@@ -308,7 +385,7 @@ private:
     }
 
 public:
-    static void rebuild_window_for_tests() { static bool once = false; if (!once) { build_tables(); once = true; } build_window(); }
+    static void rebuild_window_for_tests() { build_tables(); build_window(); }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-06: 'static bool once' era outra race; as guardas agora sao internas.
 
 private:
     static float* pow43() { static float t[8207]; return t; }
@@ -535,6 +612,30 @@ private:
         }
     }
 
+    bool try_sync() {
+        while (pos_ + 4 <= end_) {
+            Header a, b, c;
+            if (parse_header(d_ + pos_, a) && !a.lsf) {
+                size_t p2 = pos_ + a.size;
+                if (p2 + 4 > end_) return false;                   // precisa ver o proximo cabecalho
+                if (parse_header(d_ + p2, b) && !b.lsf && b.rate == a.rate && b.channels == a.channels) {
+                    size_t p3 = p2 + b.size;
+                    if (p3 + 4 > end_) return false;
+                    if (parse_header(d_ + p3, c) && !c.lsf && c.rate == a.rate && c.channels == a.channels) {
+                        rate_ = a.rate; src_ch_ = out_ch_ = a.channels; kbps_ = a.kbps;
+                        synced_ = true;
+                        return true;
+                    }
+                }
+            }
+            ++pos_; ++dropped_;
+        }
+        return false;
+    }
+
+    uint8_t* sbuf_ = nullptr;
+    bool stream_ = false, synced_ = false;
+    uint64_t dropped_ = 0;
     const uint8_t* d_ = nullptr;
     size_t n_ = 0, end_ = 0, pos_ = 0, first_ = 0;
     uint8_t res_[4096]{};
@@ -552,3 +653,4 @@ private:
     uint64_t skip_ = 0, emitted_ = 0;
 };
 } // namespace audio
+

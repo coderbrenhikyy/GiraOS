@@ -115,3 +115,4 @@ void test_simd() {
     CHECK(true, "AVX2 nao se aplica nesta arquitetura");
 #endif
 }
+

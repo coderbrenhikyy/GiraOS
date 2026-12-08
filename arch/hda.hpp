@@ -71,7 +71,7 @@ public:
             uint32_t off = static_cast<uint32_t>(written_ % RING);
             uint32_t n = kstd::min_i32(static_cast<int32_t>(bytes), static_cast<int32_t>(RING - off));
             memcpy(ring_ + off, src, n);
-            audio::dma_flush(ring_ + off, n);
+            hal::dma_clean(ring_ + off, n); audio::dma_flush(ring_ + off, n);
             written_ += n;
             src += n;
             bytes -= n;
@@ -84,7 +84,7 @@ public:
     }
 
 private:
-    static constexpr uint32_t RING = 4 * 4096, GUARD = 1024;
+    static constexpr uint32_t BDL_ENTRIES = 12, RING = BDL_ENTRIES * 4096, GUARD = 1024;
 
     volatile uint8_t* reg(uint32_t o) const { return reinterpret_cast<volatile uint8_t*>(base_ + o); }
     uint32_t r32(uint32_t o) const { return *reinterpret_cast<volatile uint32_t*>(reg(o)); }
@@ -96,14 +96,18 @@ private:
 
     bool fail(const char* m) { status_ = m; return false; }
 
+    static uint64_t us_to_ticks(uint64_t us) {
+        const uint64_t f = hal::ticks_per_second();
+        const uint64_t q = f / 1000000ULL;
+        const uint64_t r = f % 1000000ULL;
+        return q * us + (r * us) / 1000000ULL + 1ULL;
+    }
     static void delay_us(uint64_t us) {
-        uint64_t f = hal::ticks_per_second();
-        uint64_t end = hal::read_ticks() + f / 1000000 * us + 1;
+        uint64_t end = hal::read_ticks() + us_to_ticks(us);
         while (hal::read_ticks() < end) hal::cpu_relax();
     }
     template <typename F> static bool wait(F cond, uint64_t us = 100000) {
-        uint64_t f = hal::ticks_per_second();
-        uint64_t end = hal::read_ticks() + f / 1000000 * us + 1;
+        uint64_t end = hal::read_ticks() + us_to_ticks(us);
         while (hal::read_ticks() < end) { if (cond()) return true; hal::cpu_relax(); }
         return cond();
     }
@@ -140,12 +144,12 @@ private:
         if (!use_imm_) {
             uint16_t wp = static_cast<uint16_t>((r16(0x48) + 1) & 0xFF);
             corb_[wp] = cmd;
-            audio::dma_flush(&corb_[wp], 4);
+            hal::dma_clean(&corb_[wp], 4); audio::dma_flush(&corb_[wp], 4);
             w16(0x48, wp);
             uint16_t want = static_cast<uint16_t>((rirb_rp_ + 1) & 0xFF);
             if (wait([&] { return (r16(0x58) & 0xFF) == want; }, 20000)) {
                 rirb_rp_ = want;
-                audio::dma_flush(&rirb_[want], 8);
+                hal::dma_invalidate(&rirb_[want], 8); audio::dma_flush(&rirb_[want], 8);
                 return static_cast<uint32_t>(rirb_[want]);
             }
             use_imm_ = true; // controlador sem CORB/RIRB funcional: usa a interface imediata
@@ -199,8 +203,9 @@ private:
     bool configure_codec() {
         uint32_t sub = param(0, 0x04);
         if (sub == 0xFFFFFFFF) return false;
-        uint8_t fg_start = static_cast<uint8_t>(sub >> 16), fg_n = static_cast<uint8_t>(sub & 0xFF);
-        for (uint8_t fg = fg_start; fg < fg_start + fg_n; ++fg) {
+        uint16_t fg_start = static_cast<uint16_t>((sub >> 16) & 0xFFu), fg_n = static_cast<uint16_t>(sub & 0xFFu);
+        for (uint16_t fgi = fg_start; fgi < fg_start + fg_n && fgi <= 0xFFu; ++fgi) {
+            uint8_t fg = static_cast<uint8_t>(fgi);
             if ((param(fg, 0x05) & 0xFF) != 1) continue; // grupo de funcao de audio
             afg_ = fg;
             verb12(fg, 0x705, 0); // D0
@@ -209,7 +214,8 @@ private:
             // Preferencia: fone > linha > alto-falante, pinos conectados.
             static constexpr uint8_t PREF[3] = {2, 0, 1};
             for (uint8_t want : PREF) {
-                for (uint8_t nid = w0; nid < w0 + wn; ++nid) {
+                for (uint16_t nidi = w0; nidi < static_cast<uint16_t>(w0) + wn && nidi <= 0xFFu; ++nidi) {
+                    uint8_t nid = static_cast<uint8_t>(nidi);
                     if (widget_type(nid) != 4) continue;
                     uint32_t cfg = verb12(nid, 0xF1C, 0);
                     if ((cfg >> 30) == 1) continue;              // sem conexao fisica
@@ -255,10 +261,10 @@ private:
         w32(sd_, r32(sd_) & ~1u);
         wait([&] { return (r32(sd_) & 1) == 0; }, 1000);
         ring_ = static_cast<uint8_t*>(aligned(RING));
-        bdl_ = static_cast<uint32_t*>(aligned(16 * 4));
+        bdl_ = static_cast<uint32_t*>(aligned(16 * BDL_ENTRIES));
         if (!ring_ || !bdl_) return fail("sem memoria DMA");
         memset(ring_, 0, RING);
-        for (int i = 0; i < 4; ++i) {
+        for (uint32_t i = 0; i < BDL_ENTRIES; ++i) {
             uint64_t a = reinterpret_cast<uint64_t>(ring_ + i * 4096);
             bdl_[i * 4 + 0] = static_cast<uint32_t>(a);
             bdl_[i * 4 + 1] = static_cast<uint32_t>(a >> 32);
@@ -266,12 +272,12 @@ private:
             bdl_[i * 4 + 3] = 0;
         }
         audio::dma_flush(ring_, RING);
-        audio::dma_flush(bdl_, 64);
+        hal::dma_clean(bdl_, 16 * BDL_ENTRIES); audio::dma_flush(bdl_, 16 * BDL_ENTRIES);
         uint64_t b = reinterpret_cast<uint64_t>(bdl_);
         w32(sd_ + 0x18, static_cast<uint32_t>(b));
         w32(sd_ + 0x1C, static_cast<uint32_t>(b >> 32));
         w32(sd_ + 0x08, RING);
-        w16(sd_ + 0x0C, 3);
+        w16(sd_ + 0x0C, static_cast<uint16_t>(BDL_ENTRIES - 1));
         w16(sd_ + 0x12, 0x0011);
         w32(sd_, (r32(sd_) & 0xFF0FFFFFu) | (1u << 20)); // tag de stream 1
         w32(sd_, r32(sd_) | 2u);                        // RUN
@@ -299,3 +305,4 @@ private:
     const char* status_ = "nao inicializado";
 };
 } // namespace hda
+

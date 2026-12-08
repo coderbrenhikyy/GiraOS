@@ -60,7 +60,7 @@ inline bool parse(const uint8_t* p, size_t n, const uint8_t* mac, Reply& r) {
         }
         i += 2 + len;
     }
-    return ended && r.type >= DISCOVER && r.type <= INFORM;
+    return ended && (r.type == OFFER || r.type == ACK || r.type == NAK);
 }
 
 // Monta uma mensagem do cliente. `ciaddr` != 0 em renovacao (RFC 2131 4.3.2).
@@ -97,3 +97,4 @@ inline size_t build(uint8_t* p, size_t cap, uint8_t type, uint32_t xid, const ui
 }
 
 } // namespace net::dhcp
+

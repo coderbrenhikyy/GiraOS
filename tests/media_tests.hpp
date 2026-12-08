@@ -300,7 +300,7 @@ void test_media() {
                     if (((x / 8) + (y / 8) + f) % 7 == 0) { r /= 2; gg /= 2; }
                     rgb[y * W + x] = 0xFF000000u | static_cast<uint32_t>(kstd::clamp_i32(r, 0, 255)) << 16 | static_cast<uint32_t>(kstd::clamp_i32(gg, 0, 255)) << 8 | static_cast<uint32_t>(b);
                 }
-            bool key;
+            bool key = false;
             ok = enc->encode_rgb(rgb, W, sample, key) && wr.add_sample(vt, sample.data, sample.size, 3750, key);
             keys += key;
             // PSNR de luma da reconstrucao (o que qualquer decodificador mostra) contra a fonte convertida
@@ -523,3 +523,4 @@ void test_media() {
     }
     (void)frames_total;
 }
+

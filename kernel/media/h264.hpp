@@ -2592,3 +2592,4 @@ inline int Decoder::read_mvd(int X, int comp, const MvCache& c, int x, int y, ui
 }
 
 } // namespace h264
+

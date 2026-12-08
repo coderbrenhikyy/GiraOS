@@ -1,0 +1,3128 @@
+{
+ "periodo": [
+  "2026-09-07",
+  "2026-12-06"
+ ],
+ "estacoes": {
+  "SBRJ": {
+   "nome": "Rio de Janeiro",
+   "obs_horas": 2182,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 0.907,
+        "rmse": 1.188,
+        "acerto": 92.9
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.93,
+        "rmse": 1.209,
+        "acerto": 92.8
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.887,
+        "rmse": 1.183,
+        "acerto": 92.8
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.86,
+        "rmse": 1.149,
+        "acerto": 93.6
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.365,
+        "rmse": 1.703,
+        "acerto": 78.3
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.712,
+        "rmse": 2.012,
+        "acerto": 66.0
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 0.988,
+        "rmse": 1.435,
+        "acerto": 90.7
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.306,
+        "rmse": 1.701,
+        "acerto": 78.9
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.127,
+        "rmse": 1.458,
+        "acerto": 86.4
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.387,
+        "rmse": 1.786,
+        "acerto": 76.8
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.712,
+        "rmse": 2.498,
+        "acerto": 73.8
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 0.953,
+        "rmse": 1.239,
+        "acerto": 91.1
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.968,
+        "rmse": 1.26,
+        "acerto": 90.5
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.952,
+        "rmse": 1.256,
+        "acerto": 90.6
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.926,
+        "rmse": 1.224,
+        "acerto": 91.0
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.349,
+        "rmse": 1.697,
+        "acerto": 80.6
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.721,
+        "rmse": 2.051,
+        "acerto": 65.6
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.129,
+        "rmse": 1.577,
+        "acerto": 86.1
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.477,
+        "rmse": 1.913,
+        "acerto": 72.6
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.16,
+        "rmse": 1.517,
+        "acerto": 85.0
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.423,
+        "rmse": 1.84,
+        "acerto": 76.3
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.673,
+        "rmse": 2.43,
+        "acerto": 74.4
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 9,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.495,
+        "rmse": 0.727,
+        "acerto": 97.8
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 0.883,
+        "rmse": 1.154,
+        "acerto": 93.3
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 0.474,
+        "rmse": 0.806,
+        "acerto": 98.9
+       }
+      },
+      "2": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.636,
+        "rmse": 0.879,
+        "acerto": 96.6
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 0.883,
+        "rmse": 1.155,
+        "acerto": 93.3
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 0.745,
+        "rmse": 1.125,
+        "acerto": 96.7
+       }
+      },
+      "3": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.701,
+        "rmse": 0.973,
+        "acerto": 95.3
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 0.883,
+        "rmse": 1.155,
+        "acerto": 93.3
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 0.972,
+        "rmse": 1.403,
+        "acerto": 92.6
+       }
+      },
+      "6": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2176,
+        "mae": 0.808,
+        "rmse": 1.097,
+        "acerto": 94.1
+       },
+       "so_modelo": {
+        "n": 2176,
+        "mae": 0.881,
+        "rmse": 1.153,
+        "acerto": 93.3
+       },
+       "persistencia": {
+        "n": 2176,
+        "mae": 1.547,
+        "rmse": 2.071,
+        "acerto": 80.5
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 0.958,
+        "rmse": 1.169,
+        "acerto": 90.9
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.908,
+        "rmse": 1.119,
+        "acerto": 92.0
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.741,
+        "rmse": 0.954,
+        "acerto": 96.4
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.736,
+        "rmse": 0.946,
+        "acerto": 96.4
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.097,
+        "rmse": 1.324,
+        "acerto": 90.0
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.563,
+        "rmse": 1.805,
+        "acerto": 72.5
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 0.98,
+        "rmse": 1.223,
+        "acerto": 91.2
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.026,
+        "rmse": 1.273,
+        "acerto": 89.5
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 0.936,
+        "rmse": 1.218,
+        "acerto": 90.4
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 0.888,
+        "rmse": 1.194,
+        "acerto": 92.0
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.36,
+        "rmse": 1.698,
+        "acerto": 77.2
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 0.976,
+        "rmse": 1.211,
+        "acerto": 90.0
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.941,
+        "rmse": 1.172,
+        "acerto": 91.3
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.839,
+        "rmse": 1.071,
+        "acerto": 94.2
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.833,
+        "rmse": 1.062,
+        "acerto": 93.9
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.13,
+        "rmse": 1.394,
+        "acerto": 87.2
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.526,
+        "rmse": 1.816,
+        "acerto": 71.0
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.021,
+        "rmse": 1.289,
+        "acerto": 88.4
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.149,
+        "rmse": 1.435,
+        "acerto": 85.6
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 0.979,
+        "rmse": 1.278,
+        "acerto": 90.1
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 0.984,
+        "rmse": 1.269,
+        "acerto": 89.6
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.39,
+        "rmse": 1.732,
+        "acerto": 76.3
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 5.151,
+        "rmse": 6.75,
+        "acerto": 59.2
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 5.115,
+        "rmse": 6.716,
+        "acerto": 59.8
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 4.858,
+        "rmse": 6.282,
+        "acerto": 60.2
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 4.799,
+        "rmse": 6.209,
+        "acerto": 60.8
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 5.926,
+        "rmse": 7.801,
+        "acerto": 52.6
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 5.185,
+        "rmse": 6.786,
+        "acerto": 57.8
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 6.601,
+        "rmse": 8.449,
+        "acerto": 47.7
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 6.092,
+        "rmse": 7.713,
+        "acerto": 48.2
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 6.167,
+        "rmse": 7.929,
+        "acerto": 49.3
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 7.355,
+        "rmse": 9.407,
+        "acerto": 43.1
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 6.207,
+        "rmse": 8.144,
+        "acerto": 50.5
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 5.355,
+        "rmse": 7.02,
+        "acerto": 56.7
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 5.312,
+        "rmse": 6.955,
+        "acerto": 57.1
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 5.059,
+        "rmse": 6.493,
+        "acerto": 57.6
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 4.995,
+        "rmse": 6.424,
+        "acerto": 58.5
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 6.231,
+        "rmse": 8.13,
+        "acerto": 50.5
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 5.444,
+        "rmse": 7.091,
+        "acerto": 55.2
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 6.675,
+        "rmse": 8.696,
+        "acerto": 47.7
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 6.276,
+        "rmse": 7.96,
+        "acerto": 47.0
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 6.408,
+        "rmse": 8.123,
+        "acerto": 47.3
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 7.839,
+        "rmse": 9.989,
+        "acerto": 40.3
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 6.229,
+        "rmse": 8.186,
+        "acerto": 51.4
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  },
+  "SBGR": {
+   "nome": "Sao Paulo/Guarulhos",
+   "obs_horas": 2182,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 1.093,
+        "rmse": 1.567,
+        "acerto": 85.4
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 1.084,
+        "rmse": 1.561,
+        "acerto": 85.5
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 1.111,
+        "rmse": 1.596,
+        "acerto": 85.3
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 1.113,
+        "rmse": 1.596,
+        "acerto": 85.4
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.242,
+        "rmse": 1.759,
+        "acerto": 83.0
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.306,
+        "rmse": 1.834,
+        "acerto": 81.2
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.263,
+        "rmse": 1.787,
+        "acerto": 82.4
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.57,
+        "rmse": 2.156,
+        "acerto": 73.7
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.57,
+        "rmse": 2.079,
+        "acerto": 70.2
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.391,
+        "rmse": 1.939,
+        "acerto": 77.9
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.305,
+        "rmse": 1.842,
+        "acerto": 80.6
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 1.205,
+        "rmse": 1.677,
+        "acerto": 82.5
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 1.207,
+        "rmse": 1.679,
+        "acerto": 82.3
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 1.235,
+        "rmse": 1.708,
+        "acerto": 82.1
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 1.236,
+        "rmse": 1.708,
+        "acerto": 82.1
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.38,
+        "rmse": 1.929,
+        "acerto": 78.5
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.481,
+        "rmse": 2.124,
+        "acerto": 76.4
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.384,
+        "rmse": 1.94,
+        "acerto": 79.1
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.657,
+        "rmse": 2.257,
+        "acerto": 71.7
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.645,
+        "rmse": 2.157,
+        "acerto": 67.8
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.493,
+        "rmse": 2.066,
+        "acerto": 75.1
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.454,
+        "rmse": 1.982,
+        "acerto": 76.9
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.605,
+        "rmse": 0.926,
+        "acerto": 96.3
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 1.089,
+        "rmse": 1.557,
+        "acerto": 85.1
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 0.739,
+        "rmse": 1.222,
+        "acerto": 95.2
+       }
+      },
+      "2": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.839,
+        "rmse": 1.259,
+        "acerto": 91.8
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 1.09,
+        "rmse": 1.558,
+        "acerto": 85.1
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 1.327,
+        "rmse": 2.023,
+        "acerto": 83.0
+       }
+      },
+      "3": {
+       "tau_h": 4,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.957,
+        "rmse": 1.408,
+        "acerto": 88.9
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 1.09,
+        "rmse": 1.558,
+        "acerto": 85.1
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 1.843,
+        "rmse": 2.722,
+        "acerto": 73.5
+       }
+      },
+      "6": {
+       "tau_h": 3,
+       "ancorado": {
+        "n": 2176,
+        "mae": 1.069,
+        "rmse": 1.537,
+        "acerto": 85.5
+       },
+       "so_modelo": {
+        "n": 2176,
+        "mae": 1.09,
+        "rmse": 1.558,
+        "acerto": 85.1
+       },
+       "persistencia": {
+        "n": 2176,
+        "mae": 3.121,
+        "rmse": 4.277,
+        "acerto": 54.5
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 0.789,
+        "rmse": 1.033,
+        "acerto": 93.9
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.779,
+        "rmse": 1.029,
+        "acerto": 94.5
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.787,
+        "rmse": 1.026,
+        "acerto": 94.5
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.786,
+        "rmse": 1.021,
+        "acerto": 94.5
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 0.878,
+        "rmse": 1.178,
+        "acerto": 91.9
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.035,
+        "rmse": 1.376,
+        "acerto": 89.6
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.0,
+        "rmse": 1.355,
+        "acerto": 88.7
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.219,
+        "rmse": 1.556,
+        "acerto": 82.0
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.057,
+        "rmse": 1.368,
+        "acerto": 86.5
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.367,
+        "rmse": 1.755,
+        "acerto": 79.1
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 0.972,
+        "rmse": 1.291,
+        "acerto": 90.6
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 0.921,
+        "rmse": 1.206,
+        "acerto": 90.6
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.909,
+        "rmse": 1.191,
+        "acerto": 90.2
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.909,
+        "rmse": 1.167,
+        "acerto": 91.9
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.91,
+        "rmse": 1.166,
+        "acerto": 92.2
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 0.997,
+        "rmse": 1.388,
+        "acerto": 87.9
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.091,
+        "rmse": 1.5,
+        "acerto": 86.5
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.112,
+        "rmse": 1.47,
+        "acerto": 85.9
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.305,
+        "rmse": 1.643,
+        "acerto": 79.4
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.189,
+        "rmse": 1.522,
+        "acerto": 82.2
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.533,
+        "rmse": 1.924,
+        "acerto": 71.0
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.12,
+        "rmse": 1.469,
+        "acerto": 84.8
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 4.267,
+        "rmse": 5.559,
+        "acerto": 66.2
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 4.238,
+        "rmse": 5.518,
+        "acerto": 66.5
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 4.162,
+        "rmse": 5.28,
+        "acerto": 66.3
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 4.162,
+        "rmse": 5.279,
+        "acerto": 66.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 5.031,
+        "rmse": 6.54,
+        "acerto": 59.7
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 4.354,
+        "rmse": 5.602,
+        "acerto": 65.0
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 5.265,
+        "rmse": 6.78,
+        "acerto": 57.4
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 4.856,
+        "rmse": 6.284,
+        "acerto": 60.8
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 5.379,
+        "rmse": 6.828,
+        "acerto": 54.5
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 4.745,
+        "rmse": 6.134,
+        "acerto": 61.8
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 4.634,
+        "rmse": 6.018,
+        "acerto": 63.5
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 4.361,
+        "rmse": 5.677,
+        "acerto": 65.9
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 4.319,
+        "rmse": 5.628,
+        "acerto": 65.8
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 4.291,
+        "rmse": 5.43,
+        "acerto": 66.2
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 4.298,
+        "rmse": 5.436,
+        "acerto": 65.8
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 5.164,
+        "rmse": 6.698,
+        "acerto": 58.1
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 4.362,
+        "rmse": 5.662,
+        "acerto": 65.7
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 5.336,
+        "rmse": 6.817,
+        "acerto": 56.4
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 4.844,
+        "rmse": 6.284,
+        "acerto": 60.0
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 5.458,
+        "rmse": 6.913,
+        "acerto": 53.2
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 4.924,
+        "rmse": 6.353,
+        "acerto": 60.2
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 4.765,
+        "rmse": 6.156,
+        "acerto": 62.3
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  },
+  "SBBR": {
+   "nome": "Brasilia",
+   "obs_horas": 2183,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 1.318,
+        "rmse": 1.792,
+        "acerto": 78.9
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.282,
+        "rmse": 1.753,
+        "acerto": 80.2
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.31,
+        "rmse": 1.704,
+        "acerto": 79.7
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.322,
+        "rmse": 1.71,
+        "acerto": 79.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.492,
+        "rmse": 2.031,
+        "acerto": 76.3
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 1.949,
+        "rmse": 2.594,
+        "acerto": 64.4
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.443,
+        "rmse": 1.986,
+        "acerto": 78.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.685,
+        "rmse": 2.16,
+        "acerto": 67.7
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.797,
+        "rmse": 2.323,
+        "acerto": 63.2
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.547,
+        "rmse": 2.096,
+        "acerto": 72.8
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.931,
+        "rmse": 2.444,
+        "acerto": 61.0
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 1.451,
+        "rmse": 1.937,
+        "acerto": 74.9
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.415,
+        "rmse": 1.893,
+        "acerto": 76.4
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.417,
+        "rmse": 1.832,
+        "acerto": 74.3
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.425,
+        "rmse": 1.839,
+        "acerto": 74.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.601,
+        "rmse": 2.138,
+        "acerto": 71.7
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 2.269,
+        "rmse": 3.028,
+        "acerto": 57.7
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.471,
+        "rmse": 1.986,
+        "acerto": 76.2
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.779,
+        "rmse": 2.262,
+        "acerto": 66.1
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.903,
+        "rmse": 2.452,
+        "acerto": 62.1
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.687,
+        "rmse": 2.25,
+        "acerto": 69.9
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 2.077,
+        "rmse": 2.624,
+        "acerto": 58.0
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 4,
+       "ancorado": {
+        "n": 2181,
+        "mae": 0.739,
+        "rmse": 1.051,
+        "acerto": 94.6
+       },
+       "so_modelo": {
+        "n": 2181,
+        "mae": 1.281,
+        "rmse": 1.764,
+        "acerto": 80.1
+       },
+       "persistencia": {
+        "n": 2181,
+        "mae": 0.99,
+        "rmse": 1.425,
+        "acerto": 93.1
+       }
+      },
+      "2": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.925,
+        "rmse": 1.296,
+        "acerto": 90.3
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 1.281,
+        "rmse": 1.765,
+        "acerto": 80.0
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 1.689,
+        "rmse": 2.263,
+        "acerto": 76.1
+       }
+      },
+      "3": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2179,
+        "mae": 1.044,
+        "rmse": 1.446,
+        "acerto": 86.6
+       },
+       "so_modelo": {
+        "n": 2179,
+        "mae": 1.282,
+        "rmse": 1.766,
+        "acerto": 80.0
+       },
+       "persistencia": {
+        "n": 2179,
+        "mae": 2.347,
+        "rmse": 3.044,
+        "acerto": 60.7
+       }
+      },
+      "6": {
+       "tau_h": 4,
+       "ancorado": {
+        "n": 2177,
+        "mae": 1.212,
+        "rmse": 1.679,
+        "acerto": 82.1
+       },
+       "so_modelo": {
+        "n": 2177,
+        "mae": 1.284,
+        "rmse": 1.768,
+        "acerto": 80.0
+       },
+       "persistencia": {
+        "n": 2177,
+        "mae": 4.046,
+        "rmse": 4.969,
+        "acerto": 35.2
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 1.293,
+        "rmse": 1.824,
+        "acerto": 79.6
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.207,
+        "rmse": 1.658,
+        "acerto": 81.8
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.219,
+        "rmse": 1.621,
+        "acerto": 82.3
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.254,
+        "rmse": 1.682,
+        "acerto": 81.0
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.357,
+        "rmse": 1.839,
+        "acerto": 78.7
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 2.449,
+        "rmse": 3.505,
+        "acerto": 58.7
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.446,
+        "rmse": 1.902,
+        "acerto": 75.2
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.686,
+        "rmse": 2.318,
+        "acerto": 72.9
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.535,
+        "rmse": 2.152,
+        "acerto": 75.5
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 2.19,
+        "rmse": 2.912,
+        "acerto": 56.8
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.42,
+        "rmse": 1.868,
+        "acerto": 76.6
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 1.422,
+        "rmse": 1.946,
+        "acerto": 76.4
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.332,
+        "rmse": 1.796,
+        "acerto": 79.2
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.364,
+        "rmse": 1.814,
+        "acerto": 75.3
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.407,
+        "rmse": 1.875,
+        "acerto": 74.0
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.67,
+        "rmse": 2.367,
+        "acerto": 71.8
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 2.493,
+        "rmse": 3.608,
+        "acerto": 60.6
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.553,
+        "rmse": 2.047,
+        "acerto": 72.5
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.778,
+        "rmse": 2.446,
+        "acerto": 70.0
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.6,
+        "rmse": 2.294,
+        "acerto": 75.0
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 2.325,
+        "rmse": 3.016,
+        "acerto": 52.6
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.535,
+        "rmse": 2.046,
+        "acerto": 73.4
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 3.613,
+        "rmse": 4.955,
+        "acerto": 75.5
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 3.606,
+        "rmse": 4.946,
+        "acerto": 75.6
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 3.466,
+        "rmse": 4.686,
+        "acerto": 77.0
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 3.467,
+        "rmse": 4.689,
+        "acerto": 76.9
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 4.345,
+        "rmse": 5.815,
+        "acerto": 68.0
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 4.065,
+        "rmse": 5.429,
+        "acerto": 69.6
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 4.054,
+        "rmse": 5.461,
+        "acerto": 70.9
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 4.296,
+        "rmse": 5.702,
+        "acerto": 66.7
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 4.537,
+        "rmse": 5.948,
+        "acerto": 64.6
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 4.225,
+        "rmse": 5.578,
+        "acerto": 68.0
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 4.313,
+        "rmse": 5.701,
+        "acerto": 67.8
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 3.66,
+        "rmse": 4.972,
+        "acerto": 73.9
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 3.636,
+        "rmse": 4.947,
+        "acerto": 74.0
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 3.562,
+        "rmse": 4.76,
+        "acerto": 75.6
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 3.565,
+        "rmse": 4.765,
+        "acerto": 75.5
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 4.262,
+        "rmse": 5.638,
+        "acerto": 66.8
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 4.368,
+        "rmse": 5.787,
+        "acerto": 65.5
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 3.968,
+        "rmse": 5.355,
+        "acerto": 71.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 4.333,
+        "rmse": 5.782,
+        "acerto": 66.6
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 4.783,
+        "rmse": 6.302,
+        "acerto": 63.0
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 4.418,
+        "rmse": 5.796,
+        "acerto": 63.8
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 4.195,
+        "rmse": 5.5,
+        "acerto": 68.6
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  },
+  "SBPA": {
+   "nome": "Porto Alegre",
+   "obs_horas": 2182,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 1.0,
+        "rmse": 1.292,
+        "acerto": 90.5
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.994,
+        "rmse": 1.285,
+        "acerto": 90.4
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.848,
+        "rmse": 1.191,
+        "acerto": 91.7
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.847,
+        "rmse": 1.187,
+        "acerto": 91.7
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.192,
+        "rmse": 1.552,
+        "acerto": 85.5
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.198,
+        "rmse": 1.598,
+        "acerto": 83.8
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.348,
+        "rmse": 1.655,
+        "acerto": 79.0
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.346,
+        "rmse": 1.809,
+        "acerto": 79.3
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.349,
+        "rmse": 1.772,
+        "acerto": 77.4
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.169,
+        "rmse": 1.597,
+        "acerto": 82.8
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.136,
+        "rmse": 1.554,
+        "acerto": 84.7
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 1.12,
+        "rmse": 1.442,
+        "acerto": 85.5
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 1.117,
+        "rmse": 1.431,
+        "acerto": 86.4
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.986,
+        "rmse": 1.356,
+        "acerto": 87.4
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.984,
+        "rmse": 1.356,
+        "acerto": 87.4
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.28,
+        "rmse": 1.655,
+        "acerto": 81.5
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.231,
+        "rmse": 1.658,
+        "acerto": 81.3
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.471,
+        "rmse": 1.828,
+        "acerto": 74.6
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.485,
+        "rmse": 1.934,
+        "acerto": 74.1
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.509,
+        "rmse": 1.986,
+        "acerto": 73.4
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.472,
+        "rmse": 2.018,
+        "acerto": 76.5
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.247,
+        "rmse": 1.692,
+        "acerto": 81.2
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.538,
+        "rmse": 0.741,
+        "acerto": 98.4
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 0.986,
+        "rmse": 1.271,
+        "acerto": 90.3
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 0.732,
+        "rmse": 1.105,
+        "acerto": 97.0
+       }
+      },
+      "2": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.677,
+        "rmse": 0.923,
+        "acerto": 96.5
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 0.985,
+        "rmse": 1.271,
+        "acerto": 90.3
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 1.327,
+        "rmse": 1.84,
+        "acerto": 83.5
+       }
+      },
+      "3": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2178,
+        "mae": 0.76,
+        "rmse": 1.036,
+        "acerto": 94.5
+       },
+       "so_modelo": {
+        "n": 2178,
+        "mae": 0.985,
+        "rmse": 1.27,
+        "acerto": 90.3
+       },
+       "persistencia": {
+        "n": 2178,
+        "mae": 1.889,
+        "rmse": 2.536,
+        "acerto": 71.2
+       }
+      },
+      "6": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2176,
+        "mae": 0.872,
+        "rmse": 1.177,
+        "acerto": 91.9
+       },
+       "so_modelo": {
+        "n": 2176,
+        "mae": 0.984,
+        "rmse": 1.27,
+        "acerto": 90.3
+       },
+       "persistencia": {
+        "n": 2176,
+        "mae": 3.302,
+        "rmse": 4.231,
+        "acerto": 46.6
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 0.929,
+        "rmse": 1.181,
+        "acerto": 91.5
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 0.898,
+        "rmse": 1.162,
+        "acerto": 92.2
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 0.906,
+        "rmse": 1.18,
+        "acerto": 91.4
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 0.912,
+        "rmse": 1.184,
+        "acerto": 91.4
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 0.936,
+        "rmse": 1.245,
+        "acerto": 90.7
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.44,
+        "rmse": 1.776,
+        "acerto": 74.8
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.055,
+        "rmse": 1.395,
+        "acerto": 88.0
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.278,
+        "rmse": 1.631,
+        "acerto": 79.6
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.205,
+        "rmse": 1.606,
+        "acerto": 81.6
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.174,
+        "rmse": 1.579,
+        "acerto": 83.6
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.433,
+        "rmse": 1.858,
+        "acerto": 76.0
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 1.018,
+        "rmse": 1.295,
+        "acerto": 87.8
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 1.001,
+        "rmse": 1.294,
+        "acerto": 88.1
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 1.021,
+        "rmse": 1.315,
+        "acerto": 87.5
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 1.022,
+        "rmse": 1.312,
+        "acerto": 87.4
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 1.119,
+        "rmse": 1.546,
+        "acerto": 84.3
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 1.52,
+        "rmse": 1.901,
+        "acerto": 71.5
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 1.218,
+        "rmse": 1.607,
+        "acerto": 82.6
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 1.47,
+        "rmse": 1.868,
+        "acerto": 74.9
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 1.377,
+        "rmse": 1.785,
+        "acerto": 78.5
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 1.332,
+        "rmse": 1.767,
+        "acerto": 79.9
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 1.521,
+        "rmse": 1.901,
+        "acerto": 75.2
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1678,
+        "mae": 3.883,
+        "rmse": 4.967,
+        "acerto": 70.3
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 3.916,
+        "rmse": 5.002,
+        "acerto": 69.3
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 3.53,
+        "rmse": 4.574,
+        "acerto": 75.7
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 3.522,
+        "rmse": 4.559,
+        "acerto": 75.7
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 4.655,
+        "rmse": 5.994,
+        "acerto": 61.6
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 4.63,
+        "rmse": 5.853,
+        "acerto": 60.9
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 4.7,
+        "rmse": 5.881,
+        "acerto": 60.3
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 4.394,
+        "rmse": 5.782,
+        "acerto": 64.8
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 4.886,
+        "rmse": 6.305,
+        "acerto": 61.6
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 4.806,
+        "rmse": 6.121,
+        "acerto": 59.6
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 4.631,
+        "rmse": 5.892,
+        "acerto": 62.9
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1678,
+        "mae": 3.974,
+        "rmse": 5.13,
+        "acerto": 69.3
+       },
+       "inv-MSE": {
+        "n": 1678,
+        "mae": 3.975,
+        "rmse": 5.132,
+        "acerto": 69.2
+       },
+       "vies+inv-MSE": {
+        "n": 1678,
+        "mae": 3.762,
+        "rmse": 4.843,
+        "acerto": 72.5
+       },
+       "fusao GiraOS": {
+        "n": 1678,
+        "mae": 3.763,
+        "rmse": 4.844,
+        "acerto": 72.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1678,
+        "mae": 4.663,
+        "rmse": 6.027,
+        "acerto": 61.3
+       },
+       "gfs_seamless": {
+        "n": 1678,
+        "mae": 4.856,
+        "rmse": 6.201,
+        "acerto": 60.0
+       },
+       "icon_seamless": {
+        "n": 1678,
+        "mae": 4.92,
+        "rmse": 6.238,
+        "acerto": 58.9
+       },
+       "gem_seamless": {
+        "n": 1678,
+        "mae": 4.432,
+        "rmse": 5.859,
+        "acerto": 65.1
+       },
+       "jma_seamless": {
+        "n": 1678,
+        "mae": 5.045,
+        "rmse": 6.437,
+        "acerto": 58.8
+       },
+       "meteofrance_seamless": {
+        "n": 1678,
+        "mae": 5.067,
+        "rmse": 6.501,
+        "acerto": 58.8
+       },
+       "ukmo_seamless": {
+        "n": 1678,
+        "mae": 4.809,
+        "rmse": 6.092,
+        "acerto": 60.5
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  },
+  "SBRF": {
+   "nome": "Recife",
+   "obs_horas": 2183,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 0.836,
+        "rmse": 0.975,
+        "acerto": 98.0
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 0.731,
+        "rmse": 0.883,
+        "acerto": 98.3
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 0.484,
+        "rmse": 0.663,
+        "acerto": 98.2
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 0.477,
+        "rmse": 0.655,
+        "acerto": 98.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.239,
+        "rmse": 1.402,
+        "acerto": 88.9
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 1.002,
+        "rmse": 1.183,
+        "acerto": 93.4
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 0.643,
+        "rmse": 0.858,
+        "acerto": 97.4
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.303,
+        "rmse": 1.613,
+        "acerto": 75.8
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 0.836,
+        "rmse": 1.036,
+        "acerto": 96.2
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.115,
+        "rmse": 1.331,
+        "acerto": 88.7
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.386,
+        "rmse": 1.866,
+        "acerto": 67.5
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 0.872,
+        "rmse": 1.01,
+        "acerto": 98.0
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 0.768,
+        "rmse": 0.917,
+        "acerto": 98.2
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 0.501,
+        "rmse": 0.682,
+        "acerto": 98.2
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 0.494,
+        "rmse": 0.675,
+        "acerto": 98.2
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.285,
+        "rmse": 1.451,
+        "acerto": 87.3
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 1.024,
+        "rmse": 1.209,
+        "acerto": 93.0
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 0.662,
+        "rmse": 0.874,
+        "acerto": 96.6
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.34,
+        "rmse": 1.646,
+        "acerto": 74.0
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 0.847,
+        "rmse": 1.057,
+        "acerto": 95.5
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.108,
+        "rmse": 1.34,
+        "acerto": 88.6
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.377,
+        "rmse": 1.864,
+        "acerto": 68.0
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 12,
+       "ancorado": {
+        "n": 2181,
+        "mae": 0.465,
+        "rmse": 0.624,
+        "acerto": 99.0
+       },
+       "so_modelo": {
+        "n": 2181,
+        "mae": 0.874,
+        "rmse": 1.011,
+        "acerto": 97.9
+       },
+       "persistencia": {
+        "n": 2181,
+        "mae": 0.45,
+        "rmse": 0.765,
+        "acerto": 99.3
+       }
+      },
+      "2": {
+       "tau_h": 9,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.548,
+        "rmse": 0.712,
+        "acerto": 98.1
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 0.874,
+        "rmse": 1.011,
+        "acerto": 97.9
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 0.748,
+        "rmse": 1.115,
+        "acerto": 97.2
+       }
+      },
+      "3": {
+       "tau_h": 9,
+       "ancorado": {
+        "n": 2179,
+        "mae": 0.587,
+        "rmse": 0.765,
+        "acerto": 97.9
+       },
+       "so_modelo": {
+        "n": 2179,
+        "mae": 0.873,
+        "rmse": 1.011,
+        "acerto": 97.9
+       },
+       "persistencia": {
+        "n": 2179,
+        "mae": 1.024,
+        "rmse": 1.44,
+        "acerto": 92.8
+       }
+      },
+      "6": {
+       "tau_h": 12,
+       "ancorado": {
+        "n": 2177,
+        "mae": 0.643,
+        "rmse": 0.835,
+        "acerto": 97.3
+       },
+       "so_modelo": {
+        "n": 2177,
+        "mae": 0.873,
+        "rmse": 1.011,
+        "acerto": 97.9
+       },
+       "persistencia": {
+        "n": 2177,
+        "mae": 1.745,
+        "rmse": 2.178,
+        "acerto": 74.0
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 0.815,
+        "rmse": 0.988,
+        "acerto": 96.1
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 0.64,
+        "rmse": 0.803,
+        "acerto": 98.7
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 0.475,
+        "rmse": 0.618,
+        "acerto": 99.4
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 0.478,
+        "rmse": 0.625,
+        "acerto": 99.3
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 0.76,
+        "rmse": 0.954,
+        "acerto": 97.7
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 1.618,
+        "rmse": 1.853,
+        "acerto": 71.6
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 0.692,
+        "rmse": 0.896,
+        "acerto": 96.5
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 0.894,
+        "rmse": 1.145,
+        "acerto": 92.6
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.377,
+        "rmse": 1.634,
+        "acerto": 81.6
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 0.775,
+        "rmse": 0.994,
+        "acerto": 95.9
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 0.549,
+        "rmse": 0.7,
+        "acerto": 98.9
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 0.749,
+        "rmse": 0.92,
+        "acerto": 96.8
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 0.604,
+        "rmse": 0.763,
+        "acerto": 98.9
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 0.503,
+        "rmse": 0.659,
+        "acerto": 99.0
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 0.506,
+        "rmse": 0.664,
+        "acerto": 99.1
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 0.657,
+        "rmse": 0.849,
+        "acerto": 98.0
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 1.554,
+        "rmse": 1.807,
+        "acerto": 74.0
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 0.789,
+        "rmse": 1.011,
+        "acerto": 95.2
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 0.905,
+        "rmse": 1.141,
+        "acerto": 92.4
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.264,
+        "rmse": 1.514,
+        "acerto": 84.2
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 0.707,
+        "rmse": 0.913,
+        "acerto": 97.0
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 0.567,
+        "rmse": 0.731,
+        "acerto": 98.8
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 3.101,
+        "rmse": 3.826,
+        "acerto": 81.4
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 2.842,
+        "rmse": 3.545,
+        "acerto": 84.3
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 2.396,
+        "rmse": 3.077,
+        "acerto": 90.9
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 2.359,
+        "rmse": 3.039,
+        "acerto": 91.0
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 3.444,
+        "rmse": 4.347,
+        "acerto": 75.2
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.528,
+        "rmse": 4.542,
+        "acerto": 74.1
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 5.267,
+        "rmse": 6.04,
+        "acerto": 50.7
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 3.903,
+        "rmse": 4.886,
+        "acerto": 69.2
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 6.402,
+        "rmse": 7.166,
+        "acerto": 35.6
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 4.934,
+        "rmse": 5.92,
+        "acerto": 56.8
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 4.826,
+        "rmse": 6.116,
+        "acerto": 59.9
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 3.199,
+        "rmse": 3.954,
+        "acerto": 79.4
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 2.929,
+        "rmse": 3.67,
+        "acerto": 82.8
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 2.506,
+        "rmse": 3.213,
+        "acerto": 88.7
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 2.471,
+        "rmse": 3.176,
+        "acerto": 89.2
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 3.415,
+        "rmse": 4.413,
+        "acerto": 75.6
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.803,
+        "rmse": 4.786,
+        "acerto": 70.3
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 5.337,
+        "rmse": 6.126,
+        "acerto": 49.3
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 4.106,
+        "rmse": 5.019,
+        "acerto": 66.2
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 6.672,
+        "rmse": 7.427,
+        "acerto": 32.2
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 4.934,
+        "rmse": 5.969,
+        "acerto": 57.1
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 4.774,
+        "rmse": 6.094,
+        "acerto": 59.9
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  },
+  "SBEG": {
+   "nome": "Manaus",
+   "obs_horas": 2183,
+   "vars": {
+    "temperature_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 1.283,
+        "rmse": 1.814,
+        "acerto": 81.3
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.227,
+        "rmse": 1.724,
+        "acerto": 82.1
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.229,
+        "rmse": 1.666,
+        "acerto": 81.3
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.244,
+        "rmse": 1.694,
+        "acerto": 80.5
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.364,
+        "rmse": 1.818,
+        "acerto": 75.9
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.011,
+        "rmse": 4.071,
+        "acerto": 47.5
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 2.112,
+        "rmse": 2.646,
+        "acerto": 55.4
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.65,
+        "rmse": 2.225,
+        "acerto": 69.8
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 2.225,
+        "rmse": 2.781,
+        "acerto": 54.7
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.803,
+        "rmse": 2.319,
+        "acerto": 65.1
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.584,
+        "rmse": 2.168,
+        "acerto": 72.7
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 1.489,
+        "rmse": 2.082,
+        "acerto": 75.9
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.423,
+        "rmse": 1.992,
+        "acerto": 77.4
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.404,
+        "rmse": 1.919,
+        "acerto": 75.0
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.408,
+        "rmse": 1.936,
+        "acerto": 75.2
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.595,
+        "rmse": 2.156,
+        "acerto": 73.2
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.218,
+        "rmse": 4.267,
+        "acerto": 43.8
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 2.327,
+        "rmse": 2.863,
+        "acerto": 50.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.691,
+        "rmse": 2.327,
+        "acerto": 70.4
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 2.201,
+        "rmse": 2.779,
+        "acerto": 54.5
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 2.455,
+        "rmse": 3.092,
+        "acerto": 49.7
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.821,
+        "rmse": 2.531,
+        "acerto": 68.1
+       }
+      }
+     },
+     "nowcast": {
+      "1": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2181,
+        "mae": 0.689,
+        "rmse": 0.982,
+        "acerto": 95.5
+       },
+       "so_modelo": {
+        "n": 2181,
+        "mae": 1.284,
+        "rmse": 1.776,
+        "acerto": 80.7
+       },
+       "persistencia": {
+        "n": 2181,
+        "mae": 0.855,
+        "rmse": 1.265,
+        "acerto": 95.3
+       }
+      },
+      "2": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2180,
+        "mae": 0.877,
+        "rmse": 1.238,
+        "acerto": 91.6
+       },
+       "so_modelo": {
+        "n": 2180,
+        "mae": 1.283,
+        "rmse": 1.775,
+        "acerto": 80.7
+       },
+       "persistencia": {
+        "n": 2180,
+        "mae": 1.456,
+        "rmse": 1.986,
+        "acerto": 81.7
+       }
+      },
+      "3": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2179,
+        "mae": 0.998,
+        "rmse": 1.397,
+        "acerto": 87.9
+       },
+       "so_modelo": {
+        "n": 2179,
+        "mae": 1.283,
+        "rmse": 1.776,
+        "acerto": 80.7
+       },
+       "persistencia": {
+        "n": 2179,
+        "mae": 2.039,
+        "rmse": 2.66,
+        "acerto": 67.3
+       }
+      },
+      "6": {
+       "tau_h": 6,
+       "ancorado": {
+        "n": 2177,
+        "mae": 1.176,
+        "rmse": 1.643,
+        "acerto": 82.9
+       },
+       "so_modelo": {
+        "n": 2177,
+        "mae": 1.283,
+        "rmse": 1.776,
+        "acerto": 80.7
+       },
+       "persistencia": {
+        "n": 2177,
+        "mae": 3.546,
+        "rmse": 4.34,
+        "acerto": 40.3
+       }
+      }
+     }
+    },
+    "dew_point_2m": {
+     "unidade": "C",
+     "tolerancia": 2.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 1.546,
+        "rmse": 1.939,
+        "acerto": 70.9
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.017,
+        "rmse": 1.319,
+        "acerto": 88.4
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 0.972,
+        "rmse": 1.248,
+        "acerto": 89.6
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.026,
+        "rmse": 1.305,
+        "acerto": 87.7
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.251,
+        "rmse": 1.708,
+        "acerto": 80.6
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 6.303,
+        "rmse": 6.866,
+        "acerto": 5.5
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.131,
+        "rmse": 1.489,
+        "acerto": 84.9
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.686,
+        "rmse": 2.28,
+        "acerto": 71.2
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 0.986,
+        "rmse": 1.371,
+        "acerto": 90.5
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 1.659,
+        "rmse": 2.264,
+        "acerto": 71.7
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.663,
+        "rmse": 2.08,
+        "acerto": 68.9
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 1.668,
+        "rmse": 2.099,
+        "acerto": 66.2
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 1.086,
+        "rmse": 1.42,
+        "acerto": 86.1
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 1.049,
+        "rmse": 1.358,
+        "acerto": 86.6
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 1.116,
+        "rmse": 1.428,
+        "acerto": 84.2
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 1.23,
+        "rmse": 1.672,
+        "acerto": 81.9
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 6.516,
+        "rmse": 7.093,
+        "acerto": 4.6
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 1.217,
+        "rmse": 1.581,
+        "acerto": 83.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 1.693,
+        "rmse": 2.348,
+        "acerto": 71.5
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 1.038,
+        "rmse": 1.464,
+        "acerto": 89.6
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 2.202,
+        "rmse": 2.993,
+        "acerto": 60.8
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 1.923,
+        "rmse": 2.479,
+        "acerto": 61.5
+       }
+      }
+     },
+     "nowcast": {}
+    },
+    "wind_speed_10m": {
+     "unidade": "km/h",
+     "tolerancia": 5.0,
+     "leads": {
+      "1": {
+       "media": {
+        "n": 1679,
+        "mae": 3.393,
+        "rmse": 4.679,
+        "acerto": 80.8
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 3.326,
+        "rmse": 4.582,
+        "acerto": 81.4
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 3.101,
+        "rmse": 4.177,
+        "acerto": 82.2
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 3.102,
+        "rmse": 4.178,
+        "acerto": 82.1
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 3.628,
+        "rmse": 4.852,
+        "acerto": 74.9
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.648,
+        "rmse": 4.891,
+        "acerto": 76.8
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 3.549,
+        "rmse": 4.855,
+        "acerto": 77.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 3.905,
+        "rmse": 5.215,
+        "acerto": 71.2
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 5.012,
+        "rmse": 6.64,
+        "acerto": 59.7
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 3.745,
+        "rmse": 5.137,
+        "acerto": 74.4
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 3.429,
+        "rmse": 4.588,
+        "acerto": 78.2
+       }
+      },
+      "2": {
+       "media": {
+        "n": 1679,
+        "mae": 3.482,
+        "rmse": 4.838,
+        "acerto": 79.0
+       },
+       "inv-MSE": {
+        "n": 1679,
+        "mae": 3.4,
+        "rmse": 4.712,
+        "acerto": 80.1
+       },
+       "vies+inv-MSE": {
+        "n": 1679,
+        "mae": 3.128,
+        "rmse": 4.232,
+        "acerto": 81.7
+       },
+       "fusao GiraOS": {
+        "n": 1679,
+        "mae": 3.135,
+        "rmse": 4.243,
+        "acerto": 81.5
+       },
+       "ecmwf_ifs025": {
+        "n": 1679,
+        "mae": 3.817,
+        "rmse": 5.169,
+        "acerto": 72.5
+       },
+       "gfs_seamless": {
+        "n": 1679,
+        "mae": 3.707,
+        "rmse": 5.087,
+        "acerto": 75.3
+       },
+       "icon_seamless": {
+        "n": 1679,
+        "mae": 3.818,
+        "rmse": 5.277,
+        "acerto": 74.0
+       },
+       "gem_seamless": {
+        "n": 1679,
+        "mae": 3.889,
+        "rmse": 5.176,
+        "acerto": 73.2
+       },
+       "jma_seamless": {
+        "n": 1679,
+        "mae": 5.158,
+        "rmse": 6.85,
+        "acerto": 57.9
+       },
+       "meteofrance_seamless": {
+        "n": 1679,
+        "mae": 3.824,
+        "rmse": 5.157,
+        "acerto": 74.6
+       },
+       "ukmo_seamless": {
+        "n": 1679,
+        "mae": 3.426,
+        "rmse": 4.552,
+        "acerto": 77.7
+       }
+      }
+     },
+     "nowcast": {}
+    }
+   }
+  }
+ }
+}

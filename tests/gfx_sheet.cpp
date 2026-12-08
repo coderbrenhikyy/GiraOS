@@ -123,3 +123,4 @@ int main(int argc, char** argv) {
     printf("glifos em cache: %u, arena %zu KiB\n", gfont::engine().cached(), gfont::engine().arena_used() >> 10);
     return 0;
 }
+

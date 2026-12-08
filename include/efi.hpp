@@ -219,16 +219,27 @@ struct EFI_FILE_PROTOCOL {
     EFI_STATUS (*Delete)(EFI_FILE_PROTOCOL* This);
     EFI_STATUS (*Read)(EFI_FILE_PROTOCOL* This, uintptr_t* BufferSize, void* Buffer);
     EFI_STATUS (*Write)(EFI_FILE_PROTOCOL* This, uintptr_t* BufferSize, const void* Buffer);
-    void* GetPosition;
+    EFI_STATUS (*GetPosition)(EFI_FILE_PROTOCOL* This, uint64_t* Position);
     EFI_STATUS (*SetPosition)(EFI_FILE_PROTOCOL* This, uint64_t Position);
-    void* GetInfo;
-    void* SetInfo;
+    EFI_STATUS (*GetInfo)(EFI_FILE_PROTOCOL* This, const EFI_GUID* InformationType, uintptr_t* BufferSize, void* Buffer);
+    EFI_STATUS (*SetInfo)(EFI_FILE_PROTOCOL* This, const EFI_GUID* InformationType, uintptr_t BufferSize, const void* Buffer);
     EFI_STATUS (*Flush)(EFI_FILE_PROTOCOL* This);
 };
 constexpr uint64_t EFI_FILE_MODE_READ   = 0x1;
 constexpr uint64_t EFI_FILE_MODE_WRITE  = 0x2;
 constexpr uint64_t EFI_FILE_MODE_CREATE = 0x8000000000000000ULL;
 constexpr uint64_t EFI_FILE_DIRECTORY   = 0x10;
+
+struct EFI_FILE_INFO {
+    uint64_t Size;
+    uint64_t FileSize;
+    uint64_t PhysicalSize;
+    EFI_TIME CreateTime;
+    EFI_TIME LastAccessTime;
+    EFI_TIME ModificationTime;
+    uint64_t Attribute;
+    uint16_t FileName[1];
+};
 
 struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     uint64_t Revision;
@@ -402,11 +413,23 @@ struct EFI_SIMPLE_NETWORK_PROTOCOL {
 };
 constexpr uint32_t SNP_RX_UNICAST = 0x01, SNP_RX_MULTICAST = 0x02, SNP_RX_BROADCAST = 0x04;
 
+struct EFI_BATTERY_CHARGING_PROTOCOL {
+    EFI_STATUS (*GetBatteryStatus)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t* StateOfCharge,
+                                   uint32_t* RatedCapacity, int32_t* ChargeCurrent);
+    EFI_STATUS (*ChargeBattery)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t MaximumCurrent,
+                                uint32_t TargetStateOfCharge, void* CompletionToken);
+    EFI_STATUS (*GetBatteryInformation)(EFI_BATTERY_CHARGING_PROTOCOL* This, uint32_t* StateOfCharge,
+                                        int32_t* CurrentIntoBattery, uint32_t* BatteryTerminalVoltage,
+                                        int32_t* BatteryTemperature, uint32_t* USBCableVoltage,
+                                        uint32_t* USBCableCurrent);
+};
+
 namespace EfiGuid {
 constexpr EFI_GUID RNG            = {0x3152bca5, 0xeade, 0x433d, {0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44}};
 constexpr EFI_GUID GOP            = {0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
 constexpr EFI_GUID LOADED_IMAGE   = {0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 constexpr EFI_GUID SIMPLE_FS      = {0x964E5B22, 0x6459, 0x11d2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+inline constexpr EFI_GUID FILE_INFO = {0x09576e92, 0x6d3f, 0x11d2, {0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 constexpr EFI_GUID TEXT_INPUT_EX  = {0xdd9e7534, 0x7762, 0x4698, {0x8c, 0x14, 0xf5, 0x85, 0x17, 0xa6, 0x25, 0xaa}};
 constexpr EFI_GUID SIMPLE_POINTER = {0x31878c87, 0x0b75, 0x11d5, {0x9a, 0x4f, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 constexpr EFI_GUID ABS_POINTER    = {0x8D59D32B, 0xC655, 0x4AE9, {0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43}};
@@ -419,6 +442,7 @@ constexpr EFI_GUID DTB            = {0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0x
 constexpr EFI_GUID SMBIOS3        = {0xf2fd1544, 0x9794, 0x4a2c, {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94}};
 constexpr EFI_GUID SMBIOS         = {0xeb9d2d31, 0x2d88, 0x11d3, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 constexpr EFI_GUID DEVICE_PATH    = {0x09576E91, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+constexpr EFI_GUID BATTERY_CHARGING = {0x840cb643, 0x8198, 0x428a, {0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9}};
 } // namespace EfiGuid
 
 // GUID proprio do GiraOS Elite para variaveis NVRAM.
@@ -426,3 +450,6 @@ constexpr EFI_GUID GIRAOS_VENDOR_GUID = {0x7a3c1e09, 0x4b2d, 0x4f61, {0x9c, 0x11
 inline const uint16_t* giraos_settings_var_name() {
     return reinterpret_cast<const uint16_t*>(u"GiraOSEliteCfg");
 }
+
+
+

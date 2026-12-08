@@ -172,3 +172,4 @@ inline bool ecdsa_der(const uint8_t* d, size_t n, const uint8_t*& r, size_t& rl,
 }
 
 } // namespace crypto
+

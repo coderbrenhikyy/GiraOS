@@ -24,3 +24,4 @@ Configuration → Advanced* se quiser usar toda a memória.
 é o caminho recomendado no Pi. `modo=nativo` liga o núcleo preemptivo do ARM64 (GIC pela MADT, timer pela
 GTDT, outros núcleos por PSCI) e os drivers próprios (xHCI, NVMe), mas **nada disso foi testado num Pi**:
 só no QEMU `virt`. O Pi 4 tem GIC-400 (GICv2) e o USB atrás do chip VL805 em PCIe, que o driver xHCI nunca viu.
+

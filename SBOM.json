@@ -1,0 +1,319 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 5,
+  "metadata": {
+    "component": {
+      "type": "operating-system",
+      "name": "GiraOS Elite",
+      "version": "4.5.0-fase2",
+      "description": "Freestanding C++20 operating system (x86_64, ARM64, ARMv7-A, RISC-V 64)"
+    },
+    "timestamp": "2026-12-08T05:18:37Z"
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "giraos-kernel-crypto",
+      "version": "4.4.0-round3",
+      "description": "In-tree freestanding SHA-256, HMAC, ChaCha20-Poly1305, X25519, ECDSA P-256/P-384, RSA, SP 800-90B RNG",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8547d6096675571809ddf2be0d49876b8c70c64d6f58319bf19a00dbee7c0af7",
+          "file": "kernel/crypto/sha2.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "0291cd241c6e78b81e54d0c597e6d4f6001dd01743f106eafe415e58ad6aa4e9",
+          "file": "kernel/crypto/chacha.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "15710102a924f00402de22d272886ff85d18c676cd22f25f88f5322b425d868e",
+          "file": "kernel/crypto/pbkdf2.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "ebf7507b9e3da8a8e1097fa301d70d318ac138cd658a13d4546ff824e19449f6",
+          "file": "kernel/crypto/random.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "9e8f4ed589a3ba20fc6b62aeddf34dc32ef9f6afbbb58b9cc3f6ac9a176231d5",
+          "file": "kernel/crypto/ecc.hpp"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "giraos-net-stack",
+      "version": "4.4.0-round3",
+      "description": "In-tree IPv4/IPv6, IPv4 fragment reassembly, TCP/UDP, SYN cookies, TLS 1.3 client, HTTP CONNECT proxy",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fe57b8b85908c82bac952dbf7e01a6ca4395fd402db97483261f5ae6e26ca12b",
+          "file": "net/x509.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "ac30f82579801c0932440300b72f07b8562521d88ef06bb7c697197479bccacd",
+          "file": "net/tls.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "4b3466c5edcaffc1fa61caf78b15f016509f7609172831e914319399f545536a",
+          "file": "net/ppp.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "75a09bc0729d96b7cae841c6bd7906f9173216705631233fc34d6570ec921427",
+          "file": "net/ipv6.hpp"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "giraos-drivers",
+      "version": "4.4.0-round3",
+      "description": "In-tree AHCI (BOHC/S64A/multi-slot), NVMe (QD>1), xHCI, HID, HDA, e1000, VirtIO-Net/Input/GPU/RNG, IOMMU",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cdf160481b871ba3e6fb584a05fdbe5b04977fe94ace7fa8ad718c4a044b66d2",
+          "file": "arch/dell_safe_charge.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "3e17de34c3924859f726a9085ed720484f7310c96f4803e5c0c08a05529d4663",
+          "file": "kernel/persist_journal.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "e746eea3cd14f406d8148a3eef44a5076f351de44950cfccce19fde6bed7e40e",
+          "file": "kernel/installer.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "1b6edac1a4868f96f72b346e53fed43c49e5ae5be80138dbeb0c9509cd60cfbc",
+          "file": "kernel/elf_validate.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "271c78501ebae33d5b49d7cefa5e661b039410542a67170540f0cf0405ceba69",
+          "file": "kernel/user_access.hpp"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "giraos-kernel-mm-process",
+      "version": "4.5.0-fase2",
+      "description": "In-tree freestanding 4 KiB PMM, per-process VMM with W^X audit, page-fault containment, and user process lifecycle (Phase 1)",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "05b11618525bee701ee909501611adc60ad729189429090ced031757d804c0e9",
+          "file": "kernel/pmm.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "5f3f33a036db14c37cc22024bd07e662aa12e46cab0888cf9879df30aab6982b",
+          "file": "kernel/vmm.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "24662e42bfc1e65b58b6f8d495a316fc060dd94b8d43f0d67735477d61be6253",
+          "file": "kernel/page_fault.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "69d0d04d2bd83966cd1ffd90d906776d022824cda28c725eaa62eed42ff4c7b2",
+          "file": "kernel/process.hpp"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "giraos-arch-ring3-el0",
+      "version": "4.5.0-fase2",
+      "description": "In-tree x86_64 Ring 3 (GDT/MSR_STAR/LSTAR/SFMASK/IretFrame) and ARM64 EL0 (SPSR/TTBR0/SVC #0) freestanding architecture support (Phase 1)",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "62821aeef85026517ebe214b1fdb2f2b39d6959527c7c093c3f904d5eb3a83df",
+          "file": "arch/x86_64/ring3_x86.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "69c51a727f68f008b504c4c20bc26d8e8d4e2a68547685c0a3724145553805ea",
+          "file": "arch/arm64/el0_arm64.hpp"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "name": "giraos-fase1-tooling",
+      "version": "4.5.0-fase1",
+      "description": "Production reachability gate and QEMU Ring 3/EL0 smoke runbook script (Phase 1)",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3017fb33efbaded8c76ab3eaf3b84f7ee97bb8fb6dc560252854eb83ffbbbaed",
+          "file": "tools/prod_reachability_check.py"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "b58d9c61cf33a0f242344fae5672e37f3cdc67752441a73a73483e9f302b2910",
+          "file": "tools/runbook/70_qemu_ring3_smoke.sh"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "giraos-experimental-models",
+      "version": "4.1.0",
+      "description": "RAM reference models in experimental/ (excluded from bare-metal binaries)"
+    },
+    {
+      "type": "data",
+      "name": "mozilla-ca-bundle",
+      "version": "external-zip",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "description": "Mozilla Root CA certificates (net/roots.hpp, distributed in external release bundle)"
+    },
+    {
+      "type": "file",
+      "name": "typography-inter-jetbrains-sourceserif",
+      "version": "external-zip",
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ],
+      "description": "Inter, JetBrains Mono, and Source Serif 4 font faces (ui/font_faces.hpp)"
+    },
+    {
+      "type": "library",
+      "name": "giraos-fase2-consolidation",
+      "version": "4.5.0-fase2",
+      "description": "Fase 2: unified ABI v1, per-thread TSS.rsp[0], SP_EL0 save/restore, paranoid NMI/#MC ISR, rebase_virt + VMM-07 prune, -MMD/-MP gate, qemu-ring3-smoke CI job, CRC32/SHA256 dedup, desktop.hpp consolidation",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dfe923b114c5033f39c2f24cfde0289abecff7baab8fa0ed6639f9ea8eb3547f",
+          "file": "include/giraos_abi_v1.h"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "586ceb30e2443c17a8595f50e6f88dccbc73a02e2be183366961e5c942ed23ff",
+          "file": "kernel/abi/giraos_abi_v1.h"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "247ab645d40296181070aca4884801bbc9b57353aed4d72823f64ca1b0369c2d",
+          "file": "arch/x86_64/kernel_x86.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "7de913bda61e5175ba6e6d4f7f835ad1512c84156dc8d15c7d4334717b8af7e9",
+          "file": "arch/arm64/kernel_arm64.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "77626467602824ceba90e12542cbe4b335b9010adc05d65e5858daaa568fe742",
+          "file": "Makefile"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "58fbf20aec0598776a5243fc66093e6d155bfcd1208c0a8383c9e4065d4e5d1d",
+          "file": ".github/workflows/giraos.yml"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "df6376e944e3d2a479127fd49c6281be0ab5ded591e9bfe7d80da44ca72e30fe",
+          "file": "ui/desktop.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "ca893e44a42cc8ba1b446b8a27858f34046b6f8994e77364ba0914852f7a2e5d",
+          "file": "ui/desktop_impl.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "0f94e41ca6d5644772b2ddc52f1dda4700d3436fdbe9d757084ccdd02d2263fe",
+          "file": "kernel/crc32_hw.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "1829e890499751cdadb611bdf783f937e2b2b72679d0fa0c03fe4b48927551f0",
+          "file": "kernel/archive.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "d573eeb29bab234ae26634554d0cc62c8d3c962092cd3b4fff12e64ccceb58c5",
+          "file": "kernel/fat32_rw.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "d527e8258b3bd44faedb926b3be0e125ee75aa0c8722832fb25768913d283a5c",
+          "file": "kernel/installer_stream64.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "a3eb8239fe743c596b4aaa6d9b65b7712f261284da2bbd678f436f8386f24ecb",
+          "file": "kernel/perf_bench.hpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "dcbd5dd0734de96966e29d9620a873e35dfc659c642b604b62aa94787ab800d1",
+          "file": "tests/fase1_abi_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "e7130043ec18373c7a48fdbc1b76a6dde76c4a45316ebeb0885883e88f5494a1",
+          "file": "tests/fase1_arch01_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "c837c0d8b7f5ad2d00164c25b3f5a32ecfc1068a14cee71299e88f137eccdb32",
+          "file": "tests/fase1_arch02_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "017116086ff170d5212c3fd14a866b6a97fed964e45cef915054189810bc2445",
+          "file": "tests/fase1_p1a_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "4fb47348b89d6846fe712fa18491633cf1765d75f25d500083c631ac3a9e59d5",
+          "file": "tests/fase1_p1b_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "4cc6b8f1f1b002df9faaca8b2fd71c4d09b285f404a4dd7a43cffe2b6bc424f8",
+          "file": "tests/fase2_dedup_test.cpp"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "eec0484486fa52c6c980442d6f51bfd8d1d17e02f2dfd1ed6f1fd152e7f78945",
+          "file": "docs/RUBRICA-SCORECARD.md"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "d8913376dc376700f38cf223695e589117f608f0cbcbb665674eff21a1d6ac3f",
+          "file": "CHANGELOG.md"
+        }
+      ]
+    }
+  ]
+}

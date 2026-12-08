@@ -11,3 +11,4 @@ for (let i = 0; i < nomes.length; i++) {
 }
 console.log("total = " + total);
 console.log("fib14 = " + fib(14));
+

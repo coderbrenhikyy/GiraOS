@@ -144,3 +144,4 @@ private:
     uint32_t cp_          = 0;
     uint32_t utf8_left_   = 0;
 };
+

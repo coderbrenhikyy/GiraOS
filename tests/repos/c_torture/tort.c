@@ -45,3 +45,4 @@ int main(void) {
     printf("char = %c%c\n", 'O', 'K');
     return 5;
 }
+

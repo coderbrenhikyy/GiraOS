@@ -85,8 +85,9 @@ private:
             int top = sf ? 63 : 31;
             s.n = (r >> top) & 1;
             s.z = r == 0;
-            unsigned __int128 full = static_cast<unsigned __int128>(a) + b + cin;
-            s.c = sf ? static_cast<bool>(full >> 64) : static_cast<bool>((a + b + cin) >> 32);
+            uint64_t s1 = a + b;
+            uint64_t s2 = s1 + cin;
+            s.c = sf ? ((s1 < a) || (s2 < s1)) : static_cast<bool>((a + b + cin) >> 32);
             s.v = (((a ^ r) & (b ^ r)) >> top) & 1;
         }
         return r;
@@ -451,9 +452,9 @@ private:
                 switch (op31) {
                     case 0: r = o0 ? acc - a * b : acc + a * b; break;
                     case 1: { int64_t p = static_cast<int64_t>(static_cast<int32_t>(a)) * static_cast<int32_t>(b); r = o0 ? acc - static_cast<uint64_t>(p) : acc + static_cast<uint64_t>(p); break; }
-                    case 2: r = static_cast<uint64_t>((static_cast<__int128>(static_cast<int64_t>(a)) * static_cast<int64_t>(b)) >> 64); break;
+                    case 2: { int64_t hi = 0; uint64_t lo = 0; kstd::imul128(static_cast<int64_t>(a), static_cast<int64_t>(b), hi, lo); r = static_cast<uint64_t>(hi); break; }
                     case 5: { uint64_t p = (a & 0xFFFFFFFFULL) * (b & 0xFFFFFFFFULL); r = o0 ? acc - p : acc + p; break; }
-                    case 6: r = static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) >> 64); break;
+                    case 6: { uint64_t hi = 0, lo = 0; kstd::umul128(a, b, hi, lo); r = hi; break; }
                     default: bad(i, pc); return;
                 }
                 wx(rd, r, sf);
@@ -474,3 +475,4 @@ private:
     }
 };
 } // namespace compat
+

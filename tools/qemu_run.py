@@ -36,12 +36,19 @@ Rede (--net): placa virtio-net-pci na rede "user" do QEMU (DHCP 10.0.2.15,
 gateway 10.0.2.2, DNS 10.0.2.3). Conexoes TCP para 10.0.2.2:<porta> chegam
 ao 127.0.0.1:<porta> do hospedeiro.
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import os, sys, socket, subprocess, time, shutil, argparse, tempfile
 
 FW = {
     "x86_64": ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "BOOTX64.EFI"),
     "arm64":  ("/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd", "/usr/share/AAVMF/AAVMF_VARS.fd", "BOOTAA64.EFI"),
     "armv7":  ("/usr/share/AAVMF/AAVMF32_CODE.fd", "/usr/share/AAVMF/AAVMF32_VARS.fd", "BOOTARM.EFI"),
+    # RISC-V: boot nativo pelo OpenSBI (-kernel ELF), sem UEFI nem pflash
+    "riscv64": ("/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin", None, "giraos_rv64.elf"),
 }
 
 KEYMAP = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "_": "shift-minus",
@@ -150,7 +157,7 @@ def fat_listing(img):
         for base, _, nomes in os.walk(dest):
             for n in nomes:
                 c = os.path.join(base, n)
-                d = open(c, "rb").read()
+                d = _gira_read(c, "rb")
                 res[os.path.relpath(c, dest).replace(os.sep, "/")] = (len(d), hashlib.sha256(d).hexdigest())
         return res
     finally:
@@ -195,8 +202,12 @@ def main():
     ap.add_argument("--iso", help="boot por uma ISO (CD-ROM) em vez do volume FAT virtual")
     ap.add_argument("--cd-bus", choices=["ide", "scsi", "usb"], help="barramento do CD (padrao: ide no x86_64, scsi no ARM)")
     ap.add_argument("--hd", help="boot por uma imagem de disco (raw ou .qcow2), sem alterar o arquivo")
+    ap.add_argument("--hd-rw", action="store_true", help="grava de verdade na imagem do --hd (ex.: conferir os relatorios GiraOS-Logs)")
     ap.add_argument("--hd-bus", choices=["virtio", "nvme", "usb", "ide"], default="virtio")
     ap.add_argument("--dispositivos", help="substitui os dispositivos padrao de video e entrada")
+    ap.add_argument("--hd2", help="disco extra GRAVAVEL (raw), ex.: o disco do Windows simulado do teste de dual boot")
+    ap.add_argument("--hd2-bus", choices=["nvme", "virtio", "ide"], default="nvme")
+    ap.add_argument("--vars", help="NVRAM UEFI persistente (criada do modelo se nao existir): entradas Boot#### sobrevivem entre execucoes")
     ap.add_argument("--smp", default="2")
     ap.add_argument("--cpu", help="modelo de CPU (padrao: max; ex.: qemu64, cortex-a72)")
     ap.add_argument("--machine", help="tipo de maquina (padrao: q35 no x86_64, virt no ARM)")
@@ -208,7 +219,8 @@ def main():
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code, vars_tpl, efi_name = FW[a.arch]
-    efi = a.efi or os.path.join(root, "build", a.arch, "EFI", "BOOT", efi_name)
+    efi = a.efi or (os.path.join(root, "build", "riscv64", efi_name) if a.arch == "riscv64"
+                    else os.path.join(root, "build", a.arch, "EFI", "BOOT", efi_name))
     imagem = a.iso or a.hd
     if imagem and not os.path.isfile(imagem):
         sys.exit("imagem ausente: " + imagem)
@@ -227,7 +239,12 @@ def main():
         with open(os.path.join(esp, "giraos.cfg"), "w") as f:
             f.write(a.cfg.replace(";", "\n") + "\n")
     vars_copy = os.path.join(work, "vars.fd")
-    shutil.copy(vars_tpl, vars_copy)
+    if a.vars:
+        vars_copy = os.path.abspath(a.vars)
+        if not os.path.exists(vars_copy) and vars_tpl:
+            shutil.copy(vars_tpl, vars_copy)
+    elif vars_tpl:
+        shutil.copy(vars_tpl, vars_copy)
     mon = os.path.join(work, "mon.sock")
     serial = os.path.join(a.out, a.arch + "_serial.log")
     w, h = a.res.split("x")
@@ -236,12 +253,21 @@ def main():
         cmd = ["qemu-system-x86_64", "-machine", a.machine or "q35", "-cpu", a.cpu or "max", "-smp", a.smp]
         dev = ["-vga", "none", "-device", "bochs-display,xres=%s,yres=%s" % (w, h)]
     elif a.arch == "arm64":
-        cmd = ["qemu-system-aarch64", "-machine", a.machine or "virt", "-cpu", a.cpu or "max", "-smp", a.smp]
+        # v1.13: com "-cpu max" o AAVMF 2025.x nao passa do banner no TCG (a emulacao
+        # da autenticacao de ponteiros QARMA5 e lenta demais); cortex-a72 tem AES/PMULL/SHA2
+        # e inicia em segundos. "max" ainda pode ser pedido com --cpu max.
+        cmd = ["qemu-system-aarch64", "-machine", a.machine or "virt", "-cpu", a.cpu or "cortex-a72", "-smp", a.smp]
         dev = ["-device", "ramfb"]
+    elif a.arch == "riscv64":
+        # ramfb 1280x800 configurado pelo proprio kernel via fw_cfg; entrada pela UART
+        cmd = ["qemu-system-riscv64", "-machine", "virt", "-smp", "1", "-bios", code, "-kernel", efi]
+        dev = ["-device", "ramfb"]
+        if not a.no_virtio:
+            dev += ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
     else:
         cmd = ["qemu-system-arm", "-machine", "virt", "-cpu", "cortex-a15", "-smp", "1"]
         dev = ["-device", "ramfb"]
-    if a.arch != "x86_64":
+    if a.arch not in ("x86_64", "riscv64"):
         if not a.no_virtio:
             dev += ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
         dev += ["-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-mouse"]
@@ -250,18 +276,24 @@ def main():
         dev = shlex.split(a.dispositivos)
     cmd += dev
     pflash_code = os.path.join(work, "code.fd")
-    shutil.copy(code, pflash_code)
-    if a.arch != "x86_64":
+    if a.arch == "riscv64":
+        cmd += ["-m", a.mem]
+    else:
+        shutil.copy(code, pflash_code)
+    if a.arch not in ("x86_64", "riscv64"):
         # AAVMF exige pflash de 64 MiB
         for p in (pflash_code, vars_copy):
             with open(p, "r+b") as f:
                 f.seek(0, 2)
                 if f.tell() < 64 << 20:
                     f.truncate(64 << 20)
-    cmd += ["-m", a.mem,
+    if a.arch != "riscv64":
+      cmd += ["-m", a.mem,
             "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + pflash_code,
             "-drive", "if=pflash,format=raw,unit=1,file=" + vars_copy]
-    if a.iso:
+    if a.arch == "riscv64":
+        pass
+    elif a.iso:
         iso = os.path.abspath(a.iso)
         bus = a.cd_bus or ("ide" if a.arch == "x86_64" else "scsi")
         cd = "if=none,id=cd0,media=cdrom,readonly=on,format=raw,file=" + iso
@@ -274,7 +306,7 @@ def main():
     elif a.hd:
         hd = os.path.abspath(a.hd)
         fmt = "qcow2" if hd.endswith(".qcow2") else "raw"
-        drv = "format=%s,snapshot=on,file=%s" % (fmt, hd)
+        drv = ("format=%s,file=%s" if a.hd_rw else "format=%s,snapshot=on,file=%s") % (fmt, hd)
         if a.hd_bus == "virtio":
             cmd += ["-drive", "if=virtio," + drv]
         elif a.hd_bus == "ide":
@@ -291,9 +323,19 @@ def main():
         esp_img = esp_image(esp, os.path.join(work, "esp.img"))
         if esp_img:
             esp_before = fat_listing(esp_img)
-            cmd += ["-drive", "format=raw,file=" + esp_img]
+            if a.hd2 and a.arch == "x86_64":
+                # midia do instalador primeiro (como escolher o pendrive no F12 do notebook)
+                cmd += ["-drive", "if=none,id=esp0,format=raw,file=" + esp_img, "-device", "ide-hd,drive=esp0,bootindex=0"]
+            else:
+                cmd += ["-drive", "format=raw,file=" + esp_img]
         else:
             cmd += ["-drive", "format=raw,file=fat:rw:" + esp]
+    if a.hd2:
+        d2 = "format=raw,file=" + os.path.abspath(a.hd2)
+        if a.hd2_bus == "nvme":
+            cmd += ["-drive", "if=none,id=hd2," + d2, "-device", "nvme,serial=WINSSD240,drive=hd2"]
+        else:
+            cmd += ["-drive", "if=%s,%s" % (a.hd2_bus, d2)]
     qmp_sock = os.path.join(work, "qmp.sock")
     cmd += ["-display", "none", "-monitor", "unix:%s,server,nowait" % mon, "-qmp", "unix:%s,server,nowait" % qmp_sock]
     # Serial: saida direto no arquivo (chardev "file"), entrada por uma FIFO. Antes era um
@@ -320,7 +362,7 @@ def main():
         hmp = Hmp(mon)
         qmp = None
         t0 = time.time()
-        lines = open(a.script).read().splitlines() if a.script else ["wait 20", "shot final", "quit"]
+        lines = _gira_read(a.script).splitlines() if a.script else ["wait 20", "shot final", "quit"]
         for ln in lines:
             ln = ln.strip()
             if not ln or ln.startswith("#"):
@@ -328,6 +370,52 @@ def main():
             op, _, arg = ln.partition(" ")
             if proc.poll() is not None:
                 print("[qemu] processo terminou cedo, rc=", proc.returncode)
+                # G3-E (Equipe QEMU Verde): o stderr do QEMU — mesclado no
+                # stdout pelo stderr=subprocess.STDOUT do Popen — so era
+                # impresso no bloco finally (ultimos 2000 caracteres, apos
+                # o quit), entao o log do job mostrava o rc sem o motivo.
+                # O returncode JA e impresso acima (qemu_run.py:372); a
+                # divida real e so o stderr (o motivo da morte precoce).
+                # Leitura com prazo (P2-1 seg): poll() != None prova so
+                # que o processo morreu, NAO o EOF do pipe — um
+                # descendente sobrevivente com o stdout herdado seguraria
+                # o EOF e um read() direto bloquearia para sempre, furando
+                # o guarda a.timeout * 4 e o finally. communicate(timeout=5)
+                # poe o prazo; em TimeoutExpired, kill() e segue-se com
+                # "<vazia>". communicate() fecha proc.stdout (provado em
+                # host: um read() posterior levanta ValueError) e, no
+                # timeout, o read() do finally bloquearia no descendente
+                # (provado com select): por isso o pipe e neutralizado
+                # aqui (close + None) para o finally pular a leitura
+                # (o guarda `if proc.stdout else ""` ja existe la).
+                # Efeito cosmetico declarado (P2-3 hon): o "[qemu stdout]"
+                # do finally passa a sair vazio no rc 3 — a leitura aqui
+                # consome o pipe; o diagnostico muda de lugar, nao duplica.
+                # Leitura pos-morte limitada a ~64 KiB (capacidade do pipe).
+                try:
+                    _saida_b, _ = proc.communicate(timeout=5)
+                    _saida = _saida_b.decode(errors="replace")
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    _saida = ""
+                except Exception:
+                    _saida = ""
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                proc.stdout = None
+                try:
+                    if _saida.strip():
+                        print("[qemu] saida do QEMU (rc 3):\n%s" % _saida[-2000:])
+                    else:
+                        print("[qemu] saida do QEMU (rc 3): <vazia>")
+                except BrokenPipeError:
+                    pass
                 rc = 3
                 break
             if op == "wait":
@@ -372,7 +460,7 @@ def main():
                 ok = False
                 while time.time() < end:
                     try:
-                        if arg in open(serial, errors="replace").read():
+                        if arg in _gira_read(serial, errors="replace"):
                             ok = True
                             break
                     except FileNotFoundError:
@@ -416,3 +504,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

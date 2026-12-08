@@ -53,14 +53,20 @@ struct Track {
     bool is_video() const { return handler == fcc("vide"); }
     bool is_audio() const { return handler == fcc("soun"); }
     bool supported() const { return note == nullptr && codec != Codec::NONE && codec != Codec::OTHER && n > 0; }
-    int64_t pts(uint32_t i) const { return dts[i] + (cto ? cto[i] : 0); }
-    bool keyframe(uint32_t i) const { return !sync || sync[i]; }
+    int64_t pts(uint32_t i) const { if (!n || i >= n) return 0; return dts[i] + (cto ? cto[i] : 0); }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-08: indice sem limite
+    bool keyframe(uint32_t i) const { if (!n || i >= n) return false; return !sync || sync[i]; }
     // quadros por segundo x 1000 (pela media dos deltas)
     uint32_t fps_milli() const {
         if (n < 2 || !timescale) return 0;
         int64_t span = dts[n - 1] - dts[0];
         if (span <= 0) return 0;
-        return static_cast<uint32_t>((static_cast<int64_t>(n - 1) * timescale * 1000) / span);
+        // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-01: (n-1)*timescale*1000 estourava int64 com sinal
+        // (n ate 8 Mi, timescale ate 2^32-1: ~3,6e19 > 9,2e18). Saturacao em
+        // vez de overflow: fps absurdo vira UINT32_MAX, nunca UB.
+        uint64_t num = static_cast<uint64_t>(n - 1) * timescale;  // <= ~3,6e16
+        if (num > (~static_cast<uint64_t>(0)) / 1000) return 0xFFFFFFFFu;
+        uint64_t v = num * 1000 / static_cast<uint64_t>(span);
+        return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
     }
     double seconds() const { return timescale ? static_cast<double>(duration) / timescale : 0.0; }
     // amostra exibida no instante t (timescale): a ultima com pts <= t
@@ -78,6 +84,8 @@ struct Track {
     }
     // quadro-chave anterior ou igual a amostra i (em ordem de decodificacao)
     uint32_t key_before(uint32_t i) const {
+        if (!n) return 0;
+        if (i >= n) i = n - 1;  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-08: indice sem limite
         if (!sync) return i;
         while (i > 0 && !sync[i]) --i;
         return i;
@@ -113,7 +121,7 @@ public:
     }
     bool open(const uint8_t* d, size_t n) {
         release();
-        d_ = d; n_ = n; error = nullptr;
+        d_ = d; n_ = n; error = nullptr; total_entries_ = 0;
         bool have_moov = false;
         size_t p = 0;
         while (p + 8 <= n) {
@@ -141,6 +149,7 @@ public:
 private:
     const uint8_t* d_ = nullptr;
     size_t n_ = 0;
+    uint64_t total_entries_ = 0;   // entradas alocadas somadas em todas as faixas
 
     bool fail(const char* e) { error = e; return false; }
     bool box(size_t p, size_t end, uint64_t& sz, uint32_t& t, size_t& h) const {
@@ -208,10 +217,18 @@ private:
             for (uint32_t i = 0; i < cnt && q + step <= le; ++i, q += step) {
                 uint64_t dur = v1 ? be64(d_ + q) : be32(d_ + q);
                 int64_t mt = v1 ? static_cast<int64_t>(be64(d_ + q + 8)) : static_cast<int32_t>(be32(d_ + q + 4));
-                if (mt == -1) { tr.delay += static_cast<int64_t>(dur * tr.timescale / movie_timescale); continue; }
+                // duracao convertida de movie_timescale para timescale da faixa sem estourar 64 bits
+                uint64_t ms_ = movie_timescale ? movie_timescale : 1;
+                uint64_t ts_ = tr.timescale;
+                uint64_t hi = dur / ms_, lo = dur % ms_;
+                bool ovf = ts_ && hi > (1ull << 62) / ts_;
+                uint64_t ed = ovf ? (1ull << 62) + 1 : hi * ts_ + lo * ts_ / ms_;
+                if (mt == -1) {
+                    int64_t add = ed > (1ull << 62) ? (static_cast<int64_t>(1) << 62) : static_cast<int64_t>(ed);
+                    tr.delay = tr.delay > (static_cast<int64_t>(1) << 62) - add ? (static_cast<int64_t>(1) << 62) : tr.delay + add;
+                    continue;
+                }
                 tr.media_start = mt;
-                // duracao do trecho, convertida sem estourar 64 bits
-                uint64_t ed = dur / movie_timescale * tr.timescale + (dur % movie_timescale) * tr.timescale / movie_timescale;
                 tr.edit_dur = ed > (1ull << 62) ? 0 : static_cast<int64_t>(ed);
                 break;
             }
@@ -360,6 +377,8 @@ private:
         uint32_t frame_bytes = pcm ? static_cast<uint32_t>(tr.channels) * (tr.bits / 8u) : 0;
         uint32_t entries = pcm ? nchunks : count;
         if (entries == 0) return fail("faixa vazia");
+        if (entries > n_ || total_entries_ + entries > MAX_SAMPLES) return fail("amostras demais");
+        total_entries_ += entries;
         tr.off = static_cast<uint64_t*>(kmalloc(sizeof(uint64_t) * entries));
         tr.size = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * entries));
         tr.dts = static_cast<int64_t*>(kmalloc(sizeof(int64_t) * entries));
@@ -368,11 +387,13 @@ private:
         // percorre os chunks pela stsc
         uint32_t si = 0;
         uint64_t pcm_total = 0;
+        uint32_t prev_first = 0;
         for (uint32_t k = 0; k < nstsc; ++k) {
             size_t q = cs + 8 + static_cast<size_t>(k) * 12;
             uint32_t first = be32(d_ + q), per = be32(d_ + q + 4);
             uint32_t last = k + 1 < nstsc ? be32(d_ + q + 12) : nchunks + 1;
-            if (first == 0 || last < first || per > MAX_SAMPLES) return fail("stsc invalido");
+            if (first < 1 || first <= prev_first || last < first || per > MAX_SAMPLES) return fail("stsc invalido");
+            prev_first = first;
             for (uint32_t c = first; c < last && c <= nchunks; ++c) {
                 uint64_t o = chunk_off(c - 1);
                 if (pcm) {
@@ -450,7 +471,10 @@ public:
     kbuf mdat;                           // dados das amostras (sem o cabecalho)
 
     // sem destrutor (ver Demuxer); use release()
-    void release() { for (auto& t : tracks) { t.cfg.release(); t.s.release(); } mdat.release(); ntracks = 0; }
+    // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-04: a v2.0 perdeu o zeramento da v1.13 (total/handler/
+    // timescale/dimensoes sobreviviam entre gravacoes e a segunda gravacao
+    // somava a duracao da primeira no mvhd/stts). Restaurado.
+    void release() { for (auto& t : tracks) { t.cfg.release(); t.s.release(); t.total = 0; t.handler = 0; t.timescale = 0; t.width = t.height = t.channels = 0; t.rate = 0; } mdat.release(); ntracks = 0; }
 
     int add_video(uint16_t w, uint16_t h, uint32_t timescale, const uint8_t* avcc, size_t n) {
         if (ntracks >= 2) return -1;
@@ -513,18 +537,18 @@ private:
     // pilha de caixas abertas (posicao do campo de tamanho)
     size_t stack_[16] = {};
     int sp_ = 0;
-    void open(kbuf& b, const char* t) { stack_[sp_++] = b.size; put32(b, 0); put4(b, t); }
+    void open(kbuf& b, const char* t) { if (sp_ >= 16) return; stack_[sp_++] = b.size; put32(b, 0); put4(b, t); }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-05: sp_ sem limite estourava stack_[16]
     void open_full(kbuf& b, const char* t, uint8_t ver, uint32_t flags) { open(b, t); put32(b, (static_cast<uint32_t>(ver) << 24) | flags); }
-    void close(kbuf& b) { size_t at = stack_[--sp_]; wr32(reinterpret_cast<uint8_t*>(b.data) + at, static_cast<uint32_t>(b.size - at)); }
+    void close(kbuf& b) { if (sp_ <= 0 || !b.data) return; size_t at = stack_[--sp_]; if (at > b.size) return; wr32(reinterpret_cast<uint8_t*>(b.data) + at, static_cast<uint32_t>(b.size - at)); }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-05: --sp_ sem guarda + escrita em b.data nulo (OOM)
     static void put_box_begin(kbuf& b, const char* t) { put32(b, 0); put4(b, t); }
-    static void put_box_end(kbuf& b, size_t at) { wr32(reinterpret_cast<uint8_t*>(b.data) + at, static_cast<uint32_t>(b.size - at)); }
+    static void put_box_end(kbuf& b, size_t at) { if (!b.data || at > b.size) return; wr32(reinterpret_cast<uint8_t*>(b.data) + at, static_cast<uint32_t>(b.size - at)); }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-05: idem close()
     static void matrix(kbuf& b) {
         const uint32_t m[9] = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
         for (uint32_t v : m) put32(b, v);
     }
     uint64_t movie_ms() const {
         uint64_t d = 0;
-        for (int i = 0; i < ntracks; ++i) if (tracks[i].timescale) { uint64_t ms = tracks[i].total * 1000 / tracks[i].timescale; if (ms > d) d = ms; }
+        for (int i = 0; i < ntracks; ++i) if (tracks[i].timescale) { uint64_t ms = tracks[i].total > (~static_cast<uint64_t>(0)) / 1000 ? ~static_cast<uint64_t>(0) : tracks[i].total * 1000 / tracks[i].timescale; if (ms > d) d = ms; }  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-01b: total*1000 podia dar a volta em uint64
         return d;
     }
     bool build_moov(kbuf& b, uint64_t base) {
@@ -540,7 +564,7 @@ private:
     }
     void trak(kbuf& b, const Out& t, uint32_t id, uint64_t base) {
         bool vid = t.handler == fcc("vide");
-        uint64_t ms = t.timescale ? t.total * 1000 / t.timescale : 0;
+        uint64_t ms = t.timescale ? (t.total > (~static_cast<uint64_t>(0)) / 1000 ? ~static_cast<uint64_t>(0) : t.total * 1000 / t.timescale) : 0;  // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-01b: idem movie_ms
         open(b, "trak");
         open_full(b, "tkhd", 0, 3);
         put32(b, 0); put32(b, 0); put32(b, id); put32(b, 0); put32(b, static_cast<uint32_t>(ms));
@@ -622,3 +646,4 @@ private:
 };
 
 } // namespace mp4
+

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Confere arquivos exportados pelos apps com decodificadores independentes.
 
 Uso: check_exports.py <exportado.jpg> <exportado.png> [estudio.wav] [--revela <video.mp4> <quadros.yuv> <trilha.wav>]
@@ -29,7 +33,7 @@ def check_revela(mp4, yuv, wav):
         a = tmp + "/a.s16"
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", v], check=True)
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:a", "-f", "s16le", a], check=True)
-        got, want = open(v, "rb").read(), open(yuv, "rb").read()
+        got, want = _gira_read(v, "rb"), _gira_read(yuv, "rb")
         if got != want:
             print(f"  [FALHA] Revela: video do MP4 decodificado pelo ffmpeg ({len(got)} B) difere do GiraOS ({len(want)} B)")
             ok = False
@@ -37,7 +41,7 @@ def check_revela(mp4, yuv, wav):
             print(f"  [OK] ffmpeg decodifica o MP4 do Revela igual ao GiraOS, bit a bit ({len(got) // (640 * 360 * 3 // 2)} quadros H.264)")
         with wave.open(wav, "rb") as w:
             pcm = w.readframes(w.getnframes())
-        fl = open(a, "rb").read()
+        fl = _gira_read(a, "rb")
         if fl != pcm:
             print(f"  [FALHA] Revela: audio FLAC do MP4 ({len(fl)} B) difere da mistura em WAV ({len(pcm)} B)")
             ok = False
@@ -46,12 +50,35 @@ def check_revela(mp4, yuv, wav):
     return ok
 
 
+def check_gif(path):
+    im = Image.open(path)
+    n = getattr(im, "n_frames", 1)
+    if im.format != "GIF" or not getattr(im, "is_animated", False) or n < 6:
+        print(f"  [FALHA] GIF animado: formato={im.format} animado={getattr(im, 'is_animated', False)} quadros={n}")
+        return False
+    im.seek(0)
+    f0 = im.convert("RGB").tobytes()
+    im.seek(n - 1)
+    fl = im.convert("RGB").tobytes()
+    diff = sum(1 for a, b in zip(f0, fl) if abs(a - b) > 4)
+    if diff == 0:
+        print(f"  [FALHA] GIF animado {im.size[0]}x{im.size[1]} ({n} quadros): quadro 0 identico ao ultimo")
+        return False
+    print(f"  [OK] Pillow decodifica o GIF animado {im.size[0]}x{im.size[1]} ({n} quadros, {diff} canais distintos entre inicio e fim)")
+    return True
+
+
 def main():
     revela = None
+    gif_path = None
+    if "--gif" in sys.argv:
+        i = sys.argv.index("--gif")
+        gif_path = sys.argv[i + 1]
+        sys.argv = sys.argv[:i] + sys.argv[i + 2:]
     if "--revela" in sys.argv:
         i = sys.argv.index("--revela")
         revela = sys.argv[i + 1:i + 4]
-        sys.argv = sys.argv[:i]
+        sys.argv = sys.argv[:i] + sys.argv[i + 4:]
     jpg, png = sys.argv[1], sys.argv[2]
     j = Image.open(jpg)
     j.load()
@@ -83,8 +110,11 @@ def main():
             print(f"  [OK] modulo wave do Python le o WAV do Estudio: {ch} canais, {sw * 8} bits, {fr} Hz, {n / fr:.1f} s, RMS {r:.0f}")
     if revela and not check_revela(*revela):
         ok = False
+    if gif_path and not check_gif(gif_path):
+        ok = False
     sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
     main()
+

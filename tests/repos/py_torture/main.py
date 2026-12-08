@@ -49,3 +49,4 @@ while True:
     if w > 5:
         break
 print("w", w, any([0, 0, 1]), all([1, 1, 0]), isinstance(a, Animal), type(3))
+

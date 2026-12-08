@@ -14,7 +14,9 @@
 //
 // Por consulta (polling): sem MSI/MSI-X nem IRQ; o anel de eventos e lido a
 // cada quadro. Limites (documentados em docs/ESTADO-v1.3.md): sem hubs USB
-// (so portas raiz), sem isocrono/bulk (audio, camera UVC e disco USB nao),
+// (so portas raiz), sem isocrono (audio e camera UVC nao). [v2.5] Bulk para
+// pendrives/HDs USB (classe 08h, SCSI transparente, Bulk-Only): os endpoints
+// bulk sao configurados aqui e o protocolo BBB/SCSI fica em usb_msc.hpp,
 // sem recuperacao de endpoint travado (STALL desliga aquela interface), e
 // memoria DMA estatica com endereco fisico = virtual (mapa identidade) e
 // coerente (QEMU; PCIe nao coerente, como no Raspberry Pi 4, exigiria
@@ -24,6 +26,7 @@
 #include "hid.hpp"
 #include "input_map.hpp"
 #include "ps2_keyboard.hpp"
+#include "usb_msc.hpp"
 
 namespace xhci {
 
@@ -171,7 +174,18 @@ struct BootKeyboard {
 // ------------------------------------------------------------------ controlador
 class Controller {
 public:
-    static constexpr int MAX_DEVS = 8, MAX_HID = 8, NBUF = 4, BUFSZ = 64;
+    static constexpr int MAX_DEVS = 8, MAX_HID = 8, NBUF = 4, BUFSZ = 64, MAX_MSC = 2;
+    static constexpr uint32_t MSC_BOUNCE = 32 * 1024;   // potencia de 2 alinhada: nunca cruza 64 KiB
+
+    // [v2.5] Armazenamento em massa USB (Bulk-Only Transport).
+    struct Msc {
+        Controller* hc = nullptr;
+        uint8_t  slot = 0, dci_in = 0, dci_out = 0, iface = 0;
+        uint16_t mps_in = 0, mps_out = 0;
+        Ring     rin{}, rout{};
+        uint8_t* bounce = nullptr;
+        bool     dead = false;
+    };
 
     struct Hid {
         uint8_t  slot = 0, dci = 0, iface = 0, speed = 0;
@@ -188,7 +202,17 @@ public:
         BootKeyboard kb{};
     };
 
-    int keyboards = 0, mice = 0, tablets = 0, pads = 0, touches = 0, devices = 0;
+    int keyboards = 0, mice = 0, tablets = 0, pads = 0, touches = 0, devices = 0, disks = 0;
+    // v1.9: inventario USB (descritor de dispositivo + classes das interfaces), usado pela
+    // deteccao de Bluetooth, Wi-Fi USB e sintonizadores de TV/radio (arch/wireless_db.hpp).
+    struct UsbInfo {
+        uint16_t vid = 0, pid = 0, bcd = 0;
+        uint8_t  cls = 0, sub = 0, proto = 0, speed = 0, port = 0, nif = 0;
+        uint8_t  ifc[6][3]{};
+    };
+    static constexpr int MAX_USB_INFO = 16;
+    UsbInfo usb_info[MAX_USB_INFO]{};
+    int     n_usb_info = 0;
     uint32_t rep_kbd = 0, rep_ptr = 0, rep_other = 0, errors = 0;    // relatorios recebidos (diagnostico)
     int32_t  last_x = -1, last_y = -1;                               // ultima posicao absoluta (0..65535)
     uint16_t vendor = 0, device_id = 0;
@@ -269,20 +293,34 @@ public:
 
     // Le os eventos pendentes e transforma relatorios HID em eventos de entrada.
     void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now_ms) {
+        // [v2.5] O anel de eventos e compartilhado com as transferencias bulk
+        // (disco USB) feitas por outra thread: quem le o anel segura a trava.
+        // Se um disco esta no meio de uma transferencia, este quadro pula e os
+        // relatorios HID que chegarem ficam em deferred_ ate a proxima chamada.
+        if (__atomic_exchange_n(&lock_, 1, __ATOMIC_ACQUIRE)) return;
         Trb e{};
-        while (next_event(e)) {
+        for (int budget = 0; budget < 64 && (pop_deferred(e) || next_event(e)); ++budget) {
             if (trb_type(e) != EV_TRANSFER) continue;
+            if (e.ctrl & 4u) continue;                       // Event Data: p0/p1 nao e ponteiro de TRB
             uint32_t slot = e.ctrl >> 24, dci = (e.ctrl >> 16) & 31, cc = e.status >> 24;
             Hid* h = find_hid(slot, dci);
             if (!h || h->dead) continue;
-            const Trb* t = reinterpret_cast<const Trb*>(static_cast<uintptr_t>(static_cast<uint64_t>(e.p0) | (static_cast<uint64_t>(e.p1) << 32)));
+            uint64_t tp = static_cast<uint64_t>(e.p0) | (static_cast<uint64_t>(e.p1) << 32);
             if (cc != CC_SUCCESS && cc != CC_SHORT) { h->dead = true; ++errors; continue; }   // STALL/erro: interface sai de cena
-            uint8_t* data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(t->p0) | (static_cast<uint64_t>(t->p1) << 32)));
+            hal::dma_invalidate(h->buf, h->mps);
+            uint64_t rlo = reinterpret_cast<uintptr_t>(h->ring.t);
+            if (!h->ring.t || h->ring.n < 2 || (tp & 15u) || tp < rlo || tp >= rlo + static_cast<uint64_t>(h->ring.n - 1) * sizeof(Trb)) { ++errors; continue; }
+            const Trb* t = reinterpret_cast<const Trb*>(static_cast<uintptr_t>(tp));
+            uint64_t dp = static_cast<uint64_t>(t->p0) | (static_cast<uint64_t>(t->p1) << 32);
+            uint64_t blo = reinterpret_cast<uintptr_t>(h->buf);
+            if (!h->buf || dp < blo || dp >= blo + static_cast<uint64_t>(NBUF) * BUFSZ) { ++errors; continue; }
+            uint8_t* data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dp));
             uint32_t req = t->status & 0x1FFFF, resid = e.status & 0xFFFFFF;
             size_t len = resid <= req ? req - resid : 0;
             deliver(*h, data, len, now_ms, kbd, q);
             queue_in(*h, data);                              // devolve o buffer ao endpoint
         }
+        __atomic_store_n(&lock_, 0, __ATOMIC_RELEASE);
         for (int i = 0; i < nhid_; ++i) {
             Hid& h = hid_[i];
             if (h.dead) continue;
@@ -292,8 +330,122 @@ public:
         }
     }
 
+    int msc_count() const { return nmsc_; }
+    usb_msc::BulkTransport msc_transport(int i) {
+        usb_msc::BulkTransport t{};
+        if (i < 0 || i >= nmsc_) return t;
+        t.ctx = &msc_[i];
+        t.bulk_out = [](void* c, const void* d, uint32_t n, uint32_t* x) {
+            auto* m = static_cast<Msc*>(c);
+            return m->hc->bulk(*m, false, const_cast<void*>(d), n, x);
+        };
+        t.bulk_in = [](void* c, void* d, uint32_t n, uint32_t* x) {
+            auto* m = static_cast<Msc*>(c);
+            return m->hc->bulk(*m, true, d, n, x);
+        };
+        return t;   // sem reset_recovery: um STALL desliga o disco (documentado)
+    }
+
+    // Transferencia bulk sincrona via buffer de rebate DMA (32 KiB por vez).
+    bool bulk(Msc& m, bool in, void* data, uint32_t len, uint32_t* xferred) {
+        if (xferred) *xferred = 0;
+        if (m.dead || !m.bounce || (len && !data)) return false;
+        while (__atomic_exchange_n(&lock_, 1, __ATOMIC_ACQUIRE)) hal::cpu_relax();
+        bool ok = true;
+        uint32_t done = 0;
+        auto* p = static_cast<uint8_t*>(data);
+        do {
+            uint32_t piece = len - done > MSC_BOUNCE ? MSC_BOUNCE : len - done;
+            if (!in && piece) memcpy(m.bounce, p + done, piece);
+            hal::dma_clean(m.bounce, piece ? piece : 1);
+            Ring& r = in ? m.rin : m.rout;
+            uint64_t a = phys(m.bounce);
+            hal::dma_clean(r.t, r.n * sizeof(Trb));
+            Trb* t = r.push(static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32), piece, (TRB_NORMAL << 10) | C_IOC | C_ISP);
+            hal::dma_clean(r.t, r.n * sizeof(Trb));
+            mb();
+            w32(db_ + 4u * m.slot, in ? m.dci_in : m.dci_out);
+            Trb e{};
+            if (!wait_transfer(phys(t), e, 5000)) { ok = false; m.dead = true; ++errors; break; }
+            uint32_t cc = e.status >> 24, resid = e.status & 0xFFFFFF;
+            if (cc != CC_SUCCESS && cc != CC_SHORT) { ok = false; m.dead = true; ++errors; break; }
+            uint32_t got = resid <= piece ? piece - resid : 0;
+            if (in && got) { hal::dma_invalidate(m.bounce, got); memcpy(p + done, m.bounce, got); }
+            done += got;
+            if (got < piece) break;                          // pacote curto: fim dos dados
+        } while (done < len);
+        __atomic_store_n(&lock_, 0, __ATOMIC_RELEASE);
+        if (xferred) *xferred = done;
+        return ok;
+    }
+
 private:
     static constexpr uint32_t EVN = 128;
+    static constexpr int NDEFER = 32;
+    struct Dev;                                   // definido mais abaixo
+    int      lock_ = 0;
+    Trb      deferred_[NDEFER]{};
+    int      ndefer_ = 0;
+    Msc      msc_[MAX_MSC]{};
+    int      nmsc_ = 0;
+
+    bool pop_deferred(Trb& out) {
+        if (!ndefer_) return false;
+        out = deferred_[0];
+        for (int i = 1; i < ndefer_; ++i) deferred_[i - 1] = deferred_[i];
+        --ndefer_;
+        return true;
+    }
+    // Espera o evento de transferencia de `trb`; outros eventos de transferencia
+    // (HID) sao guardados para poll() em vez de descartados.
+    bool wait_transfer(uint64_t trb, Trb& out, uint32_t ms) {
+        uint64_t end = hal::read_ticks() + hal::ticks_per_second() / 1000 * ms;
+        while (hal::read_ticks() < end) {
+            Trb e{};
+            if (!next_event(e)) { hal::cpu_relax(); continue; }
+            uint64_t p = static_cast<uint64_t>(e.p0) | (static_cast<uint64_t>(e.p1) << 32);
+            if (trb_type(e) == EV_TRANSFER && p == trb) { out = e; return true; }
+            if (trb_type(e) == EV_TRANSFER && ndefer_ < NDEFER) deferred_[ndefer_++] = e;
+        }
+        return false;
+    }
+
+    void add_msc(Dev& d, uint8_t iface, uint8_t ep_in, uint16_t mps_in, uint8_t ep_out, uint16_t mps_out) {
+        if (nmsc_ >= MAX_MSC || !mps_in || !mps_out) return;
+        Msc& m = msc_[nmsc_];
+        m = Msc{};
+        m.hc = this; m.slot = static_cast<uint8_t>(d.slot); m.iface = iface;
+        m.dci_in = static_cast<uint8_t>(ep_in * 2 + 1);
+        m.dci_out = static_cast<uint8_t>(ep_out * 2);
+        m.mps_in = mps_in; m.mps_out = mps_out;
+        if (!m.rin.alloc(16) || !m.rout.alloc(16)) return;
+        m.bounce = static_cast<uint8_t*>(dma_alloc(MSC_BOUNCE, MSC_BOUNCE));
+        if (!m.bounce) return;
+        uint8_t hi = m.dci_in > m.dci_out ? m.dci_in : m.dci_out;
+        if (hi > d.max_dci) d.max_dci = hi;
+        clear_in(d);
+        ictx(d, 0)[1] = 1u | (1u << m.dci_in) | (1u << m.dci_out);
+        const uint32_t* out_slot = reinterpret_cast<const uint32_t*>(d.out);
+        uint32_t* sl = ictx(d, 1);
+        for (int k = 0; k < 4; ++k) sl[k] = out_slot[k];
+        sl[0] = (sl[0] & ~(31u << 27)) | (d.max_dci << 27);
+        sl[3] = 0;
+        auto setup = [&](uint8_t dci, uint32_t type, uint16_t mps, Ring& r) {
+            uint32_t* epc = ictx(d, 1 + dci);
+            epc[0] = 0;
+            epc[1] = (3u << 1) | (type << 3) | (static_cast<uint32_t>(mps) << 16);   // CErr 3
+            uint64_t rp = phys(r.t) | 1u;
+            epc[2] = static_cast<uint32_t>(rp); epc[3] = static_cast<uint32_t>(rp >> 32);
+            epc[4] = 3072;                                                           // TRB medio (bulk)
+        };
+        setup(m.dci_out, 2, mps_out, m.rout);                                        // Bulk OUT
+        setup(m.dci_in, 6, mps_in, m.rin);                                           // Bulk IN
+        uint64_t ia = phys(d.in);
+        uint32_t cc = 0, slot = 0;
+        if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_CONFIG_EP << 10) | (d.slot << 24), cc, slot) || cc != CC_SUCCESS) return;
+        ++nmsc_;
+        ++disks;
+    }
     // PORTSC: bits que se preservam ao escrever (PP, PIC, WCE/WDE/WOE); os de
     // "escreva 1 para limpar" (PED e CSC..CEC) e PR/LWS vao como 0.
     static constexpr uint32_t PORT_KEEP = (1u << 9) | (3u << 14) | (7u << 25);
@@ -449,6 +601,19 @@ private:
             if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_EVAL_CTX << 10) | (slot << 24), cc, slot) || cc != CC_SUCCESS) return;
         }
         ++devices;
+        UsbInfo* ui = nullptr;
+        {
+            alignas(64) static uint8_t dd[18];
+            if (control(d, 0x80, 6, 0x0100, 0, 18, dd) && dd[0] >= 18 && dd[1] == 1 && n_usb_info < MAX_USB_INFO) {
+                ui = &usb_info[n_usb_info++];
+                *ui = UsbInfo{};
+                ui->bcd = static_cast<uint16_t>(dd[2] | (dd[3] << 8));
+                ui->cls = dd[4]; ui->sub = dd[5]; ui->proto = dd[6];
+                ui->vid = static_cast<uint16_t>(dd[8] | (dd[9] << 8));
+                ui->pid = static_cast<uint16_t>(dd[10] | (dd[11] << 8));
+                ui->speed = static_cast<uint8_t>(speed); ui->port = static_cast<uint8_t>(port);
+            }
+        }
         if (!control(d, 0x80, 6, 0x0200, 0, 9, desc)) return;
         uint32_t total = desc[2] | (static_cast<uint32_t>(desc[3]) << 8);
         if (total > sizeof(desc)) total = sizeof(desc);
@@ -459,14 +624,33 @@ private:
         struct If { uint8_t num, sub, proto, ep, interval; uint16_t mps, rlen; bool ok; };
         If cur{};
         bool in_alt0 = false;
+        // [v2.5] interface de armazenamento em massa: classe 08h, SCSI (06h), Bulk-Only (50h)
+        struct MscIf { uint8_t num = 0, ep_in = 0, ep_out = 0; uint16_t mps_in = 0, mps_out = 0; bool active = false; };
+        MscIf ms{};
+        bool msc_done = false;
+        auto flush_msc = [&]() {
+            if (ms.active && !msc_done && ms.ep_in && ms.ep_out) { add_msc(d, ms.num, ms.ep_in, ms.mps_in, ms.ep_out, ms.mps_out); msc_done = true; }
+            ms = MscIf{};
+        };
         for (uint32_t i = 0; i + 2 <= total && desc[i] >= 2; i += desc[i]) {
             uint8_t len = desc[i], type = desc[i + 1];
             if (i + len > total) break;
             if (type == 4 && len >= 9) {
+                if (ui && desc[i + 3] == 0 && ui->nif < 6) {
+                    ui->ifc[ui->nif][0] = desc[i + 5]; ui->ifc[ui->nif][1] = desc[i + 6]; ui->ifc[ui->nif][2] = desc[i + 7];
+                    ++ui->nif;
+                }
                 if (cur.ok) add_hid(d, cur.num, cur.sub, cur.proto, cur.ep, cur.mps, cur.interval, cur.rlen);
                 cur = If{};
+                flush_msc();
+                ms.active = desc[i + 3] == 0 && desc[i + 5] == 8 && desc[i + 6] == 6 && desc[i + 7] == 0x50;
+                ms.num = desc[i + 2];
                 in_alt0 = desc[i + 3] == 0 && desc[i + 5] == 3;
                 if (in_alt0) { cur.num = desc[i + 2]; cur.sub = desc[i + 6]; cur.proto = desc[i + 7]; }
+            } else if (type == 5 && len >= 7 && ms.active && (desc[i + 3] & 3) == 2) {
+                uint16_t mps = static_cast<uint16_t>((desc[i + 4] | (desc[i + 5] << 8)) & 0x7FF);
+                if (desc[i + 2] & 0x80) { if (!ms.ep_in) { ms.ep_in = desc[i + 2] & 0x0F; ms.mps_in = mps; } }
+                else if (!ms.ep_out) { ms.ep_out = desc[i + 2] & 0x0F; ms.mps_out = mps; }
             } else if (type == 0x21 && len >= 9 && in_alt0) {
                 cur.rlen = static_cast<uint16_t>(desc[i + 7] | (desc[i + 8] << 8));
             } else if (type == 5 && len >= 7 && in_alt0 && !cur.ok && (desc[i + 2] & 0x80) && (desc[i + 3] & 3) == 3) {
@@ -477,6 +661,7 @@ private:
             }
         }
         if (cur.ok) add_hid(d, cur.num, cur.sub, cur.proto, cur.ep, cur.mps, cur.interval, cur.rlen);
+        flush_msc();
     }
 
     void add_hid(Dev& d, uint8_t iface, uint8_t sub, uint8_t proto, uint8_t ep, uint16_t mps, uint8_t binterval, uint16_t rlen) {
@@ -518,10 +703,10 @@ private:
         sl[3] = 0;
         uint32_t* epc = ictx(d, 1 + h.dci);
         epc[0] = interval << 16;
-        epc[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(mps) << 16);
+        epc[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(h.mps) << 16);
         uint64_t r = phys(h.ring.t) | 1u;
         epc[2] = static_cast<uint32_t>(r); epc[3] = static_cast<uint32_t>(r >> 32);
-        epc[4] = static_cast<uint32_t>(mps) | (static_cast<uint32_t>(mps) << 16);
+        epc[4] = static_cast<uint32_t>(h.mps) | (static_cast<uint32_t>(h.mps) << 16);
         uint64_t ia = phys(d.in);
         uint32_t cc = 0, slot = 0;
         if (!command(static_cast<uint32_t>(ia), static_cast<uint32_t>(ia >> 32), 0, (TRB_CONFIG_EP << 10) | (d.slot << 24), cc, slot) || cc != CC_SUCCESS) return;
@@ -539,7 +724,9 @@ private:
 
     void queue_in(Hid& h, uint8_t* buf) {
         uint64_t a = phys(buf);
+        hal::dma_clean(h.ring.t, h.ring.n * sizeof(Trb));
         h.ring.push(static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32), h.mps, (TRB_NORMAL << 10) | C_IOC | C_ISP);
+        hal::dma_clean(h.ring.t, h.ring.n * sizeof(Trb));
         mb();
         w32(db_ + 4u * h.slot, h.dci);
     }
@@ -587,6 +774,7 @@ private:
         part(tablets, "tablet", "tablets");
         part(touches, "tela de toque", "telas de toque");
         part(pads, "controle", "controles");
+        part(disks, "disco USB", "discos USB");
     }
 };
 
@@ -615,6 +803,20 @@ struct Bus {
             kstd::strcpy_safe(desc, "sem controlador xHCI", sizeof(desc));
         }
     }
+    // [v2.5] Pendrives/HDs USB: INQUIRY + READ CAPACITY e registro como usbN
+    // na camada unificada de blocos (aparecem em "discos" e no Instalador).
+    usb_msc::Drive drv[MAX * Controller::MAX_MSC]{};
+    int ndrv = 0;
+    int register_disks() {
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < c[i].msc_count() && ndrv < MAX * Controller::MAX_MSC; ++k) {
+                if (!drv[ndrv].init(c[i].msc_transport(k))) continue;
+                char nm[8] = "usb0";
+                nm[3] = static_cast<char>('0' + ndrv);
+                if (drv[ndrv].register_in_block_manager(nm) >= 0) ++ndrv;
+            }
+        return ndrv;
+    }
     void poll(EventQueue& q, Ps2KeyboardDecoder& kbd, uint64_t now_ms) { for (int i = 0; i < n; ++i) c[i].poll(q, kbd, now_ms); }
     // Estado para o comando "usb": controladores, dispositivos e relatorios recebidos.
     void status(char* out, size_t cap) const {
@@ -640,3 +842,4 @@ struct Bus {
 };
 
 } // namespace xhci
+

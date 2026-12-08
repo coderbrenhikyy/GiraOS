@@ -1,18 +1,19 @@
-# GiraOS Elite
+# GiraOS Elite v4.1
 
-Sistema operacional UEFI (x86_64 e ARM64) com desktop, apps e ferramentas de desenvolvimento próprios.
-No modo nativo: núcleo preemptivo com SMP, USB (xHCI) e NVMe próprios. Validado só em hardware emulado (QEMU).
+Sistema operacional proprio (C++20 freestanding) otimizado para hardware real (**Dell Inspiron 5558** — Intel Core i3-5005U Broadwell, Intel HD Graphics 5500, Qualcomm Atheros QCA9565 Wi-Fi + AR3012 Bluetooth, Realtek RTL810xE/RTL8168, SSD SATA/NVMe GPT) e plataformas x86_64/ARM64.
 
-- Compilar: `./build.sh` · Compilar e testar: `./build.sh test` (clang, lld, g++, ffmpeg, node, python3)
-- Só um grupo de testes (depois de um `./build.sh test`): `./build/host/giraos_sim unit build/fixtures gif`
-  (os nomes estão no fim de `tests/host_sim.cpp`) · *fuzzing* mais longo: `GIRAOS_FUZZ_MULT=20 GIRAOS_FUZZ_SEED=7 ./build/host/giraos_sim unit build/fixtures fuzz`
-- Fontes: `python3 tools/gen_fonts.py <pasta_woff2>` (fonttools + brotli)
-- ISO UEFI para emuladores (Zelicra, UTM, Vectras, QEMU) e pendrive: `python3 tools/make_iso.py --arch x86_64 --out giraos.iso`
-  (opções: `--disk PASTA` vira `/disco`, `--cfg "resolucao=1280x720;teclado=us"`; requer xorriso e mtools; seção 2.20 do estado)
-- QEMU: `python3 tools/qemu_run.py x86_64 saida/ --iso giraos.iso --dispositivos "-vga std -device qemu-xhci -device usb-tablet"`
-  · rede, núcleo preemptivo/SMP, USB xHCI e NVMe (x86_64 e ARM64): `./build.sh qemu`
-- `giraos.cfg` (raiz do volume de boot): `modo=auto|nativo|firmware`, `resolucao=LxA`, `escala=100|125|150|200`, `teclado=abnt2|us`, `rotacao=0|90|180|270`
-- Terminal (v1.3): `cpus`, `ps`, `spawn primos|collatz|hash|laco`, `falha <tipo>`, `paralelo teste`, `usb`, `nvme [ler|montar|teste-escrita confirmo]`, `sha256 <arquivo>`, `tela [girar 0|90|180|270]`
-- Cartão SD para Raspberry Pi: [docs/raspberry-pi.md](docs/raspberry-pi.md)
-- Estado atual, o que funciona e o que falta: [docs/ESTADO-v1.3.md](docs/ESTADO-v1.3.md) (núcleo, drivers, rotação, relatórios de segurança, desempenho e compatibilidade) e [docs/ESTADO-v1.2.md](docs/ESTADO-v1.2.md) (rede, TLS, apps e mídia)
-- Vídeo de demonstração (captura do QEMU): [docs/capturas/qemu/v13_demo_qemu_x86_64.mp4](docs/capturas/qemu/v13_demo_qemu_x86_64.mp4)
+## Destaques da v4.1
+- **GiraDev Autonomo (`tools/giradev/`):** auditoria estatica, execucao automatizada de gates ASan+UBSan e geracao de relatorio completo (`python3 -m tools.giradev audit`).
+- **Energia & Carga Forcada Segura Dell 5558 (`arch/dell_safe_charge.hpp` + `tools/dell_adaptador_id/`):** desbloqueio de `BD PROCHOT` (`MSR 0x1FC`), controle ACPI EC/SMBus `00:1f.3` (BQ24735/ISL88731 + Smart Battery), maquina de estados *Safe Trickle-to-Nominal* (256–512 mA em 0–5%, 768–1152 mA abaixo de 40 °C), protecao termica (< 0 °C e >= 45 °C), protecao de tensao e emulador de hardware 1-Wire `PS_ID` DS2502.
+- **Instalador >4 GB (64-bit LBA48) & Persistencia Silenciosa:** `kernel/installer_stream64.hpp` (streaming LBA48 + chunks automaticos < 2 GiB) e `kernel/persist_journal.hpp` (RW silencioso com WAL Journal CRC32 e compactacao segura).
+- **Drivers Nativos & Conectividade Total:** Intel HD 5500 (`arch/intel_hd5500.hpp`), Wi-Fi QCA9565 (`net/wifi_qca95xx_pcie.hpp`), Ethernet Realtek RTL8168 (`net/rtl8168.hpp`), Bluetooth AR3012 + PAN/BNEP (`net/bt_ar3012_stack.hpp`), USB Universal `xHCI`/`EHCI`/BOT/UASP/HID/XInput/MTP/PTP (`arch/usb_universal.hpp`) e Ancoragem USB `RNDIS`/`CDC-ECM`/`CDC-NCM` (`net/usb_tethering.hpp`).
+- **UI/UX High-End Minimalista (`ui/flyouts_v4.hpp` + `ui/shell_v4.hpp`):** Flyout de Wi-Fi, Flyout de Bluetooth (com PAN), Coordenador de Barra com exclusividade mutua, Gerenciador de Arquivos Unificado e Indicador Real de Bateria.
+
+## Validacao Local
+```sh
+make -j4 test-v24
+make test-v4
+make test-v4-extreme
+sh tools/giradev/gate_host.sh
+python3 -m tools.giradev audit --repo .
+```

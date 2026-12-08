@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Teste do NVMe nativo v1.3 (arch/nvme.hpp) no QEMU com firmware UEFI real.
 
 Um disco de dados NVMe (32 MiB, FAT16 criado aqui com mkfs.fat/mtools, com um
@@ -30,7 +34,7 @@ def check(name, ok, detail=""):
 
 
 def sha(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    return hashlib.sha256(_gira_read(path, "rb")).hexdigest()
 
 
 def make_disk(d):
@@ -41,9 +45,11 @@ def make_disk(d):
         f.truncate(32 << 20)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "GIRANVME", img], check=True, capture_output=True)
     txt = os.path.join(d, "leia.txt")
-    open(txt, "w").write("Disco NVMe lido pelo driver nativo do GiraOS\n")
+    with open(txt, "w") as _wf:
+        _wf.write("Disco NVMe lido pelo driver nativo do GiraOS\n")
     blob = os.path.join(d, "dados.bin")
-    open(blob, "wb").write(os.urandom(100000))
+    with open(blob, "wb") as _wf:
+        _wf.write(os.urandom(100000))
     subprocess.run(["mmd", "-i", img, "::/fotos"], check=True)
     subprocess.run(["mcopy", "-i", img, txt, "::/leia.txt"], check=True)
     subprocess.run(["mcopy", "-i", img, blob, "::/fotos/dados.bin"], check=True)
@@ -113,3 +119,4 @@ check("QEMU chegou ao fim do roteiro (firmware)", r.returncode == 0)
 fails = results.count(False)
 print("%d verificacoes, %d falhas (capturas e serial em %s)" % (len(results), fails, out))
 sys.exit(1 if fails else 0)
+

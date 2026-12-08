@@ -6,6 +6,8 @@ decodificado pelo proprio ffmpeg. Compactados: zipfile/tarfile/gzip da stdlib.
 RAR4/RAR5 (armazenados), imagens FAT16/FAT32 e DEX/APK sao montados aqui byte a
 byte. Binarios ELF/PE/Mach-O sao compilados pelo clang/lld do sistema.
 """
+import shutil as _sh
+LD64 = next((t for t in ("ld64.lld", "ld64.lld-21", "ld64.lld-18") if _sh.which(t)), "ld64.lld")
 import gzip, io, os, shutil, struct, subprocess, sys, tarfile, tempfile, zipfile, zlib, hashlib, math
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "build/fixtures"
@@ -485,7 +487,7 @@ for arch, macro, tname, extra in [("x86_64", "GUEST_DARWIN_X86", "macOS x86_64",
                                   ("arm64", "GUEST_DARWIN_A64", "macOS ARM64", ["-mgeneral-regs-only"])]:
     obj = os.path.join(work, "mac_%s.o" % arch)
     run(["clang", "-target", "%s-apple-macos11" % arch] + F + extra + ["-c", "-D" + macro, '-DTARGET_NAME="%s"' % tname, gsrc, "-o", obj])
-    run(["ld64.lld-18", "-arch", arch, "-platform_version", "macos", "11.0", "11.0", "-e", "__start", "-o",
+    run([LD64, "-arch", arch, "-platform_version", "macos", "11.0", "11.0", "-e", "__start", "-o",
          os.path.join(bins, "macos_%s.macho" % arch), obj])
 for lib, exports in [("kernel32", ["GetStdHandle", "WriteFile", "ExitProcess"]), ("msvcrt", ["puts", "printf"]), ("user32", ["MessageBoxA"])]:
     d = os.path.join(work, lib + ".def")
@@ -684,3 +686,4 @@ run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--f
      "--efi", os.path.join(sd, "efi.bin"), "--size-mb", "36", "--out", os.path.join(sd, "giraos-rpi.img")])
 run([sys.executable, os.path.join(HERE, "..", "tools", "make_sd_image.py"), "--verify", os.path.join(sd, "giraos-rpi.img")])
 print("fixtures geradas em", OUT)
+

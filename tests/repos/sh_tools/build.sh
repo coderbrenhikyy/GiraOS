@@ -8,3 +8,4 @@ echo "artefato de $NOME" > $DESTINO/artefato.txt
 cat $DESTINO/artefato.txt
 ls $DESTINO
 echo "pronto"
+

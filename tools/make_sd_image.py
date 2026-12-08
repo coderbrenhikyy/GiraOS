@@ -18,6 +18,11 @@ embarcados aqui. Sem --firmware a imagem serve para maquinas que ja tem UEFI.
 Depois de gravar, o script rele a imagem com um leitor FAT independente do
 gravador e compara o SHA-256 de cada arquivo (verificacao de integridade).
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import argparse, hashlib, json, os, struct, sys
 
 SEC = 512
@@ -212,8 +217,8 @@ def load_tree(args):
         for r, _, fs in os.walk(args.firmware):
             for f in fs:
                 full = os.path.join(r, f)
-                put(os.path.relpath(full, args.firmware).replace(os.sep, "/"), open(full, "rb").read())
-    put("EFI/BOOT/BOOTAA64.EFI", open(args.efi, "rb").read())
+                put(os.path.relpath(full, args.firmware).replace(os.sep, "/"), _gira_read(full, "rb"))
+    put("EFI/BOOT/BOOTAA64.EFI", _gira_read(args.efi, "rb"))
     put("giraos.cfg", ("# GiraOS — gerado por tools/make_sd_image.py\nmodo=%s\n" % args.mode).encode())
     return tree
 
@@ -227,7 +232,7 @@ def flatten(tree, prefix=""):
 
 
 def verify(path):
-    img = open(path, "rb").read()
+    img = _gira_read(path, "rb")
     want = json.load(open(path + ".sha256.json"))
     if hashlib.sha256(img).hexdigest() != want["image_sha256"]: raise SystemExit("FALHA: SHA-256 da imagem difere do manifesto")
     got = {k: hashlib.sha256(v).hexdigest() for k, v in read_image(img).items()}
@@ -252,9 +257,10 @@ def main():
     mbr[510:512] = b"\x55\xAA"
     img = bytes(mbr) + b"\0" * ((PART_LBA - 1) * SEC) + part
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    open(a.out, "wb").write(img)
+    with open(a.out, "wb") as _wf:
+        _wf.write(img)
     flat = flatten(tree)
-    back = read_image(open(a.out, "rb").read())
+    back = read_image(_gira_read(a.out, "rb"))
     if back != flat: raise SystemExit("FALHA: a releitura da imagem nao bate com os arquivos de origem")
     json.dump({"image_sha256": hashlib.sha256(img).hexdigest(), "files": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(flat.items())}},
               open(a.out + ".sha256.json", "w"), indent=1)
@@ -265,3 +271,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -93,7 +93,7 @@ inline void spin(SovereignTask& t, uint64_t) {
     for (;;) *c = *c + 1;
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 [[gnu::noinline]] inline uint64_t deep_recursion(uint64_t n) {
     volatile uint8_t buf[512];
     buf[n & 511] = static_cast<uint8_t>(n);
@@ -128,8 +128,8 @@ inline void fault(SovereignTask& t, uint64_t) {
     // ARM64 (etapa K2): as tabelas de pagina sao as do firmware. Divisao inteira
     // por zero nao gera excecao (a arquitetura devolve 0) e o endereco 0 pode
     // estar mapeado (na virt do QEMU e a flash): nesses casos a tarefa segue e
-    // o shell mostra "sem falha (protecao ausente)". A pilha nao tem pagina de
-    // guarda, entao "pilha" e recusado antes de chegar aqui.
+    // o shell mostra "sem falha (protecao ausente)". v1.13: a pilha tem pagina de
+    // guarda e os vetores trocam para a pilha de emergencia da CPU no estouro.
     switch (static_cast<FaultKind>(t.st[3])) {
         case FaultKind::DIV0: {
             uint64_t q, z = 0;
@@ -150,6 +150,7 @@ inline void fault(SovereignTask& t, uint64_t) {
             asm volatile("mov w9, #1; strb w9, [%0]" :: "r"(ro) : "x9", "memory");
             break;
         }
+        case FaultKind::STACK: t.st[2] = deep_recursion(0); break;   // v1.13: guarda + pilha de emergencia
         default: break;
     }
 #endif
@@ -172,7 +173,7 @@ class TaskScheduler {
 public:
     static constexpr size_t MAX_TASKS = 32;
     // Indices fixos dos servicos do kernel (contabilidade real).
-    enum Service : uint32_t { SVC_IDLE = 0, SVC_COMPOSITOR = 1, SVC_INPUT = 2, SVC_FS = 3, SVC_SHELL = 4, SVC_SCHED = 5 };
+    enum Service : uint32_t { SVC_IDLE = 0, SVC_COMPOSITOR = 1, SVC_INPUT = 2, SVC_FS = 3, SVC_SHELL = 4, SVC_SCHED = 5, SVC_GIRALINK = 6 };
 
     void init() {
         memset(tasks_, 0, sizeof(tasks_));
@@ -183,6 +184,7 @@ public:
         spawn_kernel("DriverEntrada",  128);
         spawn_kernel("OmniFS_Serv",    256);
         spawn_kernel("GiraShell",      192);
+        spawn_kernel("GiraLink",       256);   // v4.5 L1: agente remoto (servico do kernel, nao Ring 3)
         spawn_kernel("Escalonador",    64);
     }
 
@@ -347,7 +349,9 @@ public:
             kt::sleep_until(hal::read_ticks() + hal::ticks_per_second() / 250);   // 4 ms
             kt::Thread sa, sb;
             bool ok = kt::snapshot(ka, sa) && kt::snapshot(kb, sb) && sb.switches == 0 && sa.switches > 0;
-            if (!terminate(a) || !terminate(b) || !ok) return r;
+            bool ta = terminate(a);
+            bool tb = terminate(b);
+            if (!ta || !tb || !ok) return r;
             r.ops += 6;
         }
         hal::thread_reap();
@@ -418,3 +422,4 @@ private:
     uint32_t      next_cap_ = 100;
     uint32_t      rr_ = 0;
 };
+

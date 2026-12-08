@@ -15,3 +15,4 @@ Para regenerar (por exemplo, quando o Mozilla remover ou incluir uma raiz):
 
 O gerador mantém só as raízes cujo tipo de chave o kernel sabe verificar
 (RSA de 2048 a 4096 bits, ECDSA P-256 e P-384).
+

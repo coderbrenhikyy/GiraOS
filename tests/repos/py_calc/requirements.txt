@@ -1,3 +1,4 @@
 # dependencias declaradas pelo projeto
 numpy>=1.20
 requests==2.31.0
+

@@ -380,3 +380,4 @@ inline void merge_hdr(const Frame* f, const float* exposure, int n, Frame& out) 
 }
 
 } // namespace camera
+

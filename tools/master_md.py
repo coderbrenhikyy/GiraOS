@@ -14,6 +14,11 @@ devolva exatamente os mesmos bytes.
 Ficam so no .zip: imagens (capturas) e os dois arquivos de dados gerados, grandes demais para ler
 num relatorio; cada um tem o seu gerador no proprio apendice.
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import os
 import re
 import subprocess
@@ -36,6 +41,13 @@ APENDICE = '# Apêndice'
 def arquivos_git():
     raiz = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip()
     nomes = subprocess.check_output(['git', 'ls-files'], cwd=raiz, text=True).splitlines()
+    # O relatorio MASTER (.md) documenta a arvore, nao faz parte dela: um
+    # relatorio nao pode se conter. Arquivos `GiraOS-Elite-*.md` na raiz sao
+    # o proprio relatorio (ex.: o .md da v4.5 publicado no repo) e ficam
+    # fora do apendice e da conferencia, como os gerados e os binarios.
+    nomes = [n for n in nomes
+             if not (n.startswith('GiraOS-Elite-') and n.endswith('.md')
+                     and '/' not in n)]
     return raiz, sorted(nomes)
 
 
@@ -70,14 +82,14 @@ def montar(narrativa, saida):
         dados = open(os.path.join(raiz, n), 'rb').read()
         if n in GERADOS:
             fora.append((n, len(dados), GERADOS[n]))
-        elif not eh_texto(dados):
+        elif n.endswith('.bin') or not eh_texto(dados):
             fora.append((n, len(dados), 'binario'))
         else:
             texto = dados.decode('utf-8')
             if not texto.endswith('\n') or '\r' in texto:
                 sys.exit('%s: precisa terminar com \\n e nao ter \\r (senao a extracao nao seria exata)' % n)
             incluidos.append((n, texto))
-    corpo = open(narrativa, encoding='utf-8').read().rstrip('\n') + '\n'
+    corpo = _gira_read(narrativa, encoding='utf-8').rstrip('\n') + '\n'
     if APENDICE in corpo:
         sys.exit('a narrativa nao pode conter o titulo do apendice')
     out = [corpo, '\n---\n\n']
@@ -109,7 +121,7 @@ def montar(narrativa, saida):
 
 
 def ler_apendice(master):
-    linhas = open(master, encoding='utf-8').read().split('\n')
+    linhas = _gira_read(master, encoding='utf-8').split('\n')
     i = next((k for k, l in enumerate(linhas) if l.startswith(APENDICE)), None)
     if i is None:
         sys.exit('apendice nao encontrado')
@@ -154,7 +166,7 @@ def conferir(master):
     with tempfile.TemporaryDirectory() as tmp:
         arquivos = extrair(master, tmp)
         diferentes = [n for n in arquivos if open(os.path.join(tmp, n), 'rb').read() != open(os.path.join(raiz, n), 'rb').read()]
-    faltam = [n for n in nomes if n not in arquivos and n not in GERADOS and eh_texto(open(os.path.join(raiz, n), 'rb').read())]
+    faltam = [n for n in nomes if n not in arquivos and n not in GERADOS and not n.endswith('.bin') and eh_texto(open(os.path.join(raiz, n), 'rb').read())]
     sobram = [n for n in arquivos if n not in nomes]
     print('conferidos %d arquivos: %d diferentes, %d faltando, %d a mais' % (len(arquivos), len(diferentes), len(faltam), len(sobram)))
     for n in diferentes + faltam + sobram:
@@ -171,3 +183,4 @@ if __name__ == '__main__':
         sys.exit(0 if conferir(sys.argv[2]) else 1)
     else:
         sys.exit(__doc__)
+

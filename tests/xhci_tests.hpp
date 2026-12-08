@@ -106,3 +106,88 @@ inline void test_nvme_unit() {
     nvme::id_string(raw, 8, out, sizeof(out));
     CHECK(kstd::streq(out, "QE MU"), "nvme Identify: espacos finais cortados e byte de controle vira espaco");
 }
+
+namespace xhci_t {
+// Pendrive simulado (Bulk-Only + SCSI) para testar arch/usb_msc.hpp sem hardware.
+struct MockMsc {
+    uint8_t disk[64 * 512]{};
+    uint8_t cbw[31]{};
+    int phase = 0;           // 0 espera CBW, 1 dados, 2 CSW
+    uint32_t tag = 0, residue = 0;
+    uint8_t status = 0;
+    uint8_t resp[64]{};
+    uint32_t resp_len = 0;
+    uint64_t lba = 0; uint32_t cnt = 0;
+    int cmds = 0;
+    void finish(uint8_t st) { status = st; phase = 2; }
+    static uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+    static bool out(void* c, const void* d, uint32_t n, uint32_t* x) {
+        auto* m = static_cast<MockMsc*>(c);
+        const auto* b = static_cast<const uint8_t*>(d);
+        *x = n;
+        if (m->phase == 0) {
+            if (n != 31 || b[0] != 'U' || b[1] != 'S' || b[2] != 'B' || b[3] != 'C') return false;
+            memcpy(m->cbw, b, 31);
+            memcpy(&m->tag, b + 4, 4);
+            ++m->cmds;
+            const uint8_t* cdb = b + 15;
+            m->resp_len = 0;
+            switch (cdb[0]) {
+            case 0x12: memset(m->resp, 0, 36); memcpy(m->resp + 8, "GiraTest", 8); memcpy(m->resp + 16, "Pendrive Mock   ", 16);
+                       m->resp_len = 36; m->phase = 1; break;
+            case 0x00: m->finish(0); break;
+            case 0x25: { uint32_t last = 63; uint8_t* r = m->resp; r[0] = 0; r[1] = 0; r[2] = 0; r[3] = uint8_t(last);
+                         r[4] = 0; r[5] = 0; r[6] = 2; r[7] = 0; m->resp_len = 8; m->phase = 1; break; }
+            case 0x28: case 0x2A: m->lba = be32(cdb + 2); m->cnt = (uint32_t(cdb[7]) << 8) | cdb[8]; m->phase = 1; break;
+            case 0x35: m->finish(0); break;
+            default: m->finish(1); break;
+            }
+            return true;
+        }
+        if (m->phase == 1 && m->cbw[15] == 0x2A) {
+            if (n != m->cnt * 512 || m->lba + m->cnt > 64) return false;
+            memcpy(m->disk + m->lba * 512, b, n);
+            m->finish(0);
+            return true;
+        }
+        return false;
+    }
+    static bool in(void* c, void* d, uint32_t n, uint32_t* x) {
+        auto* m = static_cast<MockMsc*>(c);
+        auto* b = static_cast<uint8_t*>(d);
+        if (m->phase == 1 && m->cbw[15] == 0x28) {
+            if (n != m->cnt * 512 || m->lba + m->cnt > 64) return false;
+            memcpy(b, m->disk + m->lba * 512, n); *x = n; m->finish(0); return true;
+        }
+        if (m->phase == 1) { uint32_t k = n < m->resp_len ? n : m->resp_len; memcpy(b, m->resp, k); *x = k; m->finish(0); return true; }
+        if (m->phase == 2 && n == 13) {
+            b[0] = 'U'; b[1] = 'S'; b[2] = 'B'; b[3] = 'S';
+            memcpy(b + 4, &m->tag, 4); memset(b + 8, 0, 4); b[12] = m->status;
+            *x = 13; m->phase = 0; return true;
+        }
+        return false;
+    }
+};
+} // namespace xhci_t
+
+void test_usb_msc() {
+    using namespace xhci_t;
+    printf("-- USB armazenamento em massa (Bulk-Only + SCSI) sobre transporte simulado\n");
+    static MockMsc mk;
+    for (int i = 0; i < 64 * 512; ++i) mk.disk[i] = uint8_t(i * 7);
+    usb_msc::BulkTransport tp{};
+    tp.ctx = &mk; tp.bulk_out = MockMsc::out; tp.bulk_in = MockMsc::in;
+    static usb_msc::Drive d;
+    CHECK(d.init(tp), "usb_msc: INQUIRY + TEST UNIT READY + READ CAPACITY");
+    CHECK(d.sectors() == 64 && d.sector_bytes() == 512, "usb_msc: capacidade 64 setores de 512 B");
+    CHECK(kstd::strcmp(d.model(), "GiraTest Pendrive Mock") == 0, "usb_msc: modelo extraido do INQUIRY");
+    uint8_t buf[2 * 512];
+    CHECK(d.read_blocks(3, 2, buf) && buf[0] == uint8_t(3 * 512 * 7) && buf[600] == uint8_t((3 * 512 + 600) * 7), "usb_msc: READ(10)");
+    for (int i = 0; i < 1024; ++i) buf[i] = uint8_t(0xA5 ^ i);
+    CHECK(d.write_blocks(10, 2, buf) && mk.disk[10 * 512 + 5] == uint8_t(0xA5 ^ 5), "usb_msc: WRITE(10)");
+    uint8_t chk[1024];
+    CHECK(d.read_blocks(10, 2, chk) && memcmp(chk, buf, 1024) == 0, "usb_msc: le de volta o que gravou");
+    CHECK(!d.read_blocks(63, 2, chk), "usb_msc: recusa leitura alem do fim");
+    CHECK(d.flush(), "usb_msc: SYNCHRONIZE CACHE");
+    CHECK(usb_msc::Drive::blk_rd(&d, 10, 1, chk) && chk[5] == uint8_t(0xA5 ^ 5), "usb_msc: callback da camada de blocos");
+}

@@ -154,3 +154,4 @@ void test_gif() {
     CHECK(img::is_image_name("ANIMACAO.GIF") && img::sniff(reinterpret_cast<const uint8_t*>("GIF87a\x01\x00\x01\x00"), 10) && !img::sniff(reinterpret_cast<const uint8_t*>("GIF90a\x01\x00"), 8),
           "gif: extensao .gif e assinaturas GIF87a/GIF89a reconhecidas");
 }
+

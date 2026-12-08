@@ -14,12 +14,28 @@ struct Settings {
     uint8_t ui_scale = 0;        // 0 auto, 1 100%, 2 125%, 3 150%, 4 200%
     bool    dock_magnify = true;
     uint8_t volume = 80;
-    bool    transparency = true;
+    bool    transparency = false; // alinhado com ui_tokens::DEFAULT_SOFTWARE_BLUR = false
     bool    animations = true;
     uint8_t mouse_speed = 5;
     uint8_t ui_font = 0;         // 0 Inter (padrao), 1 GiraSans autoral
     uint8_t touch_mode = 0;      // 0 automatico (liga ao detectar toque), 1 sempre, 2 nunca
     uint8_t search_engine = 0;   // 0 Google (padrao), 1 DuckDuckGo, 2 Bing
+    uint8_t power_profile = 0;   // 0 Equilibrado, 1 Economia de Energia, 2 Alto Desempenho
+    uint8_t night_light = 0;     // v1.11: 0 desligada, 1..100 intensidade (6500 K -> 2700 K)
+    uint8_t color_filter = 0;    // v1.11: 0 nenhum, 1 cinza, 2 invertido, 3 alto contraste, 4 deuteranopia
+    static constexpr uint8_t COLOR_FILTERS = 5;
+    uint8_t night_mode = 0;      // v1.12: 0 manual, 1 horario, 2 por do sol
+    uint8_t night_from = 88;     // v1.12: 22:00 (passos de 15 min)
+    uint8_t night_to = 28;       // v1.12: 07:00
+    int8_t  night_lat = -23;     // v1.12: Rio de Janeiro (22,9 S, 43,2 O)
+    int16_t night_lon = -43;
+    bool    zoom_smooth = true;
+    bool    goose_enabled = true;      // v8
+    bool    console_wrap = true;       // v8
+    uint8_t safe_mode_strikes = 0;     // v8
+    uint8_t eco_mode = 0;              // v8
+    uint8_t giradrop_vis = 1;          // v8
+    bool    ram_wipe_lock = true;      // v8  // v1.12: lupa bilinear
 
     static constexpr uint8_t ACCENTS = 8;
     static constexpr uint8_t WALLPAPERS = 6;
@@ -44,11 +60,33 @@ struct Settings {
             touch_mode = p.touch_mode <= 2 ? p.touch_mode : 0;
         }
         if (p.version >= 4) search_engine = p.search_engine <= 2 ? p.search_engine : 0;
+        if (p.version >= 5) power_profile = p.power_profile <= 2 ? p.power_profile : 0;
+        if (p.version >= 6) {
+            night_light = p.night_light <= 100 ? p.night_light : 0;
+            color_filter = p.color_filter < COLOR_FILTERS ? p.color_filter : 0;
+        }
+        if (p.version >= 7) {
+            night_mode = p.night_mode <= 2 ? p.night_mode : 0;
+            night_from = p.night_from < 96 ? p.night_from : 88;
+            night_to = p.night_to < 96 ? p.night_to : 28;
+            night_lat = (p.night_lat >= -90 && p.night_lat <= 90) ? p.night_lat : -23;
+            int16_t lon = static_cast<int16_t>(static_cast<uint16_t>(p.night_lon_lo) | (static_cast<uint16_t>(p.night_lon_hi) << 8));
+            night_lon = (lon >= -180 && lon <= 180) ? lon : -43;
+            zoom_smooth = p.zoom_smooth != 0;
+        }
+        if (p.version >= 8) {
+            goose_enabled = p.goose_enabled != 0;
+            console_wrap = p.console_wrap != 0;
+            safe_mode_strikes = p.safe_mode_strikes <= 10 ? p.safe_mode_strikes : 0;
+            eco_mode = p.eco_mode <= 2 ? p.eco_mode : 0;
+            giradrop_vis = p.giradrop_vis <= 2 ? p.giradrop_vis : 1;
+            ram_wipe_lock = p.ram_wipe_lock != 0;
+        }
     }
     PersistedSettings to_persisted() const {
         PersistedSettings p{};
         p.magic = SETTINGS_MAGIC;
-        p.version = 4;
+        p.version = 8;
         p.tz_offset_min = tz_offset_min;
         p.kb_layout = kb_layout;
         p.accent = accent;
@@ -64,6 +102,22 @@ struct Settings {
         p.ui_font = ui_font;
         p.touch_mode = touch_mode;
         p.search_engine = search_engine;
+        p.power_profile = power_profile;
+        p.night_light = night_light;
+        p.color_filter = color_filter;
+        p.night_mode = night_mode;
+        p.night_from = night_from;
+        p.night_to = night_to;
+        p.night_lat = night_lat;
+        p.night_lon_lo = static_cast<uint8_t>(static_cast<uint16_t>(night_lon) & 0xFF);
+        p.night_lon_hi = static_cast<uint8_t>((static_cast<uint16_t>(night_lon) >> 8) & 0xFF);
+        p.zoom_smooth = zoom_smooth ? 1 : 0;
+        p.goose_enabled = goose_enabled ? 1 : 0;
+        p.console_wrap = console_wrap ? 1 : 0;
+        p.safe_mode_strikes = safe_mode_strikes;
+        p.eco_mode = eco_mode;
+        p.giradrop_vis = giradrop_vis;
+        p.ram_wipe_lock = ram_wipe_lock ? 1 : 0;
         return p;
     }
 };
@@ -164,3 +218,4 @@ inline void format_date_short(const DateTime& dt, char* out, size_t n) {
     kstd::cat_u64(out, static_cast<uint64_t>(dt.year), n);
 }
 } // namespace wallclock
+

@@ -9,7 +9,38 @@
 //  * "Hinting leve": a altura-x cai num numero inteiro de pixels nos corpos
 //    pequenos (texto nitido sem distorcer o desenho), linha de base inteira.
 //  * Posicionamento subpixel horizontal em 1/4 de pixel e kerning por pares.
+#if __has_include("font_faces.hpp")
 #include "font_faces.hpp"
+#else
+#include "../include/types.hpp"
+namespace gfont::faces {
+struct OGlyph { uint16_t cp; uint16_t adv; int16_t x0, y0, x1, y1; uint32_t off; };
+struct OKern  { uint32_t pair; int16_t v; };
+struct OFace  {
+    const char* family; uint16_t weight; uint16_t upem;
+    int16_t asc, desc, gap, cap, xh;
+    const OGlyph* glyphs; uint32_t nglyphs;
+    const int16_t* out; uint32_t nout;
+    const OKern* kern; uint32_t nkern;
+};
+constexpr uint32_t TNUM_BASE = 0xE000u;
+enum FaceId : uint8_t {
+    SANS_300 = 0, SANS_400 = 1, SANS_500 = 2, SANS_600 = 3, SANS_700 = 4,
+    MONO_400 = 5, MONO_700 = 6, SERIF_400 = 7, SERIF_700 = 8, FACE_COUNT = 9
+};
+inline constexpr OFace FACES[FACE_COUNT] = {
+    {"GiraSans", 300, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSans", 400, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSans", 500, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSans", 600, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSans", 700, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraMono", 400, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraMono", 700, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSerif", 400, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+    {"GiraSerif", 700, 1000, 800, -200, 0, 700, 500, nullptr, 0, nullptr, 0, nullptr, 0},
+};
+} // namespace gfont::faces
+#endif
 
 namespace gfont::outline {
 
@@ -203,3 +234,4 @@ inline void draw_glyph(Raster& r, const OFace& f, const OGlyph& g, Scale s, floa
 }
 
 } // namespace gfont::outline
+
