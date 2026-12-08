@@ -442,7 +442,7 @@ public:
         if (state_ != HandshakeState::WAIT_M3 || m3_len < EAPOL_KEY_HDR || m4_cap < EAPOL_KEY_HDR) return false;
         if (m3[1] != 0x03 || m3[4] != 0x02) return false;
         uint16_t ki = rd16(m3 + 5);
-        if (!(ki & KI_PAIRWISE) || !(ki & KI_ACK) || !(ki & KI_MIC) || !(ki & KI_INSTALL)) return false;
+        if (!(ki & KI_PAIRWISE) || !(ki & KI_ACK) || !(ki & KI_MIC) || !(ki & KI_INSTALL) || !(ki & KI_SECURE)) return false;
         uint64_t replay = rd64(m3 + 9);
         if (replay <= last_replay_) return false;
         if (!crypto::ct_equal(m3 + 17, anonce_, 32)) return false;
@@ -533,6 +533,10 @@ private:
 // Procura /disco/firmware/<nome> (ou /firmware/<nome>) no OmniFS e devolve bytes + SHA-256.
 inline bool load_firmware(OmniFS& fs, const char* filename, kbuf& out, uint8_t sha256_out[32]) {
     if (!filename || !*filename) return false;
+    // Bloqueia path traversal e caracteres inseguros (equivalente a fwverify::valid_name)
+    for (const char* p = filename; *p; ++p) {
+        if (*p == '/' || *p == '\\' || (*p == '.' && p[1] == '.')) return false;
+    }
     char path[160] = "/disco/firmware/";
     kstd::strcat_safe(path, filename, sizeof(path));
     int nd = fs.resolve(path, OmniFS::ROOT);

@@ -20,6 +20,11 @@ Requer xorriso e mtools (mformat, mcopy). Nao precisa de root. Depois de gerar, 
 ISO com o proprio xorriso (catalogo El Torito e GPT) e le a imagem FAT de volta, pela
 GPT e pelo catalogo, comparando cada arquivo byte a byte com o original.
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import argparse
 import os
 import re
@@ -170,12 +175,12 @@ def conferir(iso, arquivos, tam_fat, nome_efi):
         for rel, caminho in arquivos.items():
             dst = os.path.join(tmp, 'x')
             rodar(['mcopy', '-n', '-i', img, '::/' + rel, dst])
-            if open(dst, 'rb').read() != open(caminho, 'rb').read():
+            if _gira_read(dst, 'rb') != _gira_read(caminho, 'rb'):
                 sys.exit('arquivo diferente dentro da FAT: ' + rel)
         # 4) O .EFI tambem na arvore ISO 9660 (detectores de arquitetura olham ali)
         dst = os.path.join(tmp, 'iso.efi')
         rodar(['xorriso', '-osirrox', 'on', '-indev', iso, '-extract', '/EFI/BOOT/' + nome_efi, dst])
-        if open(dst, 'rb').read() != open(arquivos['EFI/BOOT/' + nome_efi], 'rb').read():
+        if _gira_read(dst, 'rb') != _gira_read(arquivos['EFI/BOOT/' + nome_efi], 'rb'):
             sys.exit('.EFI da arvore ISO 9660 difere do original')
     rel = rodar(['xorriso', '-indev', iso, '-report_el_torito', 'plain', '-report_system_area', 'plain'])
     return ents, esp[0], rel

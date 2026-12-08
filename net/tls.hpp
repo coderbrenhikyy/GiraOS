@@ -13,7 +13,14 @@
 // certificado de cliente (responde com certificado vazio, como manda a RFC).
 #include "net.hpp"
 #include "x509.hpp"
+#if __has_include("roots.hpp")
 #include "roots.hpp"
+#else
+namespace net::roots {
+inline constexpr x509::Anchor ALL[] = {{nullptr, 0}};
+inline constexpr int COUNT = 0;
+} // namespace net::roots
+#endif
 #include "../kernel/crypto/aes.hpp"
 #include "../kernel/crypto/chacha.hpp"
 #include "../kernel/crypto/x25519.hpp"
@@ -31,6 +38,7 @@ struct Config {
     bool                 system_roots = true;
     const x509::Anchor*  extra = nullptr;         // raizes adicionais (testes, raizes importadas)
     int                  nextra = 0;
+    bool                 allow_weak_rng = false;  // [T-16] opt-in explicito para entropia WEAK
 };
 
 // Raizes adicionadas pelo usuario (arquivos .der em /disco/certificados, lidos
@@ -75,6 +83,7 @@ class Client {
 public:
     enum class State : uint8_t { IDLE, HANDSHAKE, OPEN, CLOSED, FAILED };
     static constexpr size_t MAX_RECORD = 16384;
+    static constexpr uint32_t MAX_KEY_UPDATES = 32;
 
     void start(Stack& s, int sock, const char* host, const Config& cfg) {
         reset();
@@ -86,10 +95,17 @@ public:
             fail(s, "gerador aleatorio nao semeado (TLS recusado)", 0);
             return;
         }
+        if (r.strength() == crypto::Rng::Strength::WEAK && !cfg_.allow_weak_rng) {
+            fail(s, "entropia fraca (TLS recusado; habilite virtio-rng/RDRAND ou confirme modo degradado)", 0);
+            return;
+        }
         st_ = State::HANDSHAKE;
-        r.fill(client_random_, 32);
-        r.fill(session_id_, 32);
-        r.fill(priv_, 32);
+        if (!r.fill_ephemeral(client_random_, 32, cfg_.allow_weak_rng) ||
+            !r.fill_ephemeral(session_id_, 32, cfg_.allow_weak_rng) ||
+            !r.fill_ephemeral(priv_, 32, cfg_.allow_weak_rng)) {
+            fail(s, "falha na politica de entropia ao gerar chaves efemeras TLS", 0);
+            return;
+        }
         crypto::x25519_base(pub_, priv_);
         send_client_hello();
         poll(s);
@@ -102,6 +118,7 @@ public:
         for (int guard = 0; guard < 32; ++guard) {
             size_t n = s.tcp_read(sock_, buf, sizeof(buf));
             if (!n) break;
+            if (in_.size + n > (16u << 20)) { fail(s, "limite de buffer de entrada TLS excedido", 80); return; }
             in_.append(buf, n);
             if (!records(s)) return;
         }
@@ -120,11 +137,11 @@ public:
         size_t done = 0;
         while (done < n) {
             size_t take = n - done < MAX_RECORD ? n - done : MAX_RECORD;
-            seal_record(23, p + done, take);
+            if (!seal_record(23, p + done, take)) break;
             done += take;
         }
         flush(s);
-        return n;
+        return done;
     }
     size_t read(void* out, size_t n) {
         size_t avail = app_.size - app_off_;
@@ -175,7 +192,7 @@ private:
         wipe_secrets();
         rd_ = Dir{}; wr_ = Dir{};
         th_.init();
-        suite_ = 0; ncerts_ = 0; peer_closed_ = tcp_eof_ = cert_req_ = false; req_ctx_len_ = 0;
+        suite_ = 0; ncerts_ = 0; peer_closed_ = tcp_eof_ = cert_req_ = key_changed_now_ = false; req_ctx_len_ = 0;
         sig_name_ = "-"; peer_cn_[0] = 0; key_updates_ = 0;
     }
 
@@ -229,25 +246,34 @@ private:
         }
     }
 
-    void seal_record(uint8_t type, const uint8_t* d, size_t n) {
+    bool seal_record(uint8_t type, const uint8_t* d, size_t n) {
         size_t inner = n + 1, total = inner + 16;
         uint8_t hdr[5] = {23, 3, 3, static_cast<uint8_t>(total >> 8), static_cast<uint8_t>(total)};
         kbuf pt;
-        pt.append(d, n);
-        pt.push(static_cast<char>(type));
+        if ((n && !pt.append(d, n)) || !pt.push(static_cast<char>(type))) {
+            if (pt.data) crypto::wipe(pt.data, pt.size);
+            pt.release();
+            return false;
+        }
         uint8_t* ct = static_cast<uint8_t*>(kmalloc(total));
-        if (!ct) { pt.release(); return; }
+        if (!ct) { crypto::wipe(pt.data, pt.size); pt.release(); return false; }
         uint8_t nonce[12];
         nonce_of(wr_, nonce);
         const uint8_t* ptb = reinterpret_cast<const uint8_t*>(pt.data);
         if (suite_ == SUITE_AES128) crypto::AesGcm::seal(wr_.key, 16, nonce, hdr, 5, ptb, inner, ct);
         else crypto::ChaChaPoly::seal(wr_.key, nonce, hdr, 5, ptb, inner, ct);
-        ++wr_.seq;
-        out_.append(hdr, 5);
-        out_.append(ct, total);
         crypto::wipe(pt.data, pt.size);
         pt.release();
+        size_t prev_out = out_.size;
+        if (!out_.append(hdr, 5) || !out_.append(ct, total)) {
+            out_.size = prev_out;
+            if (out_.data) out_.data[prev_out] = '\0';
+            kfree(ct);
+            return false;
+        }
+        ++wr_.seq;
         kfree(ct);
+        return true;
     }
 
     void handshake_msg(uint8_t type, const kbuf& body, bool encrypt) {
@@ -339,6 +365,7 @@ private:
         else if (inner == 21) r = alert(s, pt, len);
         else if (inner == 23) {
             if (st_ != State::OPEN) { fail(s, "dados da aplicacao antes do fim do handshake", 10); r = false; }
+            else if (app_.size + len > (16u << 20)) { fail(s, "limite de buffer de aplicacao TLS excedido", 80); r = false; }
             else { app_.append(pt, len); r = true; }
         } else { fail(s, "tipo de registro TLS desconhecido", 10); r = false; }
         crypto::wipe(pt, n);
@@ -373,19 +400,28 @@ private:
 
     // ---------------------------------------------------------------- handshake
     bool handshake_bytes(Stack& s, const uint8_t* d, size_t n) {
-        hs_.append(d, n);
+        if (n && !hs_.append(d, n)) { fail(s, "memoria insuficiente no handshake", 80); return false; }
         size_t off = 0;
         while (hs_.size - off >= 4) {
             const uint8_t* m = reinterpret_cast<const uint8_t*>(hs_.data + off);
             size_t len = rd24(m + 1);
             if (len > 65536) { fail(s, "mensagem de handshake grande demais", 50); return false; }
             if (hs_.size - off < 4 + len) break;
+            key_changed_now_ = false;
             if (!message(s, m[0], m, len)) return false;
             off += 4 + len;
-            if (expect_ == E_EE && off < hs_.size && suite_set_now_) { fail(s, "ServerHello misturado com dados cifrados", 10); return false; }
-            suite_set_now_ = false;
+            if (key_changed_now_ && off < hs_.size) {
+                fail(s, "mensagem de handshake coalescida apos troca de chaves", 10);
+                return false;
+            }
+            key_changed_now_ = false;
         }
-        if (off) { kbuf rest; rest.append(hs_.data + off, hs_.size - off); hs_.clear(); hs_.append(rest.data, rest.size); rest.release(); }
+        if (off) {
+            size_t rem = hs_.size - off;
+            if (rem) memmove(hs_.data, hs_.data + off, rem);
+            hs_.size = rem;
+            if (hs_.data) hs_.data[rem] = '\0';
+        }
         return true;
     }
 
@@ -486,7 +522,7 @@ private:
         set_keys(rd_, s_hs_);
         set_keys(wr_, c_hs_);
         expect_ = E_EE;
-        suite_set_now_ = true;
+        key_changed_now_ = true;
         return true;
     }
 
@@ -503,7 +539,12 @@ private:
             if (i + 3 > len) { fail(s, "Certificate malformado", 50); return false; }
             size_t cl = rd24(b + i); i += 3;
             if (!cl || i + cl + 2 > len) { fail(s, "Certificate malformado", 50); return false; }
-            if (ncerts_ < 8) { offs[ncerts_] = certs_.size; lens[ncerts_] = cl; certs_.append(b + i, cl); ++ncerts_; }
+            if (ncerts_ < 8) {
+                offs[ncerts_] = certs_.size;
+                lens[ncerts_] = cl;
+                if (!certs_.append(b + i, cl)) { fail(s, "memoria insuficiente para certificados", 80); return false; }
+                ++ncerts_;
+            }
             i += cl;
             size_t el = rd16(b + i); i += 2;
             if (i + el > len) { fail(s, "Certificate malformado", 50); return false; }
@@ -613,30 +654,35 @@ private:
         crypto::wipe(c_hs_, 32); crypto::wipe(s_hs_, 32); crypto::wipe(hs_secret_, 32); crypto::wipe(fk, 32);
         expect_ = E_DONE;
         st_ = State::OPEN;
+        key_changed_now_ = true;
         flush(s);
         return true;
     }
 
     bool key_update(Stack& s, uint8_t requested) {
+        if (key_updates_ >= MAX_KEY_UPDATES) {
+            fail(s, "excesso de KeyUpdate na conexao TLS", 10);
+            return false;
+        }
         uint8_t next[32];
         expand_label(s_ap_, "traffic upd", nullptr, 0, next, 32);
         memcpy(s_ap_, next, 32);
         set_keys(rd_, s_ap_);
         ++key_updates_;
         if (requested) {
-            kbuf b;
-            b.push(0);
-            kbuf m;
-            uint8_t h[4] = {24, 0, 0, 1};
-            m.append(h, 4); m.append(b.data, 1);
-            seal_record(22, reinterpret_cast<const uint8_t*>(m.data), m.size);   // fora da transcricao (pos-handshake)
-            m.release(); b.release();
+            uint8_t ku[5] = {24, 0, 0, 1, 0};
+            if (!seal_record(22, ku, sizeof(ku))) {   // fora da transcricao (pos-handshake)
+                crypto::wipe(next, 32);
+                fail(s, "memoria insuficiente no KeyUpdate", 80);
+                return false;
+            }
             expand_label(c_ap_, "traffic upd", nullptr, 0, next, 32);
             memcpy(c_ap_, next, 32);
             set_keys(wr_, c_ap_);
             flush(s);
         }
         crypto::wipe(next, 32);
+        key_changed_now_ = true;
         return true;
     }
 
@@ -655,7 +701,7 @@ private:
     size_t   in_off_ = 0, app_off_ = 0, out_off_ = 0;
     int      ncerts_ = 0;
     size_t   leaf_off_ = 0, leaf_len_ = 0;
-    bool     peer_closed_ = false, tcp_eof_ = false, cert_req_ = false, suite_set_now_ = false;
+    bool     peer_closed_ = false, tcp_eof_ = false, cert_req_ = false, key_changed_now_ = false;
     uint8_t  req_ctx_len_ = 0, req_ctx_[32] = {};
     const char* sig_name_ = "-";
     char     peer_cn_[64] = "";

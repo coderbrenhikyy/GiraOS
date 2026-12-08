@@ -1,0 +1,49 @@
+# Changelog — GiraOS Elite
+
+## [4.5.0-fase2] - 2026-12-08
+
+### Consolidacao High-End (Fase 2 — ABI, ARCH-01/ARCH-02, P1/P2, Gate, QEMU/CI, Divida Nota 7)
+- **[F2-ABI]** Unificada a ABI v1 em fonte unica: `include/giraos_abi_v1.h` e a canonica (EXIT=1, WRITE=2; YIELD=10, PLEDGE=11, CLOCK_MS alias de TIME_MS=6); `kernel/abi/giraos_abi_v1.h` virou shim sem duplicar guard nem numeros. Corrigidos os `static_assert`s e os opcodes embutidos em `arch/x86_64/ring3_x86.hpp` (assert 303) e `arch/arm64/el0_arm64.hpp` (asserts 245-246; `mov x8, #2` = 0xD2800048u, `mov x8, #1` = 0xD2800028u, conferidos bit a bit). Header canonico agora autocontido em C++ (`<stdint.h>` incondicional). Teste `tests/fase1_abi_test.cpp` (PASS=14 FAIL=0, ambas as ordens de inclusao).
+- **[F2-ARCH-01]** `arch/x86_64/kernel_x86.cpp`: TSS.rsp[0] por thread — `set_kernel_stack()` chamado em `resched()`, `threads_start()` e `gira_ap_main()`; IST1 (#DF/#MC) intocada. Teste `tests/fase1_arch01_test.cpp` (7/7).
+- **[F2-ARCH-02]** `arch/arm64/kernel_arm64.cpp`: Frame 832 para 848 bytes (`sp_el0 @832`), `PerCpu.scratch_x0 @+64`, stub EL1 sem `msr sp_el0, x0` (ponte via PAR_EL1 + `[tpidr_el1+64/56]`), save/restore de SP_EL0 em `gira_arm_common`. Invariante PAR_EL1 documentado em comentario. Teste `tests/fase1_arch02_test.cpp` (7/7). Risco: asm AArch64 nunca montado neste host (sem cross-assembler/clang/QEMU).
+- **[F2-P1-SWAPGS]** `arch/x86_64/kernel_x86.cpp`: vetores NMI (2) e #MC (18) desviam para `gira_isr_paranoid` (decisao por bit 63 de GS_BASE via RDMSR, normalizacao por WRMSR, marca bit 8 de `vec`, saida com um unico SWAPGS atomico); fecha a janela NMI/#MC em SWAPGS. Teste `tests/fase1_p1a_test.cpp` (PASS=83 FAIL=0; reproducao antes: 74/9). `seal()` vs fixups em assembly: NAO-PROBLEMA provado por grep (zero `register_fixup` fora de testes; fixups resolvidos por comparacao de RIP em `on_exception()`); tabela selada vazia documentada como mecanismo morto ate registro antes do `seal()`.
+- **[F2-P1B]** `kernel/pmm.hpp`: novo `rebase_virt()` para transicao higher-half (validado, sem alterar estado em rejeicao; ainda sem chamador em producao). `kernel/vmm.hpp`: `vmm::unmap_page()` poda tabelas intermediarias vazias em cascata (VMM-07; vazamento reproduzido antes: `table_frames=6` apos unmap, `=1` depois). Teste `tests/fase1_p1b_test.cpp` (8/8).
+- **[F2-GATE]** `Makefile`: `-MMD -MP` + `-include $(BUILD)/*.d` (falso verde eliminado e provado por `touch`); `freestanding-lint` com `-std=c++20` (o comando literal do brief falhava sem ele, pre-existente); novo gate `verify-fase2` (abi/arch01/arch02/p1a/p1b/dedup) chamado por `verify-fase1`.
+- **[F2-QEMU/CI]** `.github/workflows/giraos.yml`: novo job `qemu-ring3-smoke` (OVMF+AAVMF, runbook 70, exige `GiraOS Ring3 OK`/`GiraOS EL0 OK` + exit 0 na serial); YAML validado. **Nunca executado: nenhuma run de CI rodada aqui; boot nao afirmado.**
+- **[F2-TSan]** `make test-tsan` verde com `setarch -R` (ASLR do container era a causa do FATAL da Fase 1); TSan nao esta no CI.
+- **[F2-DEDUP]** CRC32/SHA256 deduplicados para os canonicos (`arch/hash_accel.hpp`, `kernel/crypto/sha2.hpp`); `ui/desktop.hpp` 3.195 para 662 linhas totais (573 LOC; 137 metodos movidos byte-identicos para `ui/desktop_impl.hpp`); `crc32_mpeg2` e `gs::Sha256` (Windows) mantidos separados com justificativa. Teste `tests/fase2_dedup_test.cpp` (PASS=61 FAIL=0).
+- **[F2-Revisao]** Revisao adversarial em contexto fresco: 0 P0; P1s de gate corrigidos acima; P2s restantes: PAR_EL1 nao preservado (latente), guarda fail-open em `set_kernel_stack`, `unmap_page()` sem invalidacao de TLB (pre-existente).
+- **[Status Honesto — PENDENTE HARDWARE/QEMU]** Boot real em QEMU/OVMF/AAVMF e hardware fisico segue PENDENTE (job de CI criado, nunca executado; sem log verde). TSan verde apenas em host com `setarch -R`.
+
+## [4.5.0-fase1] - 2026-12-08
+
+### Fundacoes de Memoria Fisica, Paginacao, Processos e Ring 3 / EL0 (Fase 1)
+- **[F1-PMM / VMM / #PF]** Criados `kernel/pmm.hpp` (alocador fisico por frame de 4 KiB com liberacao individual), `kernel/vmm.hpp` (tabelas de paginas por processo x86_64/ARM64 com auditoria W^X) e `kernel/page_fault.hpp` (classificacao e contencao de falhas de pagina sem panico do kernel em faults de usuario).
+- **[F1-Processos / Ring 3 / EL0]** Criados `kernel/process.hpp` (`ProcessTable`, carga ELF64 W^X com rollback integral, pilha de usuario + pagina de guarda, `copy_from_user` em duas fases, despacho de `GIRA_SYS_WRITE`/`GIRA_SYS_EXIT` e isolamento de falhas), `arch/x86_64/ring3_x86.hpp` (GDT DPL 3, `MSR_STAR`/`MSR_LSTAR`/`MSR_SFMASK`, `IretFrame`, mitigacao CVE-2012-0217 e ELF64 minimo x86_64) e `arch/arm64/el0_arm64.hpp` (`SPSR_EL1`/`ELR_EL1`/`SP_EL0`, `TTBR0_EL1` + ASID, ABI `SVC #0` e ELF64 minimo ARM64).
+- **[F1-Testes Host ASan+UBSan]** Adicionadas suites freestanding em host sob ASan+UBSan: `tests/fase1_pmm_pf_test.cpp`, `tests/fase1_vmm_test.cpp`, `tests/fase1_process_elf_test.cpp` e `tests/fase1_ring3_el0_test.cpp`.
+- **[F1-Integracao e Runbook]** Integracao da Fase 1 em `kernel/main.cpp`, `arch/x86_64/kernel_x86.cpp`, `arch/arm64/kernel_arm64.cpp`, `Makefile`, `tools/prod_reachability_check.py` e novo script de smoke test `tools/runbook/70_qemu_ring3_smoke.sh`.
+- **[Status Honesto — PENDENTE HARDWARE/QEMU]** A compilacao bare-metal UEFI (`clang++`/`ld.lld`) e a execucao real em `qemu-system-x86_64` (OVMF), `qemu-system-aarch64` (AAVMF) e hardware fisico permanecem `PENDENTE HARDWARE/QEMU` (`NAO EXECUTADO` neste ambiente por ausencia dessas ferramentas).
+
+## v4.4.0-round3 (2026-12-07)
+
+### Correcoes de Honestidade e Endurecimento (Blocos A, B e C)
+- **[R3-A1 / GIRA-36]** Renomeada `RevocationList` para `net::x509::RevocationDenylist` (formato `GDL1` assinado com ECDSA P-256, anti-rollback `seq`, expiracao `not_after`, politica explicita `FAIL_OPEN_WARN`/`FAIL_CLOSED_STRICT`, checagem de folha/intermediario/raiz) + gerador `tools/gen_denylist.py` + `tests/r3_denylist_test.cpp` (`PASS=80 FAIL=0`). Status em producao mantido honestamente como `MECANISMO PRONTO + PIPELINE ASSINADO (aguardando arquivo GDL1 no boot)`.
+- **[R3-A2 / GIRA-34]** Atualizado `tools/prod_reachability_check.py` para exigir **uso real de simbolos** em producao (nao apenas `#include`), validado com modulo-isca (`tests/r3_reachability_decoy_test.py` PASS); removido `experimental/girafs.hpp` da checagem de producao do GiraDev.
+- **[R3-A3 / R3-A4]** Criada rubrica objetiva `docs/RUBRICA-SCORECARD.md` e higienizado `RODADA-2-DOSSIE-PESQUISA.md` (18 fontes `PRIMARIAS`, 1 `SECUNDARIA`, 0 `FRACAS`).
+- **[R3-B1 / WAL]** `verify_checkpoint_bank()` agora rejeita `val_len != 8` em `generation >= 2` por padrao (migracao legada apenas via `set_allow_legacy_v1_checkpoint(true)`); medida amplificacao de escrita (`87.040 B/flush = 85,0 KiB`); adicionada guarda anti-colisao GPT (`persist::compute_safe_wal_lba`) em `kernel/main.cpp` (`tests/r3_wal_hardening_test.cpp`: `PASS=9 FAIL=0`).
+- **[R3-B2 / Fuzzing + gcov]** Criado `tests/r3_fuzz_coverage_suite.cpp` (13 parsers, corpus em `tests/fuzz_corpus/`, multi-seed, cobertura real `gcov` demonstrando crescimento com corpus) e alvos `libFuzzer` em `tests/fuzz_libfuzzer_r3.cpp` (`PENDENTE` sem `clang++`).
+- **[R3-B3 / ISL88731 — PENDENTE HARDWARE]** Documentado datasheet primario Renesas `FN9258 Rev 3.00` (5 registradores, sem `0x12`, timeout fixo 175 s); implementado caminho ISL88731 desabilitado por padrao (`kEnableIsl88731 = false`) + `tests/r3_isl88731_host_test.cpp` (`PASS=13 FAIL=0`).
+- **[R3-C1 / Runbook]** Criado `tools/runbook/` (`00-ambiente.sh` .. `50-fuzz.sh`, `60-hardware-3A-somente-leitura.md`, `README.md`), todos testados em `--dry-run` e verificados sem acesso a dispositivos reais.
+- **[R3-C2 / Preparacao Ring 3 — PENDENTE QEMU]** Criados `docs/PLANO-RING3-EL0-PRS.md`, `kernel/abi/giraos_abi_v1.h`, `kernel/user_access.hpp`, `kernel/elf_validate.hpp`, 3 guests destrutivos em `tests/ring3_guests/` e `tests/r3_ring3_prep_test.cpp` (`PASS=11 FAIL=0`).
+
+## v4.3.0-round2 (2026-12-07)
+
+### Corrigido / Endurecido (TDD RED -> GREEN com ASan + UBSan + `-Wall -Wextra -Werror`)
+- **[R2-W1 / R2 Storage]** Corrigida vulnerabilidade de corrupcao por *torn-write* em `kernel/persist_journal.hpp`: `flush_now()` agora grava snapshot atomico com nova geracao + `CHECKPOINT_END` (contagem + CRC agregado) no banco ping-pong **inativo** antes de alternar `active_bank_`. Validado por `tests/r2_wal_powerloss_test.cpp` injetando corte de energia em 100% dos setores de escrita (`PASS=10 FAIL=0`).
+- **[R2-W2 / R2 Rede & Storage]** Adicionado harness de fuzzing deterministico/mutacional `tests/r2_parser_fuzz_suite.cpp` cobrindo 9 parsers nao confiaveis (PPP, DHCP, DNS, HTTP, X.509, IPv6/NDP, FAT32/GPT, USB Tethering RNDIS/NCM/ECM, JSON) com 20.500 casos sob ASan+UBSan (`CRASH=0`).
+- **[R2-W3 / R2 Cripto / GIRA-36]** Implementada lista embarcada de revogacao X.509 (`net::x509::RevocationList`, modelo OneCRL) rejeitando folha/intermediario revogado com `"certificate_revoked"`; adicionada suite `tests/r2_crypto_vectors_test.cpp` validando vetores oficiais NIST FIPS 180-4 SHA-256, RFC 8439 ChaCha20-Poly1305 e PBKDF2-HMAC-SHA256 (`PASS=17 FAIL=0`).
+- **[R2-W4 / R0-R1 Simplicidade / GIRA-34]** Removidos os 7 wrappers mortos de 3 linhas fora de `experimental/`; adicionado gate automatizado `tools/prod_reachability_check.py` (`make prod-reachability-check`).
+- **[R2-W5 / R0 QA & Governanca]** Adicionado gate unico bloqueante `make verify-r2`, 11 skills formais em `skills/giraos/`, `skills/EXTERNAS.md`, dossie `RODADA-2-DOSSIE-PESQUISA.md` e `SBOM.json` com hashes SHA-256.
+
+## v4.2.0-audit (2026-12-07 — Patch Rodada 1)
+- Fechados em host os achados `GIRA-23..25` (*pendentes de aprovacao humana/bancada fisica*), `GIRA-27`, `GIRA-28`, `GIRA-29..32`, `GIRA-35`, `GIRA-37..40` (`tests/v42_audit_hardening_test.cpp`: `PASS=44 FAIL=0`, `tests.giradev_test`: `13/13 OK`).

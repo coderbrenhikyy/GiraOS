@@ -20,17 +20,7 @@ constexpr size_t   BUF = 2048;               // >= HDR + 1514
 constexpr size_t   FRAME_MAX = 1514;
 
 // Limpeza de cache para DMA (ARM64 nao garante coerencia em todo hardware).
-inline void dma_sync(const void* p, size_t n) {
-#if defined(__aarch64__)
-    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(63);
-    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
-    for (; a < e; a += 64) asm volatile("dc civac, %0" :: "r"(a) : "memory");
-    asm volatile("dsb sy" ::: "memory");
-#else
-    (void)p; (void)n;
-    asm volatile("" ::: "memory");
-#endif
-}
+inline void dma_sync(const void* p, size_t n) { hal::dma_invalidate(p, n); } // [T-09] unificado
 
 // Memoria de DMA da placa (filas + buffers, ~270 KiB). Fica fora do objeto
 // polimorfico para cair na .bss: dentro dele (vtable != 0) iria inteira para
@@ -49,13 +39,15 @@ public:
 
     // Procura a primeira virtio-net (1AF4:1041 moderna, ou 1AF4:1000
     // transicional com subsistema 1) e a inicializa.
-    bool attach(pci::ConfigAccess& a, Rings& mem) {
+    // skip = quantas placas compativeis pular (v2.6: 1 = segunda placa, LAN do roteador).
+    bool attach(pci::ConfigAccess& a, Rings& mem, int skip = 0) {
         m_ = &mem;
         bool found = false;
         pci::for_each(a, [&](const pci::Device& d) {
             if (found || d.vendor != 0x1AF4) return;
             bool net = d.device == 0x1041 || (d.device == 0x1000 && pci::read16(a, d, 0x2E) == 1);
             if (!net) return;
+            if (skip > 0) { --skip; return; }
             if (init_device(a, d)) found = true;
         });
         return found;

@@ -14,7 +14,7 @@ public:
     enum Mode : uint8_t { M_AUTO = 0, M_MANUAL, M_PORTRAIT, M_NIGHT, M_HDR, M_LONG, M_ASTRO, M_BURST, M_PANO, MODES };
     enum : int32_t {
         C_VIRTUAL = 1, C_SCENE = 10, C_DIRTY = 20, C_MODE = 30, C_SHUTTER = 50, C_TIMER, C_GRID, C_ZEBRA, C_VF, C_ISO = 60, C_SPEED, C_EV, C_FOCUS_AUTO, C_FOCUS,
-        C_WB = 70, C_CONTRAST = 80, C_SAT, C_SHARP, C_LAST = 90
+        C_WB = 70, C_CONTRAST = 80, C_SAT, C_SHARP, C_LAST = 90, C_OPEN_FILES = 91
     };
     static constexpr int32_t PW = 320, PH = 240, CW = 800, CHH = 600;
     static constexpr const char* DIR = "/disco/fotos/camera";
@@ -277,6 +277,7 @@ inline void CameraApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     else if (ctrl == C_SAT) { float v = sv(5); if (v >= 0) isp_.saturation = v - 0.5f; }
     else if (ctrl == C_SHARP) { float v = sv(6); if (v >= 0) isp_.sharpness = v; }
     else if (ctrl == C_LAST && last_node_ >= 0 && env_.desk) env_.desk->open_file(last_node_);
+    else if (ctrl == C_OPEN_FILES && env_.desk) env_.desk->open_app(WIN_EXPLORER);
     redraw();
 }
 
@@ -292,9 +293,13 @@ inline void CameraApp::render(Ui& ui, Rect b, bool focused) {
     Rect vf = {b.x, b.y, b.w - rw, b.h - bh};
     // ---- visor
     if (!virt_ || !pv_) {
-        g.text_center({vf.x, vf.y + vf.h / 2 - ui.px(40), vf.w, ui.px(28)}, "Nenhuma câmera encontrada", rgba(240, 240, 245), ui.font(Type::title));
-        g.text_center({vf.x + ui.px(30), vf.y + vf.h / 2, vf.w - ui.px(60), ui.px(22)}, "O GiraOS ainda não tem driver de câmera USB (UVC) nem CSI.", rgba(190, 190, 200), ui.font(Type::body));
-        g.text_center({vf.x + ui.px(30), vf.y + vf.h / 2 + ui.px(24), vf.w - ui.px(60), ui.px(22)}, "Ligue a câmera virtual (simulação) no painel ao lado para usar o app.", rgba(190, 190, 200), ui.font(Type::body));
+        int32_t is = ui.px(56);
+        int32_t cy = vf.y + vf.h / 2;
+        g.icon(vf.x + (vf.w - is) / 2, cy - ui.px(78), is, gfont::ICON_CAMERA, rgba(160, 160, 172));
+        g.text_center({vf.x + ui.px(24), cy - ui.px(12), vf.w - ui.px(48), ui.px(28)}, "Nenhuma câmera ativa", rgba(240, 240, 245), ui.font(Type::subtitle));
+        g.text_center({vf.x + ui.px(30), cy + ui.px(18), vf.w - ui.px(60), ui.px(22)}, "Ative a câmera virtual no painel ao lado ou abra suas fotos salvas.", rgba(190, 190, 200), ui.font(Type::body));
+        int32_t bw = ui.px(164), bh = ui.px(34);
+        ui.button({vf.x + (vf.w - bw) / 2, cy + ui.px(52), bw, bh}, "Abrir Arquivos", Hit::APP, app_ctrl(WIN_CAMERA, C_OPEN_FILES), Ui::Btn::PRIMARY, gfont::ICON_FOLDER);
     } else {
         int32_t w = vf.w - ui.px(24), h = w * PH / PW;
         if (h > vf.h - ui.px(24)) { h = vf.h - ui.px(24); w = h * PW / PH; }
@@ -393,8 +398,8 @@ inline void CameraApp::render(Ui& ui, Rect b, bool focused) {
     bool shv = virt_ && mode_ != M_PANO && ui.hot(sh, Hit::APP, app_ctrl(WIN_CAMERA, C_SHUTTER));
     g.fill_circle(static_cast<float>(sh.x + sh.w / 2), static_cast<float>(sh.y + sh.h / 2), static_cast<float>(sh.w) / 2, virt_ ? rgba(245, 245, 248) : rgba(80, 80, 86));
     g.fill_circle(static_cast<float>(sh.x + sh.w / 2), static_cast<float>(sh.y + sh.h / 2), static_cast<float>(sh.w) / 2 - ui.px(5), shv ? rgba(255, 196, 60) : rgba(220, 220, 226));
-    Rect tr = {sh.x - ui.px(124), sh.y + ui.px(12), ui.px(108), ui.px(32)};
-    ui.button(tr, timer_s_ == 0 ? "Timer: não" : timer_s_ == 3 ? "Timer: 3 s" : "Timer: 10 s", Hit::APP, app_ctrl(WIN_CAMERA, C_TIMER), Ui::Btn::SECONDARY, gfont::ICON_CLOCK, virt_);
+    Rect tr = {sh.x - ui.px(162), sh.y + ui.px(12), ui.px(148), ui.px(32)};
+    ui.button(tr, timer_s_ == 0 ? "Temporizador: não" : timer_s_ == 3 ? "Temporizador: 3 s" : "Temporizador: 10 s", Hit::APP, app_ctrl(WIN_CAMERA, C_TIMER), Ui::Btn::SECONDARY, gfont::ICON_CLOCK, virt_);
     Rect zr = {tr.x - ui.px(82), sh.y + ui.px(12), ui.px(74), ui.px(32)};
     ui.button(zr, "Zebras", Hit::APP, app_ctrl(WIN_CAMERA, C_ZEBRA), zebras_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
     static constexpr const char* GLBL[3] = {"Sem grade", "Terços", "Áurea"};

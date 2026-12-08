@@ -61,6 +61,7 @@ struct Arena {
         const size_t line = cache::cache_line_size();
         const size_t aligned_used = cache::align_up(used, line);
         const size_t need = cache::align_up(size, line);
+        if (aligned_used < used || need < size) return nullptr;
         if (aligned_used > cap || need > cap - aligned_used) return nullptr;
         void* p = base + aligned_used;
         used = aligned_used + need;
@@ -69,9 +70,9 @@ struct Arena {
     // Aloca com alinhamento explícito (potência de 2); devolve nullptr
     // quando o alinhamento não é potência de 2 ou não cabe.
     void* alloc_aligned(size_t size, size_t align) {
-        if (!base || size == 0 || align == 0 || !cache::is_power_of_two(static_cast<uint32_t>(align))) return nullptr;
+        if (!base || size == 0 || align == 0 || (align & (align - 1)) != 0) return nullptr;
         const size_t aligned_used = cache::align_up(used, align);
-        if (aligned_used > cap || size > cap - aligned_used) return nullptr;
+        if (aligned_used < used || aligned_used > cap || size > cap - aligned_used) return nullptr;
         void* p = base + aligned_used;
         used = aligned_used + size;
         return p;
@@ -98,14 +99,16 @@ struct PerCpuSlot {
     // Slot da CPU `cpu` (0..N-1), ou nullptr fora do intervalo / sem bloco.
     T* get(size_t cpu) {
         if (!ready() || cpu >= N) return nullptr;
+        if (stride != 0 && cpu > (~static_cast<size_t>(0)) / stride) return nullptr;
         const size_t off = cpu * stride;
-        if (off + sizeof(T) > storage_bytes) return nullptr;
+        if (off > storage_bytes || sizeof(T) > storage_bytes - off) return nullptr;
         return reinterpret_cast<T*>(storage + off);
     }
     const T* get(size_t cpu) const {
         if (!ready() || cpu >= N) return nullptr;
+        if (stride != 0 && cpu > (~static_cast<size_t>(0)) / stride) return nullptr;
         const size_t off = cpu * stride;
-        if (off + sizeof(T) > storage_bytes) return nullptr;
+        if (off > storage_bytes || sizeof(T) > storage_bytes - off) return nullptr;
         return reinterpret_cast<const T*>(storage + off);
     }
     // Bytes necessários para N slots (para o chamador reservar o bloco).

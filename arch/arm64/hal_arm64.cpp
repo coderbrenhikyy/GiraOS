@@ -3,6 +3,7 @@
 // Device Tree), virtio-input (teclado/tablet), deteccao ARMv8.x/ARMv9.x e
 // "modo firmware" (teclado/mouse USB pelos Boot Services — Raspberry Pi 4/5,
 // placas ARM com UEFI/U-Boot).
+#include "../../kernel/diaglog.hpp"
 #include "../hal.hpp"
 #include "../acpi.hpp"
 #include "../cpu.hpp"
@@ -11,6 +12,7 @@
 #include "../efi_fw.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../virtio_rng.hpp"
 #include "../xhci.hpp"
 #include "../nvme.hpp"
 #include "../ahci.hpp"
@@ -18,6 +20,7 @@
 #include "../net_native.hpp"
 #include "../../kernel/kthread.hpp"
 #include "../../kernel/cache_tune.hpp"  // [INTEGRACAO v2.2] cache::detect() no boot
+#include "cache_el1_boot.hpp"          // [FASE 1.1 v2.3] leitura EL1 no boot
 #include "../gpu.hpp"  // [INTEGRACAO v2.2] gpu::detect()/enumerate() no boot
 
 namespace {
@@ -37,6 +40,7 @@ constinit uint32_t      g_cpu_count   = 0;
 constinit uint64_t      g_freq        = 0;
 constinit EventQueue    g_events{};
 constinit SerialDecoder g_serial{};
+static char g_boot_cache_report[giraos_arm64_boot::kCacheBootReportBytes]{};
 constinit KbLayout      g_layout      = KbLayout::ABNT2;   // pedido da interface; quem le a entrada aplica
 // v1.3: com o nucleo preemptivo a entrada e lida pela thread "Entrada" a cada
 // 2 ms (ver hal_x86.cpp: teclas se perdiam quando um quadro da interface demorava).
@@ -172,6 +176,7 @@ void init(const BootInfo& info) {
         // soc::tune() aplicado de uma vez (cache_tune::configure_from_detected).
         // Se a deteccao falhar, o tune cai para os defaults seguros.
         uint32_t zva = (info.dczid & 0x10) ? 0u : (4u << (info.dczid & 0xF));
+        giraos_arm64_boot::giraos_cache_arm64_boot(g_boot_cache_report, sizeof(g_boot_cache_report));
         cache_tune::configure_from_detected(soc::core_class((info.midr >> 24) & 0xFF, (info.midr >> 4) & 0xFFF), false, false, zva);
     }
     uint64_t frq = 0;
@@ -226,10 +231,12 @@ void init(const BootInfo& info) {
         {
             char gl[160];
             gpu::format_gpu(gl, sizeof gl);
+            if (g_boot_cache_report[0]) { serial_write("[GiraOS] "); serial_write(g_boot_cache_report); serial_write("\n"); }
             serial_write("[GiraOS] GPU: ");
             serial_write(gl);
             serial_write("\n");
         }
+        if (virtio_rng::device().init(*pa)) serial_write("[GiraOS] virtio-rng: fonte de entropia de hardware ativa\n");
         if (g_vin.init(*pa)) {
             char v[64];
             g_vin.describe(v, sizeof(v));
@@ -243,6 +250,12 @@ void init(const BootInfo& info) {
         serial_write("[GiraOS] xHCI nativo: ");
         serial_write(g_usb.desc);
         serial_write("\n");
+        if (int nd = g_usb.register_disks()) {            // v2.5: armazenamento USB (Bulk-Only)
+            serial_write("[GiraOS] USB armazenamento: ");
+            char t[4] = {static_cast<char>('0' + nd), 0, 0, 0};
+            serial_write(t);
+            serial_write(nd == 1 ? " disco registrado (usb0)\n" : " discos registrados\n");
+        }
         g_nvme.init(*pa);       // v1.3: NVMe nativo (disco PCIe)
         serial_write("[GiraOS] NVMe nativo: ");
         serial_write(g_nvme.desc);
@@ -273,8 +286,11 @@ void init(const BootInfo& info) {
         bid.sig_type = info.boot_part_sig_type;
         memcpy(bid.sig, info.boot_part_sig, 16);
         bid.start_lba = info.boot_part_start;
+        bid.size_sectors = info.boot_part_size;
         if (fat32::auto_mount_native_boot(bid)) {
             serial_write("[GiraOS] Persistencia nativa FAT32 R/W: ativa (ESP de boot)\n");
+        } else if (block::manager().boot_device()) {
+            serial_write("[GiraOS] Disco de boot identificado e protegido (volume nao FAT32: persistencia pelo firmware)\n");
         } else if (bid.sig_type) {
             serial_write("[GiraOS] Persistencia nativa: particao de boot nao encontrada entre os discos nativos\n");
         }
@@ -358,7 +374,9 @@ bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uin
     return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
 }
 
+const char* arm64_cache_report() { return g_boot_cache_report; }
 void serial_write(const char* str) {
+    diaglog::capture(str);   // v2.6: registro de diagnostico (tambem sem porta serial)
     if (g_pl011_base == 0) return;
     while (str && *str) {
         uint32_t timeout = 0;
@@ -377,25 +395,33 @@ InputEvent poll_input() {
     return {};
 }
 
-void reboot(const BootInfo& info)   { efi_rt::reset(info, EfiResetCold); }
-void shutdown(const BootInfo& info) { efi_rt::reset(info, EfiResetShutdown); }
+void reboot(const BootInfo& info)   { block::manager().flush_all(); efi_rt::reset(info, EfiResetCold); }
+void shutdown(const BootInfo& info) { block::manager().flush_all(); efi_rt::reset(info, EfiResetShutdown); }
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+int efi_add_boot_entry(const BootInfo& info, const uint8_t* o, size_t n, bool f) { return efi_rt::add_boot_entry(info, o, n, f); }
 
 void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
 net::Nic* net_nic() { return net_native::g_nic; }
+net::Nic*   net_lan_nic() { return net_native::g_lan; }
 const char* net_status() { return net_native::g_status; }
 size_t entropy(uint8_t* out, size_t n) {
-    if (!cpu::features().rndr) return 0;
+    if (!cpu::features().rndr) return virtio_rng::device().read(out, n);   // [v2.5] virtio-rng
     size_t got = 0;
     while (got < n) {
         uint64_t v = 0, ok = 0;
         for (int tries = 0; tries < 16 && !ok; ++tries)
             asm volatile("mrs %0, s3_3_c2_c4_0\n\tcset %1, ne" : "=r"(v), "=r"(ok) :: "cc");   // RNDR: Z=1 = falhou
-        if (!ok) return got;
+        if (!ok) return got + virtio_rng::device().read(out + got, n - got);
         for (int i = 0; i < 8 && got < n; ++i) out[got++] = static_cast<uint8_t>(v >> (8 * i));
     }
     return got;
 }
+
+// v2.6: sem segunda UART nesta placa (o modem celular exige COM2/USB).
+bool modem_port_open() { return false; }
+size_t modem_port_read(uint8_t*, size_t) { return 0; }
+bool modem_port_write(const uint8_t*, size_t) { return false; }
+bool kbd_leds(uint8_t) { return false; }
 } // namespace hal
 #endif
 

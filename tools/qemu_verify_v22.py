@@ -32,6 +32,11 @@ Marcadores (a fonte de cada um esta no codigo citado):
     OBRIGATORIO boot: "Tela: sessao iniciada"
     (sem W^X: o kernel ARMv7 nao tem paginacao propria — nao afirmar.)
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import os
 import re
 import sys
@@ -55,7 +60,7 @@ def main():
     if not os.path.exists(log_path):
         print(f"[qemu_verify_v22] NAO TESTADO: log serial ausente: {log_path}")
         return 2
-    log = open(log_path, errors="replace").read().replace("\r", "")
+    log = _gira_read(log_path, errors="replace").replace("\r", "")
     results = []
     print(f"=== Verificacao QEMU v2.2: {arch} (log: {log_path}, {len(log)} bytes) ===")
     check(results, f"QEMU {arch} v2.2: boot UEFI real ate sessao grafica",

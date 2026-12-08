@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Testes de hardware emulado no QEMU para a v1.7 do GiraOS Elite:
   * Boot UEFI real x86_64 (OVMF, -cpu max) verificando:
     - `audit`: AES-NI + PCLMULQDQ (hardware) e Intel SHA-NI (hardware);
@@ -62,7 +66,7 @@ def run_arch(arch, expected_aes, expected_sha, timeout_s):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 180)
     print(r.stdout[-1500:])
     log_path = os.path.join(out, f"{arch}_serial.log")
-    log = open(log_path, errors="replace").read().replace("\r", "") if os.path.exists(log_path) else ""
+    log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
 
     check(f"QEMU {arch} v1.7: boot UEFI real ate sessao grafica", "Tela: sessao iniciada" in log)
     check(f"QEMU {arch} v1.7: `audit` ativa {expected_aes}", expected_aes in log)

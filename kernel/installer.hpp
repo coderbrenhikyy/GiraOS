@@ -1,5 +1,5 @@
 #pragma once
-// Instalador Nativo de Sistema Operacional GiraOS Elite (x86_64 Desktop & Notebook) — v1.8.
+// Instalador Nativo de Sistema Operacional GiraOS Elite (x86_64, ARM64, ARMv7, RISC-V) — v2.5.
 // Detecta discos reais (NVMe PCIe, SATA AHCI, USB MSC), particiona com GPT UEFI,
 // formata ESP em FAT32, grava EFI/BOOT/BOOTX64.EFI + giraos.cfg + /disco e verifica
 // integridade bit a bit via SHA-256 pos-escrita.
@@ -23,6 +23,7 @@ struct DiskSummary {
     bool           removable = false;
     bool           has_gpt = false;
     bool           has_esp = false;
+    bool           has_windows = false;
     int            existing_parts = 0;
 };
 
@@ -44,8 +45,15 @@ struct InstallOptions {
     uint8_t     boot_mode = 0;         // 0 = auto (nativo preferido), 1 = nativo, 2 = firmware
     char        hostname[32] = "giraos-pc";
     char        username[32] = "admin";
+    char        fullname[48] = "";         // v2.6: nome exibido na tela de bloqueio
+    char        pw_record[128] = "";       // v2.6: pbkdf2-sha256$... (vazio = sem senha)
+    int16_t     tz_min = -180;             // v2.6: fuso escolhido (minutos)
+    bool        tz_valid = false;
     const void* custom_efi_payload = nullptr;
     size_t      custom_efi_size = 0;
+    bool        allow_overwrite_windows = false; // v4.1: protege particoes Windows (ESP/MSR/NTFS) por padrao
+    bool        dry_run = false;                 // [GIRA-35] valida disco/plano/EFI sem gravar nenhum setor
+    int         boot_block_idx = -1;             // [GIRA-35] indice do disco de boot para impedir auto-sobrescrita
 };
 
 struct InstallResult {
@@ -85,18 +93,47 @@ inline BootImage& boot_image() {
     return img;
 }
 
-// Valida um carregador UEFI x86_64: MZ + PE\0\0 + Machine 0x8664 + PE32+ + subsistema EFI.
-inline bool is_valid_efi_x64(const uint8_t* d, size_t n) {
+// [v2.5] Instalador multiarquitetura. A v2.4 so aceitava PE x86_64 e
+// gravava sempre EFI/BOOT/BOOTX64.EFI: no ARM64/ARMv7 a instalacao era
+// recusada ("carregador invalido") mesmo com o binario certo em execucao.
+// IMAGE_FILE_MACHINE_* do carregador da arquitetura em execucao.
+inline constexpr uint16_t native_pe_machine() {
+#if defined(__aarch64__)
+    return 0xAA64;
+#elif defined(__arm__)
+    return 0x01C2;   // build.sh grava 0x01C2 (Thumb/ARM UEFI)
+#elif defined(__riscv) && __riscv_xlen == 64
+    return 0x5064;
+#else
+    return 0x8664;
+#endif
+}
+// Nome do carregador removivel padrao (UEFI 2.x, secao 3.5.1.1).
+inline constexpr const char* boot_file_for(uint16_t machine) {
+    return machine == 0xAA64 ? "BOOTAA64.EFI"
+         : (machine == 0x01C2 || machine == 0x01C4) ? "BOOTARM.EFI"
+         : machine == 0x5064 ? "BOOTRISCV64.EFI"
+         : "BOOTX64.EFI";
+}
+inline constexpr const char* native_boot_file() { return boot_file_for(native_pe_machine()); }
+
+// Valida um carregador UEFI: MZ + PE\0\0 + Machine + PE32/PE32+ + subsistema EFI.
+inline bool is_valid_efi_for(const uint8_t* d, size_t n, uint16_t machine) {
     if (!d || n < 0x200 || d[0] != 'M' || d[1] != 'Z') return false;
     uint32_t lfa = fat32::rd32(d + 0x3C);
     if (lfa < 0x40 || lfa > n - 24 - 70) return false;
     if (memcmp(d + lfa, "PE\0\0", 4) != 0) return false;
-    if (fat32::rd16(d + lfa + 4) != 0x8664) return false;           // IMAGE_FILE_MACHINE_AMD64
+    uint16_t m = fat32::rd16(d + lfa + 4);
+    bool arm32 = (machine == 0x01C2 || machine == 0x01C4);
+    if (arm32 ? (m != 0x01C2 && m != 0x01C4) : m != machine) return false;
     const uint8_t* opt = d + lfa + 24;
-    if (fat32::rd16(opt) != 0x20B) return false;                     // PE32+
-    uint16_t subsys = fat32::rd16(opt + 68);
+    uint16_t magic = fat32::rd16(opt);
+    if (magic != (arm32 ? 0x10B : 0x20B)) return false;              // PE32 (ARMv7) / PE32+ (64 bits)
+    uint16_t subsys = fat32::rd16(opt + 68);                         // mesmo deslocamento em PE32 e PE32+
     return subsys == 10 || subsys == 11 || subsys == 12;             // EFI app / boot / runtime driver
 }
+inline bool is_valid_efi_x64(const uint8_t* d, size_t n) { return is_valid_efi_for(d, n, 0x8664); }
+inline bool is_valid_efi_native(const uint8_t* d, size_t n) { return is_valid_efi_for(d, n, native_pe_machine()); }
 
 // Enumera discos fisicos elegiveis para instalacao.
 inline int scan_disks(DiskSummary* out, int max_out) {
@@ -124,6 +161,7 @@ inline int scan_disks(DiskSummary* out, int max_out) {
         for (int p = 0; p < np; ++p) {
             if (parts[p].is_gpt) ds.has_gpt = true;
             if (parts[p].is_esp) ds.has_esp = true;
+            if (fat32::is_windows_partition(*d, parts[p])) ds.has_windows = true;
         }
     }
     return res;
@@ -156,20 +194,30 @@ inline PartitionPlan compute_plan(const block::Device& dev) {
     plan.valid = true;
     plan.esp_start_lba = start;
     plan.esp_sectors = esp_secs;
-    plan.esp_mib = (esp_secs * 512ULL) >> 20;
+    plan.esp_mib = esp_secs >> 11;
 
     if (avail > esp_secs + 34ULL * 2048ULL) {
         plan.data_start_lba = start + esp_secs;
         plan.data_sectors = avail - esp_secs;
-        // FAT32 enderecca no maximo 2^32 - 1 setores; o restante do disco fica livre.
-        if (plan.data_sectors > 0xFFFFFFFFULL) plan.data_sectors = 0xFFFFFFFFULL & ~2047ULL;
-        plan.data_mib = (plan.data_sectors * 512ULL) >> 20;
+        // v4.0: Enderecamento 64-bit LBA48 nativo (GiraFS/exFAT-64 via installer_stream64.hpp).
+        // Limita apenas ao teto fisico LBA48 (2^48 - 1), sem truncamento em 32 bits.
+        if (plan.data_sectors > ((1ULL << 48) - 1ULL)) plan.data_sectors = ((1ULL << 48) - 1ULL) & ~2047ULL;
+        plan.data_mib = plan.data_sectors >> 11;
     } else {
         plan.data_start_lba = 0;
         plan.data_sectors = 0;
         plan.data_mib = 0;
     }
     return plan;
+}
+
+// v2.6: conta e regiao no giraos.cfg (lidos pelo carregador -> BootInfo::cfg_*).
+// Valores com quebra de linha sao recusados para nao injetar chaves.
+inline void append_account_cfg(kbuf& cfg, const InstallOptions& opt) {
+    auto safe = [](const char* v) { for (const char* p = v; *p; ++p) if (*p == '\n' || *p == '\r') return false; return true; };
+    if (opt.fullname[0] && safe(opt.fullname)) { cfg.append("nome="); cfg.append(opt.fullname); cfg.append("\n"); }
+    if (opt.pw_record[0] && safe(opt.pw_record)) { cfg.append("senha="); cfg.append(opt.pw_record); cfg.append("\n"); }
+    if (opt.tz_valid) { cfg.append("fuso="); cfg.append_i64(opt.tz_min); cfg.append("\n"); }
 }
 
 // Executa instalacao completa e persistente no disco alvo.
@@ -180,6 +228,11 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         if (cb) cb(cb_ctx, pct, msg);
     };
 
+    // [GIRA-35] Impede gravacao sobre o proprio dispositivo de boot / Live USB
+    if (opt.boot_block_idx >= 0 && opt.target_block_idx == opt.boot_block_idx) {
+        kstd::strcpy_safe(res.error, "Recusado: o disco alvo e o proprio dispositivo de boot.", sizeof(res.error));
+        return res;
+    }
     block::Device* dev = block::manager().get(opt.target_block_idx);
     if (!dev || !dev->active || dev->read_only) {
         kstd::strcpy_safe(res.error, "Disco alvo invalido ou somente leitura.", sizeof(res.error));
@@ -191,6 +244,12 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         return res;
     }
 
+    // v4.1: Nunca sobrescreve particoes Windows (ESP/MSR/NTFS) sem autorizacao explicita.
+    if (!opt.allow_overwrite_windows && fat32::disk_has_windows(*dev)) {
+        kstd::strcpy_safe(res.error, "Particoes Windows (ESP/MSR/NTFS) detectadas; use Dual Boot para preserva-las.", sizeof(res.error));
+        return res;
+    }
+
     // Determina e valida o payload do BOOTX64.EFI ANTES de tocar no disco.
     const uint8_t* efi_data = static_cast<const uint8_t*>(opt.custom_efi_payload);
     size_t efi_size = opt.custom_efi_size;
@@ -199,14 +258,18 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         efi_size = boot_image().size;
     }
     if ((!efi_data || !efi_size) && fs) {
-        int node = fs->resolve("/disco/EFI/BOOT/BOOTX64.EFI", OmniFS::ROOT);
+        char src[48] = "/disco/EFI/BOOT/";
+        kstd::strcat_safe(src, native_boot_file(), sizeof(src));
+        int node = fs->resolve(src, OmniFS::ROOT);
         if (node >= 0 && !fs->node(node).is_dir && fs->node(node).size_bytes > 0) {
             efi_data = reinterpret_cast<const uint8_t*>(fs->node(node).content);
             efi_size = static_cast<size_t>(fs->node(node).size_bytes);
         }
     }
-    if (!is_valid_efi_x64(efi_data, efi_size)) {
-        kstd::strcpy_safe(res.error, "Carregador BOOTX64.EFI valido indisponivel; nada foi gravado no disco.", sizeof(res.error));
+    if (!is_valid_efi_native(efi_data, efi_size)) {
+        kstd::strcpy_safe(res.error, "Carregador ", sizeof(res.error));
+        kstd::strcat_safe(res.error, native_boot_file(), sizeof(res.error));
+        kstd::strcat_safe(res.error, " valido indisponivel; nada foi gravado no disco.", sizeof(res.error));
         return res;
     }
 
@@ -216,10 +279,20 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         kstd::strcpy_safe(res.error, "Disco muito pequeno (minimo 36 MiB para GPT + FAT32).", sizeof(res.error));
         return res;
     }
+    if (opt.dry_run) {
+        report(100, "Simulacao (dry-run) concluida: plano GPT/FAT32 e carregador EFI validados sem gravar.");
+        res.ok = true;
+        return res;
+    }
 
+    const bool want_data = plan.data_sectors >= 65536;
+    if (want_data && plan.data_sectors > 0xFFFFFFFFULL) {
+        // Evita destruir a GPT de discos > 2 TiB antes de format_fat32() rejeitar o volume
+        plan.data_sectors = 0xFFFFFFF0ULL & ~2047ULL;
+        plan.data_mib = plan.data_sectors >> 11;
+    }
     report(15, "Gravando Protective MBR e cabecalhos GPT (Primario + Backup)...");
     uint8_t data_guid[16]{};
-    const bool want_data = plan.data_sectors >= 65536;
     if (!fat32::write_gpt_layout(*dev, plan.esp_start_lba, plan.esp_sectors,
                                  want_data ? plan.data_start_lba : 0, want_data ? plan.data_sectors : 0,
                                  nullptr, data_guid)) {
@@ -270,9 +343,17 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         return res;
     }
 
-    report(68, "Gravando carregador EFI/BOOT/BOOTX64.EFI...");
-    if (!vol.write_file("EFI/BOOT/BOOTX64.EFI", efi_data, efi_size)) {
-        kstd::strcpy_safe(res.error, "Falha ao gravar EFI/BOOT/BOOTX64.EFI.", sizeof(res.error));
+    char efi_path[40] = "EFI/BOOT/";
+    kstd::strcat_safe(efi_path, native_boot_file(), sizeof(efi_path));
+    {
+        char m[80] = "Gravando carregador ";
+        kstd::strcat_safe(m, efi_path, sizeof(m));
+        kstd::strcat_safe(m, "...", sizeof(m));
+        report(68, m);
+    }
+    if (!vol.write_file(efi_path, efi_data, efi_size)) {
+        kstd::strcpy_safe(res.error, "Falha ao gravar ", sizeof(res.error));
+        kstd::strcat_safe(res.error, efi_path, sizeof(res.error));
         return res;
     }
     res.efi_written = true;
@@ -291,6 +372,7 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
     else cfg.append("auto\n");
     cfg.append("hostname="); cfg.append(opt.hostname[0] ? opt.hostname : "giraos-pc"); cfg.append("\n");
     cfg.append("usuario="); cfg.append(opt.username[0] ? opt.username : "admin"); cfg.append("\n");
+    append_account_cfg(cfg, opt);
     if (res.data_partition) { cfg.append("dados="); cfg.append(res.data_guid); cfg.append("\n"); }
     if (!vol.write_file("giraos.cfg", cfg.c_str(), cfg.size)) {
         cfg.release();
@@ -325,11 +407,15 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         }
     }
 
-    dev->flush();
+    if (!dev->flush()) {
+        kstd::strcpy_safe(res.error, "Falha ao sincronizar cache do disco (flush).", sizeof(res.error));
+        return res;
+    }
 
-    // Verificacao criptografica SHA-256 pos-gravacao
+    // Verificacao criptografica SHA-256 pos-gravacao (invalida SectorCache para ler da midia real)
     if (opt.verify_sha256) {
-        report(92, "Verificando integridade SHA-256 de BOOTX64.EFI no disco...");
+        dev->invalidate_cache();
+        report(92, "Verificando integridade SHA-256 do carregador no disco...");
         uint8_t expected[32]{}, actual[32]{};
         crypto::Sha256::hash(efi_data, efi_size, expected);
         uint8_t* readback = static_cast<uint8_t*>(kmalloc(efi_size + 16));
@@ -338,7 +424,7 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
             return res;
         }
         size_t got = 0;
-        bool rd_ok = vol.read_file("EFI/BOOT/BOOTX64.EFI", readback, efi_size + 16, got);
+        bool rd_ok = vol.read_file(efi_path, readback, efi_size + 16, got);
         if (rd_ok && got == efi_size) {
             crypto::Sha256::hash(readback, got, actual);
             res.sha256_verified = (memcmp(expected, actual, 32) == 0);

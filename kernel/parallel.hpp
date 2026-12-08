@@ -32,40 +32,46 @@ struct Job {
     void*   ctx = nullptr;
     int32_t n = 0;
     int32_t grain = 1;
-    int32_t next = 0;   // proxima linha livre (atomico)
-    int32_t done = 0;   // linhas terminadas (atomico)
+    int64_t next = 0;   // proxima linha livre (atomico; int64 evita overflow)
+    int64_t done = 0;   // linhas terminadas (atomico)
 };
 
 // Reserva a proxima fatia [a, b). false = nao ha mais.
 inline bool take(Job& j, int32_t& a, int32_t& b) {
-    int32_t s = __atomic_fetch_add(&j.next, j.grain, __ATOMIC_ACQ_REL);
-    if (s >= j.n) return false;
-    a = s;
-    b = j.n - s > j.grain ? s + j.grain : j.n;
+    int64_t s = __atomic_fetch_add(&j.next, static_cast<int64_t>(j.grain), __ATOMIC_ACQ_REL);
+    if (s >= static_cast<int64_t>(j.n)) return false;
+    a = static_cast<int32_t>(s);
+    int64_t rem = static_cast<int64_t>(j.n) - s;
+    b = rem > j.grain ? static_cast<int32_t>(s + j.grain) : j.n;
     return true;
 }
-inline void finish(Job& j, int32_t a, int32_t b) { __atomic_add_fetch(&j.done, b - a, __ATOMIC_ACQ_REL); }
-inline bool complete(Job& j) { return __atomic_load_n(&j.done, __ATOMIC_ACQUIRE) >= j.n; }
+inline void finish(Job& j, int32_t a, int32_t b) { __atomic_add_fetch(&j.done, static_cast<int64_t>(b - a), __ATOMIC_ACQ_REL); }
+inline bool complete(Job& j) { return __atomic_load_n(&j.done, __ATOMIC_ACQUIRE) >= static_cast<int64_t>(j.n); }
 
 // Executa fatias ate acabarem. *cur guarda o inicio da fatia em andamento
 // (-1 = nenhuma) para quem chamou refazer a fatia se esta thread falhar.
 inline int32_t run_chunks(Job& j, int32_t* cur) {
     int32_t a = 0, b = 0, rows = 0;
-    while (take(j, a, b)) {
+    for (;;) {
+        if (cur) __atomic_store_n(cur, -2, __ATOMIC_SEQ_CST); // reserva atomica antes de take()
+        if (!take(j, a, b)) {
+            if (cur) __atomic_store_n(cur, -1, __ATOMIC_RELEASE);
+            break;
+        }
         if (cur) __atomic_store_n(cur, a, __ATOMIC_SEQ_CST);
         j.fn(j.ctx, a, b);
-        if (cur) __atomic_store_n(cur, -1, __ATOMIC_SEQ_CST);
         finish(j, a, b);
+        if (cur) __atomic_store_n(cur, -1, __ATOMIC_RELEASE);
         rows += b - a;
     }
     return rows;
 }
 
 struct Pool {
-    uint32_t id[MAX_HELPERS] = {};       // thread de cada ajudante (0 = nenhuma ou perdida)
-    int32_t  cur[MAX_HELPERS] = {};      // fatia em andamento (-1 = nenhuma)
-    uint32_t in_job[MAX_HELPERS] = {};   // 1 = pode estar lendo o Job publicado
-    uint64_t rows_by[MAX_HELPERS] = {};  // linhas feitas por ajudante (estatistica)
+    alignas(64) uint32_t id[MAX_HELPERS] = {};       // thread de cada ajudante (0 = nenhuma ou perdida)
+    alignas(64) int32_t  cur[MAX_HELPERS] = {};      // fatia em andamento (-1 = nenhuma, -2 = reservando)
+    alignas(64) uint32_t in_job[MAX_HELPERS] = {};   // 1 = pode estar lendo o Job publicado
+    alignas(64) uint64_t rows_by[MAX_HELPERS] = {};  // linhas feitas por ajudante (estatistica)
     int      helpers = 0;
     bool     started = false;
     bool     force_serial = false;       // para medir (paralelo teste)
@@ -136,6 +142,7 @@ inline bool parallel_available() {
 inline void recover(Pool& P, Job& j) {
     for (int w = 0; w < P.helpers; ++w) {
         if (!P.id[w] || !kt::is_gone(P.id[w])) continue;
+        uint32_t dead_id = P.id[w];
         int32_t a = __atomic_load_n(&P.cur[w], __ATOMIC_SEQ_CST);
         if (a >= 0 && a < j.n) {
             int32_t b = j.n - a > j.grain ? a + j.grain : j.n;
@@ -146,6 +153,8 @@ inline void recover(Pool& P, Job& j) {
         P.cur[w] = -1;
         P.in_job[w] = 0;
         P.id[w] = 0;
+        hal::thread_reap();
+        kt::forget(dead_id);
         ++P.lost;
     }
 }

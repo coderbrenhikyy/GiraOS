@@ -221,8 +221,8 @@ void test_cpu_gpu() {
           "gpu: 15AD:0405 = VMware SVGA");
     CHECK(gpu::classify_device(mkdev(0x8086, 0x100E, 0x02)) == gpu::Kind::NONE,
           "gpu: Intel Ethernet (classe 0x02) nao e GPU");
-    CHECK(gpu::classify_device(mkdev(0x9999, 0x0001, 0x03)) == gpu::Kind::NONE,
-          "gpu: VGA de fabricante desconhecido nao e afirmada como GPU com driver");
+    CHECK(gpu::classify_device(mkdev(0x9999, 0x0001, 0x03)) == gpu::Kind::OTHER_VGA,
+          "gpu: VGA de fabricante desconhecido classificada como OTHER_VGA (GOP)");
 
     // ---------------------------------------------------------- GPU: prioridade no PCI falso
     {

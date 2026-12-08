@@ -143,6 +143,7 @@ public:
         else if (ctrl == 6) toggle_play();
         else if (ctrl == 7) rotate_cw();
         else if (ctrl == 8) info_open_ = !info_open_;
+        else if (ctrl == 9 && env_.desk) env_.desk->open_app(WIN_EXPLORER);
     }
 
     void render(Ui& ui, Rect b, bool focused) override {
@@ -181,9 +182,17 @@ public:
             g.set_clip(saved);
             if (iw) render_info_drawer(ui, {view.right(), b.y, iw, view.h});
         } else {
-            int32_t is = ui.px(72);
-            g.icon(view.x + (view.w - is) / 2, view.y + view.h / 2 - is, is, gfont::ICON_IMAGE, t.text3);
-            g.text_center({view.x, view.y + view.h / 2 + ui.px(10), view.w, ui.px(24)}, error_[0] ? error_ : "Abra uma imagem pelo app Arquivos (PNG, JPEG, GIF, BMP, PPM, QOI)", error_[0] ? t.red : t.text2, ui.font(Type::body));
+            int32_t is = ui.px(56);
+            int32_t cy = view.y + view.h / 2;
+            g.icon(view.x + (view.w - is) / 2, cy - ui.px(76), is, gfont::ICON_IMAGE, t.text3);
+            g.text_center({view.x + ui.px(24), cy - ui.px(10), view.w - ui.px(48), ui.px(26)},
+                          error_[0] ? "Não foi possível abrir a imagem" : "Nenhuma imagem aberta",
+                          error_[0] ? t.red : t.text, ui.font(Type::subtitle));
+            g.text_center({view.x + ui.px(24), cy + ui.px(18), view.w - ui.px(48), ui.px(22)},
+                          error_[0] ? error_ : "Escolha um arquivo PNG, JPEG, GIF, BMP, PPM ou QOI.",
+                          t.text2, ui.font(Type::body));
+            int32_t bw = ui.px(164), bh = ui.px(34);
+            ui.button({view.x + (view.w - bw) / 2, cy + ui.px(50), bw, bh}, "Abrir Arquivos", Hit::APP, app_ctrl(WIN_IMAGES, 9), Ui::Btn::PRIMARY, gfont::ICON_FOLDER);
         }
         // barra inferior
         g.fill_rect(bar, t.window_alt);

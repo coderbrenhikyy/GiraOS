@@ -8,76 +8,171 @@ namespace acpi {
 inline uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 inline uint64_t rd64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
+// [T-12] Diagnostico e limites de regiao mapeada para validacao segura de tabelas ACPI.
+struct Diag {
+    uint64_t rejected_tables = 0;
+    uint64_t rejected_rsdp   = 0;
+    uint64_t rejected_sdt    = 0;
+    uint64_t valid_tables    = 0;
+    uint64_t map_lo          = 0;
+    uint64_t map_hi          = ~0ULL; // limite exclusivo (ou ~0ULL = sem teto)
+};
+
+inline Diag& diag() {
+    static Diag d{};
+    return d;
+}
+
+inline void set_mapped_bounds(uint64_t lo, uint64_t hi) {
+    diag().map_lo = lo;
+    diag().map_hi = hi;
+}
+
+inline bool range_ok(uint64_t addr, uint64_t len) {
+    if (addr == 0 || len == 0) return false;
+    if (addr > ~0ULL - len) return false;
+    const Diag& d = diag();
+    if (addr < d.map_lo) return false;
+    if (d.map_hi != ~0ULL && (addr + len) > d.map_hi) return false;
+    return true;
+}
+
 inline bool checksum_ok(const uint8_t* p, uint32_t len) {
     uint8_t sum = 0;
     for (uint32_t i = 0; i < len; ++i) sum = static_cast<uint8_t>(sum + p[i]);
     return sum == 0;
 }
 
-// Retorna o cabecalho da tabela com a assinatura pedida (ou nullptr).
-inline const uint8_t* find_table(uint64_t rsdp_addr, const char sig[4]) {
-    if (rsdp_addr == 0) return nullptr;
-    const auto* rsdp = reinterpret_cast<const uint8_t*>(rsdp_addr);
-    if (memcmp(rsdp, "RSD PTR ", 8) != 0) return nullptr;
-    if (!checksum_ok(rsdp, 20)) return nullptr;
+// [T-12] Valida RSDP (v1=20 B, v2=36 B) e XSDT/RSDT com checksum e limites antes de ler entradas.
+inline bool resolve_sdt(uint64_t rsdp_addr, const uint8_t*& out_hdr, uint32_t& out_len, uint32_t& out_entry_size) {
+    out_hdr = nullptr; out_len = 0; out_entry_size = 4;
+    if (!range_ok(rsdp_addr, 20)) { ++diag().rejected_rsdp; return false; }
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_addr));
+    if (memcmp(rsdp, "RSD PTR ", 8) != 0 || !checksum_ok(rsdp, 20)) { ++diag().rejected_rsdp; return false; }
 
     uint8_t revision = rsdp[15];
     uint64_t sdt = 0;
     uint32_t entry_size = 4;
-    if (revision >= 2 && rd64(rsdp + 24) != 0) {
-        sdt = rd64(rsdp + 24);   // XSDT
-        entry_size = 8;
+    if (revision >= 2) {
+        if (!range_ok(rsdp_addr, 36)) { ++diag().rejected_rsdp; return false; }
+        uint32_t rlen = rd32(rsdp + 20);
+        if (rlen < 36 || rlen > 4096 || !range_ok(rsdp_addr, rlen) || !checksum_ok(rsdp, rlen)) {
+            ++diag().rejected_rsdp;
+            return false;
+        }
+        uint64_t xsdt = rd64(rsdp + 24);
+        if (xsdt != 0) { sdt = xsdt; entry_size = 8; }
+        else sdt = rd32(rsdp + 16);
     } else {
-        sdt = rd32(rsdp + 16);   // RSDT
+        sdt = rd32(rsdp + 16);
     }
-    if (sdt == 0) return nullptr;
-    const auto* hdr = reinterpret_cast<const uint8_t*>(sdt);
+    if (!range_ok(sdt, 36)) { ++diag().rejected_sdt; return false; }
+    const auto* hdr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sdt));
     uint32_t len = rd32(hdr + 4);
-    if (len < 36 || len > (1u << 20)) return nullptr;
+    if (len < 36 || len > (1u << 20) || !range_ok(sdt, len) || !checksum_ok(hdr, len)) {
+        ++diag().rejected_sdt;
+        return false;
+    }
+    out_hdr = hdr;
+    out_len = len;
+    out_entry_size = entry_size;
+    return true;
+}
+
+inline const uint8_t* validate_table(uint64_t addr, uint32_t& out_len) {
+    out_len = 0;
+    if (!range_ok(addr, 36)) { ++diag().rejected_tables; return nullptr; }
+    const auto* t = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+    uint32_t tlen = rd32(t + 4);
+    if (tlen < 36 || tlen > (1u << 20) || !range_ok(addr, tlen) || !checksum_ok(t, tlen)) {
+        ++diag().rejected_tables;
+        return nullptr;
+    }
+    ++diag().valid_tables;
+    out_len = tlen;
+    return t;
+}
+
+// Retorna o cabecalho da tabela com a assinatura pedida (ou nullptr).
+inline const uint8_t* find_table(uint64_t rsdp_addr, const char sig[4]) {
+    const uint8_t* hdr = nullptr;
+    uint32_t len = 0, entry_size = 4;
+    if (!resolve_sdt(rsdp_addr, hdr, len, entry_size)) return nullptr;
 
     for (uint32_t off = 36; off + entry_size <= len; off += entry_size) {
         uint64_t addr = (entry_size == 8) ? rd64(hdr + off) : rd32(hdr + off);
         if (addr == 0) continue;
-        const auto* t = reinterpret_cast<const uint8_t*>(addr);
-        if (memcmp(t, sig, 4) == 0) {
-            uint32_t tlen = rd32(t + 4);
-            if (tlen >= 36 && tlen <= (1u << 20)) return t;
-        }
+        uint32_t tlen = 0;
+        const uint8_t* t = validate_table(addr, tlen);
+        if (!t) continue;
+        if (memcmp(t, sig, 4) == 0) return t;
     }
     return nullptr;
 }
 
-// MADT: conta processadores habilitados (LAPIC/x2APIC no x86, GICC no ARM).
+// MADT: conta processadores efetivamente habilitados (bit 0 = Enabled),
+// deduplicando IDs (LAPIC/x2APIC no x86, GICC no ARM) e ignorando entradas
+// apenas "online capable" (bit 1 sem bit 0) ou IDs de broadcast.
 inline uint32_t madt_cpu_count(uint64_t rsdp_addr) {
     const uint8_t* madt = find_table(rsdp_addr, "APIC");
     if (!madt) return 0;
     uint32_t len = rd32(madt + 4);
+    if (len < 44) return 0;
+    uint64_t seen[256]{};
+    uint32_t seen_n = 0;
     uint32_t count = 0;
+    auto add_unique = [&](uint64_t key) {
+        for (uint32_t j = 0; j < seen_n; ++j) {
+            if (seen[j] == key) return;
+        }
+        if (seen_n < 256) seen[seen_n++] = key;
+        ++count;
+    };
     for (uint32_t off = 44; off + 2 <= len;) {
         uint8_t type = madt[off];
         uint8_t elen = madt[off + 1];
         if (elen < 2 || off + elen > len) break;
-        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x3)) ++count;        // Local APIC
-        else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x3)) ++count;  // x2APIC
-        else if (type == 0x0B && elen >= 16 && (rd32(madt + off + 12) & 0x1)) ++count; // GICC
+        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x1u)) {           // Local APIC habilitado
+            uint32_t id = madt[off + 3];
+            if (id != 0xFFu) add_unique(id);
+        } else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x1u)) {   // x2APIC habilitado
+            uint32_t id = rd32(madt + off + 4);
+            if (id != 0xFFFFFFFFu) add_unique(id);
+        } else if (type == 0x0B && elen >= 16 && (rd32(madt + off + 12) & 0x1u)) { // GICC habilitado
+            uint64_t key = (elen >= 76) ? rd64(madt + off + 68) : static_cast<uint64_t>(rd32(madt + off + 8));
+            add_unique(key);
+        }
         off += elen;
     }
     return count;
 }
 
-// MADT (x86): IDs dos LAPICs habilitados (tipos 0 e 9), na ordem da tabela.
-// Entradas so "online capable" (bit 1 sem o bit 0) ficam de fora: nao estao
-// presentes no boot. Retorna quantos IDs foram gravados.
+// MADT (x86): IDs unicos dos LAPICs habilitados (tipos 0 e 9), na ordem da tabela.
+// Deduplica IDs repetidos (evita INIT/SIPI duplo derrubar nucleo ja ligado),
+// ignora IDs de broadcast (0xFF/0xFFFFFFFF) e entradas so "online capable" (bit 1 sem bit 0).
 inline uint32_t madt_apic_ids(uint64_t rsdp_addr, uint32_t* ids, uint32_t max) {
+    if (!ids || max == 0) return 0;
     const uint8_t* madt = find_table(rsdp_addr, "APIC");
     if (!madt) return 0;
     uint32_t len = rd32(madt + 4), n = 0;
+    if (len < 44) return 0;
+    auto push_unique = [&](uint32_t apic_id) {
+        for (uint32_t j = 0; j < n; ++j) {
+            if (ids[j] == apic_id) return;
+        }
+        ids[n++] = apic_id;
+    };
     for (uint32_t off = 44; off + 2 <= len && n < max;) {
         uint8_t type = madt[off];
         uint8_t elen = madt[off + 1];
         if (elen < 2 || off + elen > len) break;
-        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x1)) ids[n++] = madt[off + 3];
-        else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x1)) ids[n++] = rd32(madt + off + 4);
+        if (type == 0 && elen >= 8 && (rd32(madt + off + 4) & 0x1u)) {
+            uint32_t id = madt[off + 3];
+            if (id != 0xFFu) push_unique(id);
+        } else if (type == 9 && elen >= 16 && (rd32(madt + off + 8) & 0x1u)) {
+            uint32_t id = rd32(madt + off + 4);
+            if (id != 0xFFFFFFFFu) push_unique(id);
+        }
         off += elen;
     }
     return n;
@@ -85,9 +180,11 @@ inline uint32_t madt_apic_ids(uint64_t rsdp_addr, uint32_t* ids, uint32_t max) {
 
 // MADT (x86): enderecos MMIO dos IOAPICs (tipo 1).
 inline uint32_t madt_ioapics(uint64_t rsdp_addr, uint64_t* addrs, uint32_t max) {
+    if (!addrs || max == 0) return 0;
     const uint8_t* madt = find_table(rsdp_addr, "APIC");
     if (!madt) return 0;
     uint32_t len = rd32(madt + 4), n = 0;
+    if (!addrs || max == 0 || len < 44) return 0;
     for (uint32_t off = 44; off + 2 <= len && n < max;) {
         uint8_t type = madt[off];
         uint8_t elen = madt[off + 1];
@@ -121,7 +218,12 @@ inline GicInfo madt_gic(uint64_t rsdp_addr) {
         if (type == 0x0B && elen >= 76 && (rd32(e + 12) & 1)) {
             if (!g.gicc) g.gicc = rd64(e + 32);
             if (!g.gicr && rd64(e + 60)) g.gicr = rd64(e + 60);     // GICR por CPU (sem entrada 0x0E)
-            if (g.ncpu < 16) g.mpidr[g.ncpu++] = rd64(e + 68);
+            uint64_t mp = rd64(e + 68);
+            bool dup = false;
+            for (uint32_t j = 0; j < g.ncpu; ++j) {
+                if (g.mpidr[j] == mp) { dup = true; break; }
+            }
+            if (!dup && g.ncpu < 16) g.mpidr[g.ncpu++] = mp;
         } else if (type == 0x0C && elen >= 24) {
             g.gicd = rd64(e + 8);
             g.version = e[20];
@@ -177,27 +279,18 @@ inline McfgInfo mcfg(uint64_t rsdp_addr) {
     return r;
 }
 
-// Itera por todas as tabelas ACPI validas do RSDT/XSDT.
+// Itera por todas as tabelas ACPI validas do RSDT/XSDT (com checksum e limites).
 template <typename Fn>
 inline void for_each_table(uint64_t rsdp_addr, Fn&& fn) {
-    if (rsdp_addr == 0) return;
-    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_addr));
-    if (memcmp(rsdp, "RSD PTR ", 8) != 0 || !checksum_ok(rsdp, 20)) return;
-    uint8_t revision = rsdp[15];
-    uint64_t sdt = 0;
-    uint32_t entry_size = 4;
-    if (revision >= 2 && rd64(rsdp + 24) != 0) { sdt = rd64(rsdp + 24); entry_size = 8; }
-    else sdt = rd32(rsdp + 16);
-    if (sdt == 0) return;
-    const auto* hdr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sdt));
-    uint32_t len = rd32(hdr + 4);
-    if (len < 36 || len > (1u << 20)) return;
+    const uint8_t* hdr = nullptr;
+    uint32_t len = 0, entry_size = 4;
+    if (!resolve_sdt(rsdp_addr, hdr, len, entry_size)) return;
     for (uint32_t off = 36; off + entry_size <= len; off += entry_size) {
         uint64_t addr = (entry_size == 8) ? rd64(hdr + off) : rd32(hdr + off);
         if (addr == 0) continue;
-        const auto* t = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
-        uint32_t tlen = rd32(t + 4);
-        if (tlen >= 36 && tlen <= (1u << 20)) fn(t, tlen);
+        uint32_t tlen = 0;
+        const uint8_t* t = validate_table(addr, tlen);
+        if (t) fn(t, tlen);
     }
 }
 
@@ -470,10 +563,10 @@ inline PowerDevices scan_power_devices(uint64_t rsdp_addr) {
     if (!rsdp_addr) return out;
     FadtPowerInfo fp = fadt_power(rsdp_addr);
     if (fp.valid && fp.dsdt_addr) {
-        const auto* d = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(fp.dsdt_addr));
-        if (memcmp(d, "DSDT", 4) == 0) {
-            uint32_t dlen = rd32(d + 4);
-            if (dlen > 36 && dlen <= (1u << 20)) scan_aml_power(d + 36, dlen - 36, out);
+        uint32_t dlen = 0;
+        const uint8_t* d = validate_table(fp.dsdt_addr, dlen);
+        if (d && memcmp(d, "DSDT", 4) == 0 && dlen > 36) {
+            scan_aml_power(d + 36, dlen - 36, out);
         }
     }
     for_each_table(rsdp_addr, [&](const uint8_t* t, uint32_t tlen) {

@@ -16,7 +16,13 @@ enum class Hit : uint8_t {
     SPOT_RESULT, SPOT_BOX, CC_TILE, CC_SLIDER, CC_ACCENT, CC_MEDIA, CC_WALL, CC_POWER,
     SNAP_ZONE, DESK_SWITCH, DESK_ADD, CTX_ITEM, ALTTAB_ITEM, APP, DESKTOP_BG, NOTIF, TASKVIEW_WIN, CAL_DAY,
     // v1.11
-    CLIP_ITEM, CLIP_PIN, CLIP_CLEAR, STATUS_REC
+    CLIP_ITEM, CLIP_PIN, CLIP_CLEAR, STATUS_REC,
+    // v4.0: Flyouts reais de Wi-Fi e Bluetooth na barra
+    STATUS_BT,
+    WIFI_TOGGLE, WIFI_REFRESH, WIFI_NET_CLICK, WIFI_SAVED_CONNECT, WIFI_SAVED_FORGET, WIFI_PASS_OK, WIFI_PASS_CANCEL,
+    BT_TOGGLE, BT_REFRESH, BT_PAIR_CLICK, BT_PAN_TOGGLE,
+    // v4.1: campo dedicado de senha/PIN na tela de bloqueio
+    LOCK_FIELD
 };
 
 struct HotRect { Rect r; Hit kind; int32_t arg; char label[40] = ""; uint8_t role = 0; };   // v1.13: rotulo/papel p/ Narrador
@@ -109,14 +115,15 @@ struct Ui {
     }
 
     // Controle deslizante (valor 0..1000); o desktop converte o clique em valor.
-    void slider(Rect r, int32_t value, Hit k, int32_t arg = 0, uint16_t icon_id = 0xFFFF) {
-        next_role = ROLE_SLIDER;
-        hot(r, k, arg);
+    void slider(Rect r, int32_t value, Hit k, int32_t arg = 0, uint16_t icon_id = 0xFFFF, bool enabled = true) {
+        if (enabled) { next_role = ROLE_SLIDER; hot(r, k, arg); }
+        else { next_label = nullptr; next_role = 0; }
         int32_t x0 = r.x, w = r.w;
-        if (icon_id != 0xFFFF) { g->icon(r.x, r.y + (r.h - px(18)) / 2, px(18), icon_id, t->text2); x0 += px(26); w -= px(26); }
+        if (icon_id != 0xFFFF) { g->icon(r.x, r.y + (r.h - px(18)) / 2, px(18), icon_id, enabled ? t->text2 : t->text3); x0 += px(26); w -= px(26); }
         int32_t th = px(4);
         Rect track = {x0, r.y + (r.h - th) / 2, w, th};
-        g->fill_round(track, th / 2, t->dark ? rgba(255, 255, 255, 40) : rgba(0, 0, 0, 30));
+        g->fill_round(track, th / 2, t->dark ? rgba(255, 255, 255, enabled ? 40 : 20) : rgba(0, 0, 0, enabled ? 30 : 16));
+        if (!enabled) return;
         int32_t fillw = static_cast<int32_t>((static_cast<int64_t>(w) * kstd::clamp_i32(value, 0, 1000)) / 1000);
         if (fillw > 0) g->fill_round({track.x, track.y, fillw, th}, th / 2, t->accent);
         float kx = static_cast<float>(track.x + fillw), ky = track.y + th * 0.5f;
@@ -166,14 +173,14 @@ struct Ui {
     }
 
     // Controle segmentado (abas).
-    void segmented(Rect r, const char* const* labels, int32_t n, int32_t sel, Hit k) {
+    void segmented(Rect r, const char* const* labels, int32_t n, int32_t sel, Hit k, int32_t arg0 = 0) {
         g->fill_round(r, px(7), t->dark ? rgba(255, 255, 255, 14) : rgba(0, 0, 0, 12));
         int32_t w = r.w / kstd::max_i32(1, n);
         Font f = font(Type::body_med);
         for (int32_t i = 0; i < n; ++i) {
             Rect c = {r.x + i * w + px(2), r.y + px(2), w - px(4), r.h - px(4)};
             next_label = labels[i]; next_role = ROLE_TAB;
-            bool hv = hot(c, k, i);
+            bool hv = hot(c, k, arg0 + i);
             if (i == sel) { g->fill_round(c, px(5), t->dark ? rgba(255, 255, 255, 34) : rgba(255, 255, 255)); }
             else if (hv) g->fill_round(c, px(5), t->hover);
             g->text_center(c, labels[i], i == sel ? t->text : t->text2, f);

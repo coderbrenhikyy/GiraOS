@@ -124,6 +124,7 @@ inline bool parse_alg(Der& seq, Sig& s) {
 }
 
 inline void copy_cn(const Der& name, char* out, size_t cap) {
+    if (!out || cap == 0) return;
     Der n = name, rdn;
     while (n.expect(0x31, rdn)) {
         Der atv, oid, val;
@@ -156,10 +157,12 @@ inline bool parse_extensions(Der exts, Cert& c, const char*& err) {
             if (s.expect(0x02, pl)) { if (pl.n != 1 || pl.p[0] > 127) { err = "pathLen invalido"; return false; } c.path_len = pl.p[0]; }
         } else if (oid_is(oid, OID_KU, sizeof(OID_KU))) {
             Der bits;
-            if (!v.expect(0x03, bits) || bits.n < 2) { err = "keyUsage malformada"; return false; }
+            if (!v.expect(0x03, bits) || bits.n < 2 || bits.p[0] > 7) { err = "keyUsage malformada"; return false; }
+            uint8_t b0 = bits.p[1];
+            if (bits.n == 2) b0 = static_cast<uint8_t>(b0 & (0xFFu << bits.p[0]));
             c.has_ku = true;
-            c.ku_digital_sig = (bits.p[1] & 0x80) != 0;
-            c.ku_cert_sign = (bits.p[1] & 0x04) != 0;
+            c.ku_digital_sig = (b0 & 0x80) != 0;
+            c.ku_cert_sign = (b0 & 0x04) != 0;
         } else if (oid_is(oid, OID_SAN, sizeof(OID_SAN))) {
             Der s;
             if (!v.expect(0x30, s)) { err = "subjectAltName malformada"; return false; }
@@ -292,12 +295,132 @@ inline bool host_matches(const Cert& c, const char* host) {
 
 struct Anchor { const uint8_t* der; size_t len; };
 
+// [R3-A1 / GIRA-36] Denylist compacta versionada e assinada (ECDSA P-256, formato GDL1).
+// Nota honesta: mecanismo de denylist local (nao e OneCRL completa nem CRLite completa);
+// so tem efeito em producao quando alimentada por arquivo GDL1 assinado no boot.
+enum class DenylistPolicy : uint8_t {
+    FAIL_OPEN_WARN    = 0, // Padrao offline-first: nao bloqueia HTTPS se arquivo ausente/expirado
+    FAIL_CLOSED_STRICT = 1 // Modo estrito: bloqueia TLS se denylist ausente ou expirada
+};
+
+enum class DenylistLoadErr : uint8_t {
+    OK = 0,
+    MALFORMED = 1,
+    BAD_SIGNATURE = 2,
+    EXPIRED = 3,
+    ROLLBACK = 4
+};
+
+struct RevocationDenylist {
+    static constexpr size_t MAX_ENTRIES = 64u;
+    static constexpr size_t HEADER_BYTES = 24u; // "GDL1"(4) + ver(4) + seq(4) + not_after(8) + count(4)
+    static constexpr size_t SIG_BYTES    = 64u; // ECDSA P-256 r(32) || s(32)
+
+    uint8_t hashes[MAX_ENTRIES][32]{};
+    size_t  count = 0;
+    uint32_t seq = 0;
+    int64_t  not_after = 0;
+    bool     loaded = false;
+    DenylistPolicy policy = DenylistPolicy::FAIL_OPEN_WARN;
+
+    void clear() { count = 0; seq = 0; not_after = 0; loaded = false; }
+    void set_policy(DenylistPolicy p) { policy = p; }
+    bool is_expired(int64_t now) const { return loaded && not_after > 0 && now > not_after; }
+
+    static uint32_t rd_le32(const uint8_t* p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    }
+    static uint64_t rd_le64(const uint8_t* p) {
+        return uint64_t(rd_le32(p)) | (uint64_t(rd_le32(p + 4)) << 32);
+    }
+
+    // Verifica assinatura ECDSA P-256, expiracao e anti-rollback ANTES de aceitar entradas.
+    bool load_signed(const uint8_t* blob, size_t len, const uint8_t pub65[65], int64_t now, DenylistLoadErr* out_err = nullptr) {
+        auto fail = [&](DenylistLoadErr e) { if (out_err) *out_err = e; return false; };
+        if (!blob || !pub65 || len < HEADER_BYTES + SIG_BYTES) return fail(DenylistLoadErr::MALFORMED);
+        if (blob[0] != 'G' || blob[1] != 'D' || blob[2] != 'L' || blob[3] != '1') return fail(DenylistLoadErr::MALFORMED);
+        const uint32_t ver = rd_le32(blob + 4);
+        const uint32_t new_seq = rd_le32(blob + 8);
+        const int64_t  new_not_after = static_cast<int64_t>(rd_le64(blob + 12));
+        const uint32_t cnt = rd_le32(blob + 20);
+        if (ver != 1u || new_seq == 0u || cnt > MAX_ENTRIES) return fail(DenylistLoadErr::MALFORMED);
+        const size_t payload_len = HEADER_BYTES + static_cast<size_t>(cnt) * 32u;
+        if (len != payload_len + SIG_BYTES) return fail(DenylistLoadErr::MALFORMED);
+
+        // 1) Verifica assinatura ECDSA P-256 ANTES de qualquer mutacao de estado
+        uint8_t digest[32]{};
+        crypto::Sha256::hash(blob, payload_len, digest);
+        const uint8_t* sig = blob + payload_len;
+        crypto::Curve c; if (!c.p256() || !crypto::ecdsa_verify(c, pub65, 65u, digest, 32u, sig, 32u, sig + 32u, 32u)) {
+            return fail(DenylistLoadErr::BAD_SIGNATURE);
+        }
+        // 2) Expiracao e anti-rollback
+        if (now > new_not_after) return fail(DenylistLoadErr::EXPIRED);
+        if (loaded && new_seq <= seq) return fail(DenylistLoadErr::ROLLBACK);
+
+        // 3) Commit atomico das entradas verificadas
+        count = 0;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            (void)add_sha256(blob + HEADER_BYTES + static_cast<size_t>(i) * 32u);
+        }
+        seq = new_seq;
+        not_after = new_not_after;
+        loaded = true;
+        if (out_err) *out_err = DenylistLoadErr::OK;
+        return true;
+    }
+
+    bool add_sha256(const uint8_t h[32]) {
+        if (!h) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (crypto::ct_equal(hashes[i], h, 32u)) return true;
+        }
+        if (count >= MAX_ENTRIES) return false;
+        memcpy(hashes[count], h, 32u);
+        ++count;
+        return true;
+    }
+
+    bool add_der(const uint8_t* der, size_t len) {
+        if (!der || len == 0) return false;
+        uint8_t h[32]{};
+        crypto::Sha256::hash(der, len, h);
+        return add_sha256(h);
+    }
+
+    bool is_revoked_der(const uint8_t* der, size_t len) const {
+        if (!der || len == 0 || count == 0) return false;
+        uint8_t h[32]{};
+        crypto::Sha256::hash(der, len, h);
+        for (size_t i = 0; i < count; ++i) {
+            if (crypto::ct_equal(hashes[i], h, 32u)) return true;
+        }
+        return false;
+    }
+};
+
+inline RevocationDenylist& revocation_denylist() {
+    static RevocationDenylist dl;
+    return dl;
+}
+
 // Valida a cadeia enviada pelo servidor (folha primeiro). nullptr = valida.
 inline const char* validate(const Der* chain, int count, const char* host, int64_t now, const Anchor* anchors, int nanchors,
                             const Anchor* extra = nullptr, int nextra = 0, char* subject_out = nullptr, size_t subject_cap = 0) {
     constexpr int MAXC = 8;
     if (count <= 0) return "o servidor nao enviou certificado";
     if (count > MAXC) count = MAXC;
+    // [R3-A1 / GIRA-36] Politica explicita de denylist + checagem de folha e intermediarios
+    const RevocationDenylist& dl = revocation_denylist();
+    if (dl.policy == DenylistPolicy::FAIL_CLOSED_STRICT) {
+        if (!dl.loaded) return "denylist_unavailable";
+        if (dl.is_expired(now)) return "denylist_expired";
+    }
+    if (dl.count > 0) {
+        for (int i = 0; i < count; ++i) {
+            if (dl.is_revoked_der(chain[i].p, chain[i].n)) return "certificate_revoked";
+        }
+    }
     Cert c[MAXC];
     for (int i = 0; i < count; ++i) {
         const char* e = nullptr;
@@ -320,9 +443,11 @@ inline const char* validate(const Der* chain, int count, const char* host, int64
             for (int i = 0; i < na; ++i) {
                 Cert root;
                 if (!parse(a[i].der, a[i].len, root)) continue;
+                if (now < root.not_before || now > root.not_after) continue;
+                if (root.has_ku && !root.ku_cert_sign) continue;
                 if (!same_der(root.subject, cur->issuer)) continue;
                 if (root.path_len >= 0 && depth > root.path_len) continue;   // intermediarios abaixo da raiz
-                if (signed_by(*cur, root)) return nullptr;
+                if (signed_by(*cur, root)) { if (dl.is_revoked_der(a[i].der, a[i].len)) return "certificate_revoked"; return nullptr; }
             }
         }
         const Cert* next = nullptr;

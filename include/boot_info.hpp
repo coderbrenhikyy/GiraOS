@@ -112,8 +112,16 @@ struct PersistedSettings {
     uint8_t  night_lon_lo;   // v7: longitude em graus (int16, -180..180), byte baixo
     uint8_t  night_lon_hi;   //     byte alto
     uint8_t  zoom_smooth;    // v7: lupa com interpolacao bilinear (1) ou vizinho mais proximo (0)
+    // v8 (GiraOS 2.3): +16 bytes (total 48 bytes; registros v1=16B e v2..v7=32B migrados).
+    uint8_t  goose_enabled;  // v8: 0 = desligado, 1 = ativo no desktop
+    uint8_t  console_wrap;   // v8: 1 = quebra por palavras no Console
+    uint8_t  safe_mode_strikes; // v8: falhas consecutivas de boot (3 -> Modo Seguro)
+    uint8_t  eco_mode;       // v8: perfil GiraEco (0 = adaptativo, 1 = maximo, 2 = ultra)
+    uint8_t  giradrop_vis;   // v8: visibilidade GiraDrop (0 = desligado, 1 = contatos, 2 = todos)
+    uint8_t  ram_wipe_lock;  // v8: 1 = limpa buffers sensiveis em Win+L
+    uint8_t  reserved_v8[10];
 };
-static_assert(sizeof(PersistedSettings) == 32, "PersistedSettings deve ter 32 bytes");
+static_assert(sizeof(PersistedSettings) == 48, "PersistedSettings deve ter 48 bytes");
 constexpr uint32_t SETTINGS_MAGIC = 0x47434647u;
 
 constexpr size_t MAX_MEM_REGIONS = 256;
@@ -234,6 +242,27 @@ struct BootInfo {
     uint32_t          usb_fw_count;
     uint32_t          usb_fw_reserved;
     UsbDevRecord      usb_fw[MAX_USB_RECORDS];
+    // ---- v2.6: conta criada pelo instalador (giraos.cfg: nome=, usuario=, hostname=, senha=, fuso=)
+    char              cfg_name[48];
+    char              cfg_user[32];
+    char              cfg_host[32];
+    char              cfg_pw[128];          // pbkdf2-sha256$iter$sal$chave (vazio = sem senha)
+    int16_t           cfg_tz_min;
+    uint8_t           cfg_tz_valid;
+    uint8_t           cfg_dualboot;
+    uint8_t           cfg_open_installer;   // v2.6: giraos.cfg instalador=1 (vindo do GiraOS Setup.exe, modo "substituir o Windows")
+    uint8_t           cfg_reserved[3];
+    // ---- v2.6: diagnostico (relatorio GiraOS-Logs/diagnostico-*.md)
+    char              smbios_bios_vendor[32];   // SMBIOS tipo 0: fabricante do BIOS
+    char              smbios_bios_version[32];  // tipo 0: versao (ex.: Dell "A17")
+    char              smbios_bios_date[16];     // tipo 0: data
+    char              smbios_serial[32];        // tipo 1: numero de serie (Service Tag na Dell)
+    uint8_t           secure_boot;              // 0 desligado, 1 ligado, 0xFF desconhecido
+    uint8_t           setup_mode;               // 1 = firmware em Setup Mode (sem PK)
+    uint8_t           diag_reserved[2];
+    uint32_t          uefi_revision;            // SystemTable->Hdr.Revision
+    uint32_t          loader_log_len;
+    char              loader_log[4096];         // registro do carregador UEFI (texto, linhas com \n)
 };
 
 inline const char* boot_mode_reason_str(uint32_t r) {

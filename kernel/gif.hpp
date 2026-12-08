@@ -129,6 +129,7 @@ private:
                 if (p >= n_) break;
                 ++p;                                   // tamanho minimo do codigo LZW
                 bool ok = skip_sub(p);
+                if (count_ >= 4096) break;             // limite rigido contra GIF hostil com milhares de quadros
                 ++count_;                              // quadro truncado ainda conta (decodifica o que houver)
                 delays_.push(static_cast<uint16_t>(pend_delay));
                 pend_delay = 0;

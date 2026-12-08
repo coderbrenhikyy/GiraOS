@@ -348,7 +348,9 @@ public:
             kt::sleep_until(hal::read_ticks() + hal::ticks_per_second() / 250);   // 4 ms
             kt::Thread sa, sb;
             bool ok = kt::snapshot(ka, sa) && kt::snapshot(kb, sb) && sb.switches == 0 && sa.switches > 0;
-            if (!terminate(a) || !terminate(b) || !ok) return r;
+            bool ta = terminate(a);
+            bool tb = terminate(b);
+            if (!ta || !tb || !ok) return r;
             r.ops += 6;
         }
         hal::thread_reap();

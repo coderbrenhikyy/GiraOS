@@ -1,5 +1,6 @@
 #pragma once
 #include "../include/types.hpp"
+#include "spinlock.hpp"
 
 // GiraOS Elite 1.0 — KHeap: alocador geral com free (lista livre explicita,
 // first-fit, divisao e coalescencia por boundary tags). Alinhamento de 16 bytes.
@@ -31,6 +32,7 @@ class KHeap {
     struct Block;
 public:
     KHEAP_NOASAN void init(void* base, size_t bytes) {
+        gira::IrqSpinGuard guard(lock_);
 #if KHEAP_ASAN
         // reiniciar o heap (o simulador usa um heap provisorio antes do kernel_init):
         // a quarentena guarda blocos da arena antiga e precisa ser descartada
@@ -38,15 +40,17 @@ public:
         qn_ = qhead_ = 0;
         qbytes_ = 0;
 #endif
-        uintptr_t b = (reinterpret_cast<uintptr_t>(base) + 15) & ~static_cast<uintptr_t>(15);
-        size_t usable = (bytes - (b - reinterpret_cast<uintptr_t>(base))) & ~static_cast<size_t>(15);
-        base_ = reinterpret_cast<uint8_t*>(b);
-        end_ = base_ + usable;
         for (int i = 0; i < NBINS; ++i) bins_[i] = nullptr;
         bin_mask_ = 0;
         used_ = peak_ = 0;
         allocs_ = 0;
+        uintptr_t b = (reinterpret_cast<uintptr_t>(base) + 15) & ~static_cast<uintptr_t>(15);
+        size_t pad = static_cast<size_t>(b - reinterpret_cast<uintptr_t>(base));
+        if (!base || bytes <= pad || bytes - pad < 64) { base_ = end_ = nullptr; return; }
+        size_t usable = (bytes - pad) & ~static_cast<size_t>(15);
         if (usable < 64) { base_ = end_ = nullptr; return; }
+        base_ = reinterpret_cast<uint8_t*>(b);
+        end_ = base_ + usable;
         Block* blk = reinterpret_cast<Block*>(base_);
         set_size(blk, usable, false);
         push_free(blk);
@@ -57,14 +61,32 @@ public:
 
     bool ready() const { return base_ != nullptr; }
 
+    // [T-02] Alocacao sincronizada por lock folha (IRQ-safe + SMP-safe).
+    // Proibido chamar a partir de contexto de ISR (registra violacao e retorna nullptr).
     KHEAP_NOASAN void* alloc(size_t n, bool zero = true) {
-        void* p = alloc_once(n, zero);
+        if (gira::in_isr_context()) {
+            __atomic_fetch_add(&isr_violations_, 1ULL, __ATOMIC_RELAXED);
+            return nullptr;
+        }
+        gira::IrqSpinGuard guard(lock_);
+        return alloc_locked(n, zero);
+    }
+    KHEAP_NOASAN void* alloc_once(size_t n, bool zero) {
+        if (gira::in_isr_context()) {
+            __atomic_fetch_add(&isr_violations_, 1ULL, __ATOMIC_RELAXED);
+            return nullptr;
+        }
+        gira::IrqSpinGuard guard(lock_);
+        return alloc_once_locked(n, zero);
+    }
+    KHEAP_NOASAN void* alloc_locked(size_t n, bool zero = true) {
+        void* p = alloc_once_locked(n, zero);
 #if KHEAP_ASAN
-        if (!p && qn_) { flush_quarantine(); p = alloc_once(n, zero); }
+        if (!p && qn_) { flush_quarantine(); p = alloc_once_locked(n, zero); }
 #endif
         return p;
     }
-    KHEAP_NOASAN void* alloc_once(size_t n, bool zero) {
+    KHEAP_NOASAN void* alloc_once_locked(size_t n, bool zero) {
         if (!base_ || n == 0 || static_cast<uint64_t>(n) > MAX_ALLOC) return nullptr;
         size_t need = (n + HDR + FTR + 15) & ~static_cast<size_t>(15);
         if (need < MIN_BLOCK) need = MIN_BLOCK;
@@ -94,6 +116,15 @@ public:
     }
 
     KHEAP_NOASAN void free(void* p) {
+        if (!p) return;
+        if (gira::in_isr_context()) {
+            __atomic_fetch_add(&isr_violations_, 1ULL, __ATOMIC_RELAXED);
+            return;
+        }
+        gira::IrqSpinGuard guard(lock_);
+        free_locked(p);
+    }
+    KHEAP_NOASAN void free_locked(void* p) {
         if (!p || !owns(p)) return;
         Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
         if (!block_ok(b)) return;   // [SEGURANCA-v2.2] P-04: cabecalho sem assinatura (interior/corrompido): ignora
@@ -126,25 +157,44 @@ public:
 #endif
         used_ -= sz;
         --allocs_;
-        // Coalesce com o proximo
+        // [GIRA-29] Coalesce com o proximo — valida block_ok(n) e limites ANTES de remove_free(n)
         uint8_t* next_addr = reinterpret_cast<uint8_t*>(b) + sz;
         if (next_addr < end_) {
             Block* n = reinterpret_cast<Block*>(next_addr);
-            if (!is_used(n)) { remove_free(n); sz += size_of(n); }
+            if (!block_ok(n) || next_addr + size_of(n) > end_) {
+                __atomic_fetch_add(&corruption_detected_, 1ULL, __ATOMIC_RELAXED);
+            } else if (!is_used(n)) {
+                remove_free(n);
+                sz += size_of(n);
+            }
         }
-        // Coalesce com o anterior (footer)
+        // Coalesce com o anterior (footer) — valida limites, alinhamento e MAGIC antes de unlink
         if (reinterpret_cast<uint8_t*>(b) > base_) {
-            uint64_t prev_sz = *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(b) - FTR) & SIZE_FIELD & ~1ULL;  // [SEGURANCA-v2.2] P-04: mascara a assinatura
-            Block* pv = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) - prev_sz);
-            if (prev_sz && !is_used(pv)) { remove_free(pv); sz += prev_sz; b = pv; }
+            uint8_t* b_addr = reinterpret_cast<uint8_t*>(b);
+            uint64_t ftr = *reinterpret_cast<uint64_t*>(b_addr - FTR);
+            uint64_t prev_sz = ftr & SIZE_FIELD & ~1ULL;
+            if (prev_sz >= MIN_BLOCK && (prev_sz & 15ULL) == 0ULL &&
+                static_cast<size_t>(b_addr - base_) >= prev_sz) {
+                Block* pv = reinterpret_cast<Block*>(b_addr - prev_sz);
+                if (block_ok(pv) && size_of(pv) == prev_sz && !is_used(pv)) {
+                    remove_free(pv);
+                    sz += prev_sz;
+                    b = pv;
+                }
+            }
         }
         set_size(b, sz, false);
         push_free(b);
     }
 
     KHEAP_NOASAN void* realloc(void* p, size_t n) {
-        if (!p) return alloc(n);
-        if (n == 0) { free(p); return nullptr; }
+        if (gira::in_isr_context()) {
+            __atomic_fetch_add(&isr_violations_, 1ULL, __ATOMIC_RELAXED);
+            return nullptr;
+        }
+        gira::IrqSpinGuard guard(lock_);
+        if (!p) return alloc_locked(n);
+        if (n == 0) { free_locked(p); return nullptr; }
         if (static_cast<uint64_t>(n) > MAX_ALLOC) return nullptr;
 // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-02: realloc() aceitava qualquer ponteiro (pilha, estatico, bloco ja
         // liberado) e lia o "cabecalho" 16 bytes antes dele como se fosse um
@@ -166,7 +216,7 @@ public:
             if (!(b0->pad & LIVE) || (b0->pad & QBIT)) return nullptr;  // em quarentena
 #endif
         }
-        size_t cur = usable_size(p);
+        size_t cur = usable_size_locked(p);
         Block* b = reinterpret_cast<Block*>(static_cast<uint8_t*>(p) - HDR);
         if (n <= cur) return p;
         size_t cur_sz = size_of(b);
@@ -185,6 +235,11 @@ public:
         uint8_t* next_addr = reinterpret_cast<uint8_t*>(b) + cur_sz;
         if (next_addr < end_) {
             Block* nb = reinterpret_cast<Block*>(next_addr);
+            // [GIRA-29] Valida block_ok(nb) antes de tentar expandir/desvincular o bloco seguinte
+            if (!block_ok(nb) || next_addr + size_of(nb) > end_) {
+                __atomic_fetch_add(&corruption_detected_, 1ULL, __ATOMIC_RELAXED);
+                return nullptr;
+            }
             if (!is_used(nb)) {
                 size_t total_sz = cur_sz + size_of(nb);
                 if (total_sz >= need) {
@@ -209,16 +264,20 @@ public:
                 }
             }
         }
-        void* q = alloc(n, false);
+        void* q = alloc_locked(n, false);
         if (!q) return nullptr;
         memcpy(q, p, cur);
-        memset(static_cast<uint8_t*>(q) + cur, 0, usable_size(q) - cur);
-        free(p);
+        memset(static_cast<uint8_t*>(q) + cur, 0, usable_size_locked(q) - cur);
+        free_locked(p);
         return q;
     }
 
     // Bytes utilizaveis do bloco (com ASan: exatamente os pedidos).
     KHEAP_NOASAN size_t usable_size(void* p) const {
+        gira::IrqSpinGuard guard(lock_);
+        return usable_size_locked(p);
+    }
+    KHEAP_NOASAN size_t usable_size_locked(void* p) const {
         if (!p || !owns(p)) return 0;   // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-02: sem owns() lia cabecalho alheio
         const Block* b = reinterpret_cast<const Block*>(static_cast<uint8_t*>(p) - HDR);
         if (!block_ok(b) || !is_used(b)) return 0;   // [SEGURANCA-v2.2] P-04: cabecalho sem assinatura
@@ -232,6 +291,7 @@ public:
     // Testes da semantica do alocador (reuso imediato, coalescencia): sem quarentena.
     // No kernel real nao ha quarentena e isto nao faz nada.
     void set_quarantine(bool on) {
+        gira::IrqSpinGuard guard(lock_);
 #if KHEAP_ASAN
         if (!on) flush_quarantine();
         qon_ = on;
@@ -242,18 +302,22 @@ public:
     bool owns(const void* p) const { return p >= base_ && p < end_; }
     // bytes em uso pelos programas (a quarentena do ASan conta como livre)
     uint64_t used() const {
+        gira::IrqSpinGuard guard(lock_);
 #if KHEAP_ASAN
         return used_ - qbytes_;
 #else
         return used_;
 #endif
     }
-    uint64_t peak() const { return peak_; }
+    uint64_t peak() const { gira::IrqSpinGuard guard(lock_); return peak_; }
     uint64_t capacity() const { return static_cast<uint64_t>(end_ - base_); }
-    uint64_t live_allocs() const { return allocs_; }
+    uint64_t live_allocs() const { gira::IrqSpinGuard guard(lock_); return allocs_; }
+    uint64_t isr_violations() const { return __atomic_load_n(&isr_violations_, __ATOMIC_RELAXED); }
+    uint64_t corruption_detected() const { return __atomic_load_n(&corruption_detected_, __ATOMIC_RELAXED); }
 
     // Verificacao de integridade (testes): percorre todos os blocos.
     KHEAP_NOASAN bool check() const {
+        gira::IrqSpinGuard guard(lock_);
         uint8_t* p = base_;
         uint64_t used = 0;
         while (p < end_) {
@@ -356,7 +420,10 @@ private:
     uint8_t* end_ = nullptr;
     Block*   bins_[NBINS] = {};
     uint32_t bin_mask_ = 0;
+    alignas(64) mutable gira::Spinlock lock_{};
     uint64_t used_ = 0, peak_ = 0, allocs_ = 0;
+    uint64_t isr_violations_ = 0;
+    uint64_t corruption_detected_ = 0;
 #if KHEAP_ASAN
     static constexpr int QUAR = 512;
     static constexpr size_t QUAR_BYTES = 64u << 20;

@@ -6,6 +6,11 @@ kernel sabe verificar: RSA de 2048 a 4096 bits e ECDSA P-256/P-384.
 
 Uso: gen_roots.py [pacote.pem] [saida.hpp]     (requer o pacote 'cryptography')
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import hashlib, os, sys, datetime
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
@@ -13,8 +18,27 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 src = sys.argv[1] if len(sys.argv) > 1 else "/etc/ssl/certs/ca-certificates.crt"
 out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "net", "roots.hpp")
-pem = open(src, "rb").read()
-certs = x509.load_pem_x509_certificates(pem)
+pem = _gira_read(src, "rb")
+def _load_pem_certs(pem_bytes):
+    if hasattr(x509, "load_pem_x509_certificates"):
+        return x509.load_pem_x509_certificates(pem_bytes)
+    certs_out = []
+    marker_begin = b"-----BEGIN CERTIFICATE-----"
+    marker_end = b"-----END CERTIFICATE-----"
+    pos = 0
+    while True:
+        start = pem_bytes.find(marker_begin, pos)
+        if start < 0:
+            break
+        end = pem_bytes.find(marker_end, start)
+        if end < 0:
+            break
+        end += len(marker_end)
+        certs_out.append(x509.load_pem_x509_certificate(pem_bytes[start:end]))
+        pos = end
+    return certs_out
+
+certs = _load_pem_certs(pem)
 keep, skipped = [], []
 for c in certs:
     k = c.public_key()

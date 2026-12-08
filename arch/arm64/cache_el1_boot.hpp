@@ -48,9 +48,9 @@
 #error "cache_el1_boot.hpp: so para o boot ARM64 (AArch64, EL1)"
 #endif
 
-#include "../include/types.hpp"
+#include "../../include/types.hpp"
 #include "../cache.hpp"
-#include "../kernel/cache_tune.hpp"
+#include "../../kernel/cache_tune.hpp"
 
 namespace giraos_arm64_boot {
 

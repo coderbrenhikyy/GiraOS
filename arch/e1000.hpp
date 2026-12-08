@@ -57,17 +57,7 @@ struct alignas(16) TxDesc {
 };
 static_assert(sizeof(TxDesc) == 16);
 
-inline void dma_sync(const void* p, size_t n) {
-#if defined(__aarch64__)
-    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(63);
-    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
-    for (; a < e; a += 64) asm volatile("dc civac, %0" :: "r"(a) : "memory");
-    asm volatile("dsb sy" ::: "memory");
-#else
-    (void)p; (void)n;
-    asm volatile("" ::: "memory");
-#endif
-}
+inline void dma_sync(const void* p, size_t n) { hal::dma_invalidate(p, n); } // [T-09] unificado
 
 struct Rings {
     alignas(128) RxDesc rx[NDESC]{};
@@ -91,11 +81,12 @@ public:
         }
     }
 
-    bool attach(pci::ConfigAccess& a, Rings& mem) {
+    bool attach(pci::ConfigAccess& a, Rings& mem, int skip = 0) {
         m_ = &mem;
         bool found = false;
         pci::for_each(a, [&](const pci::Device& d) {
             if (found || !is_supported_id(d.vendor, d.device)) return;
+            if (skip > 0) { --skip; return; }
             if (init_device(a, d)) found = true;
         });
         return found;

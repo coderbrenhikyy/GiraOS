@@ -1,6 +1,6 @@
 /* GiraOS Elite v1.8 — Linker script RISC-V 64 (RV64GC / OpenSBI virt 0x80200000) */
 OUTPUT_ARCH(riscv)
-ENTRY(efi_main)
+ENTRY(_start)
 
 SECTIONS {
     . = 0x80200000;
@@ -22,6 +22,7 @@ SECTIONS {
         __data_start = .;
         *(.data .data.* .sdata .sdata.*)
         __data_end = .;
+        __global_pointer$ = . + 0x800;
     }
 
     .bss : ALIGN(4096) {
@@ -33,7 +34,7 @@ SECTIONS {
 
     . = ALIGN(4096);
     __stack_bottom = .;
-    . += 64K;
+    . += 1M;
     __stack_top = .;
     __kernel_end = .;
 }

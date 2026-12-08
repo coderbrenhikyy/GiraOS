@@ -36,7 +36,7 @@ static double bench_median(F&& fn, const uint8_t* buf, size_t len) {
         double t0 = now_seconds();
         uint64_t v = fn(buf, len);
         double t1 = now_seconds();
-        g_sink += v;
+        g_sink = g_sink + (v);
         times[r] = t1 - t0;
     }
     // Mediana de 3: o valor do meio.

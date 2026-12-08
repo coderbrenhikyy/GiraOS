@@ -1,4 +1,8 @@
 #pragma once
+// [§4 GiraOS v2.4 — CONGELADO] v2.5: o xHCI ja faz bulk (pendrives, arch/usb_msc.hpp), mas este
+// driver ainda nao esta ligado a ele (falta isocrono e a ligacao de endpoints de classe).
+// NAO anunciar Bluetooth/Wi-Fi como funcionais ate T-31 implementar xHCI bulk/isoc real.
+#define GIRAOS_FROZEN_MISSING_TRANSPORT 1
 // GiraOS Elite v2.2 — Driver Wi-Fi: Atheros AR9271 via ath9k_htc (USB).
 //
 // ESCOLHA DA FAMILIA (justificativa completa em

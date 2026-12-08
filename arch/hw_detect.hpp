@@ -15,6 +15,7 @@
 #include "power.hpp"
 #include "wireless_db.hpp"
 #include "../include/boot_info.hpp"
+#include "../kernel/block.hpp"
 
 namespace hw {
 
@@ -166,8 +167,12 @@ inline const char* pci_device_desc(const pci::Device& d) {
         switch (d.device) {
             case 0x100E: return "Intel 82540EM Gigabit Ethernet";
             case 0x100F: return "Intel 82545EM Gigabit Ethernet";
-            case 0x10D3: return "Intel 82574L Gigabit Ethernet (e1000e)";
+            case 0x10D3: return "Intel 82574L Gigabit Ethernet";
             case 0x153A: case 0x15B7: case 0x15B8: return "Intel I217/I219 Ethernet";
+            case 0x1616: return "Intel HD Graphics 5500 (Broadwell-U)";
+            case 0x160C: return "Intel Broadwell-U HDMI Áudio";
+            case 0x9CA0: return "Intel Wildcat Point-LP HD Audio (ALC3234)";
+            case 0x9CA2: return "Intel Wildcat Point-LP SMBus";
             case 0x2668: case 0x293E: return "Intel HD Audio (ICH)";
             case 0x2415: return "Intel AC'97 Áudio";
             case 0x2723: case 0x2725: case 0x51F0: return "Intel Wi-Fi 6/6E (AX200/AX210)";
@@ -284,7 +289,7 @@ public:
                     if (fw_mode) { e.state = DriverState::FIRMWARE; kstd::strcpy_safe(e.driver, "UEFI SNP", sizeof(e.driver)); }
                     else if (d.vendor == 0x1AF4 && (d.device == 0x1041 || d.device == 0x1000)) { e.state = DriverState::ACTIVE; kstd::strcpy_safe(e.driver, "virtio-net", sizeof(e.driver)); e.optimized = true; }
                     else if (d.vendor == 0x8086 && (d.device == 0x100E || d.device == 0x100F || d.device == 0x1004 || d.device == 0x10D3 || d.device == 0x10EA || d.device == 0x153A || d.device == 0x15B7 || d.device == 0x15B8)) {
-                        e.state = DriverState::ACTIVE; kstd::strcpy_safe(e.driver, "Intel e1000/e1000e", sizeof(e.driver)); e.optimized = true;
+                        e.state = DriverState::ACTIVE; kstd::strcpy_safe(e.driver, "Intel Gigabit Ethernet nativo", sizeof(e.driver)); e.optimized = true;
                     } else { e.state = DriverState::NO_DRIVER; kstd::strcpy_safe(e.driver, "nenhum (use modo UEFI)", sizeof(e.driver)); }
                 } else if (cat == Category::NET_WIFI) {
                     has_wifi_hw_ = true;
@@ -297,6 +302,19 @@ public:
                         e.state = fw_mode ? DriverState::FIRMWARE : (hal::nvme_bus() ? DriverState::ACTIVE : DriverState::BUILTIN_READY);
                         kstd::strcpy_safe(e.driver, fw_mode ? "UEFI BlockIO" : "NVMe nativo", sizeof(e.driver));
                         e.optimized = !fw_mode && hal::nvme_bus() != nullptr;
+                    } else if (d.cls == 0x01 && d.subcls == 0x06 && d.progif == 0x01) {
+                        // [v2.6] AHCI tem driver nativo (arch/ahci.hpp); antes aparecia como "sem driver"
+                        int sata = 0;
+                        for (int k = 0; k < block::manager().count(); ++k)
+                            if (block::Device* bd = block::manager().get(k)) if (bd->bus == block::BusType::AHCI_SATA) ++sata;
+                        e.state = fw_mode ? DriverState::FIRMWARE : (sata ? DriverState::ACTIVE : DriverState::BUILTIN_READY);
+                        kstd::strcpy_safe(e.driver, fw_mode ? "UEFI BlockIO" : (sata ? "AHCI nativo" : "AHCI nativo (sem disco)"), sizeof(e.driver));
+                        e.optimized = !fw_mode && sata > 0;
+                    } else if (d.cls == 0x01 && (d.subcls == 0x01 || d.subcls == 0x04)) {
+                        // Dell/Intel: "SATA Operation" em ATA (IDE legado) ou RAID (Intel RST) esconde o AHCI
+                        e.state = fw_mode ? DriverState::FIRMWARE : DriverState::NO_DRIVER;
+                        kstd::strcpy_safe(e.driver, fw_mode ? "UEFI BlockIO" :
+                                          (d.subcls == 0x01 ? "AVISO: SATA em modo ATA/IDE; mude para AHCI no setup (F2)" : "AVISO: SATA em modo RAID/RST; mude para AHCI no setup (F2)"), sizeof(e.driver));
                     } else {
                         e.state = fw_mode ? DriverState::FIRMWARE : DriverState::NO_DRIVER;
                         kstd::strcpy_safe(e.driver, fw_mode ? "UEFI BlockIO" : "sem driver nativo", sizeof(e.driver));
@@ -395,7 +413,7 @@ public:
                 kstd::strcat_safe(e.hw_id, hx, sizeof(e.hw_id));
                 kstd::strcpy_safe(e.name, chip ? chip->name : (wk == wdb::Kind::BLUETOOTH ? "Adaptador Bluetooth USB (HCI)" : "Sintonizador de TV USB"), sizeof(e.name));
                 e.state = DriverState::NO_DRIVER;
-                kstd::strcpy_safe(e.driver, chip ? chip->driver : "btusb (genérico)", sizeof(e.driver));
+                kstd::strcpy_safe(e.driver, chip ? chip->driver : "Bluetooth USB HCI (genérico)", sizeof(e.driver));
                 if (wdb::is_wifi(wk)) has_wifi_hw_ = true;
                 if (wdb::is_bt(wk)) has_bt_hw_ = true;
                 if (wdb::is_tv(wk) || wdb::is_radio(wk)) has_tv_hw_ = true;

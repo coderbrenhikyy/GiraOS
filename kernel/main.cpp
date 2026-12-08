@@ -1,13 +1,20 @@
 // GiraOS Elite 1.0 — ponto de entrada do kernel e laco principal.
+#include "diaglog.hpp"
 #include "kernel.hpp"
 #include "fat.hpp"
 #include "../net/net.hpp"
 #include "../net/tls.hpp"
+#include "../net/router.hpp"
 #include "media/hub.hpp"
 #include "audio/tap.hpp"
 #include "cache_tune.hpp"  // [INTEGRACAO v2.2] log do tune de cache/soc no boot
 #include "../arch/gpu.hpp"  // [INTEGRACAO v2.2] log da GPU detectada no boot
 #include "photo/catalog_store.hpp"  // [INTEGRACAO v2.2] restaura presets de radio
+#include "persist_journal.hpp"      // [GIRA-28] WAL persistente conectado ao backend de disco
+#include "pmm.hpp"                  // [Fase 1] Alocador de paginas fisicas
+#include "vmm.hpp"                  // [Fase 1] Tabelas de pagina 4 niveis W^X
+#include "page_fault.hpp"           // [Fase 1] Tratamento de page fault e fixups
+#include "process.hpp"              // [Fase 1] Tabela de processos de usuario
 
 namespace {
 constinit MemoryManager      g_mm{};
@@ -20,6 +27,8 @@ constinit SystemStats        g_stats{};
 constinit DesktopEnvironment g_desktop{};
 constinit DiskImportResult   g_disk{};
 constinit audio::Player      g_player{};
+constinit pf::FixupTable     g_pf_fixups{};
+constinit proc::ProcessTable g_proc_table{};
 
 struct LoopState {
     BootInfo* info = nullptr;
@@ -58,14 +67,43 @@ void serial_banner(const BootInfo& bi) {
 
 void kernel_init(BootInfo* bi) {
     hal::init(*bi);
+    // v2.6: carimbo [s.ms] em cada linha do registro de diagnostico
+    diaglog::set_clock([]() -> uint64_t {
+        static uint64_t t0 = 0;
+        const uint64_t tps = hal::ticks_per_second();
+        if (!tps) return 0;
+        const uint64_t t = hal::read_ticks();
+        if (!t0) t0 = t;
+        const uint64_t d = t - t0;
+        return (d / tps) * 1000 + (d % tps) * 1000 / tps;
+    });
     serial_banner(*bi);
 
     if (bi->settings_loaded) g_settings.load(bi->saved_settings);
     else if ((bi->cfg_flags & CFG_KB_MASK) == CFG_KB_US) g_settings.kb_layout = 1;      // giraos.cfg: teclado=us
     else if ((bi->cfg_flags & CFG_KB_MASK) == CFG_KB_ABNT2) g_settings.kb_layout = 0;
+    if (!bi->settings_loaded && bi->cfg_tz_valid) g_settings.tz_offset_min = bi->cfg_tz_min;   // v2.6: giraos.cfg: fuso=-180
     hal::set_keyboard_layout(g_settings.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2);
 
     g_mm.init(*bi);
+    // [Fase 1] Inicializa PMM sem colidir com g_mm, sela fixups de #PF e inicia ProcessTable.
+    if (g_mm.heap_cap() > 0) {
+        const uint64_t avail = g_mm.heap_cap() - g_mm.heap_used();
+        const uint64_t pmm_bytes = (avail > (64ULL << 20)) ? (16ULL << 20)
+                                 : (avail > (8ULL << 20) ? (4ULL << 20)
+                                 : (avail > (2ULL << 20) ? (1ULL << 20) : 0ULL));
+        void* pmm_arena = pmm_bytes ? g_mm.alloc(pmm_bytes, pmm::PAGE_SIZE, false) : nullptr;
+        if (pmm_arena) {
+            pmm::global_pmm().init_raw(
+                reinterpret_cast<uint64_t>(pmm_arena),
+                static_cast<size_t>(pmm_bytes),
+                pmm_arena);
+        }
+    } else {
+        pmm::global_pmm().init_from_boot_info(*bi);
+    }
+    g_pf_fixups.seal();
+    g_proc_table.init(&pmm::global_pmm());
     // v1.8.1: copia do BOOTX64.EFI em execucao (EfiLoaderData, fora do heap) para o instalador.
     installer::boot_image() = {reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(bi->boot_efi_image)),
                                static_cast<size_t>(bi->boot_efi_size)};
@@ -114,6 +152,79 @@ void kernel_init(BootInfo* bi) {
     g_player.init(&g_fs, out_sink);
     media::hub().init(&g_player, out_sink);   // v1.9: radio e TV pela Internet
     g_disk = import_boot_disk(*bi, g_fs);
+    // [GIRA-28] Conecta SilentPersistStore ao primeiro volume de bloco gravavel real e faz replay no boot.
+    {
+        persist::store().mount_rw();
+        block::Device* wal_dev = nullptr;
+        const size_t wal_bytes = sizeof(persist::WalRecord) * persist::MAX_WAL_RECS;
+        const uint64_t wal_sectors = ((wal_bytes + 511u) / 512u) * 2u;
+        for (int i = 0; i < block::manager().count(); ++i) {
+            block::Device* d = block::manager().get(i);
+            if (d && d->active && !d->read_only && d->sector_bytes == 512u && d->sector_count > wal_sectors + 4096u) {
+                wal_dev = d;
+                break;
+            }
+        }
+        uint64_t wal_lba = 0;
+        if (wal_dev) {
+            // [R3-B1] Valida contra ultima particao GPT antes de anexar o WAL (nunca sobrescreve particao)
+            fat32::PartitionInfo parts[16]{};
+            const int nparts = fat32::read_partitions(*wal_dev, parts, 16);
+            uint64_t max_part_end = 0;
+            for (int pi = 0; pi < nparts; ++pi) {
+                const uint64_t pe = parts[pi].start_lba + parts[pi].sector_count;
+                if (pe > max_part_end) max_part_end = pe;
+            }
+            if (!persist::compute_safe_wal_lba(wal_dev->sector_count, wal_sectors, max_part_end, wal_lba)) {
+                wal_dev = nullptr;
+                hal::serial_write("[GiraOS Elite] AVISO: Regiao WAL colide com particao GPT ou disco pequeno — operando em RAM segura\n");
+            }
+        }
+        if (wal_dev) {
+            auto wal_wr = [](void* ctx, uint64_t lba, const void* buf, size_t bytes) -> bool {
+                auto* dev = static_cast<block::Device*>(ctx);
+                if (!dev || !buf) return false;
+                const uint32_t secs = static_cast<uint32_t>((bytes + 511u) / 512u);
+                const uint32_t full = static_cast<uint32_t>(bytes / 512u);
+                const uint8_t* p = static_cast<const uint8_t*>(buf);
+                if (full > 0 && !dev->write(lba, full, p)) return false;
+                if (secs > full) {
+                    uint8_t tail[512]{};
+                    memcpy(tail, p + static_cast<size_t>(full) * 512u, bytes - static_cast<size_t>(full) * 512u);
+                    if (!dev->write(lba + full, 1u, tail)) return false;
+                }
+                return true;
+            };
+            auto wal_rd = [](void* ctx, uint64_t lba, void* buf, size_t bytes) -> bool {
+                auto* dev = static_cast<block::Device*>(ctx);
+                if (!dev || !buf) return false;
+                const uint32_t secs = static_cast<uint32_t>((bytes + 511u) / 512u);
+                const uint32_t full = static_cast<uint32_t>(bytes / 512u);
+                uint8_t* p = static_cast<uint8_t*>(buf);
+                if (full > 0 && !dev->read(lba, full, p)) return false;
+                if (secs > full) {
+                    uint8_t tail[512]{};
+                    if (!dev->read(lba + full, 1u, tail)) return false;
+                    memcpy(p + static_cast<size_t>(full) * 512u, tail, bytes - static_cast<size_t>(full) * 512u);
+                }
+                return true;
+            };
+            auto wal_fl = [](void* ctx) -> bool {
+                auto* dev = static_cast<block::Device*>(ctx);
+                return dev ? dev->flush() : false;
+            };
+            persist::store().attach_disk_backend(wal_dev, wal_lba, wal_wr, wal_fl, wal_rd);
+            const uint32_t rec = persist::store().recover_from_disk();
+            char pmsg[96] = "[GiraOS Elite] Persistencia WAL: disco anexado (";
+            kstd::strcat_safe(pmsg, wal_dev->name, sizeof(pmsg));
+            kstd::strcat_safe(pmsg, "), replay=", sizeof(pmsg));
+            kstd::cat_u64(pmsg, rec, sizeof(pmsg));
+            kstd::strcat_safe(pmsg, "\n", sizeof(pmsg));
+            hal::serial_write(pmsg);
+        } else {
+            hal::serial_write("[GiraOS Elite] AVISO: Persistencia WAL operando em RAM (nenhum disco gravavel montado)\n");
+        }
+    }
     // Gerador aleatorio criptografico: RDSEED/RDRAND/RNDR + semente do EFI_RNG + jitter.
     crypto::rng().seed_hardware(bi->rng_seed, bi->rng_seed_len);
     hal::serial_write("[GiraOS Elite] Aleatoriedade: ");
@@ -145,7 +256,8 @@ void kernel_init(BootInfo* bi) {
                 uint8_t* copy = static_cast<uint8_t*>(kmalloc(n.size_bytes));
                 if (!copy) continue;
                 memcpy(copy, n.content, n.size_bytes);
-                if (!net::tls::user_anchors().add(copy, n.size_bytes)) kfree(copy);
+                net::tls::user_anchors().add(copy, n.size_bytes);
+                kfree(copy); // user_anchors().add() ja faz copia propria (P-03)
             }
             kids.release();
         }
@@ -201,11 +313,15 @@ namespace {
 // Falhas isoladas pelo nucleo: registradas uma vez na serial (o tratador de
 // interrupcao nao escreve na serial; quem escreve e a thread da interface).
 void report_isolated_faults() {
-    for (auto& th : kt::sys().th) {
-        if (th.st != kt::St::FAULTED || th.reported) continue;
-        kt::Thread s;
-        if (!kt::snapshot(th.id, s)) continue;
-        th.reported = 1;
+    for (size_t idx = 0; idx < kt::MAX_THREADS; ++idx) {
+        kt::Thread s{};
+        {
+            kt::Guard g;
+            auto& th = kt::sys().th[idx];
+            if (th.st != kt::St::FAULTED || th.reported) continue;
+            s = th;
+            th.reported = 1;
+        }
         char m[256], h[24];
         kstd::strcpy_safe(m, "[GiraOS Elite] Falha isolada: thread '", sizeof(m));
         kstd::strcat_safe(m, s.name, sizeof(m));
@@ -268,6 +384,7 @@ void kernel_step() {
         uint64_t el = t1 - L.start;
         uint64_t now_us = el / L.freq * 1000000ULL + (el % L.freq) * 1000000ULL / L.freq;
         if (net::stack().poll(now_us)) { L.busy += hal::read_ticks() - t1; worked = true; }
+        router::global().poll(now_us);   // v2.6: NAT/DHCP da Ancoragem (no-op se parado)
     }
 
     // 2. Quadro a 60 Hz (ou 30 Hz em Economia de Energia): workers cooperativos + composicao sob demanda.
@@ -374,6 +491,19 @@ Console&            kernel_console()    { return g_console; }
 SystemStats&        kernel_stats()      { return g_stats; }
 const DiskImportResult& kernel_disk_import() { return g_disk; }
 MemoryManager&      kernel_mm()         { return g_mm; }
+pmm::PhysicalMemoryManager& kernel_pmm()       { return pmm::global_pmm(); }
+proc::ProcessTable&         kernel_procs()     { return g_proc_table; }
+pf::FixupTable&             kernel_pf_fixups() { return g_pf_fixups; }
+pf::FaultResult kernel_dispatch_page_fault(const pf::FaultContext& ctx) {
+    if (ctx.from_user && ctx.pid != 0u) {
+        return g_proc_table.handle_user_fault(ctx.pid, ctx);
+    }
+    return pf::handle_fault(ctx, &g_pf_fixups);
+}
+bool kernel_verify_process_wx(uint32_t pid) {
+    size_t checked = 0;
+    return g_proc_table.verify_process_wx(pid, &checked);
+}
 audio::Player&      kernel_player()     { return g_player; }
 Settings&           kernel_settings()   { return g_settings; }
 
@@ -384,4 +514,3 @@ extern "C" void kernel_main(BootInfo* boot_info) {
     kernel_init(boot_info);
     while (true) kernel_step();
 }
-

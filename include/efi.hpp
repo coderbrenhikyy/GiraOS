@@ -221,14 +221,25 @@ struct EFI_FILE_PROTOCOL {
     EFI_STATUS (*Write)(EFI_FILE_PROTOCOL* This, uintptr_t* BufferSize, const void* Buffer);
     EFI_STATUS (*GetPosition)(EFI_FILE_PROTOCOL* This, uint64_t* Position);
     EFI_STATUS (*SetPosition)(EFI_FILE_PROTOCOL* This, uint64_t Position);
-    void* GetInfo;
-    void* SetInfo;
+    EFI_STATUS (*GetInfo)(EFI_FILE_PROTOCOL* This, const EFI_GUID* InformationType, uintptr_t* BufferSize, void* Buffer);
+    EFI_STATUS (*SetInfo)(EFI_FILE_PROTOCOL* This, const EFI_GUID* InformationType, uintptr_t BufferSize, const void* Buffer);
     EFI_STATUS (*Flush)(EFI_FILE_PROTOCOL* This);
 };
 constexpr uint64_t EFI_FILE_MODE_READ   = 0x1;
 constexpr uint64_t EFI_FILE_MODE_WRITE  = 0x2;
 constexpr uint64_t EFI_FILE_MODE_CREATE = 0x8000000000000000ULL;
 constexpr uint64_t EFI_FILE_DIRECTORY   = 0x10;
+
+struct EFI_FILE_INFO {
+    uint64_t Size;
+    uint64_t FileSize;
+    uint64_t PhysicalSize;
+    EFI_TIME CreateTime;
+    EFI_TIME LastAccessTime;
+    EFI_TIME ModificationTime;
+    uint64_t Attribute;
+    uint16_t FileName[1];
+};
 
 struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     uint64_t Revision;
@@ -418,6 +429,7 @@ constexpr EFI_GUID RNG            = {0x3152bca5, 0xeade, 0x433d, {0x86, 0x2e, 0x
 constexpr EFI_GUID GOP            = {0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
 constexpr EFI_GUID LOADED_IMAGE   = {0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 constexpr EFI_GUID SIMPLE_FS      = {0x964E5B22, 0x6459, 0x11d2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+inline constexpr EFI_GUID FILE_INFO = {0x09576e92, 0x6d3f, 0x11d2, {0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 constexpr EFI_GUID TEXT_INPUT_EX  = {0xdd9e7534, 0x7762, 0x4698, {0x8c, 0x14, 0xf5, 0x85, 0x17, 0xa6, 0x25, 0xaa}};
 constexpr EFI_GUID SIMPLE_POINTER = {0x31878c87, 0x0b75, 0x11d5, {0x9a, 0x4f, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 constexpr EFI_GUID ABS_POINTER    = {0x8D59D32B, 0xC655, 0x4AE9, {0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43}};

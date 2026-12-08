@@ -8,7 +8,7 @@ namespace crypto {
 // Aplica a operacao publica: em = s^e mod n (big-endian, k = tamanho do modulo).
 inline bool rsa_public(const uint8_t* n_be, size_t nlen, const uint8_t* e_be, size_t elen, const uint8_t* sig, size_t slen, uint8_t* em, size_t& k) {
     while (nlen && !n_be[0]) { ++n_be; --nlen; }
-    if (nlen < 128 || nlen > 512) return false;                  // 1024..4096 bits
+    if (nlen < 256 || nlen > 512) return false;                  // 2048..4096 bits (RSA-1024 rejeitado)
     k = nlen;
     if (slen != k) return false;
     Mont mt;

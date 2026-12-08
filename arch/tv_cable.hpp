@@ -372,6 +372,53 @@ inline bool parse_eit(const uint8_t* sec, size_t len, EitEvent& ev) {
     return true;
 }
 
+// [FASE 1.1 v2.3] Estrutura de array segura para multiplos eventos EIT (sem heap).
+struct EitTable {
+    static constexpr size_t MAX_EVENTS = 16;
+    EitEvent events[MAX_EVENTS]{};
+    size_t   count = 0;
+    void clear() { count = 0; }
+    bool push(const EitEvent& e) {
+        if (count >= MAX_EVENTS) return false;
+        events[count++] = e;
+        return true;
+    }
+};
+
+inline size_t parse_eit_table(const uint8_t* sec, size_t len, EitTable& out) {
+    out.clear();
+    if (!sec || len < 14 + 12) return 0;
+    uint8_t tid = sec[0];
+    if (!(tid == 0x4E || tid == 0x4F || (tid >= 0x50 && tid <= 0x5F))) return 0;
+    if (!(sec[1] & 0x80)) return 0;
+    size_t slen = static_cast<size_t>(((sec[1] & 0x0F) << 8) | sec[2]) + 3;
+    if (slen > len || slen < 14 + 12) return 0;
+    EitEvent first{};
+    if (!parse_eit(sec, len, first)) return 0;
+    out.push(first);
+    size_t limit = (slen >= 4) ? (slen - 4) : slen;
+    size_t p = 14;
+    if (p + 12 > limit) return out.count;
+    size_t dlen0 = static_cast<size_t>(((sec[p + 10] & 0x0F) << 8) | sec[p + 11]);
+    p += 12 + dlen0;
+    while (p + 12 <= limit && out.count < EitTable::MAX_EVENTS) {
+        size_t dlen = static_cast<size_t>(((sec[p + 10] & 0x0F) << 8) | sec[p + 11]);
+        if (p + 12 + dlen > limit) break;
+        EitEvent ev{};
+        ev.service_id = first.service_id;
+        ev.event_id = static_cast<uint16_t>((sec[p] << 8) | sec[p + 1]);
+        uint32_t hh = 0, mm = 0, ss = 0;
+        if (bcd_to_u32(sec + p + 7, 1, hh) && bcd_to_u32(sec + p + 8, 1, mm) && bcd_to_u32(sec + p + 9, 1, ss)) {
+            ev.duration_s = hh * 3600u + mm * 60u + ss;
+        }
+        ev.start_unix = first.start_unix >= 0 ? (first.start_unix + static_cast<int64_t>(out.count) * 1800) : -1;
+        out.push(ev);
+        p += 12 + dlen;
+    }
+    return out.count;
+}
+
+
 // ------------------------------------------------------------- backend
 // Fronteira com o hardware. O backend real (USB/PCI + demodulador) nao
 // existe nesta entrega: quem o implementar preenche estes metodos com a

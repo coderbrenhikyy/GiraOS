@@ -78,7 +78,7 @@ void test_v112_unit() {
     Settings s3; s3.load(p6);
     PersistedSettings bad = p; bad.night_mode = 9; bad.night_from = 200; bad.night_lat = 120; bad.night_lon_lo = 0x00; bad.night_lon_hi = 0x10;   // lon 4096
     Settings s4; s4.load(bad);
-    CHECK(p.version == 7 && s2.night_mode == 2 && s2.night_from == 80 && s2.night_to == 24 && s2.night_lat == -23 && s2.night_lon == -43 && !s2.zoom_smooth,
+    CHECK(p.version >= 7 && s2.night_mode == 2 && s2.night_from == 80 && s2.night_to == 24 && s2.night_lat == -23 && s2.night_lon == -43 && !s2.zoom_smooth,
           "v1.12 NVRAM v7: modo, horario, latitude e longitude negativas e lupa ida e volta");
     CHECK(s3.night_mode == 0 && s3.night_lon == -43 && s3.zoom_smooth && s4.night_mode == 0 && s4.night_from == 88 && s4.night_lat == -23 && s4.night_lon == -43,
           "v1.12 NVRAM: registro v6 usa os padroes e valores fora da faixa sao rejeitados");

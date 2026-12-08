@@ -12,6 +12,8 @@
 // duplicado e divergente recusado, 30 s sem progresso = tempo esgotado.
 #include "net.hpp"
 #include "tls.hpp"
+#include "tls_proxy.hpp"
+#include "../include/versao.hpp"
 #include "../kernel/heap.hpp"
 
 namespace net::http {
@@ -167,10 +169,27 @@ public:
     static constexpr int      MAX_REDIRECTS = 5;
     static constexpr uint64_t IDLE_TIMEOUT_US = 30 * Stack::SEC;
 
-    void start(Stack& s, const char* url) {
+    void start(Stack& s, const char* url) { start_ex(s, url, "GET", nullptr, nullptr, 0, nullptr); }
+
+    // v2.6: requisicao completa (POST/PUT/PROPFIND/REPORT de CardDAV, APIs JSON).
+    // `headers` = linhas "Nome: valor\r\n" extras; `ua` = User-Agent (nullptr =
+    // padrao do sistema; alguns servicos publicos, como o INMET, exigem um UA de
+    // navegador). Os dados sao copiados: o chamador pode liberar seus buffers.
+    void start_ex(Stack& s, const char* url, const char* method, const char* headers, const void* body, size_t body_len, const char* ua) {
+        kstd::strcpy_safe(method_, method && method[0] ? method : "GET", sizeof(method_));
+        xhdr_.clear(); if (headers) xhdr_.append(headers, kstd::strlen(headers));
+        rbody_.clear(); if (body && body_len) rbody_.append(body, body_len);
+        kstd::strcpy_safe(ua_, ua && ua[0] ? ua : DEFAULT_UA, sizeof(ua_));
         cancel(s);
         redirects_ = 0;
         body_.clear(); body_got_ = 0;
+        for (const char* p = method_; *p; ++p) {
+            uint8_t c = static_cast<uint8_t>(*p);
+            if (c <= 0x20 || c >= 0x7F) { fail(s, "metodo HTTP invalido"); return; }
+        }
+        for (const char* p = ua_; *p; ++p) {
+            if (*p == '\r' || *p == '\n') { fail(s, "User-Agent invalido"); return; }
+        }
         if (!parse_url(url, url_)) { fail(s, "endereco invalido"); return; }
         begin(s);
     }
@@ -240,11 +259,12 @@ public:
     }
 
     void cancel(Stack& s) {
+        tls_.release();
         if (sock_ >= 0) { s.tcp_abort(sock_); sock_ = -1; }
         st_ = State::IDLE;
     }
 
-    void release() { body_.release(); head_.release(); req_.release(); tls_.release(); }
+    void release() { body_.release(); head_.release(); req_.release(); xhdr_.release(); rbody_.release(); tls_.release(); }
     void set_tls_config(const tls::Config& c) { tls_cfg_ = c; }
     bool        secure() const { return secure_; }                 // ultima pagina veio por TLS valido
     const char* tls_suite() const { return tls_.suite_name(); }
@@ -308,12 +328,18 @@ private:
 
     void build_request() {
         req_.clear();
-        req_.append("GET "); req_.append(url_.path); req_.append(" HTTP/1.1\r\nHost: "); req_.append(url_.host);
-        if (url_.port != 80) { req_.append(":"); req_.append_u64(url_.port); }
-        req_.append("\r\nUser-Agent: GiraOS/1.2 (NavegadorGira)\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.5\r\n"
-                    "Accept-Encoding: identity\r\nConnection: close\r\n");
+        req_.append(method_); req_.append(" "); req_.append(url_.path); req_.append(" HTTP/1.1\r\nHost: "); req_.append(url_.host);
+        if (url_.port != (url_.https ? 443 : 80)) { req_.append(":"); req_.append_u64(url_.port); }
+        req_.append("\r\nUser-Agent: "); req_.append(ua_);
+        bool has_accept = xhdr_.size && kstd::contains(xhdr_.data, "Accept:");
+        if (!has_accept) req_.append("\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.5");
+        req_.append("\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
         if (want_icy_) req_.append("Icy-MetaData: 1\r\n");
+        if (xhdr_.size) req_.append(xhdr_.data, xhdr_.size);
+        bool has_body = rbody_.size || kstd::streq(method_, "POST") || kstd::streq(method_, "PUT");
+        if (has_body) { req_.append("Content-Length: "); req_.append_u64(rbody_.size); req_.append("\r\n"); }
         req_.append("\r\n");
+        if (rbody_.size) req_.append(rbody_.data, rbody_.size);
         req_off_ = 0;
     }
 
@@ -325,6 +351,7 @@ private:
 
     void fail(Stack& s, const char* e) {
         if (e) set_err(e);
+        tls_.release();
         if (sock_ >= 0) { s.tcp_abort(sock_); sock_ = -1; }
         st_ = State::FAILED;
     }
@@ -450,7 +477,16 @@ private:
                 Url next_url{};
                 if (!resolve(url_str_, location_, next, sizeof(next)) || !parse_url(next, next_url)) { fail(s, "redirecionamento para endereco invalido"); return false; }
                 if (was_https && !next_url.https) { fail(s, "redirecionamento inseguro bloqueado (HTTPS para HTTP)"); return false; }
+                bool cross_origin = (url_.https != next_url.https) || (url_.port != next_url.port) || !kstd::streq(url_.host, next_url.host);
                 url_ = next_url;
+                if (cross_origin) {
+                    xhdr_.clear();
+                    if (status_ == 307 || status_ == 308) rbody_.clear();
+                }
+                // 301/302/303 viram GET sem corpo (comportamento dos navegadores,
+                // RFC 9110 sec. 15.4); 307/308 repetem metodo e corpo (exceto cross-origin).
+                if (status_ == 303 || ((status_ == 301 || status_ == 302) && kstd::streq(method_, "POST"))) { kstd::strcpy_safe(method_, "GET", sizeof(method_)); rbody_.clear(); }
+                tls_.release();
                 if (sock_ >= 0) { s.tcp_abort(sock_); sock_ = -1; }
                 begin(s);
                 return false;
@@ -581,6 +617,11 @@ private:
     uint32_t icy_metaint_ = 0, icy_br_ = 0;
     char     icy_name_[96] = "";
     char     icy_genre_[64] = "";
+    static constexpr const char* DEFAULT_UA = "GiraOS/" GIRAOS_VERSAO " (NavegadorGira)";
+    char     method_[16] = "GET";
+    char     ua_[160] = "";
+    kbuf     xhdr_{};
+    kbuf     rbody_{};
 };
 
 } // namespace net::http

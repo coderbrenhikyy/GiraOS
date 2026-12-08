@@ -96,7 +96,7 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   (não implementados), persistência das chaves SSP.
 - **Wi-Fi ath9k_htc.** Família escolhida: **ath9k_htc / AR9271 (USB
   0x0CF3:0x9271)** — decisão documentada em
-  `docs/DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
+  `DECISAO-WIFI-ATH9K-HTC.md` (vs iwlwifi/rtw88/mt76; firmware
   redistribuível). Driver (`net/wifi_ath9k_htc.hpp`) + carregamento e
   verificação de firmware em `/disco/firmware` (SHA-256 pinado,
   `net/fw_verify.hpp`); o instalador deve colocar
@@ -138,6 +138,9 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   com guarda `#error` verificada — **NÃO TESTADO EM HARDWARE FÍSICO**.
 
 ### 2.5 Desempenho v2.2 (medido)
+
+- Suíte unitária `giraos_sim` (ASan+UBSan): ver RELATORIO-TESTES-v2.2.md
+  (números finais do coordenador).
 - CRC-32C por hardware: 13,4–14,3 ms, 4,4–4,6 GB/s em 8 execuções
   (ganho 29×–48× sobre o escalar). Testes v2.2: 188/0; harness: 300/0.
 - Cenário boot-to-desktop: 58/0 nas 3 resoluções, 26–32 s (v2.1: 56/2,
@@ -161,46 +164,6 @@ não tem suporte a proxy. Cobertura substituta: grupo `tls` local (69/0).
   compila** (tipos de `include/types.hpp` conflitam com a libc em
   qualquer ordem de include) — o CI v2.1 nunca o compilava. O harness
   v2.2 é C/POSIX puro por isso; `tests/run_perf_v22.cpp` o substitui.
-
-### 2.6 Teclado virtual integrado (fix v2.2, 2026-12-06)
-
-- **Problema confirmado.** `ui/vkeyboard.hpp` tinha a lógica completa
-  do teclado ABNT2 (`should_show()`, `Keyboard` com acentos mortos /
-  Shift / Caps / AltGr, `FocusHook`), mas **nenhum código de produção
-  a usava** — só o próprio header e `tests/goose_tests.hpp` a
-  referenciavam. O cabeçalho citava ganchos que não existiam no código.
-  A cena 05 de capturas 4K estava marcada como falha esperada.
-- **Integração (caminho de produção).** `DesktopEnvironment`
-  (`ui/desktop.hpp` + `ui/desktop_render.hpp`) agora mantém
-  `vkeyboard::Keyboard` + `FocusHook` como membros; `handle_mouse()`
-  alimenta `note_touch_event()` a cada `InputEvent.source == 1` (ou
-  lê `devc::state().touch_seen` direto na decisão); `vk_text_focused()`
-  mapeia todos os campos de texto — terminal (caso principal),
-  busca do Explorador, Spotlight / Iniciar / busca do dock, Notas,
-  IDE e navegador (barra de endereço ou Localizar, via novo
-  `BrowserApp::address_focused()`); `render_vkeyboard()` desenha o
-  overlay ABNT2 na parte inferior quando `should_show()` libera,
-  respeitando `Settings.touch_mode` (0 automático, 1 sempre, 2 nunca);
-  toques sobre o teclado viram `Keyboard::press()` por hit-test
-  (mesma geometria do desenho) e a saída é entregue ao campo focado
-  (CHAR insere cp/cp2; ACTION vira Backspace/Delete/Enter/Tab/setas/
-  Home/End/PgUp/PgDn/Esc; HIDE esconde até o foco mudar). O teclado
-  físico não muda: o virtual é adicional.
-- **Prova.** Novo grupo `vkeyboard` (`tests/vkeyboard_integration_tests.hpp`):
-  48 verificações, 0 falhas — toque + foco mostra e desenha o teclado
-  (pixel do framebuffer conferido), `ç` / `´+a=á` / Shift+`a`=`A` /
-  Apagar / setas chegam ao terminal, Spotlight e busca do Explorador
-  recebem caracteres, `touch_mode=2` nunca mostra, `touch_mode=1`
-  mostra sem toque, sem foco não mostra, Ocultar esconde até tocar no
-  campo. Suíte completa: 58 grupos (57 da v2.2 + `vkeyboard`),
-  3.026 verificações, 0 falhas; `goose` 181/0, `goose_glue` 57/0,
-  `installer_audit` 23/23. A versão segue **2.2** (nota "teclado
-  virtual integrado"). A cena 05 passou a ser essencial no job de
-  capturas 4K (`work/github-v2.2/capturas/capture_4k.py`).
-- **Limites honestos.** Só testado no simulador host; sem hardware
-  touch real; cena 05 em QEMU real NÃO TESTADA AQUI (sem QEMU neste
-  ambiente — roda no GitHub Actions). Detalhes em
-  `work/github-v2.2/vkeyboard-fix/RELATORIO-VKEYBOARD-FIX.md`.
 
 ## 3. Pendências honestas (não testado / não feito)
 
@@ -232,19 +195,6 @@ Ver Parte D do documento final. Resumo: `arch/hash_accel.hpp`,
 `tests/perf_v22_tests.hpp`, `tests/run_perf_v22.cpp`,
 `tests/run_perf_v22_tests.cpp`, `docs/CHECKLIST-HARDWARE-FISICO-v2.2.md`,
 `docs/ESTADO-v2.2.md`, `tools/qemu_boot_v22.sh`,
-`tools/qemu_verify_v22.py`, `tools/capture_4k.py`,
-`tests/vkeyboard_integration_tests.hpp`, `run_all_v22.sh`,
+`tools/qemu_verify_v22.py`, `run_all_v22.sh`,
 `run_timed_groups_v22.sh`, `rerun_medicoes_v22.sh`,
-`.github/workflows/giraos.yml` (alterado: +3 jobs, e +1 job
-`screenshots-videos-4k` na publicação).
-
-## 5. Correção pós-v2.2: teclado virtual integrado (2026-12-06)
-
-`ui/vkeyboard.hpp` era lógica pura sem uso em produção. Integração real:
-`DesktopEnvironment` inclui o teclado, desenha o overlay ABNT2 quando
-`vkeyboard::should_show()` é verdadeiro (toque + foco em campo de texto,
-respeitando `Settings.touch_mode`), e roteia toques nas teclas ao campo
-focado. Novo grupo de testes `vkeyboard`: 48/0; suíte total 58 grupos,
-3.026 verificações, 0 falhas. README v2.2, workflow com o job de capturas
-4K e `tools/capture_4k.py` foram incorporados à árvore canônica (antes
-existiam só no staging de publicação).
+`.github/workflows/giraos.yml` (alterado: +3 jobs).

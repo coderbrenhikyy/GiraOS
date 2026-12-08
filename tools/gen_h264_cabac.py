@@ -13,6 +13,11 @@ So os contextos 0..459 sao gravados: o resto e do 4:4:4 (Cb/Cr como luma), fora 
 
 Uso: python3 tools/gen_h264_cabac.py kernel/media/h264_cabac_tables.hpp
 """
+
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 import glob
 import sys
 
@@ -23,7 +28,7 @@ def main(out_path):
     libs = sorted(l for l in glob.glob('/usr/lib/*/libavcodec.so.*') if l.count('.') >= 3)
     if not libs:
         sys.exit('libavcodec nao encontrado')
-    data = open(libs[-1], 'rb').read()
+    data = _gira_read(libs[-1], 'rb')
 
     def s8(b):
         return b - 256 if b > 127 else b
@@ -97,7 +102,8 @@ def main(out_path):
     w('inline constexpr uint8_t SIG_8x8[63] = {%s};' % ', '.join(map(str, sig8x8)))
     w('inline constexpr uint8_t LAST_8x8[63] = {%s};' % ', '.join(map(str, last8)))
     w('} // namespace h264::cabac_tab')
-    open(out_path, 'w').write('\n'.join(out) + '\n')
+    with open(out_path, 'w') as _wf:
+        _wf.write('\n'.join(out) + '\n')
     print('tabelas CABAC gravadas em', out_path)
 
 

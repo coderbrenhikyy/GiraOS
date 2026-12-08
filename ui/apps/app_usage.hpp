@@ -44,7 +44,7 @@ public:
         bool ok = f >= 0 && fs.write_bin(f, md.data, md.size, false) == FsError::OK;
         md.release();
         if (ok) persist_to_boot_volume(fs, env_.info, f);
-        if (env_.desk) env_.desk->notify("Tempo de uso", ok ? "Relatório salvo em /disco/uso/relatorio.md" : "Falha ao exportar relatório", ok ? Tone::OK : Tone::ERR);
+        if (env_.desk) env_.desk->notify("Tempo de uso", ok ? "Relatório salvo na pasta de uso do disco." : "Não foi possível exportar o relatório. Verifique se o armazenamento permite gravação.", ok ? Tone::OK : Tone::ERR);
         return ok;
     }
     // efeitos colaterais que o desktop executa (ligar o ganso precisa da area de trabalho)
@@ -245,7 +245,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         kstd::strcat_safe(sub, Companion::hotkey_name(c.hotkey), sizeof(sub));
         kstd::strcat_safe(sub, " liga e desliga a qualquer momento", sizeof(sub));
         row_toggle("Gaspar, o ganso", sub, c.enabled, C_PET_ON);
-        g.text(x, y + ui.px(6), "Tecla do atalho (sempre com Shift):", t.text2, ui.font(Type::caption));
+        g.text(x, y + ui.px(6), "Tecla do atalho (sempre com Shift):", t.text2, ui.font(Type::caption), ui.px(220));
         for (int i = 0; i < 4; ++i) {
             Rect kr = {x + ui.px(230) + i * ui.px(64), y, ui.px(58), ui.px(28)};
             bool hv = ui.hot(kr, Hit::APP, app_ctrl(WIN_USAGE, C_PET_KEY + i));
@@ -282,11 +282,11 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         if (usage_->limit_min) { lim[0] = 0; fmt_dur(lim, sizeof(lim), usage_->limit_min * 60); }
         row_slider("Limite diário (aviso)", lim, static_cast<int32_t>(usage_->limit_min * 1000 / 480), C_LIMIT, 3);
         row_toggle("Pausar a contagem", "Nada é contado enquanto estiver ligado", usage_->paused, C_PAUSE);
-        g.text(x, y + ui.px(4), "Os dados ficam só neste computador, em /disco/uso/tempo.txt.", t.text3, ui.font(Type::caption), w);
+        g.text(x, y + ui.px(4), "Os dados ficam salvos apenas neste computador.", t.text3, ui.font(Type::caption), w);
         y += ui.px(30);
         if (!confirm_) {
             ui.button({x, y, ui.px(180), ui.px(32)}, "Zerar os dados", Hit::APP, app_ctrl(WIN_USAGE, C_RESET));
-            ui.button({x + ui.px(192), y, ui.px(210), ui.px(32)}, "Exportar relatório (.md)", Hit::APP, app_ctrl(WIN_USAGE, C_EXPORT_MD), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
+            ui.button({x + ui.px(192), y, ui.px(210), ui.px(32)}, "Exportar relatório", Hit::APP, app_ctrl(WIN_USAGE, C_EXPORT_MD), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
         } else {
             g.text(x, y + ui.px(8), "Apagar todo o histórico?", t.red, ui.font(Type::body_med));
             ui.button({x + ui.px(200), y, ui.px(120), ui.px(32)}, "Sim, zerar", Hit::APP, app_ctrl(WIN_USAGE, C_RESET_CONFIRM), Ui::Btn::PRIMARY);

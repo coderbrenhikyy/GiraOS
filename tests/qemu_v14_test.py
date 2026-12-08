@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Testes de hardware emulado no QEMU para a v1.4 do GiraOS Elite:
   1. x86_64 com placa Intel e1000 real (-device e1000,netdev=e0, sem virtio-net):
        * driver nativo arch/e1000.hpp detecta PCI 8086:100E, le MAC e sobe enlace;
@@ -177,7 +181,7 @@ def run_armv7_boot():
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "armv7_serial.log")
-    log = open(log_path, errors="replace").read().replace("\r", "") if os.path.exists(log_path) else ""
+    log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
     check("ARMv7: boot real no qemu-system-arm com AAVMF32 ate a tela de bloqueio",
           "Tela: bloqueio" in log and "ARMv7-A" in log)
     check("ARMv7: sessao grafica iniciada e comandos sys/drivers/mem respondem",

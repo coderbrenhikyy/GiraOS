@@ -56,7 +56,7 @@ inline void put_utf8(kbuf& o, uint32_t c) {
 inline void puts_(kbuf& o, const char* s) { o.append(s, kstd::strlen(s)); }
 
 inline void number_words(kbuf& o, uint64_t v);
-inline void below_1000(kbuf& o, uint32_t v) {
+inline void below_1000(kbuf& o, uint32_t v) { v %= 1000;
     static const char* const U[20] = {"zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze", "doze", "treze",
                                       "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove"};
     static const char* const T[10] = {"", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"};

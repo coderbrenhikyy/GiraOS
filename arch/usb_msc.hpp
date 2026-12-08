@@ -82,6 +82,8 @@ public:
         // Extrai vendor (8..15) + product (16..31)
         size_t k = 0;
         for (int i = 8; i < 32 && k + 1 < sizeof(model_); ++i) {
+            // fabricante com 8 letras (sem espaco final): separa do produto
+            if (i == 16 && k && model_[k - 1] != ' ' && k + 1 < sizeof(model_)) model_[k++] = ' ';
             char c = (inq[i] >= 32 && inq[i] < 127) ? static_cast<char>(inq[i]) : ' ';
             if (c == ' ' && (k == 0 || model_[k - 1] == ' ')) continue;
             model_[k++] = c;

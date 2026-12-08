@@ -433,7 +433,9 @@ inline void save_text(const Song& s, kbuf& b) {
 // Leitura tolerante: linhas invalidas sao ignoradas e todo valor e limitado.
 inline bool load_text(const char* txt, size_t n, Song& s) {
     if (!txt || n < 9 || !kstd::starts_with(txt, "estudio 1")) return false;
-    s = Song{};
+    kstd::strcpy_safe(s.name, "Minha música", sizeof(s.name));
+    s.bpm = 112; s.bars = 4; s.master = 0.85f; s.rev_size = 0.65f; s.dly_beats = 0.75f; s.dly_fb = 0.35f; s.ntracks = 0;
+    for (int ti = 0; ti < MAX_TRACKS; ++ti) s.tracks[ti] = Track{};
     size_t i = 0;
     char line[400];
     while (i < n) {

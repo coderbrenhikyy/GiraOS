@@ -16,6 +16,9 @@
 #ifndef _MM_MALLOC_H_INCLUDED
 #define _MM_MALLOC_H_INCLUDED 1
 #endif
+#ifndef __MM_MALLOC_H
+#define __MM_MALLOC_H 1
+#endif
 #include <emmintrin.h>
 #include <tmmintrin.h>
 #include <wmmintrin.h>
@@ -120,14 +123,19 @@ struct Aes {
         return true;
     }
 
+    void clear() noexcept {
+        secure_zero(rk, sizeof(rk));
+        rounds = 0;
+    }
+
     static inline uint8_t xt(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ ((x >> 7) * 0x1bu)); }
 
     // Caminho 100% software em tempo constante (ARM64, ARMv7, RISC-V e x86_64 sem AES-NI).
     void encrypt_sw(const uint8_t in[16], uint8_t out[16]) const {
         uint8_t s[16];
         for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ (rk[i / 4] >> (24 - 8 * (i % 4))));
+        uint8_t t[16]{};
         for (int r = 1; r <= rounds; ++r) {
-            uint8_t t[16];
             for (int c = 0; c < 4; ++c)
                 for (int row = 0; row < 4; ++row)
                     t[4 * c + row] = ct_sbox(s[4 * ((c + row) % 4) + row]);
@@ -144,15 +152,16 @@ struct Aes {
             for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(t[i] ^ (rk[4 * r + i / 4] >> (24 - 8 * (i % 4))));
         }
         memcpy(out, s, 16);
-        wipe(s, sizeof(s));
+        secure_zero(t, sizeof(t));
+        secure_zero(s, sizeof(s));
     }
 
     // Decifragem AES em software 100% tempo constante (para CBC, RFC 3394 Key Unwrap, HLS AES-128).
     void decrypt_sw(const uint8_t in[16], uint8_t out[16]) const {
         uint8_t s[16];
         for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ (rk[4 * rounds + i / 4] >> (24 - 8 * (i % 4))));
+        uint8_t t[16]{};
         for (int r = rounds - 1; r >= 0; --r) {
-            uint8_t t[16];
             for (int c = 0; c < 4; ++c)
                 for (int row = 0; row < 4; ++row)
                     t[4 * ((c + row) % 4) + row] = ct_inv_sbox(s[4 * c + row]);
@@ -170,19 +179,17 @@ struct Aes {
             }
         }
         memcpy(out, s, 16);
-        wipe(s, sizeof(s));
+        secure_zero(t, sizeof(t));
+        secure_zero(s, sizeof(s));
     }
 
 #if defined(GIRA_X86_CRYPTO)
     static inline __m128i load_rk_ni(const uint32_t* w) {
-        uint8_t b[16];
-        for (int i = 0; i < 4; ++i) {
-            b[4 * i + 0] = static_cast<uint8_t>(w[i] >> 24);
-            b[4 * i + 1] = static_cast<uint8_t>(w[i] >> 16);
-            b[4 * i + 2] = static_cast<uint8_t>(w[i] >> 8);
-            b[4 * i + 3] = static_cast<uint8_t>(w[i]);
-        }
-        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+        return _mm_set_epi32(
+            static_cast<int>(__builtin_bswap32(w[3])),
+            static_cast<int>(__builtin_bswap32(w[2])),
+            static_cast<int>(__builtin_bswap32(w[1])),
+            static_cast<int>(__builtin_bswap32(w[0])));
     }
 
     __attribute__((target("aes,sse2"))) void encrypt_ni(const uint8_t in[16], uint8_t out[16]) const {
@@ -222,8 +229,9 @@ struct Aes {
                 n = 0;
             }
         }
-        wipe(ks, sizeof(ks));
-        wipe(k, sizeof(k));
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
+        secure_zero(k, sizeof(k));
     }
 #elif defined(GIRA_ARM64_CRYPTO)
     static inline uint8x16_t load_rk_arm64(const uint32_t* w) {
@@ -276,8 +284,9 @@ struct Aes {
                 n = 0;
             }
         }
-        wipe(ks, sizeof(ks));
-        wipe(k, sizeof(k));
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
+        secure_zero(k, sizeof(k));
     }
 #endif
 
@@ -548,7 +557,8 @@ struct AesGcm {
             for (size_t i = 0; i < take; ++i) out[i] = static_cast<uint8_t>(in[i] ^ ks[i]);
             in += take; out += take; n -= take;
         }
-        wipe(ks, sizeof(ks));
+        secure_zero(cb, sizeof(cb));
+        secure_zero(ks, sizeof(ks));
     }
 
     static void tag_of(const Aes& a, const uint8_t j0[16], const uint8_t* aad, size_t alen, const uint8_t* ct, size_t clen, uint8_t tag[16]) {
@@ -564,9 +574,11 @@ struct AesGcm {
         uint8_t ek[16];
         a.encrypt(j0, ek);
         for (int i = 0; i < 16; ++i) tag[i] = static_cast<uint8_t>(y[i] ^ ek[i]);
-        wipe(h, sizeof(h));
-        wipe(&tab, sizeof(tab));
-        wipe(ek, sizeof(ek));
+        secure_zero(h, sizeof(h));
+        secure_zero(y, sizeof(y));
+        secure_zero(lens, sizeof(lens));
+        secure_zero(&tab, sizeof(tab));
+        secure_zero(ek, sizeof(ek));
     }
     static void j0_of(const uint8_t iv[12], uint8_t j0[16]) { memcpy(j0, iv, 12); j0[12] = j0[13] = j0[14] = 0; j0[15] = 1; }
 
@@ -577,7 +589,8 @@ struct AesGcm {
         j0_of(iv, j0);
         ctr(a, j0, pt, out, n);
         tag_of(a, j0, aad, alen, out, n, out + n);
-        wipe(&a, sizeof(a));
+        secure_zero(j0, sizeof(j0));
+        secure_zero(&a, sizeof(a));
         return true;
     }
     static bool open(const uint8_t* key, size_t klen, const uint8_t iv[12], const uint8_t* aad, size_t alen, const uint8_t* in, size_t n, uint8_t* out) {
@@ -590,7 +603,9 @@ struct AesGcm {
         tag_of(a, j0, aad, alen, in, clen, tag);
         bool ok = ct_equal(tag, in + clen, 16);
         if (ok) ctr(a, j0, in, out, clen);
-        wipe(&a, sizeof(a));
+        secure_zero(j0, sizeof(j0));
+        secure_zero(tag, sizeof(tag));
+        secure_zero(&a, sizeof(a));
         return ok;
     }
 };
@@ -599,21 +614,19 @@ struct AesGcm {
 struct AesCbc {
     static bool encrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
                         const uint8_t* pt, size_t n, uint8_t* out, size_t* out_len = nullptr, bool pkcs7 = false) {
+        if (!pkcs7 && (n % 16) != 0) return false;
         Aes a;
         if (!a.set_key(key, klen)) return false;
-        if (!pkcs7 && (n % 16) != 0) return false;
-        uint8_t prev[16];
+        uint8_t prev[16], blk[16]{};
         memcpy(prev, iv, 16);
         size_t full = (n / 16) * 16;
         for (size_t off = 0; off < full; off += 16) {
-            uint8_t blk[16];
             for (int i = 0; i < 16; ++i) blk[i] = static_cast<uint8_t>(pt[off + i] ^ prev[i]);
             a.encrypt(blk, out + off);
             memcpy(prev, out + off, 16);
         }
         size_t total = full;
         if (pkcs7) {
-            uint8_t blk[16];
             size_t rem = n - full;
             uint8_t pad = static_cast<uint8_t>(16 - rem);
             for (size_t i = 0; i < rem; ++i) blk[i] = pt[full + i];
@@ -623,6 +636,7 @@ struct AesCbc {
             total = full + 16;
         }
         if (out_len) *out_len = total;
+        wipe(blk, sizeof(blk));
         wipe(&a, sizeof(a));
         wipe(prev, sizeof(prev));
         return true;
@@ -633,15 +647,15 @@ struct AesCbc {
         if (n == 0 || (n % 16) != 0) return false;
         Aes a;
         if (!a.set_key(key, klen)) return false;
-        uint8_t prev[16], cur[16];
+        uint8_t prev[16], cur[16], dec[16]{};
         memcpy(prev, iv, 16);
         for (size_t off = 0; off < n; off += 16) {
             memcpy(cur, ct + off, 16); // permite in-place (out == ct)
-            uint8_t dec[16];
             a.decrypt(cur, dec);
             for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
             memcpy(prev, cur, 16);
         }
+        wipe(dec, sizeof(dec));
         wipe(&a, sizeof(a));
         wipe(prev, sizeof(prev));
         wipe(cur, sizeof(cur));
@@ -654,7 +668,10 @@ struct AesCbc {
                 uint8_t mask = static_cast<uint8_t>(0u - static_cast<uint8_t>(i < check_n));
                 bad |= static_cast<uint8_t>((out[n - 1 - i] ^ pad) & mask);
             }
-            if (bad) return false;
+            if (bad) {
+                wipe(out, n);
+                return false;
+            }
             total = n - pad;
         }
         if (out_len) *out_len = total;

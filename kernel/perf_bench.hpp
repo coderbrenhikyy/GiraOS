@@ -8,6 +8,7 @@
 // o que decide se o MINIMO aguenta o pipeline de foto.
 #pragma once
 #include "../include/types.hpp"  // [INTEGRACAO-M3/fusao] ver perf_profiler.hpp; memcpy e o do kernel (types.hpp)
+#include "../arch/hash_accel.hpp"  // [FASE2-R2 dedup Nota 7] CRC-32/IEEE canonico
 
 namespace perf {
 
@@ -230,18 +231,18 @@ inline uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h) {
     return h;
 }
 
+// [FASE2-R2 dedup Nota 7] Tabela e rotina delegam ao CRC-32/IEEE canonico
+// (`arch/hash_accel.hpp`, tabelas constexpr). `crc32()` continua o
+// algoritmo escalar byte-a-byte por tabela — o numero de continuidade
+// "IEEE escalar (tabela, v2.1)" dos benchmarks; `t` e mantido por
+// compatibilidade de API e preenchido a partir da tabela canonica.
 inline void crc32_tabela(uint32_t t[256]) {
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
-    }
+    for (uint32_t i = 0; i < 256; ++i) t[i] = hashaccel::IEEE_TABLES.t[0][i];
 }
 
 inline uint32_t crc32(const uint8_t* p, size_t n, const uint32_t t[256]) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
+    (void)t;
+    return hashaccel::crc32_ieee_byte_update(0, p, n);
 }
 
 }  // namespace perf

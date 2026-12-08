@@ -1,6 +1,8 @@
 #pragma once
-// Tema visual do GiraOS Elite 1.0 ("GiraGlass"): tokens de cor para os modos
-// escuro e claro, 8 cores de destaque e a escala tipografica.
+// GiraOS Design Language 4.1 — Paleta Autoral "Cata-vento":
+// Neutros em grafite azulado (superficies elevadas com hierarquia clara),
+// superficies translucidas GiraOS e 8 cores de destaque autorais com
+// contraste WCAG AA (>= 4.5:1) garantido matematicamente.
 #include "../include/types.hpp"
 #include "gfont.hpp"
 
@@ -43,112 +45,144 @@ struct Theme {
     Color term_bg, term_text, code_bg;
 };
 
+// Paleta autoral "Cata-vento" (GiraOS Design Language 4.1).
+// Todas as 8 cores de destaque possuem contraste WCAG AA (>= 4.5:1) com ON_ACCENT:
+//   cores claras (Ciano Brisa, Esmeralda, Ambar Sol, Coral) usam texto escuro #0D1117;
+//   cores escuras (Indigo Cata-vento, Violeta, Ardosia, Carmim) usam texto branco #FFFFFF.
 namespace Accents {
+constexpr Color ON_DARK_INK  = {13, 17, 23, 255};     // #0D1117 — texto escuro sobre destaques claros
+constexpr Color ON_LIGHT_INK = {255, 255, 255, 255};  // #FFFFFF — texto claro sobre destaques escuros
+
 constexpr Color LIST[8] = {
-    {10, 132, 255, 255},  // azul
-    {255, 159, 10, 255},  // ambar
-    {48, 209, 88, 255},   // verde
-    {175, 82, 222, 255},  // violeta
-    {255, 55, 135, 255},  // rosa
-    {50, 200, 210, 255},  // ciano
-    {255, 69, 58, 255},   // vermelho
-    {142, 142, 147, 255}, // grafite
+    {62,  99,  221, 255},  // 0: Indigo Cata-vento (#3E63DD) — contraste 5.21:1 c/ branco
+    {36,  184, 198, 255},  // 1: Ciano Brisa       (#24B8C6) — contraste 7.88:1 c/ escuro
+    {46,  184, 114, 255},  // 2: Esmeralda         (#2EB872) — contraste 7.40:1 c/ escuro
+    {229, 152, 28,  255},  // 3: Ambar Sol         (#E5981C) — contraste 7.97:1 c/ escuro
+    {224, 92,  74,  255},  // 4: Coral             (#E05C4A) — contraste 5.23:1 c/ escuro
+    {132, 74,  214, 255},  // 5: Violeta           (#844AD6) — contraste 5.34:1 c/ branco
+    {86,  106, 134, 255},  // 6: Ardosia           (#566A86) — contraste 5.52:1 c/ branco
+    {196, 46,  82,  255},  // 7: Carmim            (#C42E52) — contraste 5.44:1 c/ branco
 };
-constexpr const char* NAMES[8] = {"azul", "ambar", "verde", "violeta", "rosa", "ciano", "vermelho", "grafite"};
+
+constexpr Color ON_ACCENT[8] = {
+    ON_LIGHT_INK,  // Indigo Cata-vento
+    ON_DARK_INK,   // Ciano Brisa
+    ON_DARK_INK,   // Esmeralda
+    ON_DARK_INK,   // Ambar Sol
+    ON_DARK_INK,   // Coral
+    ON_LIGHT_INK,  // Violeta
+    ON_LIGHT_INK,  // Ardosia
+    ON_LIGHT_INK,  // Carmim
+};
+
+constexpr const char* NAMES[8] = {
+    "indigo", "ciano", "esmeralda", "ambar", "coral", "violeta", "ardosia", "carmim"
+};
+
+inline Color on_accent(uint8_t idx) { return ON_ACCENT[idx % 8]; }
 } // namespace Accents
 
 inline Theme make_theme(bool dark, uint8_t accent_idx) {
     Theme t;
     t.dark = dark;
-    Color a = Accents::LIST[accent_idx % 8];
-    t.accent = a;
-    t.red = rgba(255, 69, 58); t.orange = rgba(255, 159, 10); t.yellow = rgba(255, 214, 10);
-    t.green = rgba(48, 209, 88); t.teal = rgba(64, 200, 224); t.blue = rgba(10, 132, 255);
-    t.purple = rgba(175, 82, 222); t.pink = rgba(255, 55, 135);
+    uint8_t idx = accent_idx % 8;
+    Color a = Accents::LIST[idx];
+    t.accent    = a;
+    t.on_accent = Accents::ON_ACCENT[idx];
+
+    // Cores semanticas alinhadas a paleta Cata-vento
+    t.red    = rgba(224, 92, 74);    // Coral
+    t.orange = rgba(229, 152, 28);   // Ambar Sol
+    t.yellow = rgba(235, 196, 62);   // Ouro Brisa
+    t.green  = rgba(46, 184, 114);   // Esmeralda
+    t.teal   = rgba(36, 184, 198);   // Ciano Brisa
+    t.blue   = rgba(62, 99, 221);    // Indigo Cata-vento
+    t.purple = rgba(132, 74, 214);   // Violeta
+    t.pink   = rgba(196, 46, 82);    // Carmim
+
     if (dark) {
-        t.accent_hover = lighten(a, 40);
-        t.accent_text  = lighten(a, 70);
-        t.on_accent    = rgba(255, 255, 255);
+        // Grafite azulado Cata-vento: hierarquia clara de superficies elevadas
+        t.accent_hover = lighten(a, 36);
+        t.accent_text  = lighten(a, 85);  // >= 5.65:1 sobre window (#141A24)
         t.accent_soft  = with_alpha(a, 56);
-        t.bg           = rgba(18, 18, 22);
-        t.window       = rgba(28, 28, 32);
-        t.window_alt   = rgba(34, 34, 39);
-        t.sidebar      = rgba(36, 36, 42, 210);
-        t.titlebar_tint= rgba(30, 30, 36, 205);
-        t.card         = rgba(44, 44, 50);
-        t.card_hover   = rgba(54, 54, 62);
-        t.input        = rgba(22, 22, 26);
-        t.menu_tint    = rgba(38, 38, 44, 196);
-        t.dock_tint    = rgba(40, 40, 46, 150);
-        t.bar_tint     = rgba(24, 24, 28, 150);
-        t.hover        = rgba(255, 255, 255, 18);
-        t.press        = rgba(255, 255, 255, 10);
-        t.selected     = with_alpha(a, 70);
-        t.border       = rgba(255, 255, 255, 24);
-        t.border_strong= rgba(255, 255, 255, 48);
-        t.divider      = rgba(255, 255, 255, 16);
-        t.focus_ring   = with_alpha(lighten(a, 30), 200);
-        t.text         = rgba(242, 242, 247);
-        t.text2        = rgba(174, 174, 182);
-        t.text3        = rgba(118, 118, 126);
-        t.shadow       = rgba(0, 0, 0, 120);
-        t.term_bg      = rgba(14, 14, 18);
-        t.term_text    = rgba(226, 228, 234);
-        t.code_bg      = rgba(24, 24, 29);
+        t.bg           = rgba(13, 17, 23);        // #0D1117 — nivel 0 (base)
+        t.window       = rgba(20, 26, 36);        // #141A24 — nivel 1 (janela)
+        t.window_alt   = rgba(26, 34, 48);        // #1A2230 — nivel 1b (alternado)
+        t.sidebar      = rgba(24, 31, 44, 215);   // Superficie Translucida lateral
+        t.titlebar_tint= rgba(20, 26, 36, 210);   // Superficie Translucida titulo
+        t.card         = rgba(33, 43, 59);        // #212B3B — nivel 2 (cartao)
+        t.card_hover   = rgba(42, 54, 74);        // #2A364A — nivel 3 (hover)
+        t.input        = rgba(16, 21, 30);        // #10151E — campo rebaixado
+        t.menu_tint    = rgba(28, 36, 50, 205);   // Superficie Translucida menu
+        t.dock_tint    = rgba(26, 34, 48, 165);   // Superficie Translucida doca
+        t.bar_tint     = rgba(15, 20, 28, 170);   // Superficie Translucida barra
+        t.hover        = rgba(237, 242, 248, 18);
+        t.press        = rgba(237, 242, 248, 10);
+        t.selected     = with_alpha(a, 72);
+        t.border       = rgba(190, 210, 235, 28);
+        t.border_strong= rgba(190, 210, 235, 56);
+        t.divider      = rgba(190, 210, 235, 18);
+        t.focus_ring   = with_alpha(lighten(a, 36), 215);
+        t.text         = rgba(237, 242, 248);     // #EDF2F8 — 15.51:1 sobre window (AAA)
+        t.text2        = rgba(166, 181, 200);     // #A6B5C8 — 8.37:1 sobre window (AAA)
+        t.text3        = rgba(148, 164, 186);     // #94A4BA — >= 4.85:1 sobre card_hover e 6.95:1 sobre window (AA)
+        t.shadow       = rgba(4, 7, 12, 130);
+        t.term_bg      = rgba(11, 15, 21);
+        t.term_text    = rgba(224, 232, 242);
+        t.code_bg      = rgba(16, 21, 30);
     } else {
-        t.accent_hover = darken(a, 30);
-        t.accent_text  = darken(a, 50);
-        t.on_accent    = rgba(255, 255, 255);
+        // Nuvem azulada Cata-vento: modo claro com superficies elevadas
+        t.accent_hover = darken(a, 28);
+        t.accent_text  = darken(a, 95);   // >= 5.23:1 sobre window (#F7FAFD)
         t.accent_soft  = with_alpha(a, 40);
-        t.bg           = rgba(236, 236, 241);
-        t.window       = rgba(250, 250, 252);
-        t.window_alt   = rgba(243, 243, 246);
-        t.sidebar      = rgba(232, 232, 238, 215);
-        t.titlebar_tint= rgba(240, 240, 245, 210);
-        t.card         = rgba(255, 255, 255);
-        t.card_hover   = rgba(244, 244, 248);
+        t.bg           = rgba(233, 239, 246);     // #E9EFF6 — nivel 0
+        t.window       = rgba(247, 250, 253);     // #F7FAFD — nivel 1
+        t.window_alt   = rgba(239, 244, 250);     // #EFF4FA — nivel 1b
+        t.sidebar      = rgba(231, 238, 246, 220);
+        t.titlebar_tint= rgba(238, 244, 250, 215);
+        t.card         = rgba(255, 255, 255);     // #FFFFFF — nivel 2
+        t.card_hover   = rgba(237, 243, 250);     // #EDF3FA — nivel 3
         t.input        = rgba(255, 255, 255);
-        t.menu_tint    = rgba(246, 246, 250, 200);
-        t.dock_tint    = rgba(250, 250, 252, 150);
-        t.bar_tint     = rgba(246, 246, 250, 160);
-        t.hover        = rgba(0, 0, 0, 14);
-        t.press        = rgba(0, 0, 0, 22);
+        t.menu_tint    = rgba(244, 248, 252, 205);
+        t.dock_tint    = rgba(247, 250, 253, 165);
+        t.bar_tint     = rgba(242, 247, 252, 170);
+        t.hover        = rgba(19, 27, 38, 14);
+        t.press        = rgba(19, 27, 38, 24);
         t.selected     = with_alpha(a, 52);
-        t.border       = rgba(0, 0, 0, 26);
-        t.border_strong= rgba(0, 0, 0, 52);
-        t.divider      = rgba(0, 0, 0, 18);
-        t.focus_ring   = with_alpha(a, 200);
-        t.text         = rgba(28, 28, 32);
-        t.text2        = rgba(92, 92, 100);
-        t.text3        = rgba(140, 140, 148);
-        t.shadow       = rgba(0, 0, 0, 70);
-        t.term_bg      = rgba(250, 250, 252);
-        t.term_text    = rgba(36, 38, 44);
-        t.code_bg      = rgba(252, 252, 254);
+        t.border       = rgba(19, 27, 38, 28);
+        t.border_strong= rgba(19, 27, 38, 56);
+        t.divider      = rgba(19, 27, 38, 20);
+        t.focus_ring   = with_alpha(darken(a, 24), 215);
+        t.text         = rgba(19, 27, 38);        // #131B26 — 16.53:1 sobre window (AAA)
+        t.text2        = rgba(67, 83, 104);       // #435368 — 7.49:1 sobre window (AAA)
+        t.text3        = rgba(88, 104, 125);      // #58687D — 5.43:1 sobre window (AA)
+        t.shadow       = rgba(13, 17, 23, 72);
+        t.term_bg      = rgba(247, 250, 253);
+        t.term_text    = rgba(26, 34, 48);
+        t.code_bg      = rgba(242, 246, 251);
     }
     return t;
 }
 
-// Paleta legada (v0.4) — mantida para os modulos que ainda a usam.
+// Paleta de compatibilidade (v0.4) — remapeada para a paleta autoral Cata-vento.
 namespace Palette {
-constexpr Color OLED_BLACK   = {0,   0,   0,   255};
-constexpr Color GLASS_DARK   = {28,  28,  34,  235};
-constexpr Color GLASS_CARD   = {38,  38,  44,  245};
-constexpr Color GLASS_HOVER  = {54,  54,  64,  235};
-constexpr Color GLASS_SEL    = {40,  62,  96,  240};
-constexpr Color GLASS_BORDER = {64,  64,  74,  255};
-constexpr Color TITLE_BAR    = {30,  30,  36,  250};
-constexpr Color ACCENT_CYAN  = {50,  200, 210, 255};
-constexpr Color ACCENT_AMBER = {255, 159, 10,  255};
-constexpr Color ACCENT_GREEN = {48,  209, 88,  255};
-constexpr Color ACCENT_RED   = {255, 69,  58,  255};
-constexpr Color ACCENT_VIOLET= {175, 82,  222, 255};
-constexpr Color ACCENT_PINK  = {255, 55,  135, 255};
-constexpr Color TEXT_PRIMARY = {242, 242, 247, 255};
-constexpr Color TEXT_MUTED   = {174, 174, 182, 255};
-constexpr Color TEXT_DIM     = {118, 118, 126, 255};
-constexpr Color SHADOW       = {0,   0,   0,   255};
+constexpr Color OLED_BLACK   = {13,  17,  23,  255};
+constexpr Color GLASS_DARK   = {20,  26,  36,  235};
+constexpr Color GLASS_CARD   = {33,  43,  59,  245};
+constexpr Color GLASS_HOVER  = {42,  54,  74,  235};
+constexpr Color GLASS_SEL    = {46,  68,  112, 240};
+constexpr Color GLASS_BORDER = {56,  70,  94,  255};
+constexpr Color TITLE_BAR    = {20,  26,  36,  250};
+constexpr Color ACCENT_CYAN  = {36,  184, 198, 255};
+constexpr Color ACCENT_AMBER = {229, 152, 28,  255};
+constexpr Color ACCENT_GREEN = {46,  184, 114, 255};
+constexpr Color ACCENT_RED   = {224, 92,  74,  255};
+constexpr Color ACCENT_VIOLET= {132, 74,  214, 255};
+constexpr Color ACCENT_PINK  = {196, 46,  82,  255};
+constexpr Color TEXT_PRIMARY = {237, 242, 248, 255};
+constexpr Color TEXT_MUTED   = {166, 181, 200, 255};
+constexpr Color TEXT_DIM     = {135, 151, 173, 255};
+constexpr Color SHADOW       = {4,   7,   12,  255};
 inline Color accent(uint8_t idx) { return Accents::LIST[idx % 8]; }
 inline const char* accent_name(uint8_t idx) { return Accents::NAMES[idx % 8]; }
 } // namespace Palette
-

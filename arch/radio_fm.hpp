@@ -149,6 +149,62 @@ inline bool rds_feed(RdsState& st, const uint8_t g[8]) {
 
 inline bool rds_ps_complete(const RdsState& st) { return st.ps_mask == 0x0F; }
 
+// [FASE 1.1 v2.3] Estrutura de array segura para grupos RDS decodificados (sem heap).
+struct RdsGroup {
+    uint16_t pi = 0;
+    uint8_t  group_type = 0;   // 0..15
+    bool     version_b = false;
+    uint8_t  pty = 0;
+    uint8_t  seg_idx = 0;
+    char     chars[5]{};       // ate 4 bytes ASCII filtrados + NUL
+    uint8_t  nchars = 0;
+};
+
+inline bool rds_parse_group(const uint8_t* g, size_t len, RdsGroup& out) {
+    out = RdsGroup{};
+    if (!g || len < 8) return false;
+    uint16_t a = static_cast<uint16_t>((g[0] << 8) | g[1]);
+    uint16_t b = static_cast<uint16_t>((g[2] << 8) | g[3]);
+    uint16_t c = static_cast<uint16_t>((g[4] << 8) | g[5]);
+    uint16_t d = static_cast<uint16_t>((g[6] << 8) | g[7]);
+    out.pi = a;
+    out.group_type = static_cast<uint8_t>((b >> 12) & 0x0F);
+    out.version_b  = ((b >> 11) & 1u) != 0;
+    out.pty        = static_cast<uint8_t>((b >> 5) & 0x1F);
+    auto clean = [](uint8_t ch) -> char { return (ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : ' '; };
+    if (out.group_type == 0) {
+        out.seg_idx = static_cast<uint8_t>(b & 0x03);
+        out.chars[0] = clean(static_cast<uint8_t>((d >> 8) & 0xFF));
+        out.chars[1] = clean(static_cast<uint8_t>(d & 0xFF));
+        out.chars[2] = '\0';
+        out.nchars = 2;
+        return true;
+    }
+    if (out.group_type == 2 && !out.version_b) {
+        out.seg_idx = static_cast<uint8_t>(b & 0x0F);
+        out.chars[0] = clean(static_cast<uint8_t>((c >> 8) & 0xFF));
+        out.chars[1] = clean(static_cast<uint8_t>(c & 0xFF));
+        out.chars[2] = clean(static_cast<uint8_t>((d >> 8) & 0xFF));
+        out.chars[3] = clean(static_cast<uint8_t>(d & 0xFF));
+        out.chars[4] = '\0';
+        out.nchars = 4;
+        return true;
+    }
+    return false;
+}
+
+struct RdsRing {
+    static constexpr size_t CAP = 32;
+    RdsGroup items[CAP]{};
+    size_t   count = 0;
+    bool push(const RdsGroup& rg) {
+        if (count >= CAP) return false;
+        items[count++] = rg;
+        return true;
+    }
+    void clear() { count = 0; }
+};
+
 // ------------------------------------------------------------- backend
 // Fronteira com o hardware. O backend real (Si470x via I2C/USB, RDS por
 // hardware, PCM para o Sink) nao existe nesta entrega.

@@ -1,5 +1,6 @@
 #pragma once
 #include "vfs.hpp"
+#include "../arch/hash_accel.hpp"  // [FASE2-R2 dedup Nota 7] CRC-32/IEEE canonico
 
 // GiraOS Elite 1.0 — reconhecimento universal de arquivos e descompactadores
 // nativos: DEFLATE (RFC 1951), ZIP (diretorio central), GZIP (RFC 1952),
@@ -17,23 +18,14 @@ inline void archive_lock_acquire(uint32_t& lk) {
 }
 inline void archive_lock_release(uint32_t& lk) { __atomic_store_n(&lk, 0u, __ATOMIC_RELEASE); }
 
+// [FASE2-R2 dedup Nota 7] CRC-32/IEEE canonico em `arch/hash_accel.hpp`
+// (`hashaccel::crc32_ieee_update`: tabelas constexpr, sem estado estatico
+// mutavel — elimina a tabela preguicosa + spinlock A-07 que havia aqui).
+// Mesma convencao de estado acumulado (0 no inicio) e mesmos valores bit
+// a bit. (Os helpers archive_lock_* ficam: o Inflater os usa nas tabelas
+// de Huffman, abaixo.)
 inline uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
-    static uint32_t table[256];
-    static uint32_t lk = 0;
-    static bool ready = false;
-    archive_lock_acquire(lk);
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-        ready = true;
-    }
-    archive_lock_release(lk);
-    crc = ~crc;
-    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return ~crc;
+    return hashaccel::crc32_ieee_update(crc, p, n);
 }
 inline uint32_t crc32(const void* p, size_t n) { return crc32_update(0, static_cast<const uint8_t*>(p), n); }
 
@@ -215,7 +207,7 @@ private:
     const char* err_ = nullptr;
 };
 
-constexpr size_t MAX_OUTPUT = 512ULL << 20;
+constexpr size_t MAX_OUTPUT = 64ULL << 20;
 
 inline bool inflate(const uint8_t* in, size_t len, kbuf& out, const char** err = nullptr, size_t limit = MAX_OUTPUT) {
     Inflater f;
@@ -510,8 +502,12 @@ inline bool list_zip(const uint8_t* d, size_t n, Listing& L) {
         e.is_dir = nl > 0 && e.name[nl - 1] == '/';
         if (e.is_dir) e.name[nl - 1] = 0;
         // em 64 bits: com 'local' perto de 4 GiB a soma em 32 bits dava a volta e passava no teste
-        if (static_cast<uint64_t>(local) + 30 <= n && le32(d + local) == 0x04034b50) e.data_off = static_cast<uint64_t>(local) + 30 + le16(d + local + 26) + le16(d + local + 28);
-        e.supported = !(flags & 1) && (e.method == 0 || e.method == 8) && e.data_off + e.packed <= n;
+        bool local_ok = false;
+        if (static_cast<uint64_t>(local) + 30 <= n && le32(d + local) == 0x04034b50) {
+            e.data_off = static_cast<uint64_t>(local) + 30 + le16(d + local + 26) + le16(d + local + 28);
+            local_ok = e.data_off <= n && e.packed <= n - e.data_off;
+        }
+        e.supported = local_ok && !(flags & 1) && (e.method == 0 || e.method == 8);
         L.entries.push(e);
         p += 46 + nlen + xlen + clen;
     }
@@ -603,21 +599,36 @@ inline bool list_rar5(const uint8_t* d, size_t n, Listing& L) {
         if (!rar_vint(d, n, hs, hsize) || hsize > n - hs) { L.error = "cabecalho RAR5 truncado"; return false; }   // sem somar: hsize vem de 64 bits
         if (crc32(d + p + 4, (hs - (p + 4)) + hsize) != crc) { L.error = "CRC de cabecalho RAR5 invalido"; return false; }
         size_t q = hs, hend = hs + hsize;
-        uint64_t type, hflags, extra = 0, dsize = 0;
-        rar_vint(d, hend, q, type);
-        rar_vint(d, hend, q, hflags);
-        if (hflags & 1) rar_vint(d, hend, q, extra);
-        if (hflags & 2) rar_vint(d, hend, q, dsize);
+        uint64_t type = 0, hflags = 0, extra = 0, dsize = 0;
+        if (!rar_vint(d, hend, q, type) || !rar_vint(d, hend, q, hflags) ||
+            ((hflags & 1) && !rar_vint(d, hend, q, extra)) ||
+            ((hflags & 2) && !rar_vint(d, hend, q, dsize))) {
+            L.error = "cabecalho RAR5 truncado";
+            return false;
+        }
         if (type == 2) {
-            uint64_t fflags, usize, attr, comp, host, nlen;
-            rar_vint(d, hend, q, fflags); rar_vint(d, hend, q, usize); rar_vint(d, hend, q, attr);
-            if (fflags & 2) q += 4;
+            uint64_t fflags = 0, usize = 0, attr = 0, comp = 0, host = 0, nlen = 0;
+            if (!rar_vint(d, hend, q, fflags) || !rar_vint(d, hend, q, usize) || !rar_vint(d, hend, q, attr)) {
+                L.error = "cabecalho RAR5 truncado";
+                return false;
+            }
+            if (fflags & 2) {
+                if (q + 4 > hend) { L.error = "cabecalho RAR5 truncado"; return false; }
+                q += 4;
+            }
             uint32_t fcrc = 0;
-            if (fflags & 4) { if (q + 4 > hend) { L.error = "cabecalho RAR5 truncado"; return false; } fcrc = le32(d + q); q += 4; }
-            rar_vint(d, hend, q, comp); rar_vint(d, hend, q, host); rar_vint(d, hend, q, nlen);
+            if (fflags & 4) {
+                if (q + 4 > hend) { L.error = "cabecalho RAR5 truncado"; return false; }
+                fcrc = le32(d + q);
+                q += 4;
+            }
+            if (!rar_vint(d, hend, q, comp) || !rar_vint(d, hend, q, host) || !rar_vint(d, hend, q, nlen) || nlen > hend - q) {
+                L.error = "cabecalho RAR5 truncado";
+                return false;
+            }
             Entry e{};
             size_t take = kstd::min_u64(nlen, sizeof(e.name) - 1);
-            if (q + take <= hend) memcpy(e.name, d + q, take);
+            memcpy(e.name, d + q, take);
             e.name[take] = 0;
             normalize_name(e.name);
             e.is_dir = fflags & 1;
@@ -800,6 +811,9 @@ inline bool normalize_archive_relpath(const char* raw, char* out, size_t cap, bo
     return is_safe_archive_path(out);
 }
 
+constexpr uint32_t MAX_EXTRACT_ENTRIES = 4096;
+constexpr uint64_t MAX_EXTRACT_TOTAL_BYTES = 64ULL << 20;
+
 // Extrai tudo para `dest` no OmniFS, recriando a hierarquia sem permitir escapes.
 inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const uint8_t* d, size_t n) {
     ExtractResult r;
@@ -810,6 +824,11 @@ inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const u
     if (!list_any(name, d, n, L, scratch, base, blen)) { r.last_error = L.error; ++r.failed; L.release(); scratch.release(); return r; }
     kbuf out;
     for (size_t i = 0; i < L.entries.size; ++i) {
+        if (i >= MAX_EXTRACT_ENTRIES || r.files + r.dirs >= MAX_EXTRACT_ENTRIES) {
+            ++r.failed;
+            r.last_error = "limite de entradas na extracao excedido";
+            break;
+        }
         const Entry& e = L.entries[i];
         char dir[256], leaf[64];
         bool is_root_self = false;
@@ -829,18 +848,42 @@ inline ExtractResult extract_all(OmniFS& fs, int dest, const char* name, const u
         else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
         if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.failed; r.last_error = "nome invalido"; continue; }
         if (e.is_dir) {
-            if (fs.find_child(parent, leaf) < 0) fs.create(parent, leaf, true);
+            int existing = fs.find_child(parent, leaf);
+            if (existing < 0) {
+                if (fs.create(parent, leaf, true) < 0) { ++r.failed; r.last_error = "falha ao criar pasta no OmniFS"; continue; }
+            } else if (!fs.node(existing).is_dir) {
+                ++r.failed; r.last_error = "conflito entre arquivo e pasta"; continue;
+            }
             ++r.dirs;
             continue;
         }
+        if (e.size > MAX_EXTRACT_TOTAL_BYTES || r.bytes > MAX_EXTRACT_TOTAL_BYTES - e.size) {
+            ++r.failed;
+            r.last_error = "limite total de extracao excedido";
+            break;
+        }
         out.clear();
         const char* err = nullptr;
-        if (L.kind == Kind::GZIP) out.append(base, blen);
-        else if (!extract_entry(base, blen, L.kind, e, out, &err)) { ++r.failed; r.last_error = err; continue; }
+        if (L.kind == Kind::GZIP) {
+            if (blen > MAX_EXTRACT_TOTAL_BYTES || r.bytes > MAX_EXTRACT_TOTAL_BYTES - blen) {
+                ++r.failed; r.last_error = "limite total de extracao excedido"; break;
+            }
+            if (!out.append(base, blen)) { ++r.failed; r.last_error = "sem memoria"; continue; }
+        } else if (!extract_entry(base, blen, L.kind, e, out, &err)) {
+            ++r.failed; r.last_error = err; continue;
+        }
+        if (out.size > MAX_EXTRACT_TOTAL_BYTES || r.bytes > MAX_EXTRACT_TOTAL_BYTES - out.size) {
+            ++r.failed;
+            r.last_error = "limite total de extracao excedido";
+            break;
+        }
         int f = fs.find_child(parent, leaf);
-        if (f < 0) f = fs.create_bin(parent, leaf, false, out.data ? out.data : "", out.size);
-        else fs.write_bin(f, out.data ? out.data : "", out.size, false);
-        if (f < 0) { ++r.failed; r.last_error = "falha ao gravar no OmniFS"; continue; }
+        if (f < 0) {
+            f = fs.create_bin(parent, leaf, false, out.data ? out.data : "", out.size);
+            if (f < 0) { ++r.failed; r.last_error = "falha ao gravar no OmniFS"; continue; }
+        } else if (fs.write_bin(f, out.data ? out.data : "", out.size, false) != FsError::OK) {
+            ++r.failed; r.last_error = "falha ao gravar no OmniFS"; continue;
+        }
         ++r.files;
         r.bytes += out.size;
     }

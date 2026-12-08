@@ -1,6 +1,7 @@
 #pragma once
 #include "../arch/hal.hpp"
 #include "../kernel/console.hpp"
+#include "../kernel/diaglog.hpp"
 #include "../kernel/mm.hpp"
 #include "../kernel/sched.hpp"
 #include "../kernel/system.hpp"
@@ -20,6 +21,10 @@
 #include "../kernel/bench.hpp"
 #include "shell_perf.hpp"  // [INTEGRACAO-M3] comando `perf`
 #include "shell_drivers.hpp"  // [INTEGRACAO v2.2] tv cabo / radio FM-AM / wifi / bt
+#include "shell_desempenho.hpp"  // v2.6: desempenho (estilo ThrottleStop) e ec
+#include "shell_carga.hpp"
+#include "shell_v4.hpp"          // v4.0: hub unificado de energia Dell, LBA48, WAL, drivers Inspiron 5558 e UI High-End
+#include "shell_clima_sms.hpp"   // v2.6: clima e sms no Terminal
 #include "../kernel/photo/catalog_store.hpp"  // [INTEGRACAO v2.2] presets de radio em /disco
 #include "../kernel/media/hub.hpp"
 #include "../net/wpa2.hpp"
@@ -29,9 +34,11 @@
 #include "../arch/hw_detect.hpp"
 #include "app_base.hpp"
 #include "night_schedule.hpp"
+#include "../kernel/installer.hpp"
+#include "apps/installer_v21.hpp"
 
 // GiraShell — interpretador de comandos do GiraOS Elite (pt-BR, com apelidos em ingles).
-enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE, OPEN_CONNECT, SCREENSHOT, SCREENSHOT_WINDOW, SCREENSHOT_AREA, RECORD, NARRATOR, OPEN_VEDITOR, OPEN_PHOTO };
+enum class ShellAction : uint8_t { NONE, LOCK, STRESS, BENCH, REBOOT, SHUTDOWN, THEME, OPEN_EXPLORER, OPEN_TASKS, OPEN_IDE, OPEN_PLAYER, OPEN_VIEWER, OPEN_URL, OPEN_FILE, ROTATE, OPEN_CONNECT, SCREENSHOT, SCREENSHOT_WINDOW, SCREENSHOT_AREA, RECORD, NARRATOR, OPEN_VEDITOR, OPEN_PHOTO, OPEN_INSTALLER, DIAG };
 
 struct LsOpts { bool longf = false, all = false, human = false; };
 
@@ -96,7 +103,13 @@ public:
     void prompt(char* out, size_t n) const {
         char path[96];
         ctx_.fs->build_path(cwd_, path, sizeof(path));
-        kstd::strcpy_safe(out, "admin@giraos:", n);
+        // v2.6: usuario@computador vindos do giraos.cfg (Instalador ou GiraOS Setup.exe)
+        const char* u = ctx_.info && ctx_.info->cfg_user[0] ? ctx_.info->cfg_user : "admin";
+        const char* h = ctx_.info && ctx_.info->cfg_host[0] ? ctx_.info->cfg_host : "giraos";
+        kstd::strcpy_safe(out, u, n);
+        kstd::strcat_safe(out, "@", n);
+        kstd::strcat_safe(out, h, n);
+        kstd::strcat_safe(out, ":", n);
         kstd::strcat_safe(out, path, n);
         kstd::strcat_safe(out, "$ ", n);
     }
@@ -324,6 +337,8 @@ private:
         else if (is(c, "paralelo", "parallel")) cmd_parallel(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "usb")) kv("USB", hal::usb_status());
         else if (is(c, "nvme")) cmd_nvme(argc, argv);
+        else if (is(c, "disco", "discos") || is(c, "disk")) cmd_disco(argc, argv);
+        else if (is(c, "log", "logs")) cmd_log(argc, argv);
         else if (is(c, "drivers", "hw") || is(c, "dispositivos")) cmd_drivers(argc, argv);
         else if (is(c, "tela", "screen")) cmd_screen(argc, argv);
         else if (is(c, "kill", "encerrar")) { if (need(argc, 2, "kill <cap_id>")) cmd_kill(argv[1]); }
@@ -338,7 +353,7 @@ private:
         else if (is(c, "teclado", "kbd")) cmd_kbd(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "tema", "theme")) cmd_theme(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "fps")) cmd_fps(argc > 1 ? argv[1] : nullptr);
-        else if (is(c, "perf", "desempenho")) cmd_perf(argc, argv);
+        else if (is(c, "perf", "perfil-tela")) cmd_perf(argc, argv);   // v2.6: "desempenho" agora e o painel de CPU/energia
         else if (is(c, "salvar", "save")) cmd_save();
         else if (is(c, "historico", "history")) cmd_history();
         else if (is(c, "stress", "estresse")) action_ = ShellAction::STRESS;
@@ -349,8 +364,15 @@ private:
         else if (is(c, "bloquear", "lock")) action_ = ShellAction::LOCK;
         else if (is(c, "arquivos", "files")) action_ = ShellAction::OPEN_EXPLORER;
         else if (is(c, "monitor", "top")) action_ = ShellAction::OPEN_TASKS;
+        else if (is(c, "desempenho", "throttle") || is(c, "throttlestop", "prochot")) perfui::cmd(argc, argv, ctx_.fs, ctx_.info, drv_sink());
+        else if (is(c, "clima", "tempo")) { const int64_t be = ctx_.info ? wallclock::boot_epoch(ctx_.info->boot_time) : 0; climasms::cmd_clima(argc, argv, be ? be + static_cast<int64_t>(ctx_.stats ? ctx_.stats->uptime_sec : 0) : 0, drv_sink()); }
+        else if (is(c, "sms")) climasms::cmd_sms(argc, argv, drv_sink());
+        else if (is(c, "carga", "carregar") || is(c, "charge", "carregador")) chargeui::cmd(argc, argv, ctx_.fs, ctx_.info, static_cast<uint32_t>(hal::ticks_per_second() ? hal::read_ticks() * 1000 / hal::ticks_per_second() : 0), drv_sink());
+        else if (is(c, "ec", "controlador")) { static acpiec::FieldMap fm; perfui::EcInfo e = perfui::ec_probe(ctx_.info ? ctx_.info->acpi_rsdp : 0, fm); perfui::ec_lines(e, fm, drv_sink(), false); }
+        else if (is(c, "diagnostico", "diag")) { con_->line("Gerando relatorio de diagnostico completo (Markdown)...", Tone::ACCENT); action_ = ShellAction::DIAG; }
         else if (is(c, "reiniciar", "reboot")) { con_->line("Reiniciando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::REBOOT; }
         else if (is(c, "desligar", "shutdown")) { con_->line("Desligando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::SHUTDOWN; }
+        else if (is(c, "v4", "inspiron")) { char _v4b[256]{}; shell_v4::status_summary(_v4b, sizeof(_v4b)); con_->line(_v4b, Tone::ACCENT); }
         else if (is(c, "sobre", "about")) cmd_about();
         else if (is(c, "rede", "net")) cmd_net(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "ping")) cmd_ping(argc, argv);
@@ -588,13 +610,25 @@ private:
         last_ok_ = false;
     }
 
+    // Valores com varias linhas (ex.: relatorio de cache L1/L2/L3) saem uma
+    // linha por vez, alinhadas na coluna do valor, sem estourar o buffer.
     void kv(const char* k, const char* v, Tone t = Tone::NORMAL) {
         char line[288];   // chave (16) + valor de ate 256 (kernel_status) + folga
-        kstd::strcpy_safe(line, k, sizeof(line));
-        size_t n = kstd::utf8_len(k);
-        while (n++ < 16) kstd::strcat_safe(line, " ", sizeof(line));
-        kstd::strcat_safe(line, v, sizeof(line));
-        con_->line(line, t);
+        if (!v) v = "";
+        bool first = true;
+        do {
+            kstd::strcpy_safe(line, first ? k : "", sizeof(line));
+            size_t n = first ? kstd::utf8_len(k) : 0;
+            while (n++ < 16) kstd::strcat_safe(line, " ", sizeof(line));
+            size_t len = kstd::strlen(line), i = 0;
+            while (v[i] && v[i] != '\n' && len + 1 < sizeof(line)) line[len++] = v[i++];
+            line[len] = '\0';
+            while (v[i] && v[i] != '\n') ++i;   // linha longa demais: descarta o excesso
+            con_->line(line, t);
+            v += i;
+            if (*v == '\n') ++v;
+            first = false;
+        } while (*v);
     }
 
     // ---------- comandos ----------
@@ -605,9 +639,12 @@ private:
         con_->line("Tarefas  : ps spawn [primos|collatz|hash|laco] kill pausar retomar <cap>   cpus", Tone::NORMAL);
         con_->line("Sistema  : sys mem mmap uptime data fuso [-3] teclado [abnt2|us] usb bateria audit", Tone::NORMAL);
         con_->line("Energia  : bateria [perfil equilibrado|economia|desempenho]   bloquear reiniciar desligar", Tone::NORMAL);
+        con_->line("Celular  : clima [atualizar|intervalo N]  sms plano <texto>  sms pdu <numero> <texto>", Tone::NORMAL);
+        con_->line("CPU/Dell : desempenho [ligar|restaurar|pl1 W|pl2 W|carregador W|boot on|off|ajuda]  ec  diagnostico", Tone::NORMAL);
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : bench [all|mem|heap|crypto|vfs|gfx]  stress  falha <tipo>  paralelo  drivers  tela  perf [minimo|medio|maximo]", Tone::NORMAL);
-        con_->line("Discos   : nvme [ler <lba> [n] | montar | teste-escrita confirmo]   sha256 <arquivo>", Tone::NORMAL);
+        con_->line("Discos   : disco (GPT/SSD/persistencia)   nvme [ler <lba> [n] | montar]   sha256 <arquivo>", Tone::NORMAL);
+        con_->line("Hardware : hw (CPU/PCI/Dell 5558)   v4 / inspiron   log [erros|avisos|N]   diagnostico", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema/energia na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -1424,7 +1461,7 @@ private:
     }
 
     void cmd_ps() {
-        con_->line("CAP     NOME              ESTADO     CPU%   TEMPO(ms)  PROGRESSO", Tone::ACCENT);
+        con_->line("ID      NOME              ESTADO     CPU%   TEMPO(ms)  PROGRESSO", Tone::ACCENT);
         const SovereignTask* t = ctx_.sched->tasks();
         uint64_t f = hal::ticks_per_second();
         for (size_t i = 0; i < TaskScheduler::MAX_TASKS; ++i) {
@@ -1447,7 +1484,7 @@ private:
 
 public:
     static const char* state_name(const SovereignTask& t) {
-        if (t.kind == TaskKind::KERNEL) return "NUCLEO";
+        if (t.kind == TaskKind::KERNEL) return "Núcleo";
         if (t.state == TaskState::FAULTED) return "FALHOU";
         if (t.zombie) return "SAINDO";
         if (t.state == TaskState::PAUSED) return "PAUSADA";
@@ -1498,7 +1535,7 @@ private:
         uint32_t id = ctx_.sched->spawn_job(j);
         char msg[64];
         if (id == 0) { con_->line("spawn: tabela de tarefas cheia", Tone::ERR); return; }
-        kstd::strcpy_safe(msg, "tarefa criada: CAP ", sizeof(msg));
+        kstd::strcpy_safe(msg, "tarefa criada: ID ", sizeof(msg));
         kstd::cat_u64(msg, id, sizeof(msg));
         con_->line(msg, Tone::OK);
     }
@@ -1599,7 +1636,7 @@ private:
             uint32_t id = ctx_.sched->spawn_job(JobType::FAULT, k.name, false, static_cast<uint64_t>(k.k));
             if (!id) { con_->line("falha: tabela de tarefas cheia", Tone::ERR); return; }
             char msg[128];
-            kstd::strcpy_safe(msg, "thread de teste criada (CAP ", sizeof(msg));
+            kstd::strcpy_safe(msg, "thread de teste criada (ID ", sizeof(msg));
             kstd::cat_u64(msg, id, sizeof(msg));
             kstd::strcat_safe(msg, "): ", sizeof(msg));
             kstd::strcat_safe(msg, k.what, sizeof(msg));
@@ -1951,7 +1988,7 @@ private:
         // detectada por PCI, com fallback honesto para GOP quando nao ha driver.
         cache::detect();
         {
-            char cb[256];
+            char cb[1024];   // v2.5: 256 B truncava o relatorio no meio do L2 (L3 sumia)
             if (cache::format_cache(cb, sizeof(cb))) kv("Cache L1/L2/L3", cb);
         }
         gpu::detect(pci::system_access(bi), bi.fb.base_addr != 0);
@@ -1959,6 +1996,11 @@ private:
             char gb[256];
             gpu::format_gpu(gb, sizeof(gb));
             kv("GPU", gb);
+        }
+#elif defined(__aarch64__)
+        {
+            const char* cr = hal::arm64_cache_report();
+            if (cr && cr[0]) kv("Cache ARM64", cr);
         }
 #endif
         v[0] = '\0';
@@ -1997,6 +2039,92 @@ private:
         kv("Video", v);
         kv("ACPI / DTB", bi.acpi_rsdp ? (bi.dtb_addr ? "ACPI + DTB" : "ACPI") : (bi.dtb_addr ? "DTB" : "nenhum"));
         kv("Teclado", hal::keyboard_layout() == KbLayout::US ? "US" : "ABNT2 (teclas mortas ativas)");
+    }
+
+    // ---- instalador em modo texto (v2.5) ----
+    void cmd_install_list() {
+        installer::DiskSummary l[8]{};
+        int n = installer::scan_disks(l, 8);
+        if (n == 0) { con_->line("Nenhum disco de destino gravavel (o disco de boot nunca e listado).", Tone::WARN); return; }
+        char hd[96] = "Discos de destino (carregador EFI/BOOT/";
+        kstd::strcat_safe(hd, installer::native_boot_file(), sizeof(hd));
+        kstd::strcat_safe(hd, "):", sizeof(hd));
+        con_->line(hd, Tone::DIM);
+        for (int i = 0; i < n; ++i) {
+            char ln[160] = "  ";
+            kstd::strcat_safe(ln, l[i].name, sizeof(ln));
+            kstd::strcat_safe(ln, "  ", sizeof(ln));
+            kstd::strcat_safe(ln, l[i].bus_name, sizeof(ln));
+            kstd::strcat_safe(ln, "  ", sizeof(ln));
+            kstd::cat_u64(ln, l[i].total_mib, sizeof(ln));
+            kstd::strcat_safe(ln, " MiB  ", sizeof(ln));
+            kstd::strcat_safe(ln, l[i].model, sizeof(ln));
+            kstd::strcat_safe(ln, l[i].has_gpt ? "  [GPT]" : "  [sem GPT]", sizeof(ln));
+            con_->line(ln);
+        }
+    }
+
+    struct InstallCtx { installer::InstallOptions opt; OmniFS* fs; };
+    static installer_v21::Outcome install_backend(void* c, void (*cb)(void*, int, const char*), void* cb_ctx) {
+        auto* x = static_cast<InstallCtx*>(c);
+        installer::InstallResult r = installer::install_to_disk(x->opt, x->fs, cb, cb_ctx);
+        installer_v21::Outcome o{};
+        o.ok = r.ok; o.files_copied = r.files_copied; o.bytes_written = r.bytes_written;
+        o.sha256_verified = r.sha256_verified;
+        kstd::strcpy_safe(o.efi_sha256_hex, r.efi_sha256_hex, sizeof(o.efi_sha256_hex));
+        kstd::strcpy_safe(o.error, r.error, sizeof(o.error));
+        return o;
+    }
+    static bool dev_read(void* c, uint64_t lba, uint32_t n, void* b) { return static_cast<block::Device*>(c)->read(lba, n, b); }
+    static bool dev_write(void* c, uint64_t lba, uint32_t n, const void* b) { return static_cast<block::Device*>(c)->write(lba, n, b); }
+    static bool dev_flush(void* c) { return static_cast<block::Device*>(c)->flush(); }
+    static uint64_t now_ms_cb(void*) {
+        uint64_t f = hal::ticks_per_second();
+        return f ? hal::read_ticks() * 1000 / f : 0;
+    }
+    static void sink_cb(void* c, const char* text) {
+        auto* con = static_cast<Console*>(c);
+        char ln[200]; size_t n = 0;
+        for (const char* p = text; ; ++p) {
+            if (*p == '\n' || !*p || n == sizeof(ln) - 1) { ln[n] = 0; if (n) con->line(ln); n = 0; if (!*p) break; if (*p != '\n') ln[n++] = *p; }
+            else ln[n++] = *p;
+        }
+    }
+
+    void cmd_install_text(const char* disk, bool verify, int min_bat) {
+        installer::DiskSummary l[8]{};
+        int n = installer::scan_disks(l, 8), pick = -1;
+        for (int i = 0; i < n; ++i) if (kstd::streq(l[i].name, disk)) pick = i;
+        if (pick < 0) { con_->line("Disco nao encontrado entre os destinos validos. Use 'instalar discos'.", Tone::ERR); return; }
+        block::Device* d = block::manager().get(l[pick].block_idx);
+        static InstallCtx ctx{};
+        ctx = InstallCtx{};
+        ctx.opt.target_block_idx = l[pick].block_idx;
+        ctx.opt.verify_sha256 = verify;
+        ctx.fs = ctx_.fs;
+        installer_v21::InstallRequest req{};
+        req.io.ctx = d; req.io.read = dev_read; req.io.write = dev_write; req.io.flush = dev_flush;
+        req.io.sectors = d ? d->sector_count : 0; req.io.sector_bytes = d ? d->sector_bytes : 512;
+        const installer::BootImage& img = installer::boot_image();
+        req.precheck.disk_present = d && d->active;
+        req.precheck.disk_read_only = d && d->read_only;
+        req.precheck.disk_is_boot_device = d && d == block::manager().boot_device();
+        req.precheck.disk_total_mib = l[pick].total_mib;
+        req.precheck.payload = img.data;
+        req.precheck.payload_size = img.size;
+        req.precheck.payload_pe_valid = installer::is_valid_efi_native(img.data, img.size);
+        req.precheck.required_mib = installer_v21::required_mib_for(img.size);
+        power::Snapshot ps = power::manager().snapshot();
+        req.precheck.battery_pct = ps.has_battery ? ps.pct : -1;
+        req.precheck.on_ac = !ps.has_battery || ps.ac_online;
+        req.precheck.min_battery_pct = static_cast<uint8_t>(min_bat);
+        req.backend.ctx = &ctx; req.backend.run = install_backend;
+        installer_v21::LineSink sink{con_, sink_cb};
+        req.sink = &sink;
+        req.now_ms_fn = now_ms_cb;
+        con_->line("Pre-checagem, copia da GPT e gravacao em andamento...", Tone::DIM);
+        installer_v21::Outcome o = installer_v21::install_flow(req);
+        con_->line(o.ok ? "Instalacao concluida." : "Instalacao nao concluida.", o.ok ? Tone::OK : Tone::ERR);
     }
 
     void cmd_uptime() {
@@ -2177,7 +2305,7 @@ private:
         if (sub && is(sub, "otimizar", "opt")) {
             dm.apply_local_optimizations(true);
             kv("Perfil", dm.optimization().profile_name, Tone::OK);
-            kv("Ajustes", dm.optimization().details);
+            kv("Otimizações", dm.optimization().details);
             return;
         }
         if (sub && is(sub, "atualizar", "auto")) {
@@ -2189,6 +2317,18 @@ private:
             dm.set_repo_url(argv[2]);
             kv("Repositorio", dm.repo_url(), Tone::OK);
             return;
+        }
+        {
+            char cpu_buf[128] = "";
+            kstd::strcat_safe(cpu_buf, hal::arch_name(), sizeof(cpu_buf));
+            kstd::strcat_safe(cpu_buf, " · ", sizeof(cpu_buf));
+            kstd::cat_u64(cpu_buf, hal::cpu_count(), sizeof(cpu_buf));
+            kstd::strcat_safe(cpu_buf, " nucleos", sizeof(cpu_buf));
+            kv("CPU", cpu_buf, Tone::ACCENT);
+            kv("PCI/Barramento", hal::hw_bus_info());
+            char v4s[256] = "";
+            shell_v4::status_summary(v4s, sizeof(v4s));
+            kv("Dell 5558 / v4.1", v4s, Tone::OK);
         }
         kv("Categoria", hw::form_name(inv.form_factor()), Tone::ACCENT);
         kv("Perfil", dm.optimization().profile_name, Tone::OK);
@@ -2252,6 +2392,7 @@ private:
         if (!s.has_nic()) {
             kv("Placa", s.nic_name(), Tone::WARN);
             kv("Estado", hal::net_status(), Tone::DIM);
+            show_net_interfaces();
             return;
         }
         kstd::strcpy_safe(v, s.nic_name(), sizeof(v));
@@ -2298,6 +2439,119 @@ private:
         kstd::cat_u64(v, st.tx_failed, sizeof(v)); kstd::strcat_safe(v, " falhas de envio", sizeof(v));
         kv("Erros", v, (st.rx_bad_checksum || st.tx_failed) ? Tone::WARN : Tone::DIM);
         kv("Aleatoriedade", crypto::rng().status(), crypto::rng().strength() == crypto::Rng::Strength::HARDWARE ? Tone::NORMAL : Tone::WARN);
+        show_net_interfaces();
+    }
+
+    void show_net_interfaces() {
+        const auto& eth = rtl8168::nic();
+        kv("Ethernet (Realtek)",
+           eth.ready() ? (eth.link_up() ? "RTL8168/810xE · enlace ativo" : "RTL8168/810xE · sem cabo/enlace") : "RTL8168/810xE · aguardando hardware PCI",
+           eth.link_up() ? Tone::OK : Tone::DIM);
+        const auto& ut = usb_tether::driver();
+        if (ut.connected()) {
+            char tb[96] = "";
+            kstd::strcat_safe(tb, usb_tether::proto_name(ut.protocol()), sizeof(tb));
+            kstd::strcat_safe(tb, ut.link_up() ? " · conectado (IP ativo)" : " · conectado (aguardando DHCP)", sizeof(tb));
+            kv("USB Tethering", tb, ut.link_up() ? Tone::OK : Tone::WARN);
+        } else {
+            kv("USB Tethering", "desconectado (suporta RNDIS / CDC-ECM / CDC-NCM)", Tone::DIM);
+        }
+        const auto& wf = wifi_ath9k::qca9565();
+        kv("Wi-Fi (QCA9565)",
+           wf.radio_enabled() ? "radio ligado (QCA95xx PCIe — associacao depende de hardware/firmware real)" : "desligado ou sem hardware PCIe detectado (use Ethernet ou USB Tethering)",
+           wf.radio_enabled() ? Tone::WARN : Tone::DIM);
+    }
+
+    void cmd_disco(int argc, char** argv) {
+        (void)argc; (void)argv;
+        installer::DiskSummary disks[8]{};
+        int n = installer::scan_disks(disks, 8);
+        kv("Persistencia", persist::store().is_mounted_rw() ? "GIRAOS_DATA montada em leitura/escrita (WAL ativo)" : "somente RAM (OmniFS — particao GIRAOS_DATA nao montada)",
+           persist::store().is_mounted_rw() ? Tone::OK : Tone::WARN);
+        kv("NVMe", hal::nvme_status(), Tone::DIM);
+        if (n <= 0) {
+            con_->line("disco: nenhum disco fisico GPT/SSD detectado nesta sessao.", Tone::WARN);
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
+            const installer::DiskSummary& d = disks[i];
+            char line[196] = "";
+            kstd::strcat_safe(line, d.name[0] ? d.name : "disco", sizeof(line));
+            kstd::strcat_safe(line, " [", sizeof(line));
+            kstd::strcat_safe(line, d.bus_name[0] ? d.bus_name : "bloco", sizeof(line));
+            kstd::strcat_safe(line, "] ", sizeof(line));
+            kstd::strcat_safe(line, d.model[0] ? d.model : "SSD/Disco", sizeof(line));
+            kstd::strcat_safe(line, " · ", sizeof(line));
+            kstd::cat_u64(line, d.total_mib, sizeof(line));
+            kstd::strcat_safe(line, " MiB · ", sizeof(line));
+            kstd::strcat_safe(line, d.has_gpt ? "GPT" : "sem GPT", sizeof(line));
+            if (d.has_esp) kstd::strcat_safe(line, " + ESP", sizeof(line));
+            kstd::strcat_safe(line, " (", sizeof(line));
+            kstd::cat_u64(line, static_cast<uint64_t>(d.existing_parts), sizeof(line));
+            kstd::strcat_safe(line, " part.)", sizeof(line));
+            if (d.removable) kstd::strcat_safe(line, " [removivel]", sizeof(line));
+            kv(i == 0 ? "SSD/Disco" : "Disco", line, d.has_gpt ? Tone::OK : Tone::NORMAL);
+        }
+    }
+
+    void cmd_log(int argc, char** argv) {
+        const diaglog::State& st = diaglog::st();
+        int filter = 0; // 0 = todas, 1 = avisos+erros, 2 = erros
+        int limit = 40;
+        if (argc > 1) {
+            if (is(argv[1], "erros", "erro")) filter = 2;
+            else if (is(argv[1], "avisos", "aviso")) filter = 1;
+            else {
+                int64_t n = 0;
+                if (kstd::parse_i64(argv[1], n) && n > 0 && n <= 200) limit = static_cast<int>(n);
+                else { con_->line("uso: log [erros|avisos|N]  (ex.: log 20 ou log erros)", Tone::WARN); return; }
+            }
+        }
+        char hdr[160] = "";
+        kstd::cat_u64(hdr, st.lines, sizeof(hdr)); kstd::strcat_safe(hdr, " linhas · ", sizeof(hdr));
+        kstd::cat_u64(hdr, st.warn, sizeof(hdr)); kstd::strcat_safe(hdr, " avisos · ", sizeof(hdr));
+        kstd::cat_u64(hdr, st.err, sizeof(hdr)); kstd::strcat_safe(hdr, " erros", sizeof(hdr));
+        if (st.dropped) { kstd::strcat_safe(hdr, " · ", sizeof(hdr)); kstd::cat_u64(hdr, st.dropped, sizeof(hdr)); kstd::strcat_safe(hdr, " B sobrescritos", sizeof(hdr)); }
+        kv("Diagnostico", hdr, st.err ? Tone::ERR : st.warn ? Tone::WARN : Tone::OK);
+        kbuf raw;
+        diaglog::dump([&](const char* p, size_t n) { raw.append(p, n); });
+        if (raw.size == 0) {
+            con_->line("(registro do kernel vazio nesta sessao; use 'diagnostico' para exportar Markdown)", Tone::DIM);
+            raw.release();
+            return;
+        }
+        // Conta linhas correspondentes para exibir as ultimas `limit`
+        int total_match = 0;
+        const char* p = raw.c_str();
+        const char* end = p + raw.size;
+        while (p < end) {
+            const char* e = p; while (e < end && *e != '\n') ++e;
+            int lv = diaglog::level(p, static_cast<size_t>(e - p));
+            if (lv >= filter) ++total_match;
+            p = e + 1;
+        }
+        int skip = total_match > limit ? total_match - limit : 0;
+        int seen = 0, shown = 0;
+        p = raw.c_str();
+        while (p < end) {
+            const char* e = p; while (e < end && *e != '\n') ++e;
+            size_t len = static_cast<size_t>(e - p);
+            int lv = diaglog::level(p, len);
+            if (lv >= filter) {
+                if (seen++ >= skip) {
+                    char ln[180];
+                    size_t cpy = len < sizeof(ln) - 1 ? len : sizeof(ln) - 1;
+                    for (size_t i = 0; i < cpy; ++i) ln[i] = p[i];
+                    ln[cpy] = 0;
+                    con_->line(ln, lv == 2 ? Tone::ERR : lv == 1 ? Tone::WARN : Tone::NORMAL);
+                    ++shown;
+                }
+            }
+            p = e + 1;
+        }
+        if (!shown) con_->line("(nenhuma entrada corresponde ao filtro)", Tone::DIM);
+        else con_->line("Dica: execute 'diagnostico' para gravar o relatorio completo em Markdown.", Tone::DIM);
+        raw.release();
     }
 
     // ---- v1.9: radio, TV e radios sem fio
@@ -3021,6 +3275,38 @@ private:
         // [INTEGRACAO v2.2] Editores high-end: `veditor [projeto.vedit|video]`
         // e `foto [imagem]`. Sem argumento abrem vazios (projeto padrao /
         // sem foto); o desktop abre a janela (OPEN_VEDITOR / OPEN_PHOTO).
+        // Instalador via Shell. v2.5: o modo texto era falso (so imprimia
+        // "Pre-checagem e backup da GPT concluidos"); agora executa o mesmo
+        // fluxo real da GUI: pre-checagem -> snapshot GPT -> gravacao ->
+        // rollback em falha -> resumo (installer_v21::install_flow).
+        if (is(c, "instalar", "install")) {
+            if (argc <= 1) {
+                con_->line("Abrindo o Instalador grafico...");
+                action_ = ShellAction::OPEN_INSTALLER;
+                return true;
+            }
+            if (is(argv[1], "discos", "--listar")) { cmd_install_list(); return true; }
+            if (argc >= 3 && is(argv[1], "--disco")) {
+                const char* disk = argv[2];
+                bool confirmed = (argc >= 5 && is(argv[3], "--confirmar") && kstd::streq(argv[4], disk));
+                if (!confirmed) {
+                    con_->line("AVISO: operacao destrutiva. Repita o nome exato do disco para confirmar:", Tone::WARN);
+                    con_->line("  instalar --disco <nome> --confirmar <nome> [--sem-sha] [--bateria-min N]");
+                    return true;
+                }
+                bool verify = true; int min_bat = 20;
+                for (int i = 5; i < argc; ++i) {
+                    int64_t v = 0;
+                    if (is(argv[i], "--sem-sha")) verify = false;
+                    else if (is(argv[i], "--bateria-min") && i + 1 < argc && kstd::parse_i64(argv[i + 1], v) && v >= 0 && v <= 100) { min_bat = static_cast<int>(v); ++i; }
+                    else { con_->line("opcao desconhecida (use --sem-sha ou --bateria-min N)", Tone::ERR); return true; }
+                }
+                cmd_install_text(disk, verify, min_bat);
+                return true;
+            }
+            con_->line("Uso: instalar (GUI) | instalar discos | instalar --disco <nome> --confirmar <nome> [--sem-sha] [--bateria-min N]");
+            return true;
+        }
         if (is(c, "veditor", "video")) {
             if (argc > 1) {
                 action_node_ = need_node(argv[1]);

@@ -12,28 +12,28 @@ mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/r
 
 # v0.3 nao linkava: faltava -nostdlib (o lld-link procurava libcmt.lib).
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -fno-stack-protector -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+  -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
-SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/runtime_rt.cpp kernel/main.cpp"
+SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 
 echo "=== [1/4] GiraOS Elite v$VER — x86_64 ==="
-$CXX -target x86_64-unknown-windows -mno-red-zone $COMMON_FLAGS $LINK_FLAGS \
+$CXX -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp arch/x86_64/kernel_x86.cpp \
     -o build/x86_64/EFI/BOOT/BOOTX64.EFI
 
 echo "=== [2/4] GiraOS Elite v$VER — ARM64 (AArch64) ==="
-$CXX -target aarch64-unknown-windows -ffixed-x18 $COMMON_FLAGS $LINK_FLAGS \
+$CXX -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/arm64/hal_arm64.cpp arch/arm64/kernel_arm64.cpp arch/arm64/audio_arm64.cpp \
     -o build/arm64/EFI/BOOT/BOOTAA64.EFI
 
 echo "=== [3/4] GiraOS Elite v$VER — ARMv7-A (32 bits UEFI) ==="
 $CXX -target thumbv7-unknown-windows-msvc $COMMON_FLAGS $LINK_FLAGS \
-    $SOURCES_COMMON arch/armv7/hal_arm32.cpp \
+    $SOURCES_COMMON arch/armv7/hal_arm32.cpp -Wl,-entry:efi_main_arm32 \
     -o build/armv7/EFI/BOOT/BOOTARM.EFI
 python3 -c 'import struct; p="build/armv7/EFI/BOOT/BOOTARM.EFI"; b=bytearray(open(p,"rb").read()); pe=struct.unpack_from("<I",b,0x3C)[0]; struct.pack_into("<H",b,pe+4,0x01C2); open(p,"wb").write(b)'
 
 echo "=== [4/4] GiraOS Elite v$VER — RISC-V 64 (RV64GC ELF + binario bootavel OpenSBI) ==="
-RV_FLAGS="-std=c++20 -O2 -mcmodel=medany -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+RV_FLAGS="-std=c++20 -O2 -mcmodel=medany -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
 RV_OBJS=()
 for f in $SOURCES_COMMON arch/riscv64/hal_riscv64.cpp; do
     obj="build/riscv64/$(basename "$f" .cpp).o"
@@ -49,6 +49,12 @@ if command -v ld.lld >/dev/null 2>&1; then
 fi
 
 ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI build/armv7/EFI/BOOT/BOOTARM.EFI build/riscv64/hal_riscv64.o
+# v2.6: instalador para Windows (um .exe com o carregador x86-64 embutido)
+if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
+    ./tools/windows_setup/build.sh "$PWD/build/windows/GiraOS-Setup.exe"
+else
+    echo "(mingw-w64 ausente: GiraOS-Setup.exe nao gerado)"
+fi
 echo "=== Compilacao concluida sem avisos (-Werror) ==="
 
 if [[ "${1:-}" == "qemu" ]]; then

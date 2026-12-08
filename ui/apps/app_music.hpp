@@ -62,6 +62,7 @@ public:
             }
             case C_VOLUME: if (vol_r_.w > 0) set_volume((mx - vol_r_.x) * 100 / vol_r_.w); return;
             case C_ADD_ALL: add_library(); return;
+            case C_OPEN_FILES: if (env_.desk) env_.desk->open_app(WIN_EXPLORER); return;
             default: break;
         }
         if (ctrl >= C_TAB && ctrl < C_TAB + 5) { tab_ = static_cast<Tab>(ctrl - C_TAB); scroll_ = 0; return; }
@@ -126,7 +127,7 @@ public:
 
 private:
     enum : int32_t {
-        C_PLAY = 1, C_PREV, C_NEXT, C_SHUFFLE, C_REPEAT, C_SEEK, C_VOLUME, C_ADD_ALL, C_SLEEP, C_BASS,
+        C_PLAY = 1, C_PREV, C_NEXT, C_SHUFFLE, C_REPEAT, C_SEEK, C_VOLUME, C_ADD_ALL, C_SLEEP, C_BASS, C_OPEN_FILES,
         C_TAB = 20, C_EQ = 40, C_PRESET = 50, C_QROW = 1000, C_LROW = 3000
     };
     static constexpr int PRESETS = 5;
@@ -361,12 +362,12 @@ private:
         vol_r_ = {vr.x + ui.px(28), vr.y, vr.w - ui.px(28), vr.h};
         ui.slider(vol_r_, pl_->volume() * 10, Hit::APP, app_ctrl(WIN_PLAYER, C_VOLUME));
         y += ui.px(28);
-        // chips extras: Sleep Timer + Bass Boost
+        // chips extras: Temporizador + Reforço de graves
         int32_t cw = (vw - ui.px(8)) / 2;
-        char slbl[32] = "Timer: off";
-        if (sleep_end_ms_ > now_) { kstd::strcpy_safe(slbl, "Timer: ", sizeof(slbl)); kstd::cat_u64(slbl, static_cast<uint64_t>(sleep_minutes_left()), sizeof(slbl)); kstd::strcat_safe(slbl, "m", sizeof(slbl)); }
+        char slbl[40] = "Temporizador: não";
+        if (sleep_end_ms_ > now_) { kstd::strcpy_safe(slbl, "Temporizador: ", sizeof(slbl)); kstd::cat_u64(slbl, static_cast<uint64_t>(sleep_minutes_left()), sizeof(slbl)); kstd::strcat_safe(slbl, " min", sizeof(slbl)); }
         ui.button({vr.x, y, cw, ui.px(26)}, slbl, Hit::APP, app_ctrl(WIN_PLAYER, C_SLEEP), sleep_end_ms_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, gfont::ICON_CLOCK);
-        ui.button({vr.x + cw + ui.px(8), y, cw, ui.px(26)}, bass_boost_ ? "Graves +6dB" : "Bass Boost", Hit::APP, app_ctrl(WIN_PLAYER, C_BASS), bass_boost_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        ui.button({vr.x + cw + ui.px(8), y, cw, ui.px(26)}, bass_boost_ ? "Graves +6 dB" : "Reforço de graves", Hit::APP, app_ctrl(WIN_PLAYER, C_BASS), bass_boost_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
     }
 
     void render_tabs(Ui& ui, Rect r) {
@@ -547,7 +548,12 @@ private:
         const Theme& t = *ui.t;
         int node = pl_->current_node();
         if (node < 0 || !env_.fs) {
-            g.text_center({r.x, r.y + r.h / 2 - ui.px(12), r.w, ui.px(22)}, "Nenhuma faixa em reprodução", t.text3, ui.font(Type::body));
+            int32_t cy = r.y + (r.h - ui.px(156)) / 2;
+            if (cy < r.y + ui.px(16)) cy = r.y + ui.px(16);
+            g.icon_center({r.x, cy, r.w, ui.px(44)}, ui.px(36), gfont::ICON_MUSIC, t.text3);
+            g.text_center({r.x, cy + ui.px(52), r.w, ui.px(22)}, "Nenhuma faixa em reprodução", t.text2, ui.font(Type::body_med));
+            g.text_center({r.x, cy + ui.px(78), r.w, ui.px(20)}, "Abra uma música para ver a letra sincronizada.", t.text3, ui.font(Type::caption));
+            ui.button({r.x + (r.w - ui.px(180)) / 2, cy + ui.px(110), ui.px(180), ui.px(34)}, "Abrir Arquivos", Hit::APP, app_ctrl(WIN_PLAYER, C_OPEN_FILES), Ui::Btn::PRIMARY, gfont::ICON_FOLDER);
             return;
         }
         const OmniNode& nd = env_.fs->node(node);

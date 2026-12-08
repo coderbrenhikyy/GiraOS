@@ -40,7 +40,7 @@ public:
     };
     static constexpr Preset TV_PRESETS[] = {
         {"Big Buck Bunny (HLS 720p)", "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8", "Teste público Mux · H.264 + AAC"},
-        {"Apple BipBop (HLS)",        "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8", "Teste público Apple"},
+        {"Fluxo de Teste HLS (BipBop)", "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8", "Fluxo público HLS"},
     };
     static constexpr const char* RADIO_DIR_URL = "https://de1.api.radio-browser.info/m3u/stations/search?countrycode=BR&order=clickcount&reverse=true&hidebroken=true&limit=120";
     static constexpr const char* TV_DIR_URL = "https://iptv-org.github.io/iptv/countries/br.m3u";

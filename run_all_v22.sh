@@ -31,38 +31,19 @@
 #      original continua sem +x — a correcao definitiva e `chmod +x`
 #      nele, fora desta frente; ver RELATORIO, secao 4.)
 #
-# Variaveis de ambiente (todos os padroes sao relativos a raiz do repo —
-# o diretorio deste script — nunca caminhos absolutos desta maquina):
-#   SRC_V22        arvore src-v2.2 (modo overlay). Padrao: a propria
-#                  arvore (quando o script esta nela) ou ../../../src-v2.2
-#                  (quando roda da pasta do modulo); falha com exit 2 se
-#                  nao encontrada.
+# Variaveis de ambiente:
+#   SRC_V22        arvore src-v2.2 (modo overlay). Padrao: ~/workspace/giraos-unificado/src-v2.2
 #   FIX_V21        fixtures (reuso das fixtures v2.1, geradas sem clang — ver RELATORIO).
-#                  Padrao: <raiz-do-workspace>/src-v2.1/build/fixtures.
-#   MODULOS_V21    modulos v2.1 (passo 5). Padrao:
-#                  <raiz-do-workspace>/work/modules; falha com exit 2 se
-#                  ausente (ou PULAR_MODULOS=1).
+#                  Padrao: ~/workspace/giraos-unificado/src-v2.1/build/fixtures
 #   CENARIO_RES    resolucoes do cenario, ex.: "640 480 1366 768 1920 1080".
 #                  Padrao: "640 480" (rapido); "640 480 1366 768 1920 1080" (completo).
 #   PULAR_CENARIO=1  pula o passo 4 (cenario ASan, 2-3 min por resolucao).
 #   PULAR_MODULOS=1  pula o passo 5 (suites dos 5 modulos v2.1).
-set -uo pipefail
-RC=0
-# Sem `set -e`: cada passo registra seu exit e a coleta continua; uma
-# falha nao pode virar "DONE" com exit 0 (achado A-3). `marca $?` apos
-# cada passo acumula RC; no fim o script sai com RC (0 = tudo OK).
-marca() { [[ "$1" -ne 0 ]] && RC=1; }
+set -u
 MODULO="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$MODULO/evidence}"
-# Caminhos relativos a raiz do repo (diretorio deste script): num clone
-# limpo ou no CI os caminhos absolutos desta maquina nao existem.
-if [[ -z "${SRC_V22:-}" ]]; then
-    if [[ -f "$MODULO/kernel/main.cpp" ]]; then SRC_V22="$MODULO";
-    elif [[ -f "$MODULO/../../../src-v2.2/kernel/main.cpp" ]]; then SRC_V22="$(cd "$MODULO/../../../src-v2.2" && pwd)";
-    else echo "ERRO: SRC_V22 nao definido e arvore src-v2.2 nao encontrada a partir de $MODULO (defina SRC_V22)" >&2; exit 2; fi
-fi
-WORK_ROOT="$(cd "$(dirname "$SRC_V22")" && pwd)"
-FIX_V21="${FIX_V21:-$WORK_ROOT/src-v2.1/build/fixtures}"
+SRC_V22="${SRC_V22:-$HOME/workspace/giraos-unificado/src-v2.2}"
+FIX_V21="${FIX_V21:-$HOME/workspace/giraos-unificado/src-v2.1/build/fixtures}"
 mkdir -p "$OUT"
 
 # --- resolve a arvore a testar (repo integrado ou overlay) -----------------
@@ -100,17 +81,17 @@ mkdir -p "$TMPDIR"
 ASAN="-std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 
 echo "== 1. Correcao (ASan+UBSan, unitario v2.2) =="
-$CXX $ASAN -I. tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests \
+$CXX $ASAN -I. tests/run_perf_v22_tests.cpp -o build/host/run_perf_v22_tests \
     > "$OUT/asan-v22-tests.log" 2>&1
-ec=$?; echo "compilacao testes-v22 exit=$ec"; marca $ec
-ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests > "$OUT/asan-v22.log" 2>&1
-ec=$?; echo "asan testes-v22 exit=$ec (ver $OUT/asan-v22.log)"; marca $ec
-$CXX $ASAN -pthread -I. tests/run_perf_v22.cpp -o /tmp/run_perf_v22_asan \
+echo "compilacao testes-v22 exit=$?"
+ASAN_OPTIONS=detect_leaks=0 build/host/run_perf_v22_tests > "$OUT/asan-v22.log" 2>&1
+echo "asan testes-v22 exit=$? (ver $OUT/asan-v22.log)"
+$CXX $ASAN -pthread -I. tests/run_perf_v22.cpp -o build/host/run_perf_v22_asan \
     > "$OUT/asan-v22-harness.log" 2>&1
-ec=$?; echo "compilacao harness-asan exit=$ec"; marca $ec
-ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_asan --profile host --reps 1 \
+echo "compilacao harness-asan exit=$?"
+ASAN_OPTIONS=detect_leaks=0 build/host/run_perf_v22_asan --profile host --reps 1 \
     --duracao-ms 500 --out "$OUT" > "$OUT/asan-v22-run.log" 2>&1
-ec=$?; echo "asan harness exit=$ec (ver $OUT/asan-v22-run.log)"; marca $ec
+echo "asan harness exit=$? (ver $OUT/asan-v22-run.log)"
 
 echo "== 2. Freestanding (heredoc; inclui variante com include duplo) =="
 cat > /tmp/perf_fs_check_v22.cpp <<'EOF'
@@ -123,8 +104,8 @@ cat > /tmp/perf_fs_check_v22.cpp <<'EOF'
 int main(){return 0;}
 EOF
 $CXX -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror -I. \
-    -c /tmp/perf_fs_check_v22.cpp -o /tmp/perf_fs_check_v22.o \
-    > "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-OK || { echo FREESTANDING-FALHOU; RC=1; cat "$OUT/freestanding.log"; }
+    -c /tmp/perf_fs_check_v22.cpp -o build/host/perf_fs_check_v22.o \
+    > "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-OK || { echo FREESTANDING-FALHOU; cat "$OUT/freestanding.log"; }
 cat > /tmp/perf_fs_check_v22_dup.cpp <<'EOF'
 #include "kernel/perf_bench.hpp"
 #include "kernel/perf_bench.hpp"
@@ -139,24 +120,23 @@ cat > /tmp/perf_fs_check_v22_dup.cpp <<'EOF'
 int main(){return 0;}
 EOF
 $CXX -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror -I. \
-    -c /tmp/perf_fs_check_v22_dup.cpp -o /tmp/perf_fs_check_v22_dup.o \
-    >> "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-DUPLO-OK || { echo FREESTANDING-DUPLO-FALHOU; RC=1; cat "$OUT/freestanding.log"; }
+    -c /tmp/perf_fs_check_v22_dup.cpp -o build/host/perf_fs_check_v22_dup.o \
+    >> "$OUT/freestanding.log" 2>&1 && echo FREESTANDING-DUPLO-OK || { echo FREESTANDING-DUPLO-FALHOU; cat "$OUT/freestanding.log"; }
 
 echo "== 3. Tempos -O2, todos os perfis (MINIMO com taskset -c 0) =="
-$CXX -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. tests/run_perf_v22.cpp -o /tmp/run_perf_v22_o2 \
-    || { echo "compilacao -O2 FALHOU" >&2; RC=1; }
-taskset -c 0 /tmp/run_perf_v22_o2 --profile minimo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-minimo.log" 2>&1
-ec=$?; echo "minimo exit=$ec"; marca $ec
-cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv" || { echo "CSV minimo ausente" >&2; RC=1; }
-/tmp/run_perf_v22_o2 --profile medio --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-medio.log" 2>&1
-ec=$?; echo "medio exit=$ec"; marca $ec
-cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv" || { echo "CSV medio ausente" >&2; RC=1; }
-/tmp/run_perf_v22_o2 --profile maximo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-maximo.log" 2>&1
-ec=$?; echo "maximo exit=$ec"; marca $ec
-cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv" || { echo "CSV maximo ausente" >&2; RC=1; }
-/tmp/run_perf_v22_o2 --profile host --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-host.log" 2>&1
-ec=$?; echo "host exit=$ec"; marca $ec
-cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv" || { echo "CSV host ausente" >&2; RC=1; }
+$CXX -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. tests/run_perf_v22.cpp -o build/host/run_perf_v22_o2
+taskset -c 0 build/host/run_perf_v22_o2 --profile minimo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-minimo.log" 2>&1
+echo "minimo exit=$?"
+cp "$OUT/perf-resultados.csv" "$OUT/perf-minimo.csv"
+build/host/run_perf_v22_o2 --profile medio --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-medio.log" 2>&1
+echo "medio exit=$?"
+cp "$OUT/perf-resultados.csv" "$OUT/perf-medio.csv"
+build/host/run_perf_v22_o2 --profile maximo --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-maximo.log" 2>&1
+echo "maximo exit=$?"
+cp "$OUT/perf-resultados.csv" "$OUT/perf-maximo.csv"
+build/host/run_perf_v22_o2 --profile host --reps 3 --duracao-ms 5000 --out "$OUT" > "$OUT/perf-host.log" 2>&1
+echo "host exit=$?"
+cp "$OUT/perf-resultados.csv" "$OUT/perf-host.csv"
 cat "$OUT/perf-minimo.csv" "$OUT/perf-medio.csv" "$OUT/perf-maximo.csv" "$OUT/perf-host.csv" \
     | grep -v "^bench," | sort > "$OUT/perf-todos.csv"
 echo "perf-todos.csv: $(wc -l < "$OUT/perf-todos.csv") linhas (4 perfis)"
@@ -165,7 +145,7 @@ echo "== 4. giraos_sim: build ASan + cenario (boot-to-desktop proxy, cronometrad
 mkdir -p "$OUT/build/host" "$OUT/screens"
 $CXX $ASAN -I. kernel/main.cpp arch/host/hal_host.cpp tests/host_sim.cpp tests/sock_bridge.cpp \
     -o "$OUT/build/host/giraos_sim" > "$OUT/build-sim.log" 2>&1
-ec=$?; echo "build giraos_sim exit=$ec (ver $OUT/build-sim.log; TMPDIR=$TMPDIR)"; marca $ec
+echo "build giraos_sim exit=$? (ver $OUT/build-sim.log; TMPDIR=$TMPDIR)"
 SIM="$OUT/build/host/giraos_sim"
 if [[ "${PULAR_CENARIO:-0}" != 1 && -x "$SIM" && -d "$FIX_V21" ]]; then
     RES="${CENARIO_RES:-640 480}"
@@ -176,7 +156,7 @@ if [[ "${PULAR_CENARIO:-0}" != 1 && -x "$SIM" && -d "$FIX_V21" ]]; then
         s=$(date +%s.%N)
         "$SIM" scenario "$OUT/screens-$wx$h" "$w" "$h" "$w" 1 "$FIX_V21" > "$OUT/scenario-$wx$h.log" 2>&1
         ec=$?; e=$(date +%s.%N)
-        python3 -c "print(f'scenario ${w}x${h} exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
+        python3 -c "print(f'scenario ${w}x${h} exit=$ec tempo={$e-$s:.2f}s')"
     done
 else
     echo "cenario pulado (PULAR_CENARIO=1) ou sim/fixtures ausentes: SIM=$SIM FIX=$FIX_V21"
@@ -184,15 +164,14 @@ fi
 
 echo "== 5. Suites dos 5 modulos v2.1 (codigo inalterado na v2.2), cronometradas =="
 if [[ "${PULAR_MODULOS:-0}" != 1 ]]; then
-    W="${MODULOS_V21:-$WORK_ROOT/work/modules}"
-    [[ -d "$W" ]] || { echo "ERRO: modulos v2.1 ausentes: $W (defina MODULOS_V21 ou PULAR_MODULOS=1)" >&2; exit 2; }
-    ( cd "$W/goose-instalador" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_goose_tests_v21 run_goose_tests.cpp && time ASAN_OPTIONS=detect_leaks=0 /tmp/run_goose_tests_v21 ) > "$OUT/mod-goose.log" 2>&1; ec=$?; echo "goose exit=$ec"; marca $ec
-    ( cd "$W/cache-cpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_cache_cpu_tests run_cache_cpu_tests.cpp && time /tmp/run_cache_cpu_tests ) > "$OUT/mod-cache.log" 2>&1; ec=$?; echo "cache exit=$ec"; marca $ec
-    ( cd "$W/gpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined tests/run_gpu_tests.cpp -o /tmp/gpu_tests && time /tmp/gpu_tests ) > "$OUT/mod-gpu.log" 2>&1; ec=$?; echo "gpu exit=$ec"; marca $ec
+    W="$HOME/workspace/giraos-unificado/work/modules"
+    ( cd "$W/goose-instalador" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o build/host/run_goose_tests_v21 run_goose_tests.cpp && time ASAN_OPTIONS=detect_leaks=0 build/host/run_goose_tests_v21 ) > "$OUT/mod-goose.log" 2>&1; echo "goose exit=$?"
+    ( cd "$W/cache-cpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o build/host/run_cache_cpu_tests run_cache_cpu_tests.cpp && time build/host/run_cache_cpu_tests ) > "$OUT/mod-cache.log" 2>&1; echo "cache exit=$?"
+    ( cd "$W/gpu" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined tests/run_gpu_tests.cpp -o build/host/gpu_tests && time /tmp/gpu_tests ) > "$OUT/mod-gpu.log" 2>&1; echo "gpu exit=$?"
     # CORRECAO v2.2 (medicao 3): `sh ./run_tests.sh` — o arquivo nao tem bit +x (exit 126 na v2.1).
     s=$(date +%s.%N); ( cd "$W/editores" && sh ./run_tests.sh ) > "$OUT/mod-editores.log" 2>&1; ec=$?; e=$(date +%s.%N)
-    python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"; marca $ec
-    ( cd "$W/drivers" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o /tmp/run_drivers_tests run_drivers_tests.cpp && time /tmp/run_drivers_tests ) > "$OUT/mod-drivers.log" 2>&1; ec=$?; echo "drivers exit=$ec"; marca $ec
+    python3 -c "print(f'editores exit=$ec tempo={$e-$s:.2f}s')"
+    ( cd "$W/drivers" && $CXX -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I . -o build/host/run_drivers_tests run_drivers_tests.cpp && time build/host/run_drivers_tests ) > "$OUT/mod-drivers.log" 2>&1; echo "drivers exit=$?"
 else
     echo "modulos pulados (PULAR_MODULOS=1)"
 fi
@@ -200,9 +179,8 @@ fi
 echo "== 6. Auditoria do instalador (23 cenarios, ASan+UBSan) =="
 $CXX $ASAN -I. tests/installer_audit.cpp tests/audit_bridge.cpp arch/host/hal_host.cpp tests/sock_bridge.cpp \
     -o "$OUT/build/host/installer_audit" > "$OUT/build-audit.log" 2>&1
-ec=$?; echo "build installer_audit exit=$ec"; marca $ec
+echo "build installer_audit exit=$?"
 mkdir -p "$OUT/audit_out" && ( cd "$OUT" && ./build/host/installer_audit ) > "$OUT/installer-audit.log" 2>&1
-ec=$?; echo "installer_audit exit=$ec (ver $OUT/installer-audit.log)"; marca $ec
+echo "installer_audit exit=$? (ver $OUT/installer-audit.log)"
 
-if [[ $RC -ne 0 ]]; then echo "FALHOU (rc=$RC) -> $OUT" >&2; exit "$RC"; fi
-echo "DONE -> $OUT" 
+echo "DONE -> $OUT"

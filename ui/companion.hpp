@@ -219,6 +219,13 @@ public:
         kstd::strcpy_safe(pending, text, sizeof(pending));
         if (active()) { enter(FETCH); fetch_target(); }
     }
+    // v2.6: comandos usados pelo ganso do Instalador (travessuras roteirizadas).
+    void walk_to(float px_, float py_) { tx = px_; ty = py_; enter(WALK); }
+    void hold_at(float px_, float py_) { x = tx = px_; y = ty = py_; if (st != PEEK_EDGE) enter(PEEK_EDGE); }
+    void shout(const char* s) { say(s); }
+    void dance() { if (active()) enter(HONK_DANCE); }
+    void nap_at(float px_, float py_) { tx = px_; ty = py_; if (st != SLEEP) enter(SLEEP); }
+    bool at_target() const { return arrived(); }
     void close_note(int i) { if (i >= 0 && i < MAX_NOTES) notes[i].on = false; }
     int notes_open() const { int n = 0; for (const auto& nt : notes) n += nt.on; return n; }
 

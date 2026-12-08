@@ -7,27 +7,48 @@
 // por SHA-256 e otimizacao automatica para cada tipo de dispositivo).
 #include "../app_base.hpp"
 #include "../profile.hpp"
+#include "../line_edit.hpp"
+#include "../display_fx.hpp"
+#include "../high_end_ux.hpp"
 #include "../../net/net.hpp"
 #include "../../kernel/media/source.hpp"
 #include "../../kernel/driver_mgr.hpp"
 #include "../../arch/power.hpp"
+#include "../../arch/intel_pm.hpp"
+#include "../../arch/inspiron5558_backlight_hotkeys.hpp"
 
 class SettingsApp final : public App {
 public:
-    static constexpr int PAGES = 11;
-    static constexpr int PAGE_ACCOUNT = 8;
-    static constexpr int PAGE_DRIVERS = 9;
-    static constexpr int PAGE_POWER   = 10;
+    static constexpr int PAGES = 15;
+    static constexpr int PAGE_ACCOUNT       = 8;
+    static constexpr int PAGE_DRIVERS       = 9;
+    static constexpr int PAGE_POWER         = 10;
+    static constexpr int PAGE_DISPLAY       = 11;
+    static constexpr int PAGE_ACCESSIBILITY = 12;
+    static constexpr int PAGE_NOTIFICATIONS = 13;
+    static constexpr int PAGE_DEVELOPER     = 14;
+    static constexpr int32_t C_SEARCH       = 550;
+    static constexpr int32_t C_SEARCH_CLEAR = 551;
+    static constexpr int32_t C_POWER_ADV    = 710;
     static constexpr uint64_t MAX_MEDIA_BYTES = OmniFS::MAX_FILE_BYTES; // 48 MiB
 
     void go_page(int p) { page_ = kstd::clamp_i32(p, 0, PAGES - 1); scroll_ = 0; if (env_.desk) env_.desk->request_redraw(); }
     int page() const { return page_; }
+    void set_search(const char* q) { search_.set(q ? q : ""); if (env_.desk) env_.desk->request_redraw(); }
+    const char* search_query() const { return search_.buf; }
+    bool power_advanced_open() const { return power_adv_; }
+    bool page_matches_search(int idx) const {
+        if (idx < 0 || idx >= PAGES) return false;
+        if (!search_.len) return true;
+        return ci_has(PAGE_NAME[idx], search_.buf) || ci_has(PAGE_KEYWORDS[idx], search_.buf);
+    }
 
     bool animating() const override {
         return drvmgr::manager().busy() || (page_ == PAGE_ACCOUNT && user_profile().is_animated());
     }
 
-    void tick(uint64_t) override {
+    void tick(uint64_t now_ms) override {
+        now_ms_ = now_ms;
         if (drvmgr::manager().poll()) {
             if (env_.desk) {
                 env_.desk->apply_appearance();
@@ -37,6 +58,29 @@ public:
     }
 
     bool key(const InputEvent& ev) override {
+        if (ev.key == Key::CHAR && (ev.mods & Mod::CTRL) && (ev.cp | 0x20) == 'f') {
+            search_.focus = true;
+            if (env_.desk) env_.desk->request_redraw();
+            return true;
+        }
+        if (search_.focus) {
+            int r = search_.key(ev);
+            if (r == 2) {
+                for (int i = 0; i < PAGES; ++i) {
+                    if (page_matches_search(i)) { go_page(i); break; }
+                }
+                search_.focus = false;
+                if (env_.desk) env_.desk->request_redraw();
+                return true;
+            }
+            if (r == 3) {
+                if (search_.len) search_.clear();
+                else search_.focus = false;
+                if (env_.desk) env_.desk->request_redraw();
+                return true;
+            }
+            if (r) { if (env_.desk) env_.desk->request_redraw(); return true; }
+        }
         if (ev.key == Key::UP) { go_page((page_ + PAGES - 1) % PAGES); return true; }
         if (ev.key == Key::DOWN) { go_page((page_ + 1) % PAGES); return true; }
         if (ev.key == Key::CHAR && (ev.mods & Mod::CTRL) && (ev.cp | 0x20) == 's') { save(); return true; }
@@ -46,6 +90,9 @@ public:
 
     void click(int32_t ctrl, int32_t mx, int32_t my) override {
         Settings& s = *env_.settings;
+        if (ctrl == C_SEARCH) { search_.focus = true; if (env_.desk) env_.desk->request_redraw(); return; }
+        if (ctrl == C_SEARCH_CLEAR) { search_.clear(); search_.focus = false; if (env_.desk) env_.desk->request_redraw(); return; }
+        search_.focus = false;
         if (ctrl >= 0 && ctrl < PAGES) { go_page(ctrl); return; }
         if (ctrl >= 300 && ctrl < 500 + MAX_PICS) { account_click(ctrl, mx, my); if (env_.desk) env_.desk->request_redraw(); return; }
         if (ctrl >= 600 && ctrl < 650) { drivers_click(ctrl); if (env_.desk) env_.desk->request_redraw(); return; }
@@ -58,6 +105,7 @@ public:
             }
             return;
         }
+        if (ctrl == C_POWER_ADV) { power_adv_ = !power_adv_; if (env_.desk) env_.desk->request_redraw(); return; }
         bool appearance = false;
         switch (ctrl) {
             case 100: case 101: s.theme = static_cast<uint8_t>(ctrl - 100); appearance = true; break;
@@ -71,6 +119,14 @@ public:
             case 121: s.animations = !s.animations; break;
             case 122: s.dock_magnify = !s.dock_magnify; break;
             case 123: s.show_fps = !s.show_fps; break;
+            case 124: s.night_light = s.night_light ? 0 : 50; appearance = true; break;
+            case 125: s.zoom_smooth = !s.zoom_smooth; appearance = true; break;
+            case 126: s.color_filter = (s.color_filter == dfx::CONTRAST) ? dfx::NONE : dfx::CONTRAST; appearance = true; break;
+            case 127: high_end_ux::control_center().set_do_not_disturb(!high_end_ux::control_center().do_not_disturb(), static_cast<uint32_t>(now_ms_)); break;
+            case 128: power::manager().set_auto_saver(!power::manager().auto_saver()); break;
+            case 129: s.goose_enabled = !s.goose_enabled; break;
+            case 135: s.console_wrap = !s.console_wrap; break;
+            case 136: s.ram_wipe_lock = !s.ram_wipe_lock; break;
             case 130: case 131: s.kb_layout = static_cast<uint8_t>(ctrl - 130); hal::set_keyboard_layout(s.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2); break;
             case 140: if (s.tz_offset_min > -720) s.tz_offset_min = static_cast<int16_t>(s.tz_offset_min - 60); break;
             case 141: if (s.tz_offset_min < 840) s.tz_offset_min = static_cast<int16_t>(s.tz_offset_min + 60); break;
@@ -81,6 +137,7 @@ public:
             case 180: { // volume (slider)
                 Rect r = vol_rect_;
                 s.volume = static_cast<uint8_t>(Ui::slider_value(r, mx, true, pct_) / 10);
+                inspiron_audio::hda().set_volume(s.volume);
                 appearance = true;
                 break;
             }
@@ -89,9 +146,23 @@ public:
                 s.mouse_speed = static_cast<uint8_t>(kstd::clamp_i32(1 + Ui::slider_value(r, mx, true, pct_) * 9 / 1000, 1, 10));
                 break;
             }
+            case 182: {
+                if (inspiron_panel::panel().ready()) {
+                    uint8_t pct_b = static_cast<uint8_t>(kstd::clamp_i32(5 + Ui::slider_value(bright_rect_, mx, true, pct_) * 95 / 1000, 5, 100));
+                    inspiron_panel::panel().set_brightness_pct(pct_b);
+                    high_end_ux::control_center().set_brightness(pct_b, static_cast<uint32_t>(now_ms_));
+                }
+                break;
+            }
+            case 183: {
+                s.night_light = static_cast<uint8_t>(kstd::clamp_i32(Ui::slider_value(night_rect_, mx, true, pct_) / 10, 0, 100));
+                appearance = true;
+                break;
+            }
             default:
                 if (ctrl >= 200 && ctrl < 208) { s.accent = static_cast<uint8_t>(ctrl - 200); appearance = true; }
                 else if (ctrl >= 210 && ctrl < 216) { s.wallpaper = static_cast<uint8_t>(ctrl - 210); appearance = true; }
+                else if (ctrl >= 220 && ctrl < 220 + dfx::FILTER_COUNT) { s.color_filter = static_cast<uint8_t>(ctrl - 220); appearance = true; }
                 break;
         }
         if (appearance && env_.desk) env_.desk->apply_appearance();
@@ -109,26 +180,38 @@ public:
         bool icons_only = nav_w < ui.px(100);
         Rect nav = {b.x, b.y, nav_w, b.h};
         // perfil (clicar abre a pagina Conta)
-        int32_t y = nav.y + ui.px(16);
+        int32_t y = nav.y + ui.px(10);
         if (!icons_only) {
-            Rect head = {nav.x + ui.px(8), y - ui.px(6), nav_w - ui.px(16), ui.px(56)};
+            Rect head = {nav.x + ui.px(8), y - ui.px(4), nav_w - ui.px(16), ui.px(48)};
             if (ui.hot(head, Hit::APP, app_ctrl(WIN_SETTINGS, PAGE_ACCOUNT))) g.fill_round(head, ui.px(8), t.hover);
-            Rect av = {nav.x + ui.px(16), y, ui.px(44), ui.px(44)};
-            draw_avatar(g, av, t.accent, ui.font(Font{15, Weight::SEMIBOLD, false}));
-            g.text(av.right() + ui.px(12), av.y + ui.px(4), user_profile().name, t.text, ui.font(Type::body_bold), nav_w - ui.px(80));
-            g.text(av.right() + ui.px(12), av.y + ui.px(24), user_profile().is_animated() ? "Perfil GIF animado" : "Conta local", t.text3, ui.font(Type::caption));
-            y = av.bottom() + ui.px(18);
+            Rect av = {nav.x + ui.px(14), y, ui.px(38), ui.px(38)};
+            draw_avatar(g, av, t.accent, ui.font(Font{14, Weight::SEMIBOLD, false}));
+            g.text(av.right() + ui.px(10), av.y + ui.px(2), user_profile().name, t.text, ui.font(Type::body_bold), nav_w - ui.px(74));
+            g.text(av.right() + ui.px(10), av.y + ui.px(20), user_profile().is_animated() ? "Perfil animado" : "Conta local", t.text3, ui.font(Type::caption), nav_w - ui.px(74));
+            y = av.bottom() + ui.px(10);
+            // campo de busca nas Configuracoes
+            Rect sf = {nav.x + ui.px(8), y, nav_w - ui.px(16) - (search_.len ? ui.px(28) : 0), ui.px(28)};
+            ui.hot(sf, Hit::APP, app_ctrl(WIN_SETTINGS, C_SEARCH));
+            ui.text_field(sf, search_.buf, "Buscar configurações…", search_.focus && focused, gfont::ICON_SEARCH, !((ui.now_ms / 530) & 1));
+            if (search_.len) ui.icon_button({sf.right() + ui.px(2), y, ui.px(26), ui.px(28)}, gfont::ICON_CLOSE, Hit::APP, app_ctrl(WIN_SETTINGS, C_SEARCH_CLEAR));
+            y = sf.bottom() + ui.px(8);
         }
-        int32_t pitch = kstd::clamp_i32((nav.bottom() - y - ui.px(8)) / PAGES, ui.px(24), ui.px(36));
+        int vis_n = 0;
+        for (int i = 0; i < PAGES; ++i) if (page_matches_search(i)) ++vis_n;
+        int32_t pitch = kstd::clamp_i32((nav.bottom() - y - ui.px(8)) / kstd::max_i32(1, vis_n), ui.px(22), ui.px(34));
         for (int i = 0; i < PAGES; ++i) {
-            Rect it = {nav.x + ui.px(8), y, nav_w - ui.px(16), pitch - ui.px(4)};
+            if (!page_matches_search(i)) continue;
+            Rect it = {nav.x + ui.px(8), y, nav_w - ui.px(16), pitch - ui.px(3)};
             bool hv = ui.hot(it, Hit::APP, app_ctrl(WIN_SETTINGS, i));
             if (i == page_) g.fill_round(it, ui.px(6), t.dark ? rgba(255, 255, 255, 18) : rgba(0, 0, 0, 10));
             else if (hv) g.fill_round(it, ui.px(6), t.hover);
-            if (i == page_) g.fill_round({it.x, it.y + (it.h - ui.px(16)) / 2, ui.px(3), ui.px(16)}, ui.px(2), t.accent);
-            g.icon(it.x + ui.px(12), it.y + (it.h - ui.px(18)) / 2, ui.px(18), PAGE_ICON[i], i == page_ ? t.accent : t.text2);
-            if (!icons_only) g.text(it.x + ui.px(42), g.vcenter(it, ui.font(Type::body)), PAGE_NAME[i], t.text, ui.font(Type::body), it.w - ui.px(46));
+            if (i == page_) g.fill_round({it.x, it.y + (it.h - ui.px(14)) / 2, ui.px(3), ui.px(14)}, ui.px(2), t.accent);
+            g.icon(it.x + ui.px(10), it.y + (it.h - ui.px(16)) / 2, ui.px(16), PAGE_ICON[i], i == page_ ? t.accent : t.text2);
+            if (!icons_only) g.text(it.x + ui.px(36), g.vcenter(it, ui.font(Type::body)), PAGE_NAME[i], t.text, ui.font(Type::body), it.w - ui.px(40));
             y += pitch;
+        }
+        if (!vis_n && !icons_only) {
+            g.text_wrapped({nav.x + ui.px(14), y + ui.px(8), nav_w - ui.px(28), ui.px(44)}, "Nenhuma configuração encontrada.", t.text3, ui.font(Type::caption));
         }
         // conteudo
         Rect c = {nav.right(), b.y, b.w - nav_w, b.h};
@@ -152,7 +235,11 @@ public:
             case 7: page_about(ui); break;
             case 8: page_account(ui); break;
             case 9: page_drivers(ui); break;
-            default: page_power(ui); break;
+            case 10: page_power(ui); break;
+            case PAGE_DISPLAY: page_display(ui); break;
+            case PAGE_ACCESSIBILITY: page_accessibility(ui); break;
+            case PAGE_NOTIFICATIONS: page_notifications(ui); break;
+            default: page_developer(ui); break;
         }
         int32_t content_h = cy_ + scroll_ - c.y;
         if (content_h < c.h) scroll_ = 0;
@@ -163,13 +250,42 @@ public:
 private:
     static constexpr const char* PAGE_NAME[PAGES] = {
         "Personalização", "Sistema", "Teclado e mouse", "Rede", "Som",
-        "Data e hora", "Armazenamento", "Sobre", "Conta", "Dispositivos e Drivers", "Energia e Bateria"
+        "Data e hora", "Armazenamento", "Sobre", "Conta", "Dispositivos e Drivers",
+        "Energia e Bateria", "Tela", "Acessibilidade", "Notificações", "Desenvolvedor"
+    };
+    static constexpr const char* PAGE_KEYWORDS[PAGES] = {
+        "tema escuro claro cor destaque papel de parede fonte translucida animacoes",
+        "hardware processador memoria firmware inicializacao dispositivo",
+        "teclado abnt2 us mouse ponteiro velocidade entrada",
+        "wifi internet ip ipv4 ipv6 dhcp dns gateway conexao",
+        "volume audio saida alto-falante som",
+        "relogio fuso horario brasilia data hora",
+        "disco armazenamento arquivos sincronizar espaco",
+        "versao giraOS elite sobre especificacoes",
+        "foto perfil avatar gif video conta usuario",
+        "drivers dispositivos hardware otimizacao pacotes",
+        "bateria energia desempenho economia temperatura prochot avancado",
+        "brilho tela resolucao rotacao escala luz noturna monitor",
+        "lupa ampliador alto contraste filtro cor daltonismo leitura acessibilidade",
+        "nao perturbe avisos alertas notificacoes silencio pausa gaspar",
+        "fps cpu barra dock ampliar compositor diagnosticos console ram desenvolvedor"
     };
     static constexpr uint16_t PAGE_ICON[PAGES] = {
-        gfont::ICON_PALETTE, gfont::ICON_MONITOR, gfont::ICON_KEYBOARD, gfont::ICON_NETWORK,
+        gfont::ICON_PALETTE, gfont::ICON_CHIP, gfont::ICON_KEYBOARD, gfont::ICON_NETWORK,
         gfont::ICON_VOLUME, gfont::ICON_CLOCK, gfont::ICON_DISK, gfont::ICON_INFO,
-        gfont::ICON_USER, gfont::ICON_CHIP, gfont::ICON_POWER
+        gfont::ICON_USER, gfont::ICON_PACKAGE, gfont::ICON_POWER,
+        gfont::ICON_MONITOR, gfont::ICON_SEARCH, gfont::ICON_BELL, gfont::ICON_CODE
     };
+    static bool ci_has(const char* hay, const char* needle) {
+        if (!hay || !needle || !needle[0]) return true;
+        size_t nl = kstd::strlen(needle);
+        for (const char* p = hay; *p; ++p) {
+            size_t i = 0;
+            while (i < nl && p[i] && kstd::to_lower(p[i]) == kstd::to_lower(needle[i])) ++i;
+            if (i == nl) return true;
+        }
+        return false;
+    }
 
 public:
     // ---------------------------------------------------------------- Conta: foto, GIF e Video -> GIF
@@ -510,7 +626,7 @@ private:
             g.text(av.right() + ui.px(20), card.y + ui.px(60), sub, t.text3, ui.font(Type::caption), card.w - ui.px(140));
             cy_ += card.h + ui.px(12);
 
-            Rect r = row(ui, "Foto ou GIF de perfil", "Bloqueio animado, Iniciar e Ajustes", gfont::ICON_IMAGE);
+            Rect r = row(ui, "Foto ou GIF de perfil", "Tela de bloqueio, Iniciar e Configurações", gfont::ICON_IMAGE);
             ui.button({r.right() - ui.px(292), r.y + (r.h - ui.px(32)) / 2, ui.px(164), ui.px(32)}, "Escolher foto/GIF…", Hit::APP, app_ctrl(WIN_SETTINGS, 300), Ui::Btn::PRIMARY, gfont::ICON_IMAGE);
             ui.button({r.right() - ui.px(118), r.y + (r.h - ui.px(32)) / 2, ui.px(102), ui.px(32)}, "Remover", Hit::APP, app_ctrl(WIN_SETTINGS, 301), Ui::Btn::SECONDARY, 0xFFFF, up.has_photo());
 
@@ -841,15 +957,14 @@ private:
             ui.button(c, FN[i], Hit::APP, app_ctrl(WIN_SETTINGS, 116 + i), s.ui_font == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
         }
         header(ui, "Efeitos");
-        toggle_row(ui, "Transparência (Mica e Acrylic)", "Barras e menus translúcidos com desfoque", gfont::ICON_SNAP, s.transparency, 120);
+        toggle_row(ui, "Superfície translúcida", "Barras e menus translúcidos com desfoque suave", gfont::ICON_SNAP, s.transparency, 120);
         toggle_row(ui, "Animações", "Abrir, fechar e minimizar janelas", gfont::ICON_STAR, s.animations, 121);
-        toggle_row(ui, "Ampliação do dock", "Ícones crescem sob o cursor", gfont::ICON_SEARCH, s.dock_magnify, 122);
         save_row(ui);
     }
 
     void save_row(Ui& ui) {
         cy_ += ui.px(8);
-        Rect r = row(ui, "Manter estas configurações", "Grava na NVRAM do UEFI (variável GiraOSEliteCfg)", gfont::ICON_SAVE);
+        Rect r = row(ui, "Manter estas configurações", "Salva suas preferências para os próximos reinícios", gfont::ICON_SAVE);
         ui.button({r.right() - ui.px(140), r.y + (r.h - ui.px(32)) / 2, ui.px(120), ui.px(32)}, "Salvar", Hit::APP, app_ctrl(WIN_SETTINGS, 150), Ui::Btn::PRIMARY);
     }
 
@@ -868,14 +983,12 @@ private:
         kstd::strcpy_safe(v, hal::boot_mode_name(), sizeof(v)); kstd::strcat_safe(v, " — ", sizeof(v)); kstd::strcat_safe(v, boot_mode_reason_str(bi.boot_mode_reason), sizeof(v));
         kv(ui, "Modo de operação", v);
         kv(ui, "Firmware", bi.firmware_vendor);
-        cy_ += ui.px(10);
-        toggle_row(ui, "Mostrar FPS e CPU na barra", "Medidas reais do compositor", gfont::ICON_CPU_GRAPH, env_.settings->show_fps, 123);
         save_row(ui);
     }
 
     void page_input(Ui& ui) {
         Settings& s = *env_.settings;
-        Rect r = row(ui, "Layout do teclado", s.kb_layout == 1 ? "US internacional" : "ABNT2 (Brasil) com teclas mortas", gfont::ICON_KEYBOARD);
+        Rect r = row(ui, "Formato do teclado", s.kb_layout == 1 ? "Inglês (US internacional)" : "Português (ABNT2 — Brasil)", gfont::ICON_KEYBOARD);
         static constexpr const char* KB[2] = {"ABNT2", "US"};
         for (int i = 0; i < 2; ++i) {
             Rect c = {r.right() - ui.px(20) - (2 - i) * ui.px(90), r.y + (r.h - ui.px(32)) / 2, ui.px(84), ui.px(32)};
@@ -906,7 +1019,7 @@ private:
         v[0] = 0; kstd::cat_u64(v, n.stats().rx_frames, sizeof(v)); kstd::strcat_safe(v, " recebidos · ", sizeof(v)); kstd::cat_u64(v, n.stats().tx_frames, sizeof(v)); kstd::strcat_safe(v, " enviados", sizeof(v));
         kv(ui, "Quadros", v);
         cy_ += ui.px(10);
-        ui.g->text_wrapped({cx_, cy_, cw_, ui.px(64)}, "A pilha de rede do GiraOS (ARP, IPv4, IPv6/ICMPv6/NDP/SLAAC, ICMP, UDP, TCP, DHCP, DNS, HTTP até 48 MiB e TLS 1.3) suporta virtio-net e Intel e1000/e1000e no modo nativo e SNP do UEFI no modo firmware.", ui.t->text3, ui.font(Type::caption));
+        ui.g->text_wrapped({cx_, cy_, cw_, ui.px(64)}, "A pilha de rede do GiraOS (ARP, IPv4, IPv6/ICMPv6/NDP/SLAAC, ICMP, UDP, TCP, DHCP, DNS, HTTP até 48 MiB e TLS 1.3) suporta virtio-net e Intel Gigabit (GiraNet) no modo nativo e SNP do UEFI no modo firmware.", ui.t->text3, ui.font(Type::caption));
         cy_ += ui.px(64);
     }
 
@@ -978,13 +1091,13 @@ private:
         Rect r = {cx_, cy_, cw_, ui.px(120)};
         ui.card(r, ui.px(8));
         ui.logo(r.x + ui.px(20), r.y + ui.px(20), ui.px(80));
-        g.text(r.x + ui.px(120), r.y + ui.px(24), GIRAOS_NOME, ui.t->text, ui.font(Type::title));
-        g.text(r.x + ui.px(120), r.y + ui.px(56), "Versão " GIRAOS_VERSAO " “High-End” · C++20 freestanding", ui.t->text2, ui.font(Type::body));
-        g.text(r.x + ui.px(120), r.y + ui.px(78), "Sistema operacional autoral, escrito do zero para UEFI.", ui.t->text3, ui.font(Type::caption), r.w - ui.px(140));
+        g.text(r.x + ui.px(120), r.y + ui.px(24), "GiraOS Elite 4.1", ui.t->text, ui.font(Type::title));
+        g.text(r.x + ui.px(120), r.y + ui.px(56), "Versão 4.1 — edição autoral", ui.t->text2, ui.font(Type::body));
+        g.text(r.x + ui.px(120), r.y + ui.px(78), "Sistema operacional autoral, construído do zero.", ui.t->text3, ui.font(Type::caption), r.w - ui.px(140));
         cy_ += r.h + ui.px(10);
         header(ui, "Especificações");
-        kv(ui, "Arquiteturas", "x86_64 · ARM64 (AArch64) · ARMv7-A · RISC-V 64");
-        kv(ui, "Interface", "GiraGlass: Inter/GiraSans, Mica, Acrylic, Pílula com Pesquisa");
+        kv(ui, "Arquiteturas", "x86_64 · ARM64 · ARMv7 · RISC-V 64");
+        kv(ui, "Interface", "GiraGlass: Inter/GiraSans, superfície translúcida e pesquisa");
         kv(ui, "Ferramentas", "GiraForge (C/C++/Python/JS), GiraStudio, Lume, Revela, Estúdio");
         kv(ui, "Processador", env_.info->cpu_vendor);
     }
@@ -1012,12 +1125,12 @@ private:
         }
         cy_ += card.h + ui.px(14);
 
-        header(ui, "Perfil de energia (aplicado em tempo real)");
+        header(ui, "Perfil de energia");
         struct ProfOpt { const char* name; const char* sub; int id; };
         static constexpr ProfOpt OPTS[3] = {
-            {"Equilibrado", "60 Hz · efeitos completos · prefetch 256 B", 700},
-            {"Economia de Energia", "30 Hz no compositor · visual leve sem blur pesado · prefetch 64 B", 701},
-            {"Alto Desempenho", "60 Hz · prefetch máximo (512 B) e rep_min agressivo", 702},
+            {"Equilibrado", "Equilíbrio entre fluidez e duração da bateria", 700},
+            {"Economia de Energia", "Reduz efeitos visuais para economizar bateria", 701},
+            {"Alto Desempenho", "Prioriza máxima velocidade e resposta do sistema", 702},
         };
         for (int i = 0; i < 3; ++i) {
             bool active = static_cast<int>(ps.profile) == i;
@@ -1028,43 +1141,171 @@ private:
                       active ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
         }
 
-        header(ui, "Telemetria e subsistemas de hardware");
-        char v[96];
-        v[0] = 0; kstd::cat_u64(v, ps.target_hz, sizeof(v)); kstd::strcat_safe(v, " Hz", sizeof(v));
-        if (power::manager().saver_mode()) kstd::strcat_safe(v, " (modo economia ativo)", sizeof(v));
-        kv(ui, "Taxa alvo do compositor", v);
-        kv(ui, "Fonte de detecção", power::source_name(ps.source));
-        if (ps.has_battery) {
-            if (ps.maker[0]) kv(ui, "Fabricante", ps.maker);
-            if (ps.model[0]) kv(ui, "Modelo", ps.model);
-            kv(ui, "Química", power::chemistry_name(ps.chemistry));
-            if (ps.design_cap_mwh) {
-                v[0] = 0; kstd::cat_u64(v, ps.design_cap_mwh, sizeof(v)); kstd::strcat_safe(v, " mWh (", sizeof(v));
-                kstd::cat_u64(v, ps.design_cap_mwh / 1000, sizeof(v)); kstd::strcat_safe(v, " Wh)", sizeof(v));
-                kv(ui, "Capacidade nominal", v);
-            }
-            if (ps.design_volt_mv) {
-                v[0] = 0; kstd::cat_u64(v, ps.design_volt_mv, sizeof(v)); kstd::strcat_safe(v, " mV", sizeof(v));
-                kv(ui, "Tensão nominal", v);
-            }
-        }
-        v[0] = 0;
-        kstd::strcat_safe(v, "PM_Profile=", sizeof(v)); kstd::cat_u64(v, ps.pm_profile, sizeof(v));
-        kstd::strcat_safe(v, ps.hw_reduced_acpi ? " · HW-Reduced" : " · ACPI completo", sizeof(v));
-        if (ps.has_ec) kstd::strcat_safe(v, " · EC presente", sizeof(v));
-        if (ps.has_lid) kstd::strcat_safe(v, " · Sensor de tampa", sizeof(v));
-        kv(ui, "ACPI Energia", v);
+        header(ui, "Resumo");
+        char v[128];
         if (ps.has_thermal && ps.cpu_temp_c >= 0) {
-            v[0] = 0; kstd::cat_u64(v, static_cast<uint64_t>(ps.cpu_temp_c), sizeof(v)); kstd::strcat_safe(v, " °C (Intel DTS MSR)", sizeof(v));
-            kv(ui, "Temperatura da CPU", v);
+            v[0] = 0; kstd::cat_u64(v, static_cast<uint64_t>(ps.cpu_temp_c), sizeof(v)); kstd::strcat_safe(v, " °C", sizeof(v));
+            kv(ui, "Temperatura", v);
         } else {
-            kv(ui, "Temperatura da CPU", "Indisponível (VM/hipervisor ou sem Intel DTS)");
+            kv(ui, "Temperatura", "Indisponível neste dispositivo");
         }
+        v[0] = 0; kstd::cat_u64(v, ps.target_hz, sizeof(v)); kstd::strcat_safe(v, " Hz", sizeof(v));
+        if (power::manager().saver_mode()) kstd::strcat_safe(v, " (economia ativa)", sizeof(v));
+        kv(ui, "Fluidez da tela", v);
+
+        cy_ += ui.px(8);
+        Rect adv_r = row(ui, "Detalhes avançados", "Telemetria avançada de hardware e energia", gfont::ICON_CHIP);
+        ui.button({adv_r.right() - ui.px(136), adv_r.y + (adv_r.h - ui.px(30)) / 2, ui.px(120), ui.px(30)},
+                  power_adv_ ? "Ocultar" : "Mostrar", Hit::APP, app_ctrl(WIN_SETTINGS, C_POWER_ADV),
+                  power_adv_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        if (power_adv_) {
+            const intelpm::Status pmst = intelpm::manager().read();
+            const char* prochot_txt = "Indisponível neste hardware";
+            if (pmst.ok) {
+                if (pmst.bd_prochot && pmst.prochot_now) prochot_txt = "Limitando CPU (sinal externo ativo — verifique o carregador)";
+                else if (!pmst.bd_prochot && intelpm::manager().active()) prochot_txt = "Desativado pelo GiraOS (proteção térmica interna ativa)";
+                else if (pmst.bd_prochot) prochot_txt = "Ativo pelo firmware (sem limitação no momento)";
+                else prochot_txt = "Desativado (sem limitação externa)";
+            }
+            kv(ui, "BD PROCHOT (Dell 5558 / Intel)", prochot_txt);
+            v[0] = 0; kstd::cat_u64(v, ps.target_hz, sizeof(v)); kstd::strcat_safe(v, " Hz", sizeof(v));
+            kv(ui, "Taxa do compositor", v);
+            v[0] = 0; kstd::strcat_safe(v, "Pré-busca ", sizeof(v)); kstd::cat_u64(v, soc::tune().prefetch, sizeof(v));
+            kstd::strcat_safe(v, " B · cópia ", sizeof(v)); kstd::cat_u64(v, soc::tune().rep_min, sizeof(v)); kstd::strcat_safe(v, " B", sizeof(v));
+            kv(ui, "Otimização de memória", v);
+            kv(ui, "Fonte de detecção", power::source_name(ps.source));
+            if (ps.has_battery) {
+                if (ps.maker[0]) kv(ui, "Fabricante", ps.maker);
+                if (ps.model[0]) kv(ui, "Modelo", ps.model);
+                kv(ui, "Química", power::chemistry_name(ps.chemistry));
+                if (ps.design_cap_mwh) {
+                    v[0] = 0; kstd::cat_u64(v, ps.design_cap_mwh, sizeof(v)); kstd::strcat_safe(v, " mWh (", sizeof(v));
+                    kstd::cat_u64(v, ps.design_cap_mwh / 1000, sizeof(v)); kstd::strcat_safe(v, " Wh)", sizeof(v));
+                    kv(ui, "Capacidade nominal", v);
+                }
+                if (ps.design_volt_mv) {
+                    v[0] = 0; kstd::cat_u64(v, ps.design_volt_mv, sizeof(v)); kstd::strcat_safe(v, " mV", sizeof(v));
+                    kv(ui, "Tensão nominal", v);
+                }
+            }
+            v[0] = 0;
+            kstd::strcat_safe(v, "Perfil ACPI ", sizeof(v)); kstd::cat_u64(v, ps.pm_profile, sizeof(v));
+            kstd::strcat_safe(v, ps.hw_reduced_acpi ? " · Reduzido" : " · Completo", sizeof(v));
+            if (ps.has_ec) kstd::strcat_safe(v, " · Controlador embarcado", sizeof(v));
+            if (ps.has_lid) kstd::strcat_safe(v, " · Sensor de tampa", sizeof(v));
+            kv(ui, "ACPI Energia", v);
+        }
+    }
+
+    void page_display(Ui& ui) {
+        Settings& s = *env_.settings;
+        const BootInfo& bi = *env_.info;
+        const bool has_bl = inspiron_panel::panel().ready();
+        if (has_bl) {
+            char btxt[32] = "Brilho atual: ";
+            kstd::cat_u64(btxt, inspiron_panel::panel().brightness_pct(), sizeof(btxt));
+            kstd::strcat_safe(btxt, "%", sizeof(btxt));
+            Rect r = row(ui, "Brilho da tela", btxt, gfont::ICON_SUN);
+            bright_rect_ = {r.right() - ui.px(260), r.y + (r.h - ui.px(24)) / 2, ui.px(240), ui.px(24)};
+            int32_t sv = (static_cast<int32_t>(inspiron_panel::panel().brightness_pct()) - 5) * 1000 / 95;
+            ui.slider(bright_rect_, kstd::clamp_i32(sv, 0, 1000), Hit::APP, app_ctrl(WIN_SETTINGS, 182), gfont::ICON_SUN);
+        } else {
+            Rect r = row(ui, "Brilho da tela", "Controle indisponível sem driver de painel compatível", gfont::ICON_SUN);
+            ui.g->text_right(r.right() - ui.px(18), ui.g->vcenter(r, ui.font(Type::body_med)), "Indisponível", ui.t->text3, ui.font(Type::body_med));
+        }
+        toggle_row(ui, "Luz noturna", "Reduz luz azul para maior conforto visual à noite", gfont::ICON_MOON, s.night_light > 0, 124);
+        if (s.night_light > 0) {
+            char nt[32] = "Intensidade: ";
+            kstd::cat_u64(nt, s.night_light, sizeof(nt));
+            kstd::strcat_safe(nt, "%", sizeof(nt));
+            Rect r = row(ui, "Intensidade da luz noturna", nt, gfont::ICON_SUN);
+            night_rect_ = {r.right() - ui.px(260), r.y + (r.h - ui.px(24)) / 2, ui.px(240), ui.px(24)};
+            ui.slider(night_rect_, s.night_light * 10, Hit::APP, app_ctrl(WIN_SETTINGS, 183), gfont::ICON_SUN);
+        }
+        Rect r = row(ui, "Escala da interface", "Tamanho de textos, ícones e janelas", gfont::ICON_FULLSCREEN);
+        static constexpr const char* SC[5] = {"Auto", "100%", "125%", "150%", "200%"};
+        int32_t bw = ui.px(62);
+        for (int i = 0; i < 5; ++i) {
+            Rect c = {r.right() - ui.px(20) - (5 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
+            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        }
+        r = row(ui, "Rotação da tela", "Retrato ou paisagem; mouse e toque giram junto", gfont::ICON_FULLSCREEN);
+        static constexpr const char* RT[4] = {"0°", "90°", "180°", "270°"};
+        int32_t rb = ui.px(56);
+        int cur_rot = env_.desk ? env_.desk->screen_rotation() : 0;
+        for (int i = 0; i < 4; ++i) {
+            Rect c = {r.right() - ui.px(20) - (4 - i) * (rb + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, rb, ui.px(30)};
+            ui.button(c, RT[i], Hit::APP, app_ctrl(WIN_SETTINGS, 190 + i), cur_rot == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        }
+        header(ui, "Monitor conectado");
+        char res[64] = "";
+        kstd::cat_u64(res, bi.fb.width, sizeof(res)); kstd::strcat_safe(res, " × ", sizeof(res)); kstd::cat_u64(res, bi.fb.height, sizeof(res));
+        kv(ui, "Resolução", res);
+        save_row(ui);
+    }
+
+    void page_accessibility(Ui& ui) {
+        Settings& s = *env_.settings;
+        header(ui, "Lupa e ampliação");
+        toggle_row(ui, "Suavização da lupa", "Atalhos: Win + amplia, Win − reduz e Win + Esc desliga", gfont::ICON_SEARCH, s.zoom_smooth, 125);
+        header(ui, "Contraste e cores");
+        toggle_row(ui, "Alto contraste", "Aumenta a legibilidade de textos, bordas e botões", gfont::ICON_SUN, s.color_filter == dfx::CONTRAST, 126);
+        Rect r = row(ui, "Filtro de cor", dfx::filter_name(s.color_filter), gfont::ICON_PALETTE, ui.px(108));
+        static constexpr const char* FL[dfx::FILTER_COUNT] = {"Nenhum", "Cinza", "Invertido", "Contraste", "Daltonismo"};
+        int32_t fw = kstd::min_i32(ui.px(104), (r.w - ui.px(78)) / dfx::FILTER_COUNT - ui.px(4));
+        for (int i = 0; i < dfx::FILTER_COUNT; ++i) {
+            Rect c = {r.x + ui.px(58) + i * (fw + ui.px(4)), r.y + ui.px(64), fw, ui.px(30)};
+            ui.button(c, FL[i], Hit::APP, app_ctrl(WIN_SETTINGS, 220 + i), s.color_filter == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        }
+        header(ui, "Leitura confortável");
+        r = row(ui, "Tamanho de textos e ícones", "Amplia toda a interface para facilitar a leitura", gfont::ICON_TEXT);
+        static constexpr const char* SC[4] = {"100%", "125%", "150%", "200%"};
+        int32_t bw = ui.px(64);
+        for (int i = 0; i < 4; ++i) {
+            Rect c = {r.right() - ui.px(20) - (4 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
+            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 111 + i), s.ui_scale == i + 1 ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        }
+        save_row(ui);
+    }
+
+    void page_notifications(Ui& ui) {
+        Settings& s = *env_.settings;
+        bool dnd = high_end_ux::control_center().do_not_disturb();
+        toggle_row(ui, "Não perturbe", "Silencia avisos não urgentes enquanto você foca", gfont::ICON_BELL, dnd, 127);
+        toggle_row(ui, "Economia automática de bateria", "Ativa o modo economia ao atingir carga baixa", gfont::ICON_POWER, power::manager().auto_saver(), 128);
+        toggle_row(ui, "Lembretes de pausa (Gaspar)", "Exibe lembretes amigáveis de descanso durante o uso", gfont::ICON_CLOCK, s.goose_enabled, 129);
+        save_row(ui);
+    }
+
+    void page_developer(Ui& ui) {
+        Settings& s = *env_.settings;
+        header(ui, "Interface e depuração");
+        toggle_row(ui, "Mostrar FPS e CPU na barra", "Exibe medições em tempo real do compositor na barra superior", gfont::ICON_CPU_GRAPH, s.show_fps, 123);
+        toggle_row(ui, "Ampliar dock", "Aumenta gradualmente os ícones da barra inferior sob o cursor", gfont::ICON_SEARCH, s.dock_magnify, 122);
+        toggle_row(ui, "Quebra de linha no console", "Ajusta linhas longas automaticamente no terminal", gfont::ICON_CODE, s.console_wrap, 135);
+        toggle_row(ui, "Limpar RAM ao bloquear", "Zera buffers temporários ao bloquear a sessão", gfont::ICON_SHIELD, s.ram_wipe_lock, 136);
+        if (env_.stats) {
+            header(ui, "Diagnósticos do compositor");
+            char v[64];
+            v[0] = 0; kstd::cat_u64(v, env_.stats->fps, sizeof(v)); kstd::strcat_safe(v, " FPS", sizeof(v));
+            kv(ui, "Taxa efetiva", v);
+            v[0] = 0; kstd::cat_u64(v, env_.stats->redraw_fps, sizeof(v)); kstd::strcat_safe(v, " quadros/s", sizeof(v));
+            kv(ui, "Redesenhos reais", v);
+            v[0] = 0; kstd::cat_u64(v, env_.stats->frame_us, sizeof(v)); kstd::strcat_safe(v, " µs", sizeof(v));
+            kv(ui, "Tempo médio de quadro", v);
+            v[0] = 0; kstd::cat_u64(v, env_.stats->present_rows, sizeof(v)); kstd::strcat_safe(v, " linhas", sizeof(v));
+            kv(ui, "Linhas atualizadas", v);
+            v[0] = 0; kstd::cat_u64(v, env_.stats->frames_total, sizeof(v));
+            kv(ui, "Quadros totais", v);
+            v[0] = 0; kstd::cat_u64(v, env_.stats->events_total, sizeof(v));
+            kv(ui, "Eventos processados", v);
+        }
+        save_row(ui);
     }
 
     void save() {
         bool ok = hal::save_settings(*env_.info, env_.settings->to_persisted());
-        if (env_.desk) env_.desk->notify("Configurações", ok ? "Salvas na NVRAM do UEFI" : "NVRAM indisponível neste firmware", ok ? Tone::OK : Tone::WARN);
+        if (env_.desk) env_.desk->notify("Configurações", ok ? "Preferências salvas com sucesso." : "Não foi possível gravar permanentemente; as alterações valem para esta sessão.", ok ? Tone::OK : Tone::WARN);
     }
 
     void sync_disk() {
@@ -1092,6 +1333,9 @@ private:
     int32_t scroll_ = 0;
     int32_t cx_ = 0, cy_ = 0, cw_ = 0;
     int32_t pct_ = 100;
-    Rect    vol_rect_{0, 0, 0, 0}, mouse_rect_{0, 0, 0, 0};
+    Rect    vol_rect_{0, 0, 0, 0}, mouse_rect_{0, 0, 0, 0}, bright_rect_{0, 0, 0, 0}, night_rect_{0, 0, 0, 0};
+    LineEdit<48> search_{};
+    bool    power_adv_ = false;
+    uint64_t now_ms_ = 0;
 };
 

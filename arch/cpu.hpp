@@ -298,8 +298,12 @@ inline void decode_leaf1_regs(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                                        ? ((ext_model << 4) | base_model)
                                        : base_model);
     f.cache_line = static_cast<uint16_t>(((b >> 8) & 0xFF) * 8);
-    f.logical_cpus = static_cast<uint16_t>((b >> 16) & 0xFF);
     f.htt = d & (1u << 28);
+    {
+        // Intel SDM Vol. 2A: EBX[23:16] so e valido quando EDX[28] (HTT) esta ativo.
+        const uint16_t raw_lcpus = static_cast<uint16_t>((b >> 16) & 0xFF);
+        f.logical_cpus = f.htt ? (raw_lcpus ? raw_lcpus : static_cast<uint16_t>(1)) : static_cast<uint16_t>(1);
+    }
     f.apic = d & (1u << 9);
     f.mtrr = d & (1u << 12);
     f.pat = d & (1u << 16);
@@ -476,9 +480,11 @@ inline void detect(bool enable_avx) {
     }
 
     // Folha 1: familia/modelo/stepping, recursos basicos, APIC, HTT, cache.
-    cpuid(1, 0, a, b, c, d);
     Leaf1Info info{};
-    decode_leaf1_regs(a, b, c, d, f, info);
+    if (maxl >= 1) {
+        cpuid(1, 0, a, b, c, d);
+        decode_leaf1_regs(a, b, c, d, f, info);
+    }
     bool osxsave = info.osxsave;
     if (info.has_xsave && info.has_avx_hw && !osxsave && enable_avx) {
         uint64_t cr4;

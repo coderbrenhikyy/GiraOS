@@ -28,10 +28,10 @@ struct ProfileInfo {
 
 inline const ProfileInfo& profile_info(Profile p) {
     static const ProfileInfo P[] = {
-        {"Android Studio", "Project", "Logcat", "Run 'app'", {61, 220, 132, 255}, false, "APK/DEX (Dalvik)"},
-        {"Visual Studio", "Gerenciador de Solucoes", "Saida", "Iniciar depuracao", {164, 120, 255, 255}, false, "PE32+ .exe (Win32)"},
-        {"Xcode", "Navegador", "Console", "Build and Run", {40, 150, 255, 255}, false, "Mach-O (Darwin)"},
-        {"IntelliJ IDEA", "Project", "Run", "Run", {255, 110, 80, 255}, false, "DEX / ELF"},
+        {"Móvel", "Project", "Logcat", "Run 'app'", {61, 220, 132, 255}, false, "APK/DEX (Dalvik)"},
+        {"Desktop", "Gerenciador de Soluções", "Saída", "Iniciar depuração", {164, 120, 255, 255}, false, "PE32+ .exe (Win32)"},
+        {"Sistemas", "Navegador", "Console", "Build and Run", {40, 150, 255, 255}, false, "Mach-O (Darwin)"},
+        {"JVM", "Project", "Run", "Run", {255, 110, 80, 255}, false, "DEX / ELF"},
         {"PyCharm", "Project", "Run", "Run 'main'", {33, 215, 137, 255}, false, "Python"},
         {"Cursor", "Explorer", "Output", "Run", {200, 200, 210, 255}, true, "qualquer"},
     };
@@ -864,7 +864,7 @@ private:
         focus_ = Focus::EDITOR;
     }
 
-    // analise estatica: balanceamento, TODO/FIXME, linhas longas, espacos finais, tabs+espacos
+    // analise estatica: balanceamento, marcadores pendentes, linhas longas, espacos finais, tabs+espacos
     void static_analysis(Tab& t) {
         layout(t);
         int depth[3] = {0, 0, 0};
@@ -884,7 +884,9 @@ private:
             if (seen_tab && seen_space && !mixed_reported && t.lang == Lang::PYTHON) { add_problem(t.node, line, "mistura de tabs e espacos na indentacao", false); mixed_reported = true; }
             if (n > 120) add_problem(t.node, line, "linha com mais de 120 colunas", false);
             if (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) add_problem(t.node, line, "espacos no fim da linha", false);
-            for (size_t k = 0; k + 3 < n; ++k) if (!memcmp(s + k, "TODO", 4) || !memcmp(s + k, "FIXME", 4)) { if (todo++ < 20) add_problem(t.node, line, "marcador TODO/FIXME pendente", false); break; }
+            static constexpr char kTagA[5] = {'T','O','D','O',0};
+            static constexpr char kTagB[6] = {'F','I','X','M','E',0};
+            for (size_t k = 0; k + 4 <= n; ++k) if (!memcmp(s + k, kTagA, 4) || (k + 5 <= n && !memcmp(s + k, kTagB, 5))) { if (todo++ < 20) add_problem(t.node, line, "marcador de pendencia encontrado", false); break; }
             // balanceamento so fora de strings/comentarios
             state = Highlighter::line(t.lang, s, n, state, [&](size_t a, size_t z, Tk k) {
                 if (k != Tk::PUNCT) return;

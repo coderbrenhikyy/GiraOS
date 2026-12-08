@@ -151,11 +151,11 @@ public:
         if (node_ >= 0 && env_.fs->is_valid(node_)) kstd::strcpy_safe(title, env_.fs->node(node_).name, sizeof(title));
         else kstd::strcpy_safe(title, "Sem título", sizeof(title));
         if (dirty_) kstd::strcat_safe(title, "  •", sizeof(title));
-        if (preview_) kstd::strcat_safe(title, "  [Markdown]", sizeof(title));
+        if (preview_) kstd::strcat_safe(title, "  [Visualização]", sizeof(title));
         g.text(bx + ui.px(8), g.vcenter(tb, ui.font(Type::body_bold)), title, t.text, ui.font(Type::body_bold), tb.right() - bx - ui.px(180));
         char stats[64] = "";
-        kstd::cat_u64(stats, words(), sizeof(stats)); kstd::strcat_safe(stats, " pal · ", sizeof(stats));
-        kstd::cat_u64(stats, kstd::utf8_len(text()), sizeof(stats)); kstd::strcat_safe(stats, " car", sizeof(stats));
+        kstd::cat_u64(stats, words(), sizeof(stats)); kstd::strcat_safe(stats, " pal. · ", sizeof(stats));
+        kstd::cat_u64(stats, kstd::utf8_len(text()), sizeof(stats)); kstd::strcat_safe(stats, " car.", sizeof(stats));
         g.text_right(tb.right() - ui.px(14), g.vcenter(tb, ui.font(Type::caption)), stats, t.text3, ui.font(Type::caption));
 
         int32_t content_top = tb.bottom();
@@ -235,7 +235,7 @@ public:
         }
         g.set_clip(saved);
         ui.scrollbar({b.right() - ui.px(8), area_.y, ui.px(4), area_.h}, nlines_, vis_lines_, scroll_);
-        if (text_.size == 0) g.text(area_.x, area_.y + (lh_ - m.line) / 2, "Comece a digitar… (Ctrl+M visualiza Markdown, Ctrl+F busca)", t.text3, font_);
+        if (text_.size == 0) g.text(area_.x, area_.y + (lh_ - m.line) / 2, "Comece a digitar… (Ctrl+M pré-visualiza, Ctrl+F busca)", t.text3, font_, area_.w);
     }
 
 private:
@@ -369,11 +369,11 @@ private:
                 if (fs.find_child(dir, name) < 0) break;
             }
             int n = fs.create(dir, name, false, "");
-            if (n < 0) { if (env_.desk) env_.desk->notify("Notas", "Não foi possível criar o arquivo", Tone::ERR); return; }
+            if (n < 0) { if (env_.desk) env_.desk->notify("Notas", "Não foi possível criar a nota. Verifique o espaço disponível e tente novamente.", Tone::ERR); return; }
             node_ = n;
         }
         FsError e = fs.write_bin(node_, text_.data ? text_.data : "", text_.size, false);
-        if (e != FsError::OK) { if (env_.desk) env_.desk->notify("Notas", fs_error_str(e), Tone::ERR); return; }
+        if (e != FsError::OK) { if (env_.desk) env_.desk->notify("Notas", "Não foi possível salvar a nota. Tente novamente ou libere espaço.", Tone::ERR); return; }
         dirty_ = false;
         bool disk = persist_to_boot_volume(fs, env_.info, node_);
         char path[160];
@@ -381,7 +381,7 @@ private:
         char msg[200];
         kstd::strcpy_safe(msg, path, sizeof(msg));
         if (disk) kstd::strcat_safe(msg, " (gravado também no disco)", sizeof(msg));
-        if (env_.desk) env_.desk->notify("Notas: salvo", msg, Tone::OK);
+        if (env_.desk) env_.desk->notify("Nota salva", msg, Tone::OK);
     }
 
     // ---------------------------------------------------------------- edicao

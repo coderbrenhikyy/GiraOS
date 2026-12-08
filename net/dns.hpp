@@ -38,7 +38,7 @@ inline Err read_name(const uint8_t* msg, size_t len, size_t off, char* out, size
             size_t ptr = (static_cast<size_t>(b & 0x3F) << 8) | msg[pos + 1];
             if (!jumped) { after = pos + 2; jumped = true; }
             if (++jumps > MAX_JUMPS) return Err::LOOP;
-            if (ptr >= pos) return Err::BAD_POINTER;     // so para tras: sem ciclos
+            if (ptr < HDR || ptr >= pos) return Err::BAD_POINTER;     // so para tras e fora do cabecalho: sem ciclos
             pos = ptr;
             continue;
         }
@@ -90,7 +90,9 @@ inline bool normalize_name(const char* in, char* out, size_t cap) {
 
 // Monta uma consulta A recursiva. Retorna o tamanho ou 0 se nao couber.
 inline size_t build_query(uint8_t* buf, size_t cap, uint16_t id, const char* name) {
+    if (!buf || !name) return 0;
     size_t n = kstd::strlen(name);
+    if (n > NAME_MAX) return 0;
     size_t need = HDR + n + 2 + 4;
     if (need > cap) return 0;
     memset(buf, 0, HDR);

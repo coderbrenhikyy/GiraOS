@@ -1,23 +1,19 @@
 #pragma once
-// GiraOS Elite v2.1 — sistema de design sobrio e profissional da suite
-// de Editores (video + foto). (modules/editores/ui/design_system.hpp)
+// GiraOS Design Language 4.1 — sistema de design sobrio da suite de Editores
+// (video + foto), alinhado a paleta autoral "Cata-vento" em grafite azulado.
 //
-// Principios (o que "sobrio e profissional" significa aqui, em regras
-// testaveis — nao em adjetivos):
-//  * Uma so familia de cinzas escuros + UM acento dessaturado (azul-aco).
-//    Nada de gradientes coloridos, nada de neon, nada de cantos
-//    exagerados: raio 4 px, bordas de 1 px, contraste texto/fundo >= 7:1
-//    para texto principal (WCAG AAA) e >= 4.5:1 para texto secundario.
-//  * Hierarquia por tamanho e peso, nao por cor: titulos 15/20/28,
-//    rotulos 11/12, valores 13. Espacamento em multiplos de 4.
+// Principios (regras testaveis em codigo):
+//  * Neutros em grafite azulado + acento Indigo Cata-vento luminoso.
+//    Raio 4 px, bordas de 1 px, contraste texto/fundo >= 7:1 para texto
+//    principal (WCAG AAA) e >= 4.5:1 para texto secundario e indicadores (WCAG AA).
+//  * Hierarquia por tamanho e peso: titulos 15/20/28, rotulos 11/12,
+//    valores 13. Espacamento em multiplos de 4.
 //  * O mesmo layout para os dois apps (biblioteca embaixo ou a esquerda,
-//    visualizador no centro, inspetor a direita) para o usuario nao
-//    reaprender a interface ao trocar de app.
+//    visualizador no centro, inspetor a direita).
 //  * Estados visuais explicitos: repouso, hover (+8% de luminosidade),
 //    foco (anel de 2 px no acento), desabilitado (40% de opacidade).
-//  * Tudo aqui e matematica pura (cores, retangulos, layout) — testavel
-//    no hospedeiro sem desenhar nada. O desenho usa Compositor/widgets
-//    do GiraOS no merge (ver INTEGRACAO.md).
+//  * Matematica pura (cores, retangulos, layout) — testavel no hospedeiro
+//    sem desenhar nada.
 #include "../include/types.hpp"  // [m2] ver ed_math.hpp: <cstdint> conflita com include/types.hpp
 #include "../kernel/media/ed_math.hpp"
 
@@ -30,21 +26,24 @@ struct Rect {
     int32_t x = 0, y = 0, w = 0, h = 0;
 };
 
-// Paleta (sRGB 8 bits). Contraste medido contra o fundo #141414:
-//  texto #E8E8E8 = 13.9:1; texto secundario #9A9A9A = 6.0:1;
-//  acento #4A7FA5 sobre fundo = 4.6:1 (so para rotulos grandes e
-//  indicadores, nunca para texto pequeno).
+// Paleta Cata-vento (sRGB 8 bits). Contraste medido contra o fundo BG #0D1117:
+//  TEXT   #EDF2F8 = 16.81:1 (WCAG AAA)
+//  TEXT2  #A6B5C8 =  9.07:1 (WCAG AAA)
+//  ACCENT #6B92F5 =  6.36:1 (WCAG AA)
+//  WARN   #E5981C =  7.97:1 (WCAG AAA)
+//  DANGER #E05C4A =  5.23:1 (WCAG AA)
+//  OK     #2EB872 =  7.40:1 (WCAG AAA)
 struct Palette {
-    static constexpr Rgb BG{0x14, 0x14, 0x14};
-    static constexpr Rgb SURFACE{0x1E, 0x1E, 0x1E};
-    static constexpr Rgb SURFACE2{0x26, 0x26, 0x26};
-    static constexpr Rgb BORDER{0x2E, 0x2E, 0x2E};
-    static constexpr Rgb TEXT{0xE8, 0xE8, 0xE8};
-    static constexpr Rgb TEXT2{0x9A, 0x9A, 0x9A};
-    static constexpr Rgb ACCENT{0x4A, 0x7F, 0xA5};
-    static constexpr Rgb WARN{0xC0, 0x8A, 0x3E};
-    static constexpr Rgb DANGER{0xB0, 0x52, 0x4A};
-    static constexpr Rgb OK{0x5A, 0x8A, 0x5A};
+    static constexpr Rgb BG{0x0D, 0x11, 0x17};       // Grafite azulado base
+    static constexpr Rgb SURFACE{0x14, 0x1A, 0x24};  // Superficie GiraOS nivel 1
+    static constexpr Rgb SURFACE2{0x21, 0x2B, 0x3B}; // Superficie GiraOS nivel 2
+    static constexpr Rgb BORDER{0x2E, 0x3A, 0x4E};   // Borda grafite azulado
+    static constexpr Rgb TEXT{0xED, 0xF2, 0xF8};
+    static constexpr Rgb TEXT2{0xA6, 0xB5, 0xC8};
+    static constexpr Rgb ACCENT{0x6B, 0x92, 0xF5};   // Indigo Cata-vento luminoso
+    static constexpr Rgb WARN{0xE5, 0x98, 0x1C};     // Ambar Sol
+    static constexpr Rgb DANGER{0xE0, 0x5C, 0x4A};   // Coral
+    static constexpr Rgb OK{0x2E, 0xB8, 0x72};       // Esmeralda
 };
 
 // Luminancia relativa sRGB (WCAG) e razao de contraste. Usado nos testes
@@ -94,10 +93,7 @@ struct Space {
 };
 
 // Layout da suite: barra de ferramentas no topo, biblioteca/filmstrip
-// embaixo, visualizador no centro, inspetor a direita. Proporcoes do
-// impl-video (biblioteca 18%, inspetor 24%, timeline 34%) e do
-// impl-photo (painel direito ~320 px) unificadas aqui: inspetor fixo em
-// 300 px, filmstrip fixo em 120 px, o resto e visualizador.
+// embaixo, visualizador no centro, inspetor a direita.
 // Retorna false se a janela for pequena demais (< 640x360).
 struct SuiteLayout {
     Rect toolbar, viewer, inspector, filmstrip;

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Testes de hardware emulado no QEMU para a v1.5 do GiraOS Elite:
   * Boot UEFI real x86_64 (OVMF + Intel e1000 + ACPI + SMBIOS);
   * Verifica comando `bateria` (deteccao honesta AC sem fabricar % em VM);
@@ -65,7 +69,7 @@ def run_x64_v15():
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "x86_64_serial.log")
-    log = open(log_path, errors="replace").read().replace("\r", "") if os.path.exists(log_path) else ""
+    log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
 
     check("QEMU x86_64 v1.5: boot UEFI real ate sessao grafica", "Tela: sessao iniciada" in log)
     check("QEMU x86_64 v1.5: `bateria` reporta honestamente sem bateria fisica na VM",

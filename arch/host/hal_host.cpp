@@ -3,6 +3,7 @@
 #include "../hal.hpp"
 #include "../cpu.hpp"
 #include "hal_host.hpp"
+#include "../../kernel/diaglog.hpp"
 #include "../../kernel/cache_tune.hpp"  // [INTEGRACAO v2.2] cache::detect() no boot
 #include "../gpu.hpp"  // [INTEGRACAO v2.2] gpu::detect() no boot (sem PCI no host)
 
@@ -104,7 +105,7 @@ const char* timer_source() { return "relogio virtual 1 GHz"; }
 uint64_t    read_ticks()   { g_now += 1500; return g_now; } // cada leitura avanca 1,5 us
 uint64_t    ticks_per_second() { return 1000000000ULL; }
 void        cpu_relax()    { g_now += 500; }
-void        serial_write(const char* s) { while (s && *s++) ++g_serial_bytes; }
+void        serial_write(const char* s) { diaglog::capture(s); while (s && *s++) ++g_serial_bytes; }
 InputEvent  poll_input()   { InputEvent e; if (g_q.pop(e)) return e; return {}; }
 bool        has_mouse()    { return true; }
 bool        has_keyboard() { return true; }
@@ -114,6 +115,7 @@ uint32_t    cpu_count()    { return 4; }
 void        reboot(const BootInfo&)   { ++g_reboots; }
 void        shutdown(const BootInfo&) { ++g_reboots; }
 bool        save_settings(const BootInfo&, const PersistedSettings&) { return true; }
+int         efi_add_boot_entry(const BootInfo&, const uint8_t*, size_t, bool) { return -1; }
 } // namespace hal
 extern "C" int getentropy(void* buf, size_t len);
 namespace hal {
@@ -122,6 +124,12 @@ size_t entropy(uint8_t* out, size_t n) {                  // simulador: entropia
     while (got < n) { size_t k = n - got > 256 ? 256 : n - got; if (getentropy(out + got, k) != 0) break; got += k; }
     return got;
 }
+
+// v2.6: sem segunda UART nesta placa (o modem celular exige COM2/USB).
+bool modem_port_open() { return false; }
+size_t modem_port_read(uint8_t*, size_t) { return 0; }
+bool modem_port_write(const uint8_t*, size_t) { return false; }
+bool kbd_leds(uint8_t) { return false; }
 } // namespace hal
 
 // ---------------------------------------------------------------- audio do simulador
@@ -182,6 +190,7 @@ void net_init(const BootInfo&) {
     g_vnet_ok = g_vnet.init(&vnet_clock, mac);
 }
 net::Nic* net_nic() { return g_vnet_ok ? &g_vnet.nic : nullptr; }
+net::Nic* net_lan_nic() { return nullptr; }
 const char* net_status() {
     if (!g_vnet_tried) return "rede nao iniciada";
     return g_vnet_ok ? "virtio-net simulada (roteador virtual do simulador)" : "falha ao iniciar a virtio-net simulada";

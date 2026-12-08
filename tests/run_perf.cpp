@@ -136,7 +136,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const std::string&
             uint64_t t0 = agora_ns();
             uint64_t s = 0;
             for (auto v : fb) s += v;
-            g_sink += s;
+            g_sink = g_sink + (s);
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         char det[64];
@@ -151,7 +151,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const std::string&
             uint64_t s = 0;
             for (uint32_t y = rc.y0; y < rc.y1; ++y)
                 for (uint32_t x = rc.x0; x < rc.x1; ++x) s += fb[(size_t)y * w + x];
-            g_sink += s;
+            g_sink = g_sink + (s);
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         std::snprintf(det, sizeof det, "%s sujo %llu px de %llu", rotulo,
@@ -213,14 +213,14 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const std::string&
         tempos.clear();
         for (int r = 0; r < reps; ++r) {
             uint64_t t0 = agora_ns();
-            g_sink += crc32(a.data(), a.size(), tab);
+            g_sink = g_sink + (crc32(a.data(), a.size(), tab));
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         linha_csv("crc32_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "");
         tempos.clear();
         for (int r = 0; r < reps; ++r) {
             uint64_t t0 = agora_ns();
-            g_sink += fnv1a(a.data(), a.size(), 1469598103934665603ull);
+            g_sink = g_sink + (fnv1a(a.data(), a.size(), 1469598103934665603ull));
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         linha_csv("fnv1a_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "");
@@ -249,7 +249,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const std::string&
             hv = fnv1a(rd.data(), rd.size(), hv);
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
-        g_sink += hv;
+        g_sink = g_sink + (hv);
         linha_csv("import_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "disco host");
         // Foto 1920x1080 RGB export/import.
         std::vector<uint8_t> foto((size_t)1920 * 1080 * 3);

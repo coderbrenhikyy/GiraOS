@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Teste de rede de ponta a ponta no QEMU (emulacao de hardware real).
 
 Liga a imagem UEFI de verdade (build/<arch>/EFI/BOOT/*.EFI) no QEMU com uma
@@ -36,7 +40,7 @@ try:
     for _ in range(100):
         if os.path.exists(ports_file): break
         time.sleep(0.1)
-    ports = dict(l.split() for l in open(ports_file).read().splitlines() if l.strip())
+    ports = dict(l.split() for l in _gira_read(ports_file).splitlines() if l.strip())
     disk = tempfile.mkdtemp(prefix="giradisk_")
     os.makedirs(os.path.join(disk, "certificados"))
     shutil.copy(os.path.join(fix, "disk", "certificados", "raiz_teste_ec.der"), os.path.join(disk, "certificados"))

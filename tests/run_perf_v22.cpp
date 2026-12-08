@@ -1,3 +1,4 @@
+#include <cstdlib>
 // GiraOS Elite v2.2 — Executor do teste máximo (só host, não é kernel).
 // Base: tests/run_perf.cpp da v2.1 (integrado em INTEGRACAO-M3).
 // NOVO na v2.2 (frente desempenho/validacao):
@@ -198,7 +199,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
                 uint64_t t0 = agora_ns();
                 uint64_t s = 0;
                 for (size_t i = 0; i < fb.size(); ++i) s += fb[i];
-                g_sink += s;
+                g_sink = g_sink + (s);
                 tempos.push_back((double)(agora_ns() - t0) / 1e6);
             }
             char det[64];
@@ -213,7 +214,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
                 uint64_t s = 0;
                 for (uint32_t y = rc.y0; y < rc.y1; ++y)
                     for (uint32_t x = rc.x0; x < rc.x1; ++x) s += fb[(size_t)y * w + x];
-                g_sink += s;
+                g_sink = g_sink + (s);
                 tempos.push_back((double)(agora_ns() - t0) / 1e6);
             }
             std::snprintf(det, sizeof det, "%s sujo %llu px de %llu", rotulo,
@@ -279,7 +280,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
         tempos.clear();
         for (int r = 0; r < reps; ++r) {
             uint64_t t0 = agora_ns();
-            g_sink += crc32(a.data(), a.size(), tab);
+            g_sink = g_sink + (crc32(a.data(), a.size(), tab));
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         const double crc_esc_ms = mediana(tempos);
@@ -297,7 +298,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
             tempos.clear();
             for (int r = 0; r < reps; ++r) {
                 uint64_t t0 = agora_ns();
-                g_sink += crc32hw::escalar(a.data(), a.size(), tab_c);
+                g_sink = g_sink + (crc32hw::escalar(a.data(), a.size(), tab_c));
                 tempos.push_back((double)(agora_ns() - t0) / 1e6);
             }
             const double crc_c_esc_ms = mediana(tempos);
@@ -311,7 +312,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
             tempos.clear();
             for (int r = 0; r < reps; ++r) {
                 uint64_t t0 = agora_ns();
-                g_sink += crc32hw::calcular(a.data(), a.size(), f, tab_c);
+                g_sink = g_sink + (crc32hw::calcular(a.data(), a.size(), f, tab_c));
                 tempos.push_back((double)(agora_ns() - t0) / 1e6);
             }
             const double crc_c_hw_ms = mediana(tempos);
@@ -328,7 +329,7 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
         tempos.clear();
         for (int r = 0; r < reps; ++r) {
             uint64_t t0 = agora_ns();
-            g_sink += fnv1a(a.data(), a.size(), 1469598103934665603ull);
+            g_sink = g_sink + (fnv1a(a.data(), a.size(), 1469598103934665603ull));
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         linha_csv("fnv1a_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "");
@@ -345,7 +346,10 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
             char path[1100];
             std::snprintf(path, sizeof path, "%s.bin", base);
             std::FILE* o = std::fopen(path, "wb");
-            if (o) { const size_t g = std::fwrite(buf.data(), 1, buf.size(), o); std::fclose(o); if (g != buf.size()) std::printf("  [AVISO] export_64MiB: escrita curta (%zu de %zu bytes)\n", g, buf.size()); }
+            if (!o) { std::printf("  [ERRO] export_64MiB: falha ao abrir %s para escrita\n", path); std::exit(2); }
+            const size_t g = std::fwrite(buf.data(), 1, buf.size(), o);
+            std::fclose(o);
+            if (g != buf.size()) { std::printf("  [ERRO] export_64MiB: escrita curta (%zu de %zu bytes)\n", g, buf.size()); std::exit(2); }
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
         linha_csv("export_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "disco host");
@@ -356,16 +360,18 @@ static void rodar_perfil(Perfil p, int reps, uint32_t dur_ms, const char* outdir
             char path[1100];
             std::snprintf(path, sizeof path, "%s.bin", base);
             std::FILE* in = std::fopen(path, "rb");
+            if (!in) { std::printf("  [ERRO] import_64MiB: falha ao abrir %s para leitura\n", path); std::exit(2); }
             std::vector<uint8_t> rd(buf.size());
-            size_t lidos = 0;
-            if (in) { lidos = std::fread(rd.data(), 1, rd.size(), in); std::fclose(in); }
-            if (lidos != rd.size())
-                std::printf("  [AVISO] import_64MiB: leitura curta (%zu de %zu bytes)\n",
-                            lidos, rd.size());
+            const size_t lidos = std::fread(rd.data(), 1, rd.size(), in);
+            std::fclose(in);
+            if (lidos != rd.size()) {
+                std::printf("  [ERRO] import_64MiB: leitura curta (%zu de %zu bytes)\n", lidos, rd.size());
+                std::exit(2);
+            }
             hv = fnv1a(rd.data(), lidos, hv);
             tempos.push_back((double)(agora_ns() - t0) / 1e6);
         }
-        g_sink += hv;
+        g_sink = g_sink + (hv);
         linha_csv("import_64MiB", nome, mediana(tempos), 64.0 / (mediana(tempos) / 1000.0) / 1024.0, "disco host");
         // Foto 1920x1080 RGB export/import.
         std::vector<uint8_t> foto((size_t)1920 * 1080 * 3);
@@ -490,7 +496,7 @@ static ResultadoSobrecarga rodar_fase_sobrecarga(bool particionado, double base_
     for (uint32_t i = 0; i < c.threads_cpu; ++i) {
         pthread_join(th[i], nullptr);
         ops += trab[i].ops;
-        g_sink += trab[i].hash;
+        g_sink = g_sink + (trab[i].hash);
     }
     pthread_join(th_rss, nullptr);
     ResultadoSobrecarga r{};
@@ -551,7 +557,7 @@ static void rodar_sobrecarga(Perfil p, uint32_t dur_ms, const char* nome) {
         parar1 = true;
         pthread_join(th1, nullptr);
         ops_1 = t1.ops;
-        g_sink += t1.hash;
+        g_sink = g_sink + (t1.hash);
     }
     const ResultadoSobrecarga r_legado =
         rodar_fase_sobrecarga(false, base_ms, rss_antes, bloco, px, ws, cat, c, p, nome, dur_ms);

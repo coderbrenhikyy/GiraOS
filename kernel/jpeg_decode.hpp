@@ -193,8 +193,7 @@ private:
         if (s[0] != 8) return fail("JPEG de 12 bits nao suportado");
         h_ = (s[1] << 8) | s[2]; w_ = (s[3] << 8) | s[4]; nc_ = s[5];
         progressive_ = prog;
-        if (w_ <= 0 || h_ <= 0) return fail("dimensoes invalidas");
-        if (static_cast<int64_t>(w_) * h_ > 40LL * 1000 * 1000) return fail("imagem grande demais (limite 40 MP)");
+        if (w_ <= 0 || h_ <= 0 || !dims_valid(static_cast<uint64_t>(w_), static_cast<uint64_t>(h_))) return fail("dimensoes invalidas ou grandes demais");
         if (nc_ == 4) return fail("JPEG CMYK nao suportado");
         if (nc_ != 1 && nc_ != 3) return fail("numero de componentes invalido");
         if (n < 6 + static_cast<size_t>(nc_) * 3) return fail("SOF curto");
@@ -462,14 +461,19 @@ private:
                     uint8_t* out = c.pix + static_cast<size_t>(by) * 8 * pw + static_cast<size_t>(bx) * 8;
                     bool flat = true;
                     for (int k = 1; k < 64 && flat; ++k) flat = blk[k] == 0;
+                    auto clamp_u8f = [](float x) -> uint8_t {
+                        if (!(x == x) || x <= 0.0f) return 0;
+                        if (x >= 255.0f) return 255;
+                        return static_cast<uint8_t>(x);
+                    };
                     if (flat) {
-                        int v = static_cast<int>(static_cast<float>(blk[0] * q[0]) * 0.125f + 128.5f);
-                        uint8_t pv = static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
+                        float fv = static_cast<float>(static_cast<int32_t>(blk[0]) * static_cast<int32_t>(q[0])) * 0.125f + 128.5f;
+                        uint8_t pv = clamp_u8f(fv);
                         for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) out[static_cast<size_t>(y) * pw + static_cast<size_t>(x)] = pv;
                         continue;
                     }
                     float F[64], T[64];
-                    for (int k = 0; k < 64; ++k) F[k] = static_cast<float>(blk[k] * q[k]);
+                    for (int k = 0; k < 64; ++k) F[k] = static_cast<float>(static_cast<int32_t>(blk[k]) * static_cast<int32_t>(q[k]));
                     for (int v = 0; v < 8; ++v)                     // linhas: u -> x
                         for (int x = 0; x < 8; ++x) {
                             float sum = 0;
@@ -480,8 +484,7 @@ private:
                         for (int y = 0; y < 8; ++y) {
                             float sum = 0;
                             for (int v = 0; v < 8; ++v) sum += cs[v][y] * T[v * 8 + x];
-                            int pv = static_cast<int>(sum + 128.5f);
-                            out[static_cast<size_t>(y) * pw + static_cast<size_t>(x)] = static_cast<uint8_t>(pv < 0 ? 0 : pv > 255 ? 255 : pv);
+                            out[static_cast<size_t>(y) * pw + static_cast<size_t>(x)] = clamp_u8f(sum + 128.5f);
                         }
                 }
             kfree(c.coef);

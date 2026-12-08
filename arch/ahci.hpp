@@ -1,11 +1,13 @@
 #pragma once
-// Driver nativo AHCI / SATA (PCI classe 01/06/01) — v1.8.
+// Driver nativo AHCI / SATA (PCI classe 01/06/01) — v4.1.
 // Suporta SSDs e HDDs SATA em desktops e notebooks no Modo Nativo, com
-// suporte a interrupcao (IRQ/MSI) e fallback automatico para polling.
+// suporte a interrupcao (IRQ/MSI), fallback automatico para polling,
+// validacao estrita de bounds de porta/slot/PRD/LBA48 e timeouts finitos.
 #include "pci_access.hpp"
 #include "hal.hpp"
 #include "irq.hpp"
 #include "../kernel/block.hpp"
+#include "../kernel/spinlock.hpp"
 
 namespace ahci {
 
@@ -19,6 +21,15 @@ inline void mb() {
 #endif
 }
 
+// Limites fisicos e de seguranca AHCI 1.3.1
+constexpr uint8_t  MAX_HBA_PORTS     = 32u;
+constexpr uint32_t MAX_CMD_SLOTS     = 32u;
+constexpr uint64_t LBA48_MAX_SECTORS = (1ULL << 48) - 1ULL;
+constexpr uint32_t MAX_STOP_SPINS    = 50000u;
+constexpr uint32_t MAX_TFD_SPINS     = 500000u;
+constexpr uint32_t MAX_CMD_SPINS     = 2000000u;
+constexpr uint32_t MAX_BOHC_SPINS    = 1000000u;
+
 // Registradores HBA (ABAR / BAR5)
 enum : uint32_t {
     HBA_CAP  = 0x00,
@@ -26,7 +37,15 @@ enum : uint32_t {
     HBA_IS   = 0x08,
     HBA_PI   = 0x0C,
     HBA_VS   = 0x10,
+    HBA_CAP2 = 0x24,
+    HBA_BOHC = 0x28,
 };
+constexpr uint32_t CAP_S64A = 1u << 31;
+constexpr uint32_t CAP_SNCQ = 1u << 30;
+constexpr uint32_t CAP2_BOH = 1u << 0;
+constexpr uint32_t BOHC_BOS = 1u << 0;
+constexpr uint32_t BOHC_OOS = 1u << 1;
+constexpr uint32_t BOHC_BB  = 1u << 4;
 
 // Registradores por porta (base 0x100 + port * 0x80)
 enum : uint32_t {
@@ -100,18 +119,21 @@ struct alignas(128) CmdTable {
 };
 
 constexpr uint32_t BOUNCE_BYTES = 64 * 1024;
+static_assert(BOUNCE_BYTES <= (1u << 22) && (BOUNCE_BYTES & 1u) == 0u,
+              "BOUNCE_BYTES deve caber em 22 bits do PRDT e ser par");
 
 struct alignas(4096) PortDma {
     CmdHeader clb[32];    // 1 KiB
     uint8_t   fb[256];    // Received FIS
     uint8_t   pad[768];
-    CmdTable  ct[1];      // Command Table para slot 0
+    CmdTable  ct[1];      // Command Table para slot ativo
     uint8_t   pad2[4096 - 2048 - sizeof(CmdTable)];
     uint8_t   bounce[BOUNCE_BYTES];
 };
 
 // Decodifica string ATA de 16-bit big-endian por palavra (swap de pares de bytes).
 inline void ata_string(const uint16_t* words, size_t nwords, char* out, size_t cap) {
+    if (!out || cap == 0) return;
     size_t k = 0;
     for (size_t i = 0; i < nwords && k + 2 < cap; ++i) {
         char hi = static_cast<char>((words[i] >> 8) & 0xFF);
@@ -125,6 +147,10 @@ inline void ata_string(const uint16_t* words, size_t nwords, char* out, size_t c
 
 struct Port {
     bool     present = false;
+    bool     cap64 = true;
+    bool     ncq_supported = false;
+    uint32_t num_slots = 1;
+    gira::Spinlock port_lock{};
     uint8_t  port_num = 0;
     uint64_t abar = 0;
     uint64_t sectors = 0;
@@ -136,34 +162,57 @@ struct Port {
     bool     irq_enabled = false;
 
     uint32_t prd32(uint32_t off) const {
-        return *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(abar + 0x100u + port_num * 0x80u + off));
+        return *reinterpret_cast<const volatile uint32_t*>(
+            static_cast<uintptr_t>(abar + 0x100u + static_cast<uint64_t>(port_num) * 0x80u + off));
     }
     void pwr32(uint32_t off, uint32_t v) const {
-        *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(abar + 0x100u + port_num * 0x80u + off)) = v;
+        *reinterpret_cast<volatile uint32_t*>(
+            static_cast<uintptr_t>(abar + 0x100u + static_cast<uint64_t>(port_num) * 0x80u + off)) = v;
     }
 
     bool stop_cmd() {
+        if (!abar || port_num >= MAX_HBA_PORTS) return false;
         uint32_t cmd = prd32(PX_CMD);
         cmd &= ~(1u << 0); // ST
         cmd &= ~(1u << 4); // FRE
         pwr32(PX_CMD, cmd);
-        for (int t = 0; t < 50000; ++t) {
+        for (uint32_t t = 0; t < MAX_STOP_SPINS; ++t) {
             uint32_t c = prd32(PX_CMD);
             if (!(c & (1u << 14)) && !(c & (1u << 15))) return true; // FR | CR == 0
+            hal::cpu_relax();
         }
         return false;
     }
 
-    void start_cmd() {
-        for (int t = 0; t < 50000; ++t)
+    bool start_cmd() {
+        if (!abar || port_num >= MAX_HBA_PORTS) return false;
+        uint32_t t = 0;
+        for (; t < MAX_STOP_SPINS; ++t) {
             if (!(prd32(PX_CMD) & (1u << 15))) break;
+            hal::cpu_relax();
+        }
+        if (prd32(PX_CMD) & (1u << 15)) return false;
         uint32_t cmd = prd32(PX_CMD);
         cmd |= (1u << 4); // FRE
         cmd |= (1u << 0); // ST
         pwr32(PX_CMD, cmd);
+        return true;
     }
 
-    bool init(uint64_t hba_base, uint8_t pnum, PortDma* arena, bool use_irq) {
+    bool init(uint64_t hba_base, uint8_t pnum, PortDma* arena, bool use_irq,
+              bool hba_s64a = true, bool hba_sncq = false, uint32_t hba_slots = 1) {
+        present = false;
+        if (!hba_base || pnum >= MAX_HBA_PORTS || !arena) return false;
+        cap64 = hba_s64a;
+        ncq_supported = hba_sncq;
+        num_slots = (hba_slots >= 1 && hba_slots <= MAX_CMD_SLOTS) ? hba_slots : 1u;
+        if (!cap64) {
+            uint64_t base_phys = reinterpret_cast<uintptr_t>(arena);
+            if (base_phys >= (1ULL << 32) || sizeof(PortDma) > ((1ULL << 32) - base_phys)) {
+                hal::dma_record_error();
+                return false;
+            }
+        }
         abar = hba_base;
         port_num = pnum;
         dma = arena;
@@ -180,29 +229,59 @@ struct Port {
         uint64_t fb_p  = reinterpret_cast<uintptr_t>(dma->fb);
         uint64_t ct_p  = reinterpret_cast<uintptr_t>(&dma->ct[0]);
         pwr32(PX_CLB, static_cast<uint32_t>(clb_p & 0xFFFFFFFFu));
-        pwr32(PX_CLBU, static_cast<uint32_t>(clb_p >> 32));
+        pwr32(PX_CLBU, cap64 ? static_cast<uint32_t>(clb_p >> 32) : 0u);
         pwr32(PX_FB, static_cast<uint32_t>(fb_p & 0xFFFFFFFFu));
-        pwr32(PX_FBU, static_cast<uint32_t>(fb_p >> 32));
+        pwr32(PX_FBU, cap64 ? static_cast<uint32_t>(fb_p >> 32) : 0u);
         dma->clb[0].ctba  = static_cast<uint32_t>(ct_p & 0xFFFFFFFFu);
-        dma->clb[0].ctbau = static_cast<uint32_t>(ct_p >> 32);
+        dma->clb[0].ctbau = cap64 ? static_cast<uint32_t>(ct_p >> 32) : 0u;
         pwr32(PX_IS, 0xFFFFFFFFu);
         pwr32(PX_SERR, 0xFFFFFFFFu);
         pwr32(PX_IE, use_irq ? 0x00000001u : 0u); // DHRS (Device to Host Register FIS Interrupt)
-        start_cmd();
+        if (!start_cmd()) return false;
 
         if (!identify()) return false;
         present = true;
         return true;
     }
 
+    int find_free_slot() const {
+        if (!abar || port_num >= MAX_HBA_PORTS) return -1;
+        uint32_t limit = (num_slots >= 1u && num_slots <= MAX_CMD_SLOTS) ? num_slots : 1u;
+        uint32_t busy = prd32(PX_CI) | prd32(PX_SACT);
+        for (uint32_t s = 0; s < limit; ++s) {
+            if (!(busy & (1u << s))) return static_cast<int>(s);
+        }
+        return -1;
+    }
+
     bool issue_cmd(uint8_t ata_cmd, uint64_t lba, uint16_t count, bool write, void* buf, uint32_t bytes) {
-        if (!dma) return false;
-        for (int t = 0; t < 100000; ++t) {
+        if (!dma || !abar || port_num >= MAX_HBA_PORTS) return false;
+        // Validacao estrita de PRD e LBA48: previne DMA overflow em dma->bounce
+        if (bytes > BOUNCE_BYTES) return false;
+        if (bytes > 0 && (!buf || (bytes & 1u) != 0u)) return false;
+        if (lba > LBA48_MAX_SECTORS) return false;
+
+        gira::IrqSpinGuard guard(port_lock);
+        const uint64_t tps = hal::ticks_per_second();
+        const uint64_t tfd_start = tps ? hal::read_ticks() : 0;
+        const uint64_t tfd_limit = tps ? (tps * 2ULL) : 0;
+        for (uint32_t t = 0; t < MAX_TFD_SPINS; ++t) {
             if (!(prd32(PX_TFD) & 0x88u)) break; // BSY (0x80) | DRQ (0x08)
+            if (tfd_limit && (hal::read_ticks() - tfd_start) >= tfd_limit) break;
+            hal::cpu_relax();
         }
         if (prd32(PX_TFD) & 0x88u) return false;
 
-        if (write && buf && bytes) memcpy(dma->bounce, buf, bytes);
+        int slot = find_free_slot();
+        if (slot < 0 || static_cast<uint32_t>(slot) >= MAX_CMD_SLOTS ||
+            static_cast<uint32_t>(slot) >= num_slots) return false;
+
+        uint64_t ct_p = reinterpret_cast<uintptr_t>(&dma->ct[0]);
+        if (!cap64 && ct_p >= (1ULL << 32)) return false;
+        dma->clb[slot].ctba  = static_cast<uint32_t>(ct_p & 0xFFFFFFFFu);
+        dma->clb[slot].ctbau = cap64 ? static_cast<uint32_t>(ct_p >> 32) : 0u;
+
+        if (write && buf && bytes) { memcpy(dma->bounce, buf, bytes); hal::dma_clean(dma->bounce, bytes); }
         memset(&dma->ct[0], 0, sizeof(CmdTable));
 
         auto* fis = reinterpret_cast<FisRegH2D*>(dma->ct[0].cfis);
@@ -222,31 +301,39 @@ struct Port {
         uint16_t prdtl = 0;
         if (bytes > 0) {
             uint64_t bp = reinterpret_cast<uintptr_t>(dma->bounce);
+            if (!cap64 && (bp >= (1ULL << 32) || bytes > ((1ULL << 32) - bp))) return false;
             dma->ct[0].prdt[0].dba  = static_cast<uint32_t>(bp & 0xFFFFFFFFu);
-            dma->ct[0].prdt[0].dbau = static_cast<uint32_t>(bp >> 32);
+            dma->ct[0].prdt[0].dbau = cap64 ? static_cast<uint32_t>(bp >> 32) : 0u;
             dma->ct[0].prdt[0].dbc  = (bytes - 1u) | (1u << 31);
             prdtl = 1;
         }
-        dma->clb[0].flags = static_cast<uint16_t>((sizeof(FisRegH2D) / 4) | (write ? (1u << 6) : 0u));
-        dma->clb[0].prdtl = prdtl;
-        dma->clb[0].prdbc = 0;
+        dma->clb[slot].flags = static_cast<uint16_t>((sizeof(FisRegH2D) / 4) | (write ? (1u << 6) : 0u));
+        dma->clb[slot].prdtl = prdtl;
+        dma->clb[slot].prdbc = 0;
 
         pwr32(PX_IS, 0xFFFFFFFFu);
         __atomic_store_n(&irq_done, 0u, __ATOMIC_RELEASE);
         mb();
-        pwr32(PX_CI, 1u);
+        hal::dma_clean(&dma->clb[slot], sizeof(CmdHeader));
+        hal::dma_clean(&dma->ct[0], sizeof(CmdTable));
+        uint32_t slot_bit = 1u << static_cast<uint32_t>(slot);
+        pwr32(PX_CI, slot_bit);
 
-        // Espera por IRQ (com HLT/WFI leve) ou polling como fallback seguro
-        for (int spin = 0; spin < 2000000; ++spin) {
+        // Espera finita: respeita tanto deadline por ticks (sem overflow) quanto teto MAX_CMD_SPINS
+        const uint64_t cmd_start = tps ? hal::read_ticks() : 0;
+        const uint64_t cmd_limit = tps ? (tps * 5ULL) : 0;
+        for (uint32_t spin = 0; spin < MAX_CMD_SPINS; ++spin) {
             if (irq_enabled && __atomic_load_n(&irq_done, __ATOMIC_ACQUIRE)) break;
             uint32_t ci = prd32(PX_CI);
-            if (!(ci & 1u)) break;
+            if (!(ci & slot_bit)) break;
             if (prd32(PX_IS) & (1u << 30)) return false; // Task File Error
+            if (cmd_limit && (hal::read_ticks() - cmd_start) >= cmd_limit) break;
+            hal::cpu_relax();
         }
-        if (prd32(PX_CI) & 1u) return false;
+        if (prd32(PX_CI) & slot_bit) return false;
         if (prd32(PX_TFD) & 0x01u) return false; // ERR bit
         mb();
-        if (!write && buf && bytes) memcpy(buf, dma->bounce, bytes);
+        if (!write && buf && bytes) { hal::dma_invalidate(dma->bounce, bytes); memcpy(buf, dma->bounce, bytes); }
         return true;
     }
 
@@ -261,14 +348,17 @@ struct Port {
                          (static_cast<uint64_t>(id[103]) << 48);
         uint32_t lba28 = static_cast<uint32_t>(id[60]) | (static_cast<uint32_t>(id[61]) << 16);
         sectors = lba48 ? lba48 : static_cast<uint64_t>(lba28);
+        if (sectors > LBA48_MAX_SECTORS) sectors = LBA48_MAX_SECTORS;
         sector_bytes = 512;
         return sectors > 0;
     }
 
     bool read_blocks(uint64_t lba, uint32_t count, void* buf) {
-        if (!present || !buf || count == 0) return false;
+        if (!present || !buf || count == 0 || sector_bytes == 0 || sector_bytes > BOUNCE_BYTES) return false;
+        if (lba >= sectors || count > sectors - lba) return false;
         auto* out = static_cast<uint8_t*>(buf);
         uint32_t max_sec = BOUNCE_BYTES / sector_bytes;
+        if (max_sec == 0) return false;
         while (count > 0) {
             uint32_t chunk = count > max_sec ? max_sec : count;
             if (!issue_cmd(ATA_CMD_READ_DMA_EX, lba, static_cast<uint16_t>(chunk), false, out, chunk * sector_bytes))
@@ -281,9 +371,11 @@ struct Port {
     }
 
     bool write_blocks(uint64_t lba, uint32_t count, const void* buf) {
-        if (!present || !buf || count == 0) return false;
+        if (!present || !buf || count == 0 || sector_bytes == 0 || sector_bytes > BOUNCE_BYTES) return false;
+        if (lba >= sectors || count > sectors - lba) return false;
         auto* in = static_cast<const uint8_t*>(buf);
         uint32_t max_sec = BOUNCE_BYTES / sector_bytes;
+        if (max_sec == 0) return false;
         while (count > 0) {
             uint32_t chunk = count > max_sec ? max_sec : count;
             if (!issue_cmd(ATA_CMD_WRITE_DMA_EX, lba, static_cast<uint16_t>(chunk), true,
@@ -302,6 +394,7 @@ struct Port {
     }
 
     void handle_irq() {
+        if (!abar || port_num >= MAX_HBA_PORTS) return;
         uint32_t is = prd32(PX_IS);
         if (is) {
             pwr32(PX_IS, is);
@@ -324,13 +417,16 @@ class Bus {
 public:
     static constexpr int MAX_PORTS = 4;
     char desc[128] = "nenhum controlador AHCI/SATA";
+    int  controllers_ = 0;
+    uint32_t ports_impl_ = 0;
+    uint16_t ctrl_vendor_ = 0, ctrl_device_ = 0;
 
     static void irq_thunk(void* ctx) {
         if (auto* b = static_cast<Bus*>(ctx)) b->on_irq();
     }
 
     int init(pci::ConfigAccess& pa, bool enable_irq = false, uint64_t msi_addr = 0xFEE00000ULL) {
-        active_ports_ = 0;
+        active_ports_ = 0; controllers_ = 0; ports_impl_ = 0;
         kstd::strcpy_safe(desc, "nenhum controlador AHCI/SATA", sizeof(desc));
         for (int bus = 0; bus < 8 && active_ports_ < MAX_PORTS; ++bus) {
             for (int dev = 0; dev < 32 && active_ports_ < MAX_PORTS; ++dev) {
@@ -359,13 +455,37 @@ public:
                                 irq_ok = true;
                             }
                         }
+                        // [T-10] 1. BIOS/OS Handoff (BOHC) se CAP2.BOH estiver setado
+                        uint32_t cap  = *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(abar + HBA_CAP));
+                        uint32_t cap2 = *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(abar + HBA_CAP2));
+                        if (cap2 & CAP2_BOH) {
+                            auto* bohc = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(abar + HBA_BOHC));
+                            *bohc = *bohc | BOHC_OOS;
+                            const uint64_t tps = hal::ticks_per_second();
+                            const uint64_t start = tps ? hal::read_ticks() : 0;
+                            const uint64_t limit = tps ? (tps * 2ULL) : 0;
+                            for (uint32_t w = 0; w < MAX_BOHC_SPINS; ++w) {
+                                uint32_t bv = *bohc;
+                                if (!(bv & BOHC_BOS) && !(bv & BOHC_BB)) break;
+                                if (limit && (hal::read_ticks() - start) >= limit) break;
+                                hal::cpu_relax();
+                            }
+                        }
+                        // [T-10] 2. Capacidades: 64-bit DMA (CAP.S64A), NCQ (CAP.SNCQ) e numero de slots
+                        bool hba_s64a = (cap & CAP_S64A) != 0;
+                        bool hba_sncq = (cap & CAP_SNCQ) != 0;
+                        uint32_t hba_slots = ((cap >> 8) & 0x1Fu) + 1u;
+
                         auto* ghc = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(abar + HBA_GHC));
                         *ghc = *ghc | (1u << 31) | (irq_ok ? (1u << 1) : 0u);
                         uint32_t pi = *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(abar + HBA_PI));
                         abar_ = abar;
-                        for (uint8_t pnum = 0; pnum < 32 && active_ports_ < MAX_PORTS; ++pnum) {
+                        ++controllers_;
+                        ctrl_vendor_ = d.vendor; ctrl_device_ = d.device;
+                        for (uint8_t q = 0; q < MAX_HBA_PORTS; ++q) if (pi & (1u << q)) ++ports_impl_;
+                        for (uint8_t pnum = 0; pnum < MAX_HBA_PORTS && active_ports_ < MAX_PORTS; ++pnum) {
                             if (!(pi & (1u << pnum))) continue;
-                            if (ports_[active_ports_].init(abar, pnum, &dma_[active_ports_], irq_ok)) {
+                            if (ports_[active_ports_].init(abar, pnum, &dma_[active_ports_], irq_ok, hba_s64a, hba_sncq, hba_slots)) {
                                 char nm[16] = "sata0";
                                 nm[4] = static_cast<char>('0' + active_ports_);
                                 block::manager().register_device(
@@ -381,6 +501,17 @@ public:
                 }
             }
         }
+        if (active_ports_ == 0 && controllers_ > 0) {
+            // [v2.6] controlador presente, nenhum disco respondeu: diz isso (antes: "nenhum controlador")
+            kstd::strcpy_safe(desc, "controlador AHCI ", sizeof(desc));
+            static const char HX[] = "0123456789abcdef";
+            char id[10] = {HX[(ctrl_vendor_ >> 12) & 15], HX[(ctrl_vendor_ >> 8) & 15], HX[(ctrl_vendor_ >> 4) & 15], HX[ctrl_vendor_ & 15], ':',
+                           HX[(ctrl_device_ >> 12) & 15], HX[(ctrl_device_ >> 8) & 15], HX[(ctrl_device_ >> 4) & 15], HX[ctrl_device_ & 15], 0};
+            kstd::strcat_safe(desc, id, sizeof(desc));
+            kstd::strcat_safe(desc, " encontrado (", sizeof(desc));
+            kstd::cat_u64(desc, ports_impl_, sizeof(desc));
+            kstd::strcat_safe(desc, " porta(s)), nenhum disco SATA respondeu", sizeof(desc));
+        }
         if (active_ports_ > 0) {
             kstd::strcpy_safe(desc, "AHCI/SATA ativo (", sizeof(desc));
             kstd::cat_u64(desc, static_cast<uint64_t>(active_ports_), sizeof(desc));
@@ -395,7 +526,7 @@ public:
         uint32_t v = *is;
         if (!v) return;
         for (int i = 0; i < active_ports_; ++i) {
-            if (v & (1u << ports_[i].port_num)) ports_[i].handle_irq();
+            if (ports_[i].port_num < MAX_HBA_PORTS && (v & (1u << ports_[i].port_num))) ports_[i].handle_irq();
         }
         *is = v;
     }
@@ -418,4 +549,3 @@ inline Bus& bus() {
 }
 
 } // namespace ahci
-

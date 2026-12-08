@@ -12,6 +12,9 @@
 namespace bench {
 
 inline void fmt_fixed1(char* out, size_t cap, double val) {
+    // [T-23] Clamp NaN/inf/negativo antes de converter para uint64_t (evita UB).
+    if (!(val == val) || val < 0.0) val = 0.0;
+    else if (val > 1e15) val = 1e15;
     if (val < 0.0) val = 0.0;
     uint64_t x10 = static_cast<uint64_t>(val * 10.0 + 0.5);
     out[0] = '\0';

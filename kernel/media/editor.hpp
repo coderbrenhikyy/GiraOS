@@ -218,15 +218,28 @@ struct Clip {
         // int64 (ex.: trecho de ~292 milhoes de anos a 30 fps) e o
         // resultado enrolava para negativo. Saturacao em __int128
         // (mesma tecnica de kernel/media/broadcast.hpp, S-02).
-        __int128 v = static_cast<__int128>(out - in) * 1000 / speed_milli;
-        if (v > static_cast<__int128>(kInt64Max)) return kInt64Max;
-        return static_cast<int64_t>(v);
+        // [v2.5] portatil (ARMv7 nao tem __int128): a*b/c saturado.
+        int64_t d;
+        if (__builtin_sub_overflow(out, in, &d)) return kInt64Max;
+        return sat_muldiv(d, 1000, speed_milli);
+    }
+    // a*b/c (a,b >= 0, c > 0) saturado em INT64_MAX, sem __int128.
+    static int64_t sat_muldiv(int64_t a, int64_t b, int64_t c) {
+        if (a <= 0 || b <= 0 || c <= 0) return 0;
+        int64_t q = a / c, r = a % c, hi, lo;
+        if (__builtin_mul_overflow(q, b, &hi)) return kInt64Max;
+        int64_t rb;
+        if (__builtin_mul_overflow(r, b, &rb)) return kInt64Max;
+        lo = rb / c;
+        int64_t v;
+        if (__builtin_add_overflow(hi, lo, &v)) return kInt64Max;
+        return v;
     }
     int64_t end() const {
         // [SEGURANCA-v2.2] S-10: start + len_frames() tambem enrolava; satura.
-        __int128 e = static_cast<__int128>(start) + len_frames();
-        if (e > static_cast<__int128>(kInt64Max)) return kInt64Max;
-        return static_cast<int64_t>(e);
+        int64_t e;
+        if (__builtin_add_overflow(start, len_frames(), &e)) return kInt64Max;
+        return e;
     }
     bool contains(int64_t frame) const { return frame >= start && frame < end(); }
     // Quadro de origem exibido no quadro `local` (0 = inicio do clipe).
@@ -235,9 +248,9 @@ struct Clip {
         // int64 do mesmo jeito; local negativo nao tem sentido (antes
         // devolvia um quadro ANTES de 'in'). Satura e prende em [in, +inf).
         if (local <= 0) return in;
-        __int128 v = static_cast<__int128>(in) + static_cast<__int128>(local) * speed_milli / 1000;
-        if (v > static_cast<__int128>(kInt64Max)) return kInt64Max;
-        return static_cast<int64_t>(v);
+        int64_t v;
+        if (__builtin_add_overflow(in, sat_muldiv(local, speed_milli, 1000), &v)) return kInt64Max;
+        return v;
     }
     // Fator de fade (0..1) no quadro local: 0 no comeco do fade-in, 1 fora.
     float fade_factor(int64_t local) const {

@@ -1,17 +1,19 @@
-# GiraOS Elite v2.2
+# GiraOS Elite v4.1
 
-Sistema operacional UEFI autoral em C++20 freestanding (`x86_64`, `ARM64`, `ARMv7-A` e objetos `RISC-V 64`) com ambiente gráfico **GiraGlass** + **Paleta de Comandos (`Ctrl+K`)**, núcleo preemptivo com SMP, alocador `KHeap` de 32 bins segregados + `realloc` *in-place*, `OmniFS` indexado em O(1), pilha de rede TCP/IP blindada (IPv4 + IPv6/NDP/SLAAC RFC 4861/4862, TLS 1.3 com **criptografia em hardware multi-arquitetura: `AES-NI + PCLMULQDQ + Intel SHA-NI` em `x86_64` e `ARMv8-AES + ARMv8-PMULL + ARMv8-SHA2` em `ARM64`**, **S-box algébrica GF(2⁸) 100% tempo constante**, GHASH Shoup 4-bit tempo constante, ChaCha20-Poly1305 64-bit, `virtio-net` e Intel `e1000`/`e1000e`), **GiraShell Unix** (pipelines `|`, encadeamento `;`/`&&`, redirecionamento sem perdas `>`/`>>` síncrono e assíncrono, filtros nativos `wc`/`head`/`tail`/`sort`/`uniq`/`grep`), suíte real de benchmarks bare-metal **`bench`**, USB `xHCI`, `NVMe`, remoção persistente no volume de boot (`hal::delete_boot_file`), gerenciamento real de **Energia e Bateria** (UEFI Battery Protocol, SMBIOS Tipo 22, ACPI AML, Intel DTS e perfis 30/60 Hz), catálogo de drivers `.gdrv` HTTPS + SHA-256, GIF animado na tela de bloqueio com conversor **Vídeo → GIF** (até 48 MiB) e suíte completa de **21 aplicativos** modernizados.
+Sistema operacional proprio (C++20 freestanding) otimizado para hardware real (**Dell Inspiron 5558** — Intel Core i3-5005U Broadwell, Intel HD Graphics 5500, Qualcomm Atheros QCA9565 Wi-Fi + AR3012 Bluetooth, Realtek RTL810xE/RTL8168, SSD SATA/NVMe GPT) e plataformas x86_64/ARM64.
 
-Validado em simulador hospedeiro (**ASan + UBSan**: 1.154 unitários + 212 cenários em 4 resoluções + 254 vitrine + 3 ELFs nativos + decodificadores independentes), em hardware emulado (**QEMU `x86_64`, `ARM64` e `ARMv7-A`**) e em **CI contínuo no GitHub Actions** (`.github/workflows/giraos.yml`). **Hardware físico ainda não testado.**
+## Destaques da v4.1
+- **GiraDev Autonomo (`tools/giradev/`):** auditoria estatica, execucao automatizada de gates ASan+UBSan e geracao de relatorio completo (`python3 -m tools.giradev audit`).
+- **Energia & Carga Forcada Segura Dell 5558 (`arch/dell_safe_charge.hpp` + `tools/dell_adaptador_id/`):** desbloqueio de `BD PROCHOT` (`MSR 0x1FC`), controle ACPI EC/SMBus `00:1f.3` (BQ24735/ISL88731 + Smart Battery), maquina de estados *Safe Trickle-to-Nominal* (256–512 mA em 0–5%, 768–1152 mA abaixo de 40 °C), protecao termica (< 0 °C e >= 45 °C), protecao de tensao e emulador de hardware 1-Wire `PS_ID` DS2502.
+- **Instalador >4 GB (64-bit LBA48) & Persistencia Silenciosa:** `kernel/installer_stream64.hpp` (streaming LBA48 + chunks automaticos < 2 GiB) e `kernel/persist_journal.hpp` (RW silencioso com WAL Journal CRC32 e compactacao segura).
+- **Drivers Nativos & Conectividade Total:** Intel HD 5500 (`arch/intel_hd5500.hpp`), Wi-Fi QCA9565 (`net/wifi_qca95xx_pcie.hpp`), Ethernet Realtek RTL8168 (`net/rtl8168.hpp`), Bluetooth AR3012 + PAN/BNEP (`net/bt_ar3012_stack.hpp`), USB Universal `xHCI`/`EHCI`/BOT/UASP/HID/XInput/MTP/PTP (`arch/usb_universal.hpp`) e Ancoragem USB `RNDIS`/`CDC-ECM`/`CDC-NCM` (`net/usb_tethering.hpp`).
+- **UI/UX High-End Minimalista (`ui/flyouts_v4.hpp` + `ui/shell_v4.hpp`):** Flyout de Wi-Fi, Flyout de Bluetooth (com PAN), Coordenador de Barra com exclusividade mutua, Gerenciador de Arquivos Unificado e Indicador Real de Bateria.
 
-- **Compilar (4 arquiteturas, `-Werror`):** `./build.sh` (`BOOTX64.EFI`, `BOOTAA64.EFI`, `BOOTARM.EFI` e objetos `riscv64`)
-- **Compilar e testar (simulador ASan+UBSan + Pillow/wave/ffmpeg):** `./build.sh test`
-- **Só um grupo de testes unitários:** `./build/host/giraos_sim unit build/fixtures v17` (nomes no fim de `tests/host_sim.cpp`)
-- **Testes reais no QEMU:** `python3 tests/qemu_v17_test.py` (`x86_64` + `ARM64` HW crypto & pipes), `python3 tests/qemu_v15_test.py`, `python3 tests/qemu_v14_test.py`, `python3 tests/qemu_kernel_test.py`, `python3 tests/qemu_usb_test.py`, `python3 tests/qemu_nvme_test.py`, `python3 tests/qemu_net_test.py x86_64`
-- **ISO UEFI para emuladores (Zelicra, UTM, Vectras, QEMU) e pendrive:** `python3 tools/make_iso.py --arch x86_64 --out giraos.iso`
-- **Cartão SD para Raspberry Pi:** `python3 tools/make_sd_image.py` — instruções em [docs/raspberry-pi.md](docs/raspberry-pi.md)
-- **`giraos.cfg` (raiz do volume de boot):** `modo=auto|nativo|firmware`, `resolucao=LxA`, `escala=100|125|150|200`, `teclado=abnt2|us`, `rotacao=0|90|180|270`
-- **Terminal (v2.2):** `bench [all|mem|heap|crypto|vfs|gfx]`, pipelines `cmd1 | cmd2 > arq`, `;` e `&&`, `wc`, `head`, `tail`, `sort`, `uniq`, `grep`, `bateria` / `energia`, `audit`, `alias`, `cp`, `find`, `hexdump`, `Ctrl+R`, `Ctrl+K` (Paleta de Comandos), `drivers`, `rede`, `cpus`, `ps`, `spawn`, `falha`, `paralelo`, `usb`, `nvme`, `sha256`, `tela`
-- **Relatórios completos (cripto HW x86_64/ARM64, auditoria Red-Team, segurança, desempenho e limites):** [docs/ESTADO-v2.2.md](docs/ESTADO-v2.2.md), [docs/ESTADO-v2.1.md](docs/ESTADO-v2.1.md), [docs/ESTADO-v2.0.md](docs/ESTADO-v2.0.md), [docs/ESTADO-v1.7.md](docs/ESTADO-v1.7.md), [docs/ESTADO-v1.6.md](docs/ESTADO-v1.6.md), [docs/ESTADO-v1.5.md](docs/ESTADO-v1.5.md), [docs/ESTADO-v1.4.md](docs/ESTADO-v1.4.md), [docs/ESTADO-v1.3.md](docs/ESTADO-v1.3.md) e [docs/ESTADO-v1.2.md](docs/ESTADO-v1.2.md)
-- **Vídeos de demonstração (QEMU):** [docs/capturas/qemu/v14_demo_qemu_x86_64.mp4](docs/capturas/qemu/v14_demo_qemu_x86_64.mp4) e [docs/capturas/qemu/v13_demo_qemu_x86_64.mp4](docs/capturas/qemu/v13_demo_qemu_x86_64.mp4)
-
+## Validacao Local
+```sh
+make -j4 test-v24
+make test-v4
+make test-v4-extreme
+sh tools/giradev/gate_host.sh
+python3 -m tools.giradev audit --repo .
+```

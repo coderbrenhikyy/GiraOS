@@ -189,7 +189,7 @@ public:
         y += ui.px(28);
         int64_t doy = wallclock::days_from_civil(year_, static_cast<uint32_t>(month_), static_cast<uint32_t>(d)) - wallclock::days_from_civil(year_, 1, 1) + 1;
         kstd::strcpy_safe(line, "Dia ", sizeof(line)); kstd::cat_u64(line, static_cast<uint64_t>(doy), sizeof(line));
-        kstd::strcat_safe(line, " · Sem. ISO ", sizeof(line)); kstd::cat_u64(line, static_cast<uint64_t>(iso_week(year_, month_, d)), sizeof(line));
+        kstd::strcat_safe(line, " · Semana ", sizeof(line)); kstd::cat_u64(line, static_cast<uint64_t>(iso_week(year_, month_, d)), sizeof(line));
         g.text(sd.x + ui.px(16), y, line, t.text2, ui.font(Type::caption)); y += ui.px(20);
         // fase da lua (ciclo sinodico de 29,53 dias a partir de 06/01/2000)
         int64_t days = wallclock::days_from_civil(year_, static_cast<uint32_t>(month_), static_cast<uint32_t>(d)) - wallclock::days_from_civil(2000, 1, 6);
@@ -219,7 +219,7 @@ public:
             ui.icon_button({er.right() - ui.px(24), er.y + ui.px(2), ui.px(22), ui.px(22)}, gfont::ICON_CLOSE, Hit::APP, app_ctrl(WIN_CALENDAR, 1100 + i));
             y += ui.px(30); ++shown;
         }
-        if (!shown) g.text(sd.x + ui.px(16), y, "Sem lembretes para esta data.", t.text3, ui.font(Type::caption));
+        if (!shown) g.text(sd.x + ui.px(16), y, "Sem lembretes para esta data.", t.text3, ui.font(Type::caption), sd.w - ui.px(32));
     }
 
 private:

@@ -21,7 +21,10 @@
 #include "../irq.hpp"
 #include "../acpi.hpp"
 #include "../../kernel/kthread.hpp"
+#include "../../kernel/slot_pool.hpp"
 #include "../../kernel/heap.hpp"
+#include "../../kernel/diaglog.hpp"
+#include "el0_arm64.hpp"
 
 void kernel_panic_screen(const char* text);   // kernel/main.cpp
 
@@ -34,9 +37,13 @@ struct Frame {
     uint64_t kind, esr;      // tipo do vetor   @272
     uint8_t  q[512];         // q0..q31         @288
     uint64_t fpcr, fpsr;     //                 @800
+    uint64_t tpidr_el0;      // [T-05]          @816
+    uint64_t tpidrro_el0;    // [T-05]          @824
+    uint64_t sp_el0;         // [ARCH-02] SP do usuario (EL0) antes da excecao @832
+    uint64_t reserved;       //                 @840 (quadro multiplo de 16)
 };
-static_assert(sizeof(Frame) == 816, "quadro de 816 bytes (multiplo de 16)");
-static_assert(__builtin_offsetof(Frame, elr) == 256 && __builtin_offsetof(Frame, q) == 288 && __builtin_offsetof(Frame, fpcr) == 800, "offsets do assembly");
+static_assert(sizeof(Frame) == 848, "quadro de 848 bytes (multiplo de 16)");
+static_assert(__builtin_offsetof(Frame, elr) == 256 && __builtin_offsetof(Frame, q) == 288 && __builtin_offsetof(Frame, fpcr) == 800 && __builtin_offsetof(Frame, tpidr_el0) == 816 && __builtin_offsetof(Frame, sp_el0) == 832, "offsets do assembly");
 
 // Estrutura por CPU, apontada por TPIDR_EL1 (o stub le [tpidr + 8]).
 struct alignas(64) PerCpu {
@@ -48,9 +55,11 @@ struct alignas(64) PerCpu {
     uint64_t          gicr;      // GICv3: redistribuidor desta CPU
     uint64_t          stk_lo;    // +40 v1.13: base util da pilha da thread atual (0 = sem verificacao)
     uint64_t          emerg_top; // +48 v1.13: topo da pilha de emergencia desta CPU
+    uint64_t          scratch_x1;// +56 [T-05] rascunho de x1 na entrada de vetor EL1 (sem tocar TPIDR_EL0)
+    uint64_t          scratch_x0;// +64 [ARCH-02] rascunho de x0 na entrada de vetor EL1 (sem tocar SP_EL0)
 };
 static_assert(__builtin_offsetof(PerCpu, release) == 8, "tpidr+8");
-static_assert(__builtin_offsetof(PerCpu, stk_lo) == 40 && __builtin_offsetof(PerCpu, emerg_top) == 48, "tpidr+40/+48 (vetores)");
+static_assert(__builtin_offsetof(PerCpu, stk_lo) == 40 && __builtin_offsetof(PerCpu, emerg_top) == 48 && __builtin_offsetof(PerCpu, scratch_x1) == 56 && __builtin_offsetof(PerCpu, scratch_x0) == 64, "tpidr+40/+48/+56/+64 (vetores)");
 
 // Dados de partida de um nucleo secundario (lidos com a MMU desligada).
 struct alignas(64) ApBoot {
@@ -81,33 +90,56 @@ gira_arm_vectors:
     .set gira_k, 0
     .rept 16
     .balign 128
-    // v1.13: se faltam menos de 816 bytes (um quadro) acima da guarda da pilha da
+    // v1.13: se faltam menos de 848 bytes (um quadro) acima da guarda da pilha da
     // thread, o quadro iria para a pagina de guarda e o aborto se repetiria sem fim.
     // Nesse caso o quadro vai para a pilha de emergencia da CPU e o tipo ganha +16.
-    msr tpidrro_el0, x0
-    msr tpidr_el0, x1
+    // [T-05] Nunca sobrescrever TPIDR_EL0/TPIDRRO_EL0.
+    // [ARCH-02] Nunca usar SP_EL0 como rascunho: ele e o SP do usuario (EL0) e
+    // uma excecao tomada em EL1 o destruiria. PAR_EL1 e registrador morto (o
+    // kernel nunca executa instrucoes AT*, ninguem le PAR_EL1): serve como ponte
+    // de 1 instrucao para x0 ate chegar em [tpidr_el1+64]; [tpidr_el1+56] guarda x1.
+    // INVARIANTE [ARCH-02]: PAR_EL1 e scratch do stub — nunca le-lo apos a
+    // excecao; nunca executar instrucoes AT* (o teste fase1_arch02 documenta
+    // par_el1==X0_IRQ).
+    // Em EL1 (gira_k < 8), PAR_EL1/x0 e [tpidr_el1+56] guardam x0/x1 sem tocar
+    // SP_EL0 nem a pilha antes da checagem de estouro (o push na pilha antes da
+    // checagem transformaria um estouro real em laco infinito de Data Abort).
+    // Em EL0 (gira_k >= 8), a CPU ja trocou para SP_EL1 (pilha de kernel limpa), sem tocar SP_EL0.
+    .if gira_k < 8
+    msr par_el1, x0
     mrs x0, tpidr_el1
+    str x1, [x0, #56]
+    mrs x1, par_el1
+    str x1, [x0, #64]
     ldr x1, [x0, #40]
     cbz x1, 2f
     mov x0, sp
     sub x1, x0, x1
-    cmp x1, #816
+    cmp x1, #848
     b.ge 2f
     mrs x0, tpidr_el1
+    ldr x1, [x0, #56]
     ldr x0, [x0, #48]
     mov sp, x0
-    mrs x0, tpidrro_el0
-    mrs x1, tpidr_el0
-    sub sp, sp, #816
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #64]
+    sub sp, sp, #848
     stp x0, x1, [sp, #0]
     mov x0, #(gira_k + 16)
     b gira_arm_common
-2:  mrs x0, tpidrro_el0
-    mrs x1, tpidr_el0
-    sub sp, sp, #816
+2:  mrs x0, tpidr_el1
+    ldr x1, [x0, #56]
+    ldr x0, [x0, #64]
+    sub sp, sp, #848
     stp x0, x1, [sp, #0]
     mov x0, #gira_k
     b gira_arm_common
+    .else
+    sub sp, sp, #848
+    stp x0, x1, [sp, #0]
+    mov x0, #gira_k
+    b gira_arm_common
+    .endif
     .set gira_k, gira_k + 1
     .endr
 
@@ -127,7 +159,7 @@ gira_arm_common:
     stp x24, x25, [sp, #192]
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
-    add x1, sp, #816
+    add x1, sp, #848
     stp x30, x1, [sp, #240]
     mrs x1, elr_el1
     mrs x2, spsr_el1
@@ -155,6 +187,12 @@ gira_arm_common:
     mrs x4, fpsr
     str x3, [sp, #800]
     str x4, [sp, #808]
+    mrs x3, tpidr_el0
+    mrs x4, tpidrro_el0
+    str x3, [sp, #816]
+    str x4, [sp, #824]
+    mrs x3, sp_el0
+    str x3, [sp, #832]
     mov x0, sp
     bl gira_arm_dispatch
     mov sp, x0
@@ -162,9 +200,15 @@ gira_arm_common:
     ldr x2, [x1, #8]
     cbz x2, 1f
     mov w3, #-1
-    str w3, [x2]
+    stlr w3, [x2]
     str xzr, [x1, #8]
 1:
+    ldr x3, [sp, #816]
+    ldr x4, [sp, #824]
+    msr tpidr_el0, x3
+    msr tpidrro_el0, x4
+    ldr x3, [sp, #832]
+    msr sp_el0, x3
     ldr x3, [sp, #800]
     ldr x4, [sp, #808]
     msr fpcr, x3
@@ -205,7 +249,7 @@ gira_arm_common:
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #816
+    add sp, sp, #848
     eret
 
 // Nucleo secundario: chega do PSCI CPU_ON com a MMU desligada e x0 = &ApBoot.
@@ -253,7 +297,7 @@ constexpr uint64_t EMERG_BYTES = 16 * 1024;
 alignas(16) constinit uint8_t g_emerg[kt::MAX_CPUS][EMERG_BYTES]{};   // v1.13: pilhas de emergencia (estouro)
 constinit ApBoot   g_ap[kt::MAX_CPUS]{};
 constinit uint8_t* g_slots = nullptr;
-constinit uint64_t g_slot_used = 0;
+constinit gira::SlotPool<NUM_SLOTS> g_slot_pool{};
 constinit uint32_t g_gic_ver = 0;
 constinit uint64_t g_gicd = 0, g_gicc = 0, g_gicr = 0;
 constinit uint32_t g_gicr_len = 0;
@@ -365,11 +409,10 @@ void timer_rearm() {
 }
 
 // ------------------------------------------------------------------ pilhas
-int slot_alloc() {
-    for (int i = 0; i < NUM_SLOTS; ++i) if (!(g_slot_used & (1ULL << i))) { g_slot_used |= 1ULL << i; return i; }
-    return -1;
-}
-void slot_free(int i) { if (i >= 0 && i < NUM_SLOTS) g_slot_used &= ~(1ULL << i); }
+int slot_alloc() { return g_slot_pool.alloc(); }
+void slot_free(int i) { g_slot_pool.free(i); }
+uint32_t slots_free_count() { return static_cast<uint32_t>(g_slot_pool.free_count()); }
+uint64_t slots_exhausted_count() { return g_slot_pool.exhausted(); }
 
 // O primeiro "retorno de excecao" da thread cai em gira_arm_thread_start(t),
 // em EL1h com IRQ ligada (D, A e F mascarados).
@@ -416,6 +459,7 @@ uint32_t ec_vector(uint64_t esr) { return 0x100 + static_cast<uint32_t>((esr >> 
 [[noreturn]] void panic(Frame* f, const char* why, PerCpu& pc) {
     asm volatile("msr daifset, #0xf");
     if (__atomic_exchange_n(&g_panicking, 1u, __ATOMIC_ACQ_REL)) halt_forever();
+    diaglog::enter_panic();
     if (kt::online_cpus() > 1) stop_others();
     static char text[2048];
     text[0] = '\0';
@@ -466,9 +510,50 @@ uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
     return next->ctx;
 }
 
+uint64_t on_el0_svc0(PerCpu& pc, Frame* f) {
+    const uint32_t nr = (f->x[8] > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(f->x[8]);
+    f->spsr = el0_arm64::sanitize_spsr_el0(f->spsr);
+    int64_t ret = GIRA_EINVAL;
+    switch (nr) {
+        case GIRA_SYS_YIELD:
+            f->x[0] = static_cast<uint64_t>(GIRA_OK);
+            if (kt::available()) return resched(pc, f, kt::Why::YIELD);
+            return reinterpret_cast<uint64_t>(f);
+        case GIRA_SYS_CLOCK_MS: {
+            const uint64_t hz = hal::ticks_per_second();
+            ret = hz ? static_cast<int64_t>((hal::read_ticks() * 1000ULL) / hz) : 0;
+            break;
+        }
+        case GIRA_SYS_WRITE: {
+            const uint64_t fd  = f->x[0];
+            const uint64_t ptr = f->x[1];
+            const size_t   len = static_cast<size_t>(f->x[2]);
+            if ((fd != 1ULL && fd != 2ULL) || len > 4096u) {
+                ret = GIRA_EINVAL;
+            } else if (!user_access::validate_user_range(ptr, len)) {
+                ret = GIRA_EFAULT;
+            } else {
+                ret = static_cast<int64_t>(len);
+            }
+            break;
+        }
+        case GIRA_SYS_EXIT:
+        case GIRA_SYS_PLEDGE:
+            ret = GIRA_OK;
+            break;
+        default:
+            ret = GIRA_EINVAL;
+            break;
+    }
+    f->x[0] = static_cast<uint64_t>(ret);
+    return reinterpret_cast<uint64_t>(f);
+}
+
 uint64_t on_sync(PerCpu& pc, Frame* f) {
+    if (el0_arm64::is_svc0_from_el0(f->esr) && el0_arm64::is_valid_el0_spsr(f->spsr))
+        return on_el0_svc0(pc, f);
     uint32_t ec = static_cast<uint32_t>((f->esr >> 26) & 0x3F);
-    if (ec == 0x15 && (f->esr & 0xFFFF) == 0x22 && kt::available())     // svc #0x22: cede a CPU
+    if (ec == 0x15 && (f->esr & 0xFFFF) == 0x22 && !el0_arm64::is_valid_el0_spsr(f->spsr) && kt::available()) // svc #0x22: cede a CPU (EL1)
         return resched(pc, f, kt::Why::YIELD);
     if (pc.depth > 1) panic(f, "excecao dentro do tratador de interrupcao", pc);
     uint32_t v = ec_vector(f->esr);
@@ -584,10 +669,11 @@ int a64_classify(uint64_t lo, uint64_t hi) {
     return 3;
 }
 
-uint64_t a64_leaf_attrs(int cls) {
-    if (cls == 1) return g_attr_norm | A64_UXN;
+uint64_t a64_leaf_attrs(int cls, bool exec_el1 = false) {
+    // W^X em EL1: toda RAM normal recebe A64_PXN por padrao; apenas secao de codigo libera exec_el1.
+    if (cls == 1) return g_attr_norm | A64_UXN | (exec_el1 ? 0ULL : A64_PXN);
     if (cls == 2) return g_attr_nc | A64_UXN | A64_PXN;
-    return g_attr_dev;
+    return g_attr_dev | A64_UXN | A64_PXN;
 }
 
 // Preenche uma tabela do nivel lvl (1, 2 ou 3) cobrindo a partir de base.
@@ -957,7 +1043,10 @@ bool threads_start(const BootInfo& bi) {
     void* raw = kheap().alloc(static_cast<size_t>(NUM_SLOTS) * SLOT_BYTES + 4096, false);
     if (!raw) return false;
     g_slots = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(raw) + 4095) & ~4095ULL);
-    build_arm64_page_tables(bi);
+    if (!build_arm64_page_tables(bi)) {
+        kstd::strcpy_safe(g_status, "falha ao construir tabelas de pagina ARM64 (W^X inativo)", sizeof(g_status));
+        return false;
+    }
 
     // CPU 0: SP_EL1 (EL1h), TPIDR, vetores, GIC e timer
     asm volatile("mov x9, sp; msr spsel, #1; mov sp, x9" ::: "x9", "memory");
@@ -978,6 +1067,8 @@ bool threads_start(const BootInfo& bi) {
     s.arch.now = arch_now;
     s.arch.irq_save = arch_irq_save;
     s.arch.irq_restore = arch_irq_restore;
+    auto arch_in_isr = +[]() -> bool { return this_pc().depth > 0; };
+    gira::register_irq_hooks(arch_irq_save, arch_irq_restore, arch_in_isr, true);
     s.arch.yield = arch_yield;
     s.arch.this_cpu = arch_this_cpu;
     kt::Thread* t0;
@@ -1078,7 +1169,21 @@ void idle() {
     else asm volatile("yield");
 }
 
-const char* kernel_status() { return g_status; }
+const char* kernel_status() {
+    static char buf[320];
+    kstd::strcpy_safe(buf, g_status, sizeof(buf));
+    char tmp[32];
+    kstd::strcat_safe(buf, " | slots=", sizeof(buf));
+    kstd::u64_to_str(slots_free_count(), tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    kstd::strcat_safe(buf, "/", sizeof(buf));
+    kstd::u64_to_str(NUM_SLOTS, tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    kstd::strcat_safe(buf, " exh=", sizeof(buf));
+    kstd::u64_to_str(slots_exhausted_count(), tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    return buf;
+}
 } // namespace hal
 #endif
 

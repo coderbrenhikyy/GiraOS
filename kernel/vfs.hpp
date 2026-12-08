@@ -50,6 +50,7 @@ class OmniFS {
 public:
     static constexpr int ROOT = 0;
     static constexpr size_t CHUNK = 256;
+    static constexpr size_t MAX_NODES = 65536;
     static constexpr uint64_t MAX_FILE_BYTES = 48ULL << 20;       // limite em RAM: 48 MiB
     static constexpr uint64_t MAX_DISK_FILE_BYTES = 0xFFFFFFFFULL; // limite sob demanda em disco (FAT32: 4 GiB - 1)
 
@@ -67,6 +68,7 @@ public:
         int existing = find_child(parent, name);
         if (existing >= 0) {
             OmniNode& en = at(existing);
+            if (!en.backed_by_disk) used_bytes_ -= en.size_bytes;
             if (en.cap) { kfree(en.content); en.content = empty_buf(); en.cap = 0; }
             en.backed_by_disk = true;
             kstd::strcpy_safe(en.disk_path, disk_rel_path, sizeof(en.disk_path));
@@ -90,8 +92,8 @@ public:
         if (!is_valid(idx) || !dst || at(idx).is_dir) return false;
         const OmniNode& n = at(idx);
         if (offset >= n.size_bytes) return true;
-        if (n.backed_by_disk && disk_rd_) {
-            return disk_rd_(disk_ctx_, n.disk_path, offset, dst, len, out_read);
+        if (n.backed_by_disk) {
+            return disk_rd_ ? disk_rd_(disk_ctx_, n.disk_path, offset, dst, len, out_read) : false;
         }
         uint64_t avail = n.size_bytes - offset;
         size_t take = (len < avail) ? len : static_cast<size_t>(avail);
@@ -273,6 +275,7 @@ public:
         OmniNode& n = at(idx);
         if (n.is_dir) return FsError::IS_DIR;
         if (n.system_protected) return FsError::PROTECTED;
+        if (n.backed_by_disk && append) return FsError::PROTECTED;
         if (len > MAX_FILE_BYTES) return FsError::TOO_LARGE;
         uint64_t total = (append ? n.size_bytes : 0) + len;
         if (total > MAX_FILE_BYTES) return FsError::TOO_LARGE;
@@ -300,11 +303,13 @@ public:
             else at(n.parent_idx).first_child = n.next_sibling;
             if (n.next_sibling >= 0) at(n.next_sibling).prev_sibling = n.prev_sibling;
         }
-        used_bytes_ -= n.size_bytes;
+        if (!n.backed_by_disk) used_bytes_ -= n.size_bytes;
         if (n.cap) kfree(n.content);
         n.content = empty_buf();
         n.size_bytes = 0;
         n.cap = 0;
+        n.backed_by_disk = false;
+        n.disk_path[0] = '\0';
         n.first_child = n.next_sibling = n.prev_sibling = -1;
         n.used = false;
         --used_count_;
@@ -313,20 +318,29 @@ public:
         return FsError::OK;
     }
 
-    // Remove recursivamente (pastas nao protegidas).
+    // Remove iterativamente em pos-ordem (pastas nao protegidas, anti-stack-overflow).
     FsError remove_tree(int idx) {
         if (!is_valid(idx) || idx == ROOT) return FsError::NOT_FOUND;
         if (at(idx).system_protected) return FsError::PROTECTED;
-        if (at(idx).is_dir) {
-            kvec<int> kids;
-            children_of(idx, kids);
-            for (size_t i = 0; i < kids.size; ++i) {
-                FsError e = remove_tree(kids[i]);
-                if (e != FsError::OK) { kids.release(); return e; }
+        if (!at(idx).is_dir) return remove(idx);
+        kvec<int> stack;
+        if (!stack.push(idx)) return FsError::FULL;
+        FsError err = FsError::OK;
+        while (!stack.empty()) {
+            int cur = stack.back();
+            if (!is_valid(cur)) { --stack.size; continue; }
+            const OmniNode& n = at(cur);
+            if (n.system_protected) { err = FsError::PROTECTED; break; }
+            if (n.is_dir && n.first_child >= 0) {
+                if (stack.size >= MAX_NODES || !stack.push(n.first_child)) { err = FsError::FULL; break; }
+            } else {
+                --stack.size;
+                err = remove(cur);
+                if (err != FsError::OK) break;
             }
-            kids.release();
         }
-        return remove(idx);
+        stack.release();
+        return err;
     }
 
     FsError rename(int idx, const char* new_name) {
@@ -491,6 +505,7 @@ private:
         for (size_t i = free_hint_; i < count_; ++i) {
             if (!at(static_cast<int>(i)).used) { free_hint_ = i + 1; return static_cast<int>(i); }
         }
+        if (count_ >= MAX_NODES) return -1;
         if (count_ % CHUNK == 0) {
             auto* c = static_cast<OmniNode*>(kmalloc(sizeof(OmniNode) * CHUNK));
             if (!c || !chunks_.push(c)) { if (c) kfree(c); return -1; }
@@ -500,7 +515,8 @@ private:
     }
 
     bool set_content(OmniNode& n, const void* data, size_t len, bool append) {
-        uint64_t old_sz = n.size_bytes;
+        if (n.backed_by_disk && append) return false;
+        uint64_t old_sz = n.backed_by_disk ? 0 : n.size_bytes;
         uint64_t base = append ? old_sz : 0;
         if (static_cast<uint64_t>(len) > (1ULL << 30) || base > (1ULL << 30)) return false;
         uint64_t total = base + static_cast<uint64_t>(len);
@@ -520,6 +536,8 @@ private:
         if (len) memmove(n.content + base, data, len);
         n.content[total] = '\0';
         n.size_bytes = total;
+        n.backed_by_disk = false;
+        n.disk_path[0] = '\0';
         used_bytes_ = used_bytes_ - old_sz + total;
         return true;
     }

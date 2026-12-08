@@ -37,9 +37,22 @@ constexpr uint16_t PAGE_DESKTOP = 0x01, PAGE_BUTTON = 0x09, PAGE_DIGITIZER = 0x0
 constexpr uint16_t U_X = 0x30, U_Y = 0x31, U_Z = 0x32, U_RX = 0x33, U_RY = 0x34, U_RZ = 0x35, U_WHEEL = 0x38, U_HAT = 0x39;
 constexpr uint16_t U_TIP = 0x42, U_CONTACT_ID = 0x51, U_CONTACT_COUNT = 0x54, U_IN_RANGE = 0x32;
 
+// [T-15] Limites e diagnostico do parser HID (defesa contra BadUSB / descritores malformados).
+constexpr uint32_t MAX_REPORT_BITS = 8192;
+struct Diag {
+    uint64_t truncated_reports = 0;
+    uint64_t rejected_fields   = 0;
+    uint64_t bad_long_items    = 0;
+};
+inline Diag& diag() {
+    static Diag d{};
+    return d;
+}
+
 // Interpreta o descritor. Retorna false se nao reconhecer nada util.
 inline bool parse(const uint8_t* d, size_t n, Device& dev) {
     dev = Device{};
+    if (!d || n == 0) return false;
     uint16_t page = 0;
     int32_t lmin = 0, lmax = 0;
     uint32_t rsize = 0, rcount = 0;
@@ -57,7 +70,7 @@ inline bool parse(const uint8_t* d, size_t n, Device& dev) {
     size_t i = 0;
     while (i < n) {
         uint8_t b = d[i++];
-        if (b == 0xFE) { if (i + 2 > n) break; size_t l = d[i]; i += 2 + l; continue; } // item longo
+        if (b == 0xFE) { if (i + 2 > n) { ++diag().bad_long_items; break; } size_t l = d[i]; if (l > n - (i + 2)) { ++diag().bad_long_items; break; } i += 2 + l; continue; } // [T-15] item longo validado
         uint32_t sz = b & 3; if (sz == 3) sz = 4;
         if (i + sz > n) break;
         uint32_t v = 0;
@@ -97,6 +110,11 @@ inline bool parse(const uint8_t* d, size_t n, Device& dev) {
                 uint32_t& bp = bitpos[rid];
                 if (rcount > 64 || rsize < 1 || rsize > 32) { nus = 0; have_range = false; umin = umax = 0; continue; }   // item invalido: ignora
                 for (uint32_t k = 0; k < rcount; ++k) {
+                    // [T-15] Teto de 8192 bits por Report ID: aborta campo excedente sem truncar bp.
+                    if (bp > MAX_REPORT_BITS || rsize > MAX_REPORT_BITS - bp) {
+                        ++diag().rejected_fields;
+                        break;
+                    }
                     uint16_t u = 0;
                     if (have_range) u = static_cast<uint16_t>(umin + k <= umax ? umin + k : umax);
                     else if (nus) u = usages[k < static_cast<uint32_t>(nus) ? k : static_cast<uint32_t>(nus - 1)];

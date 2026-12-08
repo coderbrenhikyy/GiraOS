@@ -20,6 +20,7 @@
 // (BlockIo), e mexer nele derrubaria o firmware.
 #include "pci_access.hpp"
 #include "hal.hpp"
+#include "../kernel/spinlock.hpp"
 
 namespace nvme {
 
@@ -221,11 +222,14 @@ private:
     Dma*      dma_ = nullptr;
     Queue     adm_{}, io_{};
     bool      ready_ = false;
+    gira::Spinlock io_lock_{};
 
     static Dma* alloc_dma() {
         static Dma pool[2];
-        static bool used[2];
-        for (int i = 0; i < 2; ++i) if (!used[i]) { used[i] = true; return &pool[i]; }
+        static uint32_t used[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            if (__atomic_exchange_n(&used[i], 1u, __ATOMIC_ACQ_REL) == 0u) return &pool[i];
+        }
         return nullptr;
     }
     static void zero(void* p, size_t n) { auto* b = static_cast<volatile uint8_t*>(p); for (size_t i = 0; i < n; ++i) b[i] = 0; }
@@ -253,12 +257,15 @@ private:
         c.cdw0 = (c.cdw0 & 0xFFFF) | (static_cast<uint32_t>(q.cid) << 16);
         uint16_t cid = q.cid++;
         ++q.pending;
-        q.sq[q.tail] = c;
+        const uint16_t slot = q.tail;
+        q.sq[slot] = c;
+        hal::dma_clean(&q.sq[slot], sizeof(Sqe));
         q.tail = static_cast<uint16_t>((q.tail + 1) % q.n);
         mb();
         w32(sq_db(q.qid), q.tail);
         uint64_t end = hal::read_ticks() + hal::ticks_per_second() / 1000 * ms;
         for (;;) {
+            hal::dma_invalidate(&q.cq[q.head], sizeof(Cqe));
             volatile Cqe* e = &q.cq[q.head];
             uint16_t st = e->status;
             if ((st & 1) == q.phase) {
@@ -278,14 +285,82 @@ private:
         }
     }
 
+    // [T-11] Submissao em lote (QD > 1, ate 32 comandos em voo simultaneos na SQ/CQ).
+    struct IoReq {
+        bool     wr = false;
+        uint64_t lba = 0;
+        uint32_t nblocks = 0;
+        void*    buf = nullptr;
+    };
+    uint32_t submit_batch(const IoReq* reqs, uint32_t nreq, uint32_t timeout_ms = 10000) {
+        if (!ready_ || !reqs || !nreq) return 0;
+        gira::IrqSpinGuard guard(io_lock_);
+        uint32_t max_qd = io_.n > 1 ? static_cast<uint32_t>(io_.n - 1) : 1;
+        if (max_qd > 32) max_qd = 32;
+        uint32_t submitted = 0;
+        for (uint32_t i = 0; i < nreq && submitted < max_qd; ++i) {
+            const auto& r = reqs[i];
+            if (!r.buf || !r.nblocks || r.lba >= blocks || r.nblocks > blocks - r.lba) break;
+            uint32_t bytes = r.nblocks * lba_bytes;
+            if (bytes > max_xfer) break;
+            if (r.wr) hal::dma_clean(r.buf, bytes);
+            Sqe c{};
+            c.cdw0 = r.wr ? IO_WRITE : IO_READ;
+            c.nsid = nsid;
+            uint16_t cid = ++io_.cid;
+            if (!cid) cid = ++io_.cid;
+            c.cdw0 |= static_cast<uint32_t>(cid) << 16;
+            if (!build_prp(phys(r.buf), bytes, reinterpret_cast<uint64_t*>(dma_->prpl), c.prp1, c.prp2)) break;
+            c.cdw10 = static_cast<uint32_t>(r.lba);
+            c.cdw11 = static_cast<uint32_t>(r.lba >> 32);
+            c.cdw12 = r.nblocks - 1;
+            io_.sq[io_.tail] = c;
+            hal::dma_clean(&io_.sq[io_.tail], sizeof(Sqe));
+            io_.tail = static_cast<uint16_t>((io_.tail + 1) % io_.n);
+            ++io_.pending;
+            ++submitted;
+        }
+        if (!submitted) return 0;
+        mb();
+        w32(sq_db(io_.qid), io_.tail);
+        uint64_t end = hal::read_ticks() + hal::ticks_per_second() / 1000 * timeout_ms;
+        uint32_t completed = 0;
+        while (completed < submitted) {
+            hal::dma_invalidate(&io_.cq[io_.head], sizeof(Cqe));
+            volatile Cqe* e = &io_.cq[io_.head];
+            uint16_t st = e->status;
+            if ((st & 1) == io_.phase) {
+                mb();
+                io_.head = static_cast<uint16_t>((io_.head + 1) % io_.n);
+                if (!io_.head) io_.phase ^= 1;
+                if (io_.pending) --io_.pending;
+                w32(cq_db(io_.qid), io_.head);
+                if ((st >> 1) == 0) ++completed;
+                else { ++errors; break; }
+            } else if (hal::read_ticks() > end) {
+                ++errors;
+                break;
+            } else {
+                hal::cpu_relax();
+            }
+        }
+        for (uint32_t i = 0; i < completed; ++i) {
+            if (!reqs[i].wr) hal::dma_invalidate(reqs[i].buf, reqs[i].nblocks * lba_bytes);
+            if (reqs[i].wr) { ++writes; wr_blocks += reqs[i].nblocks; }
+            else { ++reads; rd_blocks += reqs[i].nblocks; }
+        }
+        return completed;
+    }
+
     bool xfer(bool wr, uint64_t lba, uint64_t count, uint8_t* p) {
         if (!ready_ || !count || lba >= blocks || count > blocks - lba) return false;
+        gira::IrqSpinGuard guard(io_lock_);
         uint32_t per = max_xfer / lba_bytes;
         if (!per) return false;
         while (count) {
             uint32_t n = count < per ? static_cast<uint32_t>(count) : per;
             uint32_t bytes = n * lba_bytes;
-            if (wr) for (uint32_t i = 0; i < bytes; ++i) dma_->buf[i] = p[i];
+            if (wr) memcpy(dma_->buf, p, bytes);
             Sqe c{};
             c.cdw0 = wr ? IO_WRITE : IO_READ;
             c.nsid = nsid;
@@ -293,8 +368,10 @@ private:
             c.cdw10 = static_cast<uint32_t>(lba);
             c.cdw11 = static_cast<uint32_t>(lba >> 32);
             c.cdw12 = n - 1;
+            hal::dma_clean(dma_->buf, bytes); hal::dma_clean(dma_->prpl, 4096);
             if (!submit(io_, c, 10000)) return false;
-            if (!wr) for (uint32_t i = 0; i < bytes; ++i) p[i] = dma_->buf[i];
+            if (!wr) hal::dma_invalidate(dma_->buf, bytes);
+            if (!wr) memcpy(p, dma_->buf, bytes);
             if (wr) { ++writes; wr_blocks += n; } else { ++reads; rd_blocks += n; }
             p += bytes;
             lba += n;

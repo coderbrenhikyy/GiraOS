@@ -1,9 +1,54 @@
 #pragma once
-// Papeis de parede procedurais (autorais) e cursores do GiraOS Elite 1.0.
-// Gerados em meia resolucao, ampliados por interpolacao bilinear e com
-// dithering ordenado (sem faixas visiveis nos degradês).
+// Papeis de parede procedurais (autorais) e cursores — GiraOS Design Language 4.1.
+// Gerados em meia resolucao, ampliados por interpolacao bilinear inteira e
+// dithering ordenado Bayer 4x4 inteiro (zero banding nos degrades escuros,
+// ultraleve para CPUs sem GPU dedicada como o i3-5005U).
 
 namespace wallpaper {
+
+// Matriz Bayer 4x4 inteira (valores 0..15) para dithering ordenado 12->8 bits.
+// Aritmetica 100% inteira (sem float/divisao no loop de pixel).
+static constexpr uint8_t BAYER4X4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5,
+};
+
+inline int32_t clamp_u8(int32_t v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+// Converte canais em ponto fixo 12 bits (8 bits inteiros + 4 bits fracionarios, 0..4080)
+// para ARGB 8 bits usando dithering ordenado Bayer 4x4 sem vies de brilho.
+inline uint32_t dither_bayer4x4_rgb12(int32_t r12, int32_t g12, int32_t b12, int32_t x, int32_t y) {
+    int32_t d = static_cast<int32_t>(BAYER4X4[((y & 3) << 2) | (x & 3)]);
+    uint32_t r8 = static_cast<uint32_t>(clamp_u8((r12 + d) >> 4));
+    uint32_t g8 = static_cast<uint32_t>(clamp_u8((g12 + d) >> 4));
+    uint32_t b8 = static_cast<uint32_t>(clamp_u8((b12 + d) >> 4));
+    return 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+}
+
+// Interpolacao bilinear inteira sobre grade 8-bit RGB com dithering Bayer 4x4 (0..255).
+// Elimina faixas visiveis (banding) tambem na Superficie Translucida GiraOS.
+inline uint32_t dither_bayer4x4_bilinear_8(const uint32_t* grid, int32_t gw,
+                                           int32_t i0, int32_t j0,
+                                           int32_t fx, int32_t fy,
+                                           int32_t x, int32_t y) {
+    uint32_t p00 = grid[j0 * gw + i0];
+    uint32_t p10 = grid[j0 * gw + i0 + 1];
+    uint32_t p01 = grid[(j0 + 1) * gw + i0];
+    uint32_t p11 = grid[(j0 + 1) * gw + i0 + 1];
+    auto interp12 = [fx, fy, p00, p10, p01, p11](int shift) -> int32_t {
+        int32_t a = static_cast<int32_t>((p00 >> shift) & 255u);
+        int32_t b = static_cast<int32_t>((p10 >> shift) & 255u);
+        int32_t c = static_cast<int32_t>((p01 >> shift) & 255u);
+        int32_t d = static_cast<int32_t>((p11 >> shift) & 255u);
+        int32_t top = (a << 8) + (b - a) * fx;
+        int32_t bot = (c << 8) + (d - c) * fx;
+        // 8 bits cor + 16 bits fracionarios -> 12 bits (8 + 4 fracionarios)
+        return ((top << 8) + (bot - top) * fy) >> 12;
+    };
+    return dither_bayer4x4_rgb12(interp12(16), interp12(8), interp12(0), x, y);
+}
 
 struct V3 { float r, g, b; };
 inline V3 v3(Color c) { return {static_cast<float>(c.r), static_cast<float>(c.g), static_cast<float>(c.b)}; }
@@ -14,15 +59,15 @@ inline float smooth(float e0, float e1, float x) { float t = clampf((x - e0) / (
 inline float fsin(float x) { float s, c; gfont::sincos_deg(x * 57.2957795f, s, c); return s; }
 inline float fcos(float x) { float s, c; gfont::sincos_deg(x * 57.2957795f, s, c); return c; }
 
-constexpr const char* NAMES[6] = {"Aurora", "Bloom", "Dunas", "Oceano", "Grafite", "Alvorada"};
+constexpr const char* NAMES[6] = {"Aurora", "Cata-vento", "Dunas", "Oceano", "Grafite", "Alvorada"};
 
 // Cor do pixel (u, v em [0,1], aspecto = w/h) para o estilo pedido.
 inline V3 shade(uint8_t style, float u, float v, float aspect, Color accent, bool dark) {
     V3 ac = v3(accent);
     float x = u * aspect, y = v;
     switch (style % 6) {
-        case 1: { // Bloom: petalas translucidas em leque
-            V3 base = dark ? lerp3({12, 14, 24}, {22, 18, 40}, v) : lerp3({226, 234, 248}, {242, 232, 246}, v);
+        case 1: { // Cata-vento: petalas translucidas em leque
+            V3 base = dark ? lerp3({13, 17, 23}, {20, 26, 42}, v) : lerp3({226, 234, 248}, {242, 232, 246}, v);
             V3 c = base;
             float cx = aspect * 0.5f, cy = 0.62f;
             for (int k = 0; k < 7; ++k) {
@@ -35,7 +80,7 @@ inline V3 shade(uint8_t style, float u, float v, float aspect, Color accent, boo
                 if (e < 1.6f) {
                     float a = (1 - smooth(0.55f, 1.25f, e)) * 0.55f;
                     float t = clampf(lx * 1.4f + 0.5f, 0, 1);
-                    V3 pc = lerp3(ac, dark ? V3{150, 90, 255} : V3{255, 140, 200}, t * 0.8f);
+                    V3 pc = lerp3(ac, dark ? V3{132, 74, 214} : V3{224, 92, 74}, t * 0.8f);
                     if (!dark) pc = lerp3(pc, {255, 255, 255}, 0.25f);
                     c = lerp3(c, pc, a);
                     // brilho especular na borda superior
@@ -79,9 +124,10 @@ inline V3 shade(uint8_t style, float u, float v, float aspect, Color accent, boo
             c = add3(c, ac, band * 0.6f);
             return c;
         }
-        case 4: { // Grafite: neutro, vinheta suave
+        case 4: { // Grafite: grafite azulado Cata-vento com vinheta suave
             float r2 = (u - 0.5f) * (u - 0.5f) + (v - 0.45f) * (v - 0.45f);
-            V3 c = dark ? lerp3({58, 60, 66}, {16, 16, 19}, smooth(0, 0.55f, r2)) : lerp3({246, 246, 248}, {200, 202, 208}, smooth(0, 0.6f, r2));
+            V3 c = dark ? lerp3({42, 54, 74}, {13, 17, 23}, smooth(0, 0.55f, r2))
+                        : lerp3({247, 250, 253}, {204, 214, 228}, smooth(0, 0.6f, r2));
             return add3(c, ac, (1 - smooth(0, 0.25f, r2)) * 0.05f);
         }
         case 5: { // Alvorada: pasteis luminosos
@@ -90,20 +136,20 @@ inline V3 shade(uint8_t style, float u, float v, float aspect, Color accent, boo
             float b2 = 1 - smooth(0, 0.35f, (x - aspect * 0.80f) * (x - aspect * 0.80f) + (y - 0.75f) * (y - 0.75f));
             c = lerp3(c, {255, 190, 220}, b1 * 0.55f);
             c = lerp3(c, lerp3(ac, {255, 255, 255}, 0.45f), b2 * 0.5f);
-            if (dark) c = lerp3(c, {20, 20, 32}, 0.72f);
+            if (dark) c = lerp3(c, {13, 17, 23}, 0.72f);
             return c;
         }
-        default: { // Aurora: faixas de luz sobre o anil
-            V3 c = dark ? lerp3({6, 10, 26}, {14, 16, 40}, v) : lerp3({214, 226, 250}, {236, 228, 250}, v);
+        default: { // Aurora: faixas de luz sobre o grafite azulado
+            V3 c = dark ? lerp3({10, 15, 28}, {18, 24, 44}, v) : lerp3({214, 226, 250}, {236, 228, 250}, v);
             float g1 = 1 - smooth(0, 0.45f, (x - aspect * 0.22f) * (x - aspect * 0.22f) + (y - 0.20f) * (y - 0.20f) * 1.6f);
             float g2 = 1 - smooth(0, 0.40f, (x - aspect * 0.86f) * (x - aspect * 0.86f) + (y - 0.92f) * (y - 0.92f) * 1.4f);
             c = add3(c, ac, g1 * (dark ? 0.42f : 0.20f));
-            c = add3(c, {150, 90, 250}, g2 * (dark ? 0.30f : 0.16f));
+            c = add3(c, {132, 74, 214}, g2 * (dark ? 0.30f : 0.16f));
             for (int k = 0; k < 3; ++k) {
                 float cy = 0.40f + k * 0.11f + 0.07f * fsin(x * (1.6f + k * 0.5f) + k * 2.1f);
                 float d = (y - cy) / (0.045f + 0.02f * k);
                 float band = (1 - smooth(0, 1, d * d)) * (0.6f - k * 0.15f);
-                V3 bc = lerp3(ac, k == 1 ? V3{60, 220, 200} : V3{180, 100, 255}, clampf(u, 0, 1));
+                V3 bc = lerp3(ac, k == 1 ? V3{36, 184, 198} : V3{132, 74, 214}, clampf(u, 0, 1));
                 c = add3(c, bc, band * (dark ? 0.55f : 0.30f));
             }
             return c;
@@ -115,7 +161,8 @@ inline V3 shade(uint8_t style, float u, float v, float aspect, Color accent, boo
 inline void Compositor::build_wallpaper(uint8_t index, Color accent, bool dark) {
     if (!wall_) return;
     int32_t W = static_cast<int32_t>(fb_.width), H = static_cast<int32_t>(fb_.height);
-    // 1. gera em meia resolucao (no buffer mica_ como rascunho)
+    if (W <= 0 || H <= 0) return;
+    // 1. gera em meia resolucao (no buffer auxiliar de superficie translucida como rascunho)
     int32_t hw = (W + 1) / 2, hh = (H + 1) / 2;
     uint32_t* half = mica_ ? mica_ : wall_;
     float aspect = static_cast<float>(W) / static_cast<float>(H);
@@ -124,40 +171,42 @@ inline void Compositor::build_wallpaper(uint8_t index, Color accent, bool dark) 
         for (int32_t x = 0; x < hw; ++x) {
             float u = (x + 0.5f) / static_cast<float>(hw);
             wallpaper::V3 c = wallpaper::shade(index, u, v, aspect, accent, dark);
-            // codifica com 2 bits extras de precisao por canal (10 bits) para o dithering
-            uint32_t r = static_cast<uint32_t>(wallpaper::clampf(c.r * 4, 0, 1023));
-            uint32_t g = static_cast<uint32_t>(wallpaper::clampf(c.g * 4, 0, 1023));
-            uint32_t b = static_cast<uint32_t>(wallpaper::clampf(c.b * 4, 0, 1023));
+            // codifica com 2 bits extras de precisao por canal (10 bits, 0..1020) para dithering 12->8
+            uint32_t r = static_cast<uint32_t>(wallpaper::clampf(c.r * 4.0f, 0.0f, 1020.0f));
+            uint32_t g = static_cast<uint32_t>(wallpaper::clampf(c.g * 4.0f, 0.0f, 1020.0f));
+            uint32_t b = static_cast<uint32_t>(wallpaper::clampf(c.b * 4.0f, 0.0f, 1020.0f));
             half[y * hw + x] = (r << 20) | (g << 10) | b;
         }
     }
-    // 2. amplia 2x com interpolacao bilinear + dithering ordenado 4x4
-    static constexpr uint8_t BAYER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-    for (int32_t y = 0; y < H; ++y) {
+    // 2. amplia 2x com interpolacao bilinear 12-bit + dithering ordenado Bayer 4x4 inteiro
+    // Itera em ordem reversa (H-1..0, W-1..0) para evitar corrupcao in-place quando half == wall_.
+    for (int32_t y = H - 1; y >= 0; --y) {
         int32_t fy = y * 128 - 64; if (fy < 0) fy = 0;
-        int32_t j0 = kstd::min_i32(fy >> 8, hh - 1), j1 = kstd::min_i32(j0 + 1, hh - 1);
+        int32_t j0 = kstd::min_i32(fy >> 8, hh - 1);
         int32_t ty = fy & 255;
-        for (int32_t x = 0; x < W; ++x) {
+        int32_t j1 = (ty == 0) ? j0 : kstd::min_i32(j0 + 1, hh - 1);
+        for (int32_t x = W - 1; x >= 0; --x) {
             int32_t fx = x * 128 - 64; if (fx < 0) fx = 0;
-            int32_t i0 = kstd::min_i32(fx >> 8, hw - 1), i1 = kstd::min_i32(i0 + 1, hw - 1);
+            int32_t i0 = kstd::min_i32(fx >> 8, hw - 1);
             int32_t tx = fx & 255;
-            uint32_t p00 = half[j0 * hw + i0], p10 = half[j0 * hw + i1], p01 = half[j1 * hw + i0], p11 = half[j1 * hw + i1];
-            uint32_t out = 0xFF000000u;
-            int32_t dith = BAYER[(y & 3) * 4 + (x & 3)];
-            for (int sh = 0; sh < 3; ++sh) {
-                int32_t s = 20 - sh * 10;
-                int32_t a = static_cast<int32_t>((p00 >> s) & 1023), b = static_cast<int32_t>((p10 >> s) & 1023);
-                int32_t c = static_cast<int32_t>((p01 >> s) & 1023), d = static_cast<int32_t>((p11 >> s) & 1023);
-                int32_t top = a * 256 + (b - a) * tx, bot = c * 256 + (d - c) * tx;
-                int32_t v = (top * 256 + (bot - top) * ty) >> 16;    // 10 bits
-                int32_t v8 = (v * 4 + dith) >> 4;                     // 10 -> 8 bits com dithering
-                v8 = v8 > 255 ? 255 : (v8 < 0 ? 0 : v8);
-                out |= static_cast<uint32_t>(v8) << (16 - sh * 8);
-            }
-            wall_[static_cast<size_t>(y) * W + x] = out;
+            int32_t i1 = (tx == 0) ? i0 : kstd::min_i32(i0 + 1, hw - 1);
+            uint32_t p00 = half[j0 * hw + i0], p10 = half[j0 * hw + i1];
+            uint32_t p01 = half[j1 * hw + i0], p11 = half[j1 * hw + i1];
+            auto interp12 = [tx, ty, p00, p10, p01, p11](int s) -> int32_t {
+                int32_t a = static_cast<int32_t>((p00 >> s) & 1023u);
+                int32_t b = static_cast<int32_t>((p10 >> s) & 1023u);
+                int32_t c = static_cast<int32_t>((p01 >> s) & 1023u);
+                int32_t d = static_cast<int32_t>((p11 >> s) & 1023u);
+                int32_t top = (a << 8) + (b - a) * tx;
+                int32_t bot = (c << 8) + (d - c) * tx;
+                // 10 bits cor + 16 bits bilinear -> 12 bits (8 inteiros + 4 fracionarios exatos p/ Bayer 4x4)
+                return ((top << 8) + (bot - top) * ty) >> 14;
+            };
+            wall_[static_cast<size_t>(y) * W + x] =
+                wallpaper::dither_bayer4x4_rgb12(interp12(20), interp12(10), interp12(0), x, y);
         }
     }
-    // 3. Mica: papel de parede fortemente desfocado (1/8 + caixa + bilinear)
+    // 3. Superficie Translucida GiraOS: papel de parede pre-desfocado (1/8 + caixa + bilinear c/ Bayer 4x4)
     mica_ready_ = false;
     if (mica_ && small_a_ && small_b_) {
         constexpr int32_t F = 8;
@@ -178,11 +227,15 @@ inline void Compositor::build_wallpaper(uint8_t index, Color accent, bool dark) 
             box_blur(small_a_, small_b_, gw, gh, 3);
             for (int32_t y = 0; y < H; ++y) {
                 int32_t fyq = (y * 256 + 128) / F - 128;
-                int32_t j0 = kstd::clamp_i32(fyq >> 8, 0, kstd::max_i32(0, gh - 2)), fy = kstd::clamp_i32(fyq - j0 * 256, 0, 255);
+                int32_t j0 = kstd::clamp_i32(fyq >> 8, 0, kstd::max_i32(0, gh - 2));
+                int32_t fy = kstd::clamp_i32(fyq - j0 * 256, 0, 255);
                 for (int32_t x = 0; x < W; ++x) {
                     int32_t fxq = (x * 256 + 128) / F - 128;
-                    int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, kstd::max_i32(0, gw - 2)), fx = kstd::clamp_i32(fxq - i0 * 256, 0, 255);
-                    mica_[static_cast<size_t>(y) * W + x] = gh > 1 && gw > 1 ? bilinear(small_a_, gw, i0, j0, static_cast<uint32_t>(fx), static_cast<uint32_t>(fy)) : small_a_[0] | 0xFF000000u;
+                    int32_t i0 = kstd::clamp_i32(fxq >> 8, 0, kstd::max_i32(0, gw - 2));
+                    int32_t fx = kstd::clamp_i32(fxq - i0 * 256, 0, 255);
+                    mica_[static_cast<size_t>(y) * W + x] = (gh > 1 && gw > 1)
+                        ? wallpaper::dither_bayer4x4_bilinear_8(small_a_, gw, i0, j0, fx, fy, x, y)
+                        : (small_a_[0] | 0xFF000000u);
                 }
             }
             mica_ready_ = true;
@@ -296,4 +349,3 @@ inline void Compositor::build_cursors() {
             }
     }
 }
-

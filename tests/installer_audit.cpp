@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
     // ---------- T3: encher o volume do teste oficial (36 MiB) ----------
     static const uint64_t t3sizes[] = {36ULL, 48ULL};
     for (uint64_t t3mib : t3sizes) {
-        char t3n[40]; snprintf(t3n, sizeof t3n, "t3_fill%llu.img", t3mib);
+        char t3n[40]; snprintf(t3n, sizeof t3n, "t3_fill%llu.img", (unsigned long long)t3mib);
         Img im; im.open(t3n, t3mib << 20);
         block::manager().reset();
         int idx = reg(im, "nvme0", block::BusType::NVME, false);
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
         auto r = installer::install_to_disk(o, nullptr);
         block::Device* d = block::manager().get(idx);
         if (!r.ok) {
-            snprintf(msg, sizeof msg, "%llu MiB: instalacao recusada: \"%s\"", t3mib, r.error);
+            snprintf(msg, sizeof msg, "%llu MiB: instalacao recusada: \"%s\"", (unsigned long long)t3mib, r.error);
             report(false, "T3 corrupcao silenciosa ao passar de ~50% de uso", msg); im.close(); continue;
         }
         fat32::Volume v{}; v.open(d, 2048);
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         char cfg[256]{}; size_t cg = 0; bool cfg_ok = v2.read_file("giraos.cfg", cfg, 255, cg) && cg > 10;
         snprintf(msg, sizeof msg, "%llu MiB: install ok=%d; gravados %d/%d arquivos de 64 KiB (write_file retornou true); remontagem=%d; "
                  "ilegiveis=%d, conteudo divergente=%d; BOOTX64.EFI intacto=%d; giraos.cfg legivel=%d",
-                 t3mib, r.ok, wrote, N, mo, missing, bad, efi_ok, cfg_ok);
+                 (unsigned long long)t3mib, r.ok, wrote, N, mo, missing, bad, efi_ok, cfg_ok);
         report(missing + bad > 0 || !efi_ok || !cfg_ok || wrote < 300 * static_cast<int>(t3mib) / 48, "T3 corrupcao/\"disco cheio\" falso ao passar de ~50% de uso", msg);
         im.close();
     }

@@ -176,7 +176,7 @@ struct Device {
         if (lba >= sector_count || count > sector_count - lba) return false;
         if (count == 1 && sector_bytes == 512) return cache.read_sector(lba, static_cast<uint8_t*>(buf));
         // Garante coerencia com cache antes de leitura multi-setor direta
-        cache.flush_all();
+        if (!cache.flush_all()) return false;
         return rd(ctx, lba, count, buf);
     }
 
@@ -195,6 +195,7 @@ struct Device {
         if (!active) return false;
         return cache.flush_all();
     }
+    void invalidate_cache() { cache.invalidate(); }
 };
 
 // Disco de bloco em RAM (para testes de instalador, FAT32 R/W e discos virtuais).
@@ -281,6 +282,11 @@ public:
     }
 
     int count() const { return count_; }
+    void flush_all() {
+        for (int i = 0; i < count_; ++i) {
+            if (devs_[i].active && !devs_[i].read_only) devs_[i].flush();
+        }
+    }
     Device* get(int idx) { return (idx >= 0 && idx < count_) ? &devs_[idx] : nullptr; }
     const Device* get(int idx) const { return (idx >= 0 && idx < count_) ? &devs_[idx] : nullptr; }
 

@@ -14,10 +14,14 @@
 // do CRC-32/IEEE). A recomendacao G-04 da v2.1 ("usar a instrucao
 // CRC32") estava, portanto, incompleta: o CRC-32/IEEE existente NAO
 // pode usar a instrucao. O que este header faz:
-//   * implementa o **CRC-32C** escalar (tabela, polinomio refletido
-//     0x82F63B78) e por hardware (SSE4.2 / ARM CRC), bit a bit iguais;
+//   * expoe o **CRC-32C** (escalar por tabela, por hardware SSE4.2 / ARM
+//     CRC, e o atalho `crc32c()` com despacho automatico), bit a bit iguais;
+//     [FASE2-R2 dedup Nota 7] a implementacao canonica vive em
+//     `arch/hash_accel.hpp` (`hashaccel::crc32c_*`); este header delega a
+//     ela e mantem a API (`Caminho`, `calcular()`, `crc32c()`, ...);
 //   * expoe o CRC-32/IEEE escalar como referencia (`ieee_escalar()`),
-//     para ninguem confundir os dois — os valores sao diferentes;
+//     para ninguem confundir os dois — os valores sao diferentes; tambem
+//     delega ao canonico (`hashaccel::crc32_ieee_byte_update`);
 //   * `calcular()` = CRC-32C (o unico que o hardware acelera).
 // Caminhos de integridade NOVOS do kernel devem usar CRC-32C (via
 // `calcular()`); o CRC-32/IEEE existente continua escalar ate alguem
@@ -50,6 +54,7 @@
 #pragma once
 #include "../include/types.hpp"
 #include "../arch/dispatch.hpp"
+#include "../arch/hash_accel.hpp"  // [FASE2-R2 dedup Nota 7] CRC-32C e CRC-32/IEEE canonicos
 
 namespace crc32hw {
 
@@ -82,36 +87,31 @@ inline const char* caminho_nome(Caminho c) {
 
 // ---------------------------------------------------------- escalar
 // Tabela de CRC-32C (polinomio refletido 0x82F63B78 = Castagnoli).
+// [FASE2-R2 dedup Nota 7] Preenchida a partir da tabela canonica
+// (`hashaccel::CRC32C_TABLE`, constexpr); a rotina escalar e o hardware
+// delegam a `arch/hash_accel.hpp` — este header mantem a API.
 inline void tabela(uint32_t t[256]) {
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
-    }
+    for (uint32_t i = 0; i < 256; ++i) t[i] = hashaccel::CRC32C_TABLE.t[i];
 }
 
 // CRC-32C escalar (tabela). Mesmo valor que o hardware, byte a byte.
+// (`t` e mantido por compatibilidade de API; o valor vem da tabela canonica.)
 inline uint32_t escalar(const uint8_t* p, size_t n, const uint32_t t[256]) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
+    (void)t;
+    return hashaccel::crc32c_sw_update(0, p, n);
 }
 
 // CRC-32/IEEE escalar (polinomio refletido 0xEDB88320) — REFERENCIA
 // APENAS. E o algoritmo de `kernel/perf_bench.hpp::crc32()`. Nao e
 // acelerado por este header: a instrucao calcula CRC-32C, nao este.
 // Mantido aqui para que nenhum chamador confunda os dois valores.
+// [FASE2-R2 dedup Nota 7] Delega ao canonico `hashaccel` (mesmos valores).
 inline void tabela_ieee(uint32_t t[256]) {
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
-    }
+    for (uint32_t i = 0; i < 256; ++i) t[i] = hashaccel::IEEE_TABLES.t[0][i];
 }
 inline uint32_t ieee_escalar(const uint8_t* p, size_t n, const uint32_t t[256]) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
+    (void)t;
+    return hashaccel::crc32_ieee_byte_update(0, p, n);
 }
 
 // ------------------------------------------------- hardware x86_64
@@ -121,34 +121,9 @@ inline uint32_t ieee_escalar(const uint8_t* p, size_t n, const uint32_t t[256]) 
 // garante o recurso (ver `calcular()`); sem ele, #UD.
 // Devolve CRC-32C (a instrucao usa o polinomio de Castagnoli).
 __attribute__((target("sse4.2"))) inline uint32_t por_hardware_x86(const uint8_t* p, size_t n) {
-    uint64_t c = 0xFFFFFFFFull;
-    size_t i = 0;
-    // Cabeca desalinhada, byte a byte, ate o alinhamento de 8.
-    while (i < n && ((uintptr_t)(p + i) & 7u) != 0) {
-        c = __builtin_ia32_crc32qi((uint32_t)c, p[i]);
-        ++i;
-    }
-    // Corpo: 8 bytes por instrucao (leitura por memcpy, sem UB).
-    for (; i + 8 <= n; i += 8) {
-        uint64_t v = 0;
-        __builtin_memcpy(&v, p + i, 8);
-        c = __builtin_ia32_crc32di(c, v);
-    }
-    // Cauda: 4, 2 e 1 bytes.
-    if (i + 4 <= n) {
-        uint32_t v = 0;
-        __builtin_memcpy(&v, p + i, 4);
-        c = __builtin_ia32_crc32si((uint32_t)c, v);
-        i += 4;
-    }
-    if (i + 2 <= n) {
-        uint16_t v = 0;
-        __builtin_memcpy(&v, p + i, 2);
-        c = __builtin_ia32_crc32hi((uint32_t)c, v);
-        i += 2;
-    }
-    if (i < n) c = __builtin_ia32_crc32qi((uint32_t)c, p[i]);
-    return (uint32_t)(c ^ 0xFFFFFFFFull);
+    // [FASE2-R2 dedup Nota 7] Delega ao canonico hashaccel (mesma instrucao,
+    // mesmo valor bit a bit).
+    return hashaccel::crc32c_hw_x86_update(0, p, n);
 }
 #endif
 #endif
@@ -161,31 +136,9 @@ __attribute__((target("sse4.2"))) inline uint32_t por_hardware_x86(const uint8_t
 #if defined(__aarch64__)
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("arch=armv8-a+crc"))) inline uint32_t por_hardware_arm(const uint8_t* p, size_t n) {
-    uint32_t c = 0xFFFFFFFFu;
-    size_t i = 0;
-    while (i < n && ((uintptr_t)(p + i) & 7u) != 0) {
-        c = __builtin_aarch64_crc32b(c, p[i]);
-        ++i;
-    }
-    for (; i + 8 <= n; i += 8) {
-        uint64_t v = 0;
-        __builtin_memcpy(&v, p + i, 8);
-        c = __builtin_aarch64_crc32x(c, v);
-    }
-    if (i + 4 <= n) {
-        uint32_t v = 0;
-        __builtin_memcpy(&v, p + i, 4);
-        c = __builtin_aarch64_crc32w(c, v);
-        i += 4;
-    }
-    if (i + 2 <= n) {
-        uint16_t v = 0;
-        __builtin_memcpy(&v, p + i, 2);
-        c = __builtin_aarch64_crc32h(c, v);
-        i += 2;
-    }
-    if (i < n) c = __builtin_aarch64_crc32b(c, p[i]);
-    return c ^ 0xFFFFFFFFu;
+    // [FASE2-R2 dedup Nota 7] Delega ao canonico hashaccel (mesma instrucao,
+    // mesmo valor bit a bit).
+    return hashaccel::crc32c_hw_arm_update(0, p, n);
 }
 #endif
 #endif
@@ -197,28 +150,13 @@ __attribute__((target("arch=armv8-a+crc"))) inline uint32_t por_hardware_arm(con
 // NAO e o CRC-32/IEEE de perf_bench.hpp — ver o cabecalho.
 inline uint32_t calcular(const uint8_t* p, size_t n, const cpu::Features& f,
                          const uint32_t tab[256]) {
+    // [FASE2-R2 dedup Nota 7] Delega ao canonico hashaccel::crc32c_update
+    // (mesmo despacho por `dispatch::select_crc_path`, mesmos valores).
+    // Contrato preservado: sem ponteiro retorna 0; no caminho escalar sem
+    // tabela retorna 0 (a tabela so e exigida no escalar).
     if (!p) return 0;
-    switch (caminho(f)) {
-#if defined(__x86_64__)
-        case Caminho::SSE42:
-#if defined(__GNUC__) || defined(__clang__)
-            return por_hardware_x86(p, n);
-#else
-            break;
-#endif
-#endif
-#if defined(__aarch64__)
-        case Caminho::ARM_CRC:
-#if defined(__GNUC__) || defined(__clang__)
-            return por_hardware_arm(p, n);
-#else
-            break;
-#endif
-#endif
-        default:
-            break;
-    }
-    return tab ? escalar(p, n, tab) : 0;
+    if (caminho(f) == Caminho::Escalar && !tab) return 0;
+    return hashaccel::crc32c_update(0, p, n, f);
 }
 
 // Vetor de referencia "123456789" -> 0xE3069283 (check value do CRC-32C).
@@ -227,4 +165,14 @@ inline bool confere_check_value(const cpu::Features& f, const uint32_t tab[256])
     return calcular(v, sizeof v, f, tab) == kCheckCrc32c;
 }
 
+
+// Atalho conveniente v2.3: CRC-32C com despacho automatico por hardware.
+// [T-23] Encadeia corretamente o parametro seed (CRC-32C incremental real).
+// [FASE2-R2 dedup Nota 7] Delega ao canonico `hashaccel::crc32c_update`:
+// mesmo valor bit a bit no one-shot e no encadeado (o caminho de hardware
+// usa a mesma convencao de estado), e elimina a tabela estatica preguicosa
+// sem trava que havia aqui (mesmo padrao A-07 do `archive::crc32_update`).
+inline uint32_t crc32c(const uint8_t* p, size_t n, uint32_t seed = 0) {
+    return hashaccel::crc32c_update(seed, p, n, cpu::features());
+}
 }  // namespace crc32hw

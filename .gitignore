@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 saida/
 
+tools/dell_adaptador_id/teste_host
+.giradev/relatorio_autonomo.*

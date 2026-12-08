@@ -44,6 +44,17 @@ uint64_t    read_ticks();
 uint64_t    ticks_per_second();
 void        cpu_relax();
 void        serial_write(const char* str);
+// v2.6: segunda UART dedicada ao modem celular (AT/PPP). x86: COM2 (0x2F8);
+// demais placas: false (modem USB CDC-ACM ainda nao tem driver).
+bool        modem_port_open();
+size_t      modem_port_read(uint8_t* out, size_t cap);
+bool        modem_port_write(const uint8_t* data, size_t n);
+bool        kbd_leds(uint8_t mask);   // v2.6: LEDs Scroll/Num/Caps (x86 PS/2); false sem suporte
+#if defined(__aarch64__)
+const char* arm64_cache_report();
+#else
+inline const char* arm64_cache_report() { return ""; }
+#endif
 InputEvent  poll_input();
 bool        has_mouse();
 bool        has_keyboard();
@@ -53,6 +64,8 @@ uint32_t    cpu_count();        // via ACPI MADT (0 = desconhecido)
 void        reboot(const BootInfo& info);
 void        shutdown(const BootInfo& info);
 bool        save_settings(const BootInfo& info, const PersistedSettings& s);
+// [v2.6] Entrada de boot UEFI (dual boot). Retorna Boot#### ou -1.
+int         efi_add_boot_entry(const BootInfo& info, const uint8_t* opt, size_t len, bool first);
 // v1.0
 const char* boot_mode_name();                    // "nativo" / "firmware UEFI"
 bool        can_write_boot_volume();             // gravacao persistente disponivel?
@@ -70,6 +83,7 @@ namespace net { class Nic; }
 namespace hal {
 void        net_init(const BootInfo& info);
 net::Nic*   net_nic();                           // nullptr se nao ha placa suportada
+net::Nic*   net_lan_nic();   // v2.6: segunda placa (LAN do roteador) ou nullptr
 // Bytes de entropia de hardware (RDSEED/RDRAND, RNDR, getentropy no simulador).
 // Retorna quantos bytes foram obtidos (0 = sem fonte de hardware).
 size_t      entropy(uint8_t* out, size_t n);
@@ -126,11 +140,16 @@ const char* nvme_status();
 struct EventQueue {
     static constexpr uint32_t CAP = 512;
     InputEvent q[CAP]{};
-    uint32_t head = 0, tail = 0;
+    alignas(64) uint32_t head = 0;
+    alignas(64) uint32_t tail = 0;
+    alignas(64) uint64_t dropped = 0;
     bool push(const InputEvent& e) {
         uint32_t t = __atomic_load_n(&tail, __ATOMIC_RELAXED);
         uint32_t n = (t + 1) % CAP;
-        if (n == __atomic_load_n(&head, __ATOMIC_ACQUIRE)) return false;
+        if (n == __atomic_load_n(&head, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&dropped, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
         q[t] = e;
         __atomic_store_n(&tail, n, __ATOMIC_RELEASE);
         return true;
@@ -162,3 +181,58 @@ namespace hal {
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 } // namespace hal
 
+
+// [T-09] Coerencia de cache DMA unificada (ARM64: dc cvac / dc civac + dsb sy com linha de CTR_EL0; x86_64: coerente).
+namespace hal {
+struct DmaStats {
+    uint64_t cleans = 0;
+    uint64_t invalidates = 0;
+    uint64_t errors = 0;
+};
+inline DmaStats& dma_stats() noexcept {
+    static DmaStats s{};
+    return s;
+}
+inline size_t dma_cache_line_bytes() noexcept {
+#if defined(__aarch64__)
+    uint64_t ctr = 0;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint32_t dmin = static_cast<uint32_t>((ctr >> 16) & 0xFu);
+    size_t line = static_cast<size_t>(4u) << dmin;
+    return line >= 16 ? line : 64;
+#else
+    return 64;
+#endif
+}
+// Limpa cache D para PoC antes do dispositivo LER memoria escrita pela CPU.
+inline void dma_clean(const void* p, size_t n) noexcept {
+    if (!p || !n) return;
+    __atomic_fetch_add(&dma_stats().cleans, 1ULL, __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+    size_t line = dma_cache_line_bytes();
+    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1);
+    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+    for (; a < e; a += line) asm volatile("dc cvac, %0" :: "r"(a) : "memory");
+    asm volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+// Limpa+invalida cache D antes da CPU LER memoria escrita pelo dispositivo (evita perda de linhas vizinhas nao alinhadas).
+inline void dma_invalidate(const void* p, size_t n) noexcept {
+    if (!p || !n) return;
+    __atomic_fetch_add(&dma_stats().invalidates, 1ULL, __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+    size_t line = dma_cache_line_bytes();
+    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1);
+    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+    for (; a < e; a += line) asm volatile("dc civac, %0" :: "r"(a) : "memory");
+    asm volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+inline void dma_record_error() noexcept {
+    __atomic_fetch_add(&dma_stats().errors, 1ULL, __ATOMIC_RELAXED);
+}
+} // namespace hal

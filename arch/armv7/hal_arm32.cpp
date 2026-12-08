@@ -5,6 +5,7 @@
 //   * Modo firmware UEFI (teclado/mouse/toque/rede SNP/gravacao de disco/GOP.Blt)
 //     e modo nativo com virtio-input e virtio-net/e1000 via ECAM;
 //   * Multitarefa cooperativa (preempcao por IRQ reservada a x86_64 e ARM64).
+#include "../../kernel/diaglog.hpp"
 #include "../hal.hpp"
 #include "../acpi.hpp"
 #include "../cpu.hpp"
@@ -13,6 +14,7 @@
 #include "../efi_fw.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../virtio_rng.hpp"
 #include "../net_native.hpp"
 
 namespace {
@@ -76,6 +78,7 @@ void init(const BootInfo& info) {
         return;
     }
     if (pci::ConfigAccess* pa = pci::system_access(info)) {
+        if (virtio_rng::device().init(*pa)) serial_write("[GiraOS] virtio-rng: fonte de entropia de hardware ativa\n");
         if (g_vin.init(*pa)) {
             char v[64];
             g_vin.describe(v, sizeof(v));
@@ -111,6 +114,7 @@ bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uin
 }
 
 void serial_write(const char* str) {
+    diaglog::capture(str);   // v2.6: registro de diagnostico (tambem sem porta serial)
     if (!g_pl011_base) return;
     while (str && *str) {
         uint32_t t = 0;
@@ -131,11 +135,13 @@ InputEvent poll_input() {
 void reboot(const BootInfo& info)   { efi_rt::reset(info, EfiResetCold); }
 void shutdown(const BootInfo& info) { efi_rt::reset(info, EfiResetShutdown); }
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+int efi_add_boot_entry(const BootInfo& info, const uint8_t* o, size_t n, bool f) { return efi_rt::add_boot_entry(info, o, n, f); }
 
 void        net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
 net::Nic*   net_nic() { return net_native::g_nic; }
+net::Nic*   net_lan_nic() { return net_native::g_lan; }
 const char* net_status() { return net_native::g_status; }
-size_t      entropy(uint8_t*, size_t) { return 0; }
+size_t      entropy(uint8_t* out, size_t n) { return virtio_rng::device().read(out, n); }   // [v2.5]
 
 void         audio_init(const BootInfo&) {}
 audio::Sink* audio_sink() { return nullptr; }
@@ -152,6 +158,12 @@ int usb_devices(UsbDevRecord*, int) { return 0; }   // xHCI nativo desativado ne
 const char* usb_status() { return g_fw_mode ? "modo firmware: USB pelo UEFI" : "ARMv7-A: xHCI nativo desativado"; }
 nvme::Bus*  nvme_bus() { return nullptr; }
 const char* nvme_status() { return g_fw_mode ? "modo firmware: armazenamento pelo UEFI" : "ARMv7-A: NVMe nativo desativado"; }
+
+// v2.6: sem segunda UART nesta placa (o modem celular exige COM2/USB).
+bool modem_port_open() { return false; }
+size_t modem_port_read(uint8_t*, size_t) { return 0; }
+bool modem_port_write(const uint8_t*, size_t) { return false; }
+bool kbd_leds(uint8_t) { return false; }
 } // namespace hal
 
 // Builtins de aritmetica para PE32/ARMv7 freestanding (sem libcmt/compiler-rt).
@@ -262,3 +274,23 @@ int64_t  __stoi64(float f) { return __dtoi64(static_cast<double>(f)); }
 } // extern "C"
 #endif
 
+
+// v2.6: ponto de entrada ARMv7. O AAVMF32 (edk2 ArmVirtQemu ARM) entrega o
+// controle com a FPU desligada (CPACR.cp10/cp11 = 0, FPEXC.EN = 0), e o clang
+// emite VFP (vpush d8-d9) ja no prologo de efi_main -> "Undefined OpCode
+// Exception". Este trampolim liga cp10/cp11 e FPEXC.EN usando so r12 (r0/r1 =
+// ImageHandle/SystemTable ficam intactos) e salta para efi_main.
+__asm__(
+    ".section .text,\"xr\"\n"
+    ".globl efi_main_arm32\n"
+    ".p2align 2\n"
+    ".thumb\n"
+    ".thumb_func\n"
+    "efi_main_arm32:\n"
+    "    mrc p15, 0, r12, c1, c0, 2\n"
+    "    orr r12, r12, #0x00F00000\n"
+    "    mcr p15, 0, r12, c1, c0, 2\n"
+    "    isb\n"
+    "    mov r12, #0x40000000\n"
+    "    vmsr fpexc, r12\n"
+    "    b.w efi_main\n");

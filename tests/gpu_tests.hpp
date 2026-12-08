@@ -242,7 +242,7 @@ inline void test_gpu() {
         // [FUSAO-M1] A v2.1 integrada classifica VGA desconhecida como NONE
         // (tests/cpu_gpu_tests.hpp); OTHER_VGA existe como Kind, mas
         // classify_device() nunca o devolve. Ver DECISOES.md.
-        CHECK(gpu::classify_device(d) == gpu::Kind::NONE, "VGA de outro fornecedor (sem entrada) = NONE");
+        CHECK(gpu::classify_device(d) == gpu::Kind::OTHER_VGA, "VGA de outro fornecedor (sem entrada) = OTHER_VGA");
         d.vendor = 0x10DE; d.device = 0x2484; d.subcls = 0x02; // 3D controller
         CHECK(gpu::classify_device(d) == gpu::Kind::NVIDIA,
               "controlador 3D (subclasse 0x02) tambem e NVIDIA");

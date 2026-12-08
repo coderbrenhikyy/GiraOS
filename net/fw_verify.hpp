@@ -198,10 +198,12 @@ inline bool valid_name(const char* name) {
 }
 
 inline bool join_path(const char* base, const char* name, char* out, size_t cap) {
-    if (!valid_name(name)) return false;
+    if (!base || !out || cap == 0 || !valid_name(name)) return false;
+    const size_t need = kstd::strlen(base) + kstd::strlen(name);
+    if (need >= cap) return false;
     kstd::strcpy_safe(out, base, cap);
     kstd::strcat_safe(out, name, cap);
-    return kstd::strlen(out) < cap;
+    return true;
 }
 
 // Entrada do manifesto: um arquivo, um hash fixado, um tamanho maximo

@@ -117,9 +117,6 @@ public:
     // Rele favoritos e historico dos arquivos (ex.: depois de restaurar /disco).
     void reload_user_data() { loaded_files_ = true; load_favorites(); load_history(); }
     const char* url() const { return url_; }
-    // [v2.2 fix] Foco em campo de texto do navegador (teclado virtual):
-    // barra de endereco em edicao (find_open() ja existia).
-    bool address_focused() const { return addr_focus_; }
     bool loading() const { return T().fetching; }
     void go_back_public() { go_back(); }
     // Equivale a digitar na barra de enderecos e apertar Enter.
@@ -424,7 +421,8 @@ private:
         bool scheme = false, space = false, dot = false;
         for (size_t i = 0; i < n; ++i) { if (a[i] == ':' && a[i + 1] == '/' && a[i + 2] == '/') scheme = true; if (a[i] == ' ') space = true; if (a[i] == '.') dot = true; }
         if (!scheme && a[0] != '/' && !kstd::starts_with(a, "gira:") && !space && (dot || kstd::starts_with(a, "localhost"))) {
-            char w[256] = "http://";
+            char w[256] = "";
+            kstd::strcpy_safe(w, kstd::starts_with(a, "localhost") ? "http://" : "https://", sizeof(w));
             kstd::strcat_safe(w, a, sizeof(w));
             navigate(w, true);
             return;
@@ -554,7 +552,7 @@ private:
                          "ou porque a conexão foi adulterada. Nenhum dado foi enviado ao site.</p><p><code>"); esc(b, url_); b.append("</code></p>");
             } else if (has_sub(e, "sem conexao") || has_sub(e, "placa")) {
                 title = "Sem conexão com a internet";
-                b.append("<p>"); esc(b, e); b.append(".</p><p>Veja o estado em <b>Ajustes → Rede</b> ou com o comando <code>rede</code> no terminal.</p>");
+                b.append("<p>"); esc(b, e); b.append(".</p><p>Verifique sua conexão em <b>Configurações → Rede</b> e tente recarregar a página.</p>");
             } else {
                 if (has_sub(e, "encontrar o servidor")) title = "Servidor não encontrado";
                 b.append("<p>"); esc(b, e); b.append(".</p><p><code>"); esc(b, url_); b.append("</code></p>");
@@ -572,14 +570,15 @@ private:
         const kbuf& body = F().body();
         bool html = ct[0] ? (net::http::starts_ci(ct, "text/html") || net::http::starts_ci(ct, "application/xhtml")) : true;
         if (last_status_ >= 400 && body.size == 0) {
-            char t[48] = "Erro HTTP ";
+            char t[64] = "Não foi possível carregar a página (";
             kstd::cat_u64(t, static_cast<uint64_t>(last_status_), sizeof(t));
-            error_page(t, "<p>O servidor respondeu com erro e sem conteúdo.</p>");
+            kstd::strcat_safe(t, ")", sizeof(t));
+            error_page(t, "<p>O servidor não conseguiu exibir esta página. Tente recarregar ou volte mais tarde.</p>");
         } else if (html) parse(body.data ? body.data : "", body.size);
         else if (net::http::starts_ci(ct, "text/")) show_text(url_, body.data ? body.data : "", body.size);
         else {
             kbuf b;
-            b.append("<p>O servidor enviou <code>"); esc(b, ct); b.append("</code>, que o navegador ainda não exibe.</p>");
+            b.append("<p>Este formato de conteúdo ainda não pode ser exibido diretamente no navegador.</p>");
             error_page("Tipo de conteúdo não suportado", b.data);
             b.release();
         }
@@ -609,8 +608,7 @@ private:
     void start_page() {
         kbuf h;
         h.append("<title>Início</title><h1>Navegador Gira</h1>"
-                 "<p>Renderizador HTML próprio do <b>" GIRAOS_NOME "</b>, escrito do zero: títulos, parágrafos, listas, tabelas, "
-                 "<code>código</code>, citações, imagens PNG/BMP/PPM/QOI e links.</p>"
+                 "<p>Navegador próprio do <b>GiraOS Elite 4.1</b>, leve e seguro para navegar na web e abrir páginas salvas neste computador.</p>"
                  "<h2>Páginas neste computador</h2><ul>");
         OmniFS& fs = *env_.fs;
         size_t cap = fs.node_capacity();
@@ -623,12 +621,11 @@ private:
             h.append("<li><a href=\""); h.append(p); h.append("\">"); h.append(p); h.append("</a></li>");
             ++found;
         }
-        if (!found) h.append("<li>Nenhum arquivo .html encontrado. Coloque páginas em <code>giraos_disk/</code> no volume de boot.</li>");
+        if (!found) h.append("<li>Nenhuma página salva encontrada. Salve arquivos HTML na pasta de documentos para abri-los por aqui.</li>");
         h.append("</ul><h2>Atalhos</h2><table><tr><th>Tecla</th><th>Ação</th></tr>"
                  "<tr><td>Ctrl+L</td><td>barra de endereços</td></tr><tr><td>Backspace</td><td>voltar</td></tr>"
-                 "<tr><td>F5</td><td>recarregar</td></tr><tr><td>Espaço / PgDn</td><td>rolar a página</td></tr></table>"
-                 "<blockquote>Sites <code>http://</code> e <code>https://</code> (TLS 1.3, certificado verificado) abrem pela rede: "
-                 "Ctrl+L e digite o endereço. Texto com espaços vira busca.</blockquote>");
+                 "<tr><td>F5</td><td>recarregar</td></tr><tr><td>Espaço / Page Down</td><td>rolar a página</td></tr></table>"
+                 "<blockquote>Digite um endereço ou termo de busca na barra acima (Ctrl+L) para navegar com conexão segura.</blockquote>");
         h.append("<h2>Mecanismo de busca</h2><ul>");
         for (int i = 0; i < 3; ++i) {
             static constexpr const char* KEYS[3] = {"google", "duckduckgo", "bing"};
@@ -638,7 +635,7 @@ private:
             h.append("</li>");
         }
         h.append("</ul>"
-                 "<hr><p><small>" GIRAOS_NOME " · Navegador Gira</small></p>");
+                 "<hr><p><small>GiraOS Elite 4.1 · Navegador Gira</small></p>");
         parse(h.data, h.size);
         h.release();
     }
@@ -1223,7 +1220,7 @@ private:
             }
             h.append("</ul>");
         }
-        h.append("<hr><p><small>Arquivo: /disco/navegador/favoritos.txt · Ctrl+B abre esta página</small></p>");
+        h.append("<hr><p><small>Atalho: Ctrl+B abre seus favoritos a qualquer momento</small></p>");
         parse(h.data, h.size);
         h.release();
     }
@@ -1250,7 +1247,7 @@ private:
             h.append("<a href=\""); esc(h, it.url); h.append("\">"); esc(h, it.title); h.append("</a> <small>"); esc(h, it.url); h.append("</small></li>");
         }
         if (nhist_) h.append("</ul><p><a href=\"gira://historico/limpar\">Limpar histórico</a></p>");
-        h.append("<hr><p><small>Até 200 páginas · arquivo /disco/navegador/historico.txt · Ctrl+H abre esta página</small></p>");
+        h.append("<hr><p><small>Até 200 páginas recentes · Atalho: Ctrl+H abre o histórico</small></p>");
         parse(h.data, h.size);
         h.release();
     }

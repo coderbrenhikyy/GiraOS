@@ -24,9 +24,24 @@ inline uint32_t be32(const uint8_t* p) { return (static_cast<uint32_t>(p[0]) << 
 inline uint32_t le32(const uint8_t* p) { return p[0] | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); }
 inline uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
+inline bool dims_valid(uint64_t w, uint64_t h, uint64_t* out_pixels = nullptr, uint64_t* out_bytes = nullptr) {
+    if (w == 0 || h == 0 || w > 32768u || h > 32768u) return false;
+    uint64_t pixels = w * h;
+    if (pixels == 0 || pixels > static_cast<uint64_t>(MAX_PIXELS)) return false;
+    uint64_t bytes = pixels * 4u;
+    if (bytes / 4u != pixels || bytes > static_cast<uint64_t>(MAX_PIXELS) * 4u) return false;
+    if (out_pixels) *out_pixels = pixels;
+    if (out_bytes) *out_bytes = bytes;
+    return true;
+}
+
 inline bool alloc(Image& im, int64_t w, int64_t h, const char** err) {
-    if (w <= 0 || h <= 0 || w * h > MAX_PIXELS || w > 32768 || h > 32768) { if (err) *err = "dimensoes invalidas ou grandes demais"; return false; }
-    im.px = static_cast<uint32_t*>(kmalloc(static_cast<size_t>(w * h) * 4));
+    uint64_t bytes = 0;
+    if (w <= 0 || h <= 0 || !dims_valid(static_cast<uint64_t>(w), static_cast<uint64_t>(h), nullptr, &bytes)) {
+        if (err) *err = "dimensoes invalidas ou grandes demais";
+        return false;
+    }
+    im.px = static_cast<uint32_t*>(kmalloc(static_cast<size_t>(bytes)));
     if (!im.px) { if (err) *err = "memoria insuficiente"; return false; }
     im.w = static_cast<int32_t>(w); im.h = static_cast<int32_t>(h);
     return true;
@@ -40,12 +55,16 @@ inline uint8_t paeth(int a, int b, int c) {
 }
 
 inline bool png_unfilter(uint8_t* data, size_t avail, int32_t w, int32_t h, int32_t bpp_bits, int32_t bpp_bytes, size_t& consumed) {
-    size_t stride = (static_cast<size_t>(w) * bpp_bits + 7) / 8;
-    size_t need = (stride + 1) * static_cast<size_t>(h);
-    if (need > avail) return false;
+    if (w <= 0 || h <= 0 || bpp_bits <= 0 || bpp_bytes <= 0) return false;
+    uint64_t row_bits = static_cast<uint64_t>(w) * static_cast<uint64_t>(bpp_bits);
+    uint64_t stride64 = (row_bits + 7u) / 8u;
+    uint64_t need64 = (stride64 + 1u) * static_cast<uint64_t>(h);
+    if (need64 > avail) return false;
+    size_t stride = static_cast<size_t>(stride64);
+    size_t need = static_cast<size_t>(need64);
     uint8_t* prev = nullptr;
     for (int32_t y = 0; y < h; ++y) {
-        uint8_t* row = data + y * (stride + 1);
+        uint8_t* row = data + static_cast<size_t>(y) * (stride + 1);
         uint8_t ft = row[0];
         uint8_t* cur = row + 1;
         for (size_t x = 0; x < stride; ++x) {
@@ -110,10 +129,13 @@ inline bool decode_png(const uint8_t* d, size_t n, Image& im, const char** err) 
         const uint8_t* body = d + p + 8;
         uint32_t crc = be32(body + len);
         if (archive::crc32(d + p + 4, len + 4) != crc) { if (err) *err = "CRC de bloco PNG invalido"; idat.release(); return false; }
-        if (memcmp(type, "IHDR", 4) == 0 && len >= 13) {
-            in.w = static_cast<int32_t>(be32(body)); in.h = static_cast<int32_t>(be32(body + 4));
+        if (memcmp(type, "IHDR", 4) == 0) {
+            if (len != 13) { if (err) *err = "IHDR PNG invalido"; idat.release(); return false; }
+            uint32_t rw = be32(body), rh = be32(body + 4);
+            if (!dims_valid(rw, rh)) { if (err) *err = "dimensoes PNG invalidas ou grandes demais"; idat.release(); return false; }
+            in.w = static_cast<int32_t>(rw); in.h = static_cast<int32_t>(rh);
             in.depth = body[8]; in.ctype = body[9]; interlace = body[12];
-            if (body[10] != 0 || body[11] != 0) { if (err) *err = "metodo PNG desconhecido"; idat.release(); return false; }
+            if (body[10] != 0 || body[11] != 0 || interlace > 1) { if (err) *err = "metodo PNG desconhecido"; idat.release(); return false; }
             static constexpr int CH[7] = {1, 0, 3, 1, 2, 0, 4};
             if (in.ctype > 6 || CH[in.ctype] == 0) { if (err) *err = "tipo de cor PNG invalido"; idat.release(); return false; }
             in.channels = CH[in.ctype];
@@ -128,6 +150,7 @@ inline bool decode_png(const uint8_t* d, size_t n, Image& im, const char** err) 
             else if (in.ctype == 0 && len >= 2) { in.trns_key = true; in.tr = static_cast<uint16_t>((body[0] << 8) | body[1]); }
             else if (in.ctype == 2 && len >= 6) { in.trns_key = true; in.tr = static_cast<uint16_t>((body[0] << 8) | body[1]); in.tg = static_cast<uint16_t>((body[2] << 8) | body[3]); in.tb = static_cast<uint16_t>((body[4] << 8) | body[5]); }
         } else if (memcmp(type, "IDAT", 4) == 0) {
+            if (len > (64u << 20) || idat.size > (64u << 20) - len) { if (err) *err = "IDAT PNG grande demais"; idat.release(); return false; }
             if (!idat.append(body, len)) { if (err) *err = "memoria insuficiente"; idat.release(); return false; }
         } else if (memcmp(type, "IEND", 4) == 0) break;
         p += 12 + len;
@@ -184,23 +207,27 @@ inline bool decode_bmp(const uint8_t* d, size_t n, Image& im, const char** err) 
     // [AUDITORIA-SEGURANCA-v2.1 2026-12-06] A-03: h == INT32_MIN (-2147483648) fazia -h estourar int com
     // sinal (UB, confirmado por UBSan). Largura negativa tambem e invalida
     // no BMP e so era barrada depois, apos o calculo de stride com size_t.
-    if (w < 0 || h == -2147483647 - 1) { if (err) *err = "dimensoes BMP invalidas"; return false; }
+    if (w <= 0 || h == 0 || h == -2147483647 - 1) { if (err) *err = "dimensoes BMP invalidas"; return false; }
     bool top_down = h < 0;
     if (h < 0) h = -h;
+    if (!dims_valid(static_cast<uint64_t>(w), static_cast<uint64_t>(h))) { if (err) *err = "dimensoes BMP invalidas ou grandes demais"; return false; }
     if ((bpp != 24 && bpp != 32 && bpp != 8) || (comp != 0 && !(comp == 3 && bpp == 32))) { if (err) *err = "BMP comprimido ou de profundidade nao suportada"; return false; }
-    size_t stride = ((static_cast<size_t>(w) * bpp + 31) / 32) * 4;
-    if (off > n || stride * static_cast<size_t>(h) > n - off) { if (err) *err = "BMP truncado"; return false; }
+    uint64_t stride64 = ((static_cast<uint64_t>(w) * static_cast<uint64_t>(bpp) + 31u) / 32u) * 4u;
+    uint64_t need64 = stride64 * static_cast<uint64_t>(h);
+    if (off > n || need64 > static_cast<uint64_t>(n - off)) { if (err) *err = "BMP truncado"; return false; }
+    size_t stride = static_cast<size_t>(stride64);
     if (!alloc(im, w, h, err)) return false;
-    const uint8_t* pal = d + 14 + hs;
+    size_t pal_off = 14u + static_cast<size_t>(hs);
+    const uint8_t* pal = d + pal_off;
     for (int32_t y = 0; y < h; ++y) {
         const uint8_t* row = d + off + static_cast<size_t>(top_down ? y : h - 1 - y) * stride;
-        uint32_t* out = im.px + static_cast<size_t>(y) * w;
+        uint32_t* out = im.px + static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int32_t x = 0; x < w; ++x) {
             if (bpp == 24) out[x] = 0xFF000000u | (static_cast<uint32_t>(row[x * 3 + 2]) << 16) | (static_cast<uint32_t>(row[x * 3 + 1]) << 8) | row[x * 3];
             else if (bpp == 32) out[x] = 0xFF000000u | (static_cast<uint32_t>(row[x * 4 + 2]) << 16) | (static_cast<uint32_t>(row[x * 4 + 1]) << 8) | row[x * 4];
             else {
-                uint32_t i = row[x];
-                if (pal + i * 4 + 3 >= d + n) { out[x] = 0xFF000000u; continue; }
+                size_t i = row[x];
+                if (pal_off > n || i * 4u + 4u > n - pal_off) { out[x] = 0xFF000000u; continue; }
                 out[x] = 0xFF000000u | (static_cast<uint32_t>(pal[i * 4 + 2]) << 16) | (static_cast<uint32_t>(pal[i * 4 + 1]) << 8) | pal[i * 4];
             }
         }
@@ -227,8 +254,10 @@ inline bool decode_ppm(const uint8_t* d, size_t n, Image& im, const char** err) 
     };
     int64_t w, h, mx;
     if (!num(w) || !num(h) || !num(mx) || mx <= 0 || mx > 255) { if (err) *err = "cabecalho PPM invalido"; return false; }
+    uint64_t pixels = 0;
+    if (w <= 0 || h <= 0 || !dims_valid(static_cast<uint64_t>(w), static_cast<uint64_t>(h), &pixels)) { if (err) *err = "dimensoes PPM invalidas ou grandes demais"; return false; }
     ++p;
-    if (!ascii && static_cast<size_t>(w * h * 3) > n - kstd::min_u64(p, n)) { if (err) *err = "PPM truncado"; return false; }
+    if (!ascii && pixels * 3u > static_cast<uint64_t>(n - kstd::min_u64(p, n))) { if (err) *err = "PPM truncado"; return false; }
     if (!alloc(im, w, h, err)) return false;
     for (int64_t i = 0; i < w * h; ++i) {
         uint32_t c[3];
@@ -245,12 +274,14 @@ inline bool decode_ppm(const uint8_t* d, size_t n, Image& im, const char** err) 
 // ------------------------------------------------------------------ QOI
 inline bool decode_qoi(const uint8_t* d, size_t n, Image& im, const char** err) {
     if (n < 22 || memcmp(d, "qoif", 4) != 0) { if (err) *err = "QOI invalido"; return false; }
-    int64_t w = be32(d + 4), h = be32(d + 8);
-    if (!alloc(im, w, h, err)) return false;
+    uint64_t w64 = be32(d + 4), h64 = be32(d + 8);
+    uint64_t total = 0;
+    if (!dims_valid(w64, h64, &total)) { if (err) *err = "dimensoes QOI invalidas ou grandes demais"; return false; }
+    if (!alloc(im, static_cast<int64_t>(w64), static_cast<int64_t>(h64), err)) return false;
     uint32_t idx[64]{};
     uint8_t r = 0, g = 0, b = 0, a = 255;
     size_t p = 14;
-    int64_t total = w * h, i = 0;
+    uint64_t i = 0;
     while (i < total) {
         if (p >= n) break;
         uint8_t b1 = p < n ? d[p++] : 0;
@@ -388,9 +419,10 @@ inline bool encode_png(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
 
 // QOI (qoiformat.org), RGB.
 inline bool encode_qoi(const uint32_t* px, int32_t w, int32_t h, kbuf& out) {
-    if (w <= 0 || h <= 0) return false;
+    uint64_t bytes = 0;
+    if (w <= 0 || h <= 0 || !dims_valid(static_cast<uint64_t>(w), static_cast<uint64_t>(h), nullptr, &bytes)) return false;
     out.clear();
-    if (!out.reserve(14 + static_cast<size_t>(w) * static_cast<size_t>(h) * 4 + 8)) return false;
+    if (!out.reserve(14 + static_cast<size_t>(bytes) + 8)) return false;
     uint8_t hdr[14] = {'q', 'o', 'i', 'f', static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w),
                        static_cast<uint8_t>(h >> 24), static_cast<uint8_t>(h >> 16), static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h), 3, 0};
     out.append(hdr, 14);

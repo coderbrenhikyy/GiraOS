@@ -9,6 +9,9 @@
 #ifndef _MM_MALLOC_H_INCLUDED
 #define _MM_MALLOC_H_INCLUDED 1
 #endif
+#ifndef __MM_MALLOC_H
+#define __MM_MALLOC_H 1
+#endif
 #include <immintrin.h>
 #define GIRA_X86_SHANI 1
 #elif defined(__aarch64__)
@@ -27,9 +30,17 @@ inline bool ct_equal(const void* a, const void* b, size_t n) {
     return d == 0;
 }
 
-inline void wipe(void* p, size_t n) {           // apaga segredos (volatile: o compilador nao remove)
+inline void secure_zero(void* p, size_t n) noexcept { // apaga segredos com barreira volatil anti-DSE
+    if (!p || !n) return;
     volatile uint8_t* v = static_cast<volatile uint8_t*>(p);
     while (n--) *v++ = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "r"(p) : "memory");
+#endif
+}
+
+inline void wipe(void* p, size_t n) noexcept {
+    secure_zero(p, n);
 }
 
 struct Sha256 {
@@ -333,8 +344,12 @@ struct Hmac {
         inner.final(ih);
         outer.update(ih, H::SIZE);
         outer.final(out);
+        secure_zero(ih, sizeof(ih));
     }
-    static void mac(const void* key, size_t klen, const void* d, size_t n, uint8_t* out) { Hmac h; h.init(key, klen); h.update(d, n); h.final(out); }
+    static void mac(const void* key, size_t klen, const void* d, size_t n, uint8_t* out) {
+        Hmac h; h.init(key, klen); h.update(d, n); h.final(out);
+        secure_zero(&h, sizeof(h));
+    }
 };
 
 template <typename H>
@@ -356,6 +371,7 @@ inline bool hkdf_expand(const uint8_t* prk, size_t plen, const void* info, size_
         h.update(info, ilen);
         h.update(&i, 1);
         h.final(t);
+        secure_zero(&h, sizeof(h));
         tlen = H::SIZE;
         size_t take = olen - done < H::SIZE ? olen - done : H::SIZE;
         memcpy(out + done, t, take);

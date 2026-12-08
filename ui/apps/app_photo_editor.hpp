@@ -22,11 +22,14 @@
 //   * Exportacao: PNG via img::encode_png (existe); JPEG de saida depende
 //     de um codificador JPEG — pendente (hoje so decodificacao).
 #include "../app_base.hpp"
+#include "../../kernel/media/studio_color.hpp"
 #include "../../kernel/image.hpp"
 #include "../../kernel/kmath.hpp"
 #include "../../kernel/photo/editor2.hpp"
 #include "../../kernel/photo/upscale.hpp"
 #include "../../kernel/photo/heal.hpp"
+#include "../../kernel/photo/ciencia26.hpp"
+#include "../../kernel/photo/jpeg.hpp"
 
 class PhotoEditorApp final : public App {
 public:
@@ -36,12 +39,13 @@ public:
     enum : int32_t {
         C_TAB = 1, C_COMPARE = 20, C_UNDO, C_REDO, C_RESET, C_AUTO_TONE, C_EXPORT, C_ZOOM_IN, C_ZOOM_OUT, C_ZOOM_FIT,
         C_UPSCALE2, C_UPSCALE4, C_HEAL_APPLY, C_HEAL_CLEAR, C_REDEYE_AUTO, C_LAYER_ADD, C_LAYER_DEL, C_LAYER_UP, C_LAYER_DOWN,
-        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE, C_OPEN = 42,
+        C_TOOL_NONE, C_TOOL_BRUSH, C_TOOL_HEAL, C_TOOL_REDEYE,
+        C_CLAHE, C_AWB, C_HEAL_TEX, C_EXPORT_JPG, C_OPEN_FILES,
         C_SL = 100, C_SLR = 200, C_HSL = 300, C_PRESET = 500, C_HIST = 600, C_LAYER = 700, C_BLEND = 800,
         C_CURVE_DRAG = 900, C_CURVE_S = 901, C_CURVE_RESET = 902
     };
 
-    ~PhotoEditorApp() { release_buffers(); ed_.release(); }
+    ~PhotoEditorApp() { release_buffers(); ed_.release(); px_clear(); }
 
     bool open_node(int node) override {
         OmniFS& fs = *env_.fs;
@@ -51,32 +55,76 @@ public:
         const char* err = nullptr;
         img::Image im;
         if (!img::decode(reinterpret_cast<const uint8_t*>(n.content), static_cast<size_t>(n.size_bytes), im, &err)) {
-            kstd::strcpy_safe(error_, err ? err : "falha ao decodificar", sizeof(error_));
+            char msg[128] = "Não foi possível abrir ";
+            kstd::strcat_safe(msg, n.name, sizeof(msg));
+            kstd::strcat_safe(msg, ": ", sizeof(msg));
+            kstd::strcat_safe(msg, err ? err : "arquivo inválido", sizeof(msg));
+            kstd::strcpy_safe(error_, msg, sizeof(error_));
+            set_status(src_.px ? "Falha ao abrir nova foto; foto anterior mantida." : msg);
+            if (env_.desk) env_.desk->notify("Editor de Foto", msg, Tone::ERR);
+            redraw();
             return true;
         }
-        open_image(im);
+        if (!open_image(im)) {
+            im.release();
+            return true;
+        }
         node_ = node;
         kstd::strcpy_safe(title_, n.name, sizeof(title_));
         return true;
     }
 
     // Abre uma imagem ja decodificada (usado pelo visualizador e pelo upscale).
-    void open_image(img::Image& im) {
-        src_.release();
-        src_ = im;   // toma posse dos pixels
-        ed_.release();
-        int32_t pw = src_.w, ph = src_.h;
+    // Se a nova imagem falhar, exibe aviso claro e preserva a foto anterior.
+    bool open_image(img::Image& im) {
+        if (!im.px || im.w <= 0 || im.h <= 0) {
+            kstd::strcpy_safe(error_, "Não foi possível abrir a foto: imagem vazia ou inválida.", sizeof(error_));
+            set_status(src_.px ? "Falha ao abrir nova foto; foto anterior mantida." : error_);
+            if (env_.desk) env_.desk->notify("Editor de Foto", error_, Tone::ERR);
+            redraw();
+            return false;
+        }
+        int32_t pw = im.w, ph = im.h;
         int32_t longest = pw > ph ? pw : ph;
         if (longest > 1600) { pw = pw * 1600 / longest; ph = ph * 1600 / longest; }
-        if (!ed_.set_source(src_, pw, ph)) { kstd::strcpy_safe(error_, "memoria insuficiente para a previa", sizeof(error_)); return; }
-        prev_w_ = pw; prev_h_ = ph;
-        alloc_buffers();
+        // Testa preparacao da previa antes de descartar a foto atual.
+        size_t pn = static_cast<size_t>(pw) * static_cast<size_t>(ph);
+        uint32_t* new_prev = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * pn));
+        uint32_t* new_before = new_prev ? static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * pn)) : nullptr;
+        uint8_t* new_mask = new_before ? static_cast<uint8_t*>(kmalloc(static_cast<size_t>(im.w) * static_cast<size_t>(im.h))) : nullptr;
+        if (!new_prev || !new_before || !new_mask) {
+            if (new_prev) kfree(new_prev);
+            if (new_before) kfree(new_before);
+            if (new_mask) kfree(new_mask);
+            kstd::strcpy_safe(error_, "Memória insuficiente para abrir a prévia da foto.", sizeof(error_));
+            set_status(src_.px ? "Memória insuficiente para nova foto; foto anterior mantida." : error_);
+            if (env_.desk) env_.desk->notify("Editor de Foto", error_, Tone::ERR);
+            redraw();
+            return false;
+        }
+        for (size_t i = 0, m = static_cast<size_t>(im.w) * static_cast<size_t>(im.h); i < m; ++i) new_mask[i] = 0;
+        if (!ed_.set_source(im, pw, ph)) {
+            kfree(new_prev); kfree(new_before); kfree(new_mask);
+            if (src_.px) ed_.set_source(src_, prev_w_, prev_h_);
+            kstd::strcpy_safe(error_, "Memória insuficiente para a prévia.", sizeof(error_));
+            set_status(src_.px ? "Memória insuficiente para nova foto; foto anterior mantida." : error_);
+            if (env_.desk) env_.desk->notify("Editor de Foto", error_, Tone::ERR);
+            redraw();
+            return false;
+        }
+        src_.release();
+        src_ = im;   // toma posse dos pixels
+        px_clear();
+        release_buffers();
+        prev_ = new_prev; before_ = new_before; heal_mask_ = new_mask;
+        prev_w_ = pw; prev_h_ = ph; prev_n_ = pn;
         ed_.push_history();
         zoom_ = 100; fit_ = true; pan_x_ = pan_y_ = 0;
         compare_ = false; panel_ = P_BASIC; tool_ = T_NONE; sel_layer_ = -1; sel_preset_ = -1;
         error_[0] = 0;
         dirty_ = true;
         redraw();
+        return true;
     }
 
     const photoed::Editor& editor() const { return ed_; }
@@ -94,9 +142,22 @@ public:
     void auto_tone() {
         if (!src_.px) return;
         ed_.push_history();
-        if (ed_.suggest_auto_tone()) { set_status("Tom automatico aplicado (heuristica)."); dirty_ = true; }
+        if (ed_.suggest_auto_tone()) { set_status("Tom automático aplicado."); dirty_ = true; }
         redraw();
     }
+    studio_color::FotoEditDoc fotoedit_{};
+    bool load_fotoedit(const char* txt, size_t len) {
+        if (!studio_color::parse_fotoedit(txt, len, fotoedit_)) return false;
+        set_status("Projeto .fotoedit carregado");
+        redraw();
+        return true;
+    }
+    size_t save_fotoedit(char* out, size_t cap) const {
+        return studio_color::serialize_fotoedit(fotoedit_, out, cap);
+    }
+    const studio_color::FotoEditDoc& fotoedit() const { return fotoedit_; }
+    studio_color::FotoEditDoc& fotoedit() { return fotoedit_; }
+
     void apply_preset(int i) {
         if (!src_.px || i < 0 || i >= photoed::BUILTIN_PRESETS) return;
         ed_.push_history();
@@ -108,8 +169,94 @@ public:
         dirty_ = true;
         redraw();
     }
-    void undo() { if (ed_.undo()) { dirty_ = true; set_status("Desfeito."); redraw(); } }
-    void redo() { if (ed_.redo()) { dirty_ = true; set_status("Refeito."); redraw(); } }
+    // Desfazer/refazer: parametros (texto, no Editor) + pixels das operacoes
+    // destrutivas (retoque, olhos vermelhos, CLAHE, branco), guardados como
+    // instantaneos marcados com a profundidade do historico em que nasceram.
+    void undo() {
+        int d = ed_.history().undo_depth();
+        bool px = np_ && past_[np_ - 1].depth == d;
+        if (!ed_.undo()) return;
+        if (px) { Snap s = past_[--np_]; swap_src(s.im); push_snap(fut_, nf_, s.im, d); ed_.set_source(src_, prev_w_, prev_h_); }
+        dirty_ = true; set_status(px ? "Desfeito (pixels restaurados)." : "Desfeito."); redraw();
+    }
+    void redo() {
+        if (!ed_.redo()) return;
+        int d = ed_.history().undo_depth();
+        bool px = nf_ && fut_[nf_ - 1].depth == d;
+        if (px) { Snap s = fut_[--nf_]; swap_src(s.im); push_snap(past_, np_, s.im, d); ed_.set_source(src_, prev_w_, prev_h_); }
+        dirty_ = true; set_status("Refeito."); redraw();
+    }
+    int pixel_undo_depth() const { return np_; }
+
+    // ---- v2.6: ferramentas cientificas (kernel/photo/ciencia26.hpp)
+    bool apply_clahe() {
+        if (!src_.px) return false;
+        begin_pixel_op();
+        if (!ciencia::clahe(src_, 8, 2.5f, 0.85f)) { set_status("Contraste local: memória insuficiente."); return false; }
+        end_pixel_op("Contraste local aplicado na luminância.");
+        return true;
+    }
+    bool apply_awb() {
+        if (!src_.px) return false;
+        ciencia::Ganhos g = ciencia::estimar_branco(src_, 1);
+        if (!g.ok) g = ciencia::estimar_branco(src_, 0);
+        if (!g.ok) { set_status("Balanço de branco: imagem sem informação suficiente."); redraw(); return false; }
+        begin_pixel_op();
+        ciencia::aplicar_branco(src_, g);
+        char m[112] = "Balanço de branco aplicado: ganhos R ";
+        cat_fix(m, g.r); kstd::strcat_safe(m, "  B ", sizeof(m)); cat_fix(m, g.b);
+        end_pixel_op(m);
+        return true;
+    }
+    bool apply_heal_texture() {
+        if (!src_.px || !heal_mask_) return false;
+        bool any = false; for (size_t i = 0, n = static_cast<size_t>(src_.w) * static_cast<size_t>(src_.h); i < n && !any; ++i) any = heal_mask_[i];
+        if (!any) { set_status("Retoque por textura: pinte a área primeiro (Pincel de retoque)."); redraw(); return false; }
+        begin_pixel_op();
+        int nb = ciencia::inpaint_exemplar(src_, heal_mask_, 9, 48);
+        clear_heal_mask();
+        char m[96] = "Textura reconstruída: ";
+        kstd::cat_u64(m, static_cast<uint64_t>(nb), sizeof(m)); kstd::strcat_safe(m, " blocos.", sizeof(m));
+        end_pixel_op(m);
+        return nb > 0;
+    }
+    // Exporta em RESOLUCAO TOTAL (nao a previa) para /disco/Imagens.
+    bool export_file(bool as_jpeg) {
+        if (!src_.px || !env_.fs) return false;
+        kbuf s; ed_.serialize(s);
+        void* mem = kmalloc(sizeof(photoed::Editor));
+        if (!mem) { s.release(); set_status("Exportar: memória insuficiente."); redraw(); return false; }
+        photoed::Editor* full = new (mem) photoed::Editor();
+        uint32_t* out = static_cast<uint32_t*>(kmalloc(static_cast<size_t>(src_.w) * static_cast<size_t>(src_.h) * 4));
+        bool ok = out && full->set_source(src_, src_.w, src_.h) && full->parse(s.data, s.size) && full->render(out);
+        s.release();
+        kbuf enc;
+        if (ok) ok = as_jpeg ? jpeg::encode(out, src_.w, src_.h, 92, enc) : img::encode_png(out, src_.w, src_.h, enc);
+        if (out) kfree(out);
+        full->release(); full->~Editor(); kfree(mem);
+        if (!ok) { enc.release(); set_status("Exportar: falhou (memória)."); redraw(); return false; }
+        OmniFS& fs = *env_.fs;
+        int dir = fs.mkdirs(OmniFS::ROOT, "/disco/Imagens");
+        char base[48]; kstd::strcpy_safe(base, title_[0] ? title_ : "foto", sizeof(base));
+        for (int i = static_cast<int>(kstd::strlen(base)) - 1; i > 0; --i) if (base[i] == '.') { base[i] = 0; break; }
+        char name[72];
+        for (uint32_t i = 1; i < 1000; ++i) {
+            kstd::strcpy_safe(name, base, sizeof(name)); kstd::strcat_safe(name, "-editada", sizeof(name));
+            if (i > 1) { kstd::strcat_safe(name, "-", sizeof(name)); kstd::cat_u64(name, i, sizeof(name)); }
+            kstd::strcat_safe(name, as_jpeg ? ".jpg" : ".png", sizeof(name));
+            if (fs.find_child(dir, name) < 0) break;
+        }
+        int f = dir >= 0 ? fs.create_bin(dir, name, false, enc.data, enc.size) : -1;
+        size_t sz = enc.size; enc.release();
+        if (f < 0) { set_status("Exportar: sem espaço na pasta Imagens."); redraw(); return false; }
+        persist_to_boot_volume(fs, env_.info, f);
+        char m[128] = "Salvo em /disco/Imagens/"; kstd::strcat_safe(m, name, sizeof(m));
+        kstd::strcat_safe(m, " (", sizeof(m)); kstd::cat_u64(m, sz / 1024, sizeof(m)); kstd::strcat_safe(m, " KB)", sizeof(m));
+        set_status(m);
+        if (env_.desk) env_.desk->notify("Editor de Fotos", m, Tone::OK);
+        redraw();
+        return true;
+    }
     void reset_all() {
         if (!src_.px) return;
         ed_.push_history();
@@ -128,10 +275,10 @@ public:
         upscale::Options opt;
         opt.factor = factor;
         img::Image out;
-        if (!upscale::upscale(src_, opt, out)) { set_status("Upscaling falhou (memoria ou tamanho)."); return false; }
+        if (!upscale::upscale(src_, opt, out)) { set_status("Ampliação falhou (memória ou tamanho)."); return false; }
         char msg[96] = "Ampliado ";
         kstd::cat_u64(msg, static_cast<uint64_t>(factor), sizeof(msg));
-        kstd::strcat_safe(msg, "x (pipeline classico, sem IA): ", sizeof(msg));
+        kstd::strcat_safe(msg, "x (ampliação clássica): ", sizeof(msg));
         kstd::cat_u64(msg, static_cast<uint64_t>(out.w), sizeof(msg));
         kstd::strcat_safe(msg, " x ", sizeof(msg));
         kstd::cat_u64(msg, static_cast<uint64_t>(out.h), sizeof(msg));
@@ -150,12 +297,12 @@ public:
         for (size_t i = 0, n = static_cast<size_t>(src_.w) * static_cast<size_t>(src_.h); i < n; ++i) work.px[i] = src_.px[i];
         if (!heal::inpaint(work, heal_mask_, 8)) { work.release(); set_status("Retoque falhou."); return false; }
         ed_.push_history();
-        src_.release();
+        push_snap(past_, np_, src_, ed_.history().undo_depth()); clear_future();   // o original vira instantaneo
         src_ = work;
         ed_.set_source(src_, prev_w_, prev_h_);
         alloc_buffers();
         dirty_ = true;
-        set_status("Mancha removida (inpainting por difusao).");
+        set_status("Mancha removida (suavização por difusão).");
         redraw();
         return true;
     }
@@ -164,13 +311,13 @@ public:
     }
     int redeye_auto() {
         if (!src_.px) return 0;
-        ed_.push_history();
+        begin_pixel_op();
         int n = heal::fix_red_eye_auto(src_);
         ed_.set_source(src_, prev_w_, prev_h_);
         dirty_ = true;
         char msg[64] = "Olhos vermelhos: ";
         kstd::cat_u64(msg, static_cast<uint64_t>(n), sizeof(msg));
-        kstd::strcat_safe(msg, n == 1 ? " regiao corrigida." : " regioes corrigidas.", sizeof(msg));
+        kstd::strcat_safe(msg, n == 1 ? " região corrigida." : " regiões corrigidas.", sizeof(msg));
         set_status(msg);
         redraw();
         return n;
@@ -193,7 +340,7 @@ public:
         switch (ev.cp) {
             case 'b': case 'B': compare_ = !compare_; redraw(); return true;
             case 'a': case 'A': auto_tone(); return true;
-            case 'e': case 'E': set_status("Exportar: use o botao Exportar PNG (JPEG pendente)."); redraw(); return true;
+            case 'e': case 'E': export_file(true); return true;
             case 'u': case 'U': upscale_current(2); return true;
             case 'r': case 'R': redeye_auto(); return true;
             case '+': case '=': set_zoom(zoom_ + 25); return true;
@@ -257,7 +404,11 @@ public:
             case C_REDO: redo(); break;
             case C_RESET: reset_all(); break;
             case C_AUTO_TONE: auto_tone(); break;
-            case C_EXPORT: set_status("Exportar PNG: salve pela janela Exportar (em integracao)."); redraw(); break;
+            case C_EXPORT: export_file(false); break;
+            case C_EXPORT_JPG: export_file(true); break;
+            case C_CLAHE: apply_clahe(); break;
+            case C_AWB: apply_awb(); break;
+            case C_HEAL_TEX: apply_heal_texture(); break;
             case C_ZOOM_IN: set_zoom(zoom_ + 25); break;
             case C_ZOOM_OUT: set_zoom(zoom_ - 25); break;
             case C_ZOOM_FIT: fit_ = true; zoom_ = 100; pan_x_ = pan_y_ = 0; redraw(); break;
@@ -283,10 +434,10 @@ public:
                 if (sel_layer_ >= 0) { ed_.move_layer(sel_layer_, 1); ++sel_layer_; dirty_ = true; redraw(); }
                 break;
             case C_TOOL_NONE: tool_ = T_NONE; redraw(); break;
-            case C_TOOL_BRUSH: tool_ = T_BRUSH; set_status("Pincel: arraste sobre a foto para pintar a mascara da camada."); redraw(); break;
-            case C_TOOL_HEAL: tool_ = T_HEAL; set_status("Retoque: pinte a mancha e use Aplicar retoque."); redraw(); break;
-            case C_TOOL_REDEYE: tool_ = T_REDEYE; set_status("Olhos vermelhos: clique no olho ou use o automatico."); redraw(); break;
-            case C_OPEN: if (env_.desk) env_.desk->open_app(WIN_EXPLORER); redraw(); break;
+            case C_TOOL_BRUSH: tool_ = T_BRUSH; set_status("Pincel: arraste sobre a foto para pintar a máscara da camada."); redraw(); break;
+            case C_TOOL_HEAL: tool_ = T_HEAL; set_status("Retoque: pinte a mancha e use Suavizar ou Refazer textura."); redraw(); break;
+            case C_TOOL_REDEYE: tool_ = T_REDEYE; set_status("Olhos vermelhos: clique no olho ou use o automático."); redraw(); break;
+            case C_OPEN_FILES: if (env_.desk) env_.desk->open_app(WIN_EXPLORER); break;
             default: break;
         }
     }
@@ -336,16 +487,17 @@ public:
         const Theme& t = *ui.t;
         g.fill_rect(body, t.dark ? rgba(24, 24, 28) : rgba(232, 232, 236));
         if (!src_.px) {
-            g.text(body.x + ui.px(16), body.y + ui.px(16), "Editor de Foto — abra uma imagem (PNG, JPEG, BMP, PPM, QOI, GIF).",
-                   t.text, ui.font(Type::body), body.w - ui.px(32));
-            if (error_[0]) g.text(body.x + ui.px(16), body.y + ui.px(40), error_, t.text3, ui.font(Type::body), body.w - ui.px(32));
-            // Estado vazio com acao: sem este botao o app nao expoe nenhum controle
-            // focavel ao Tab (v1.13 foco por teclado) e o usuario nao tem como abrir
-            // uma imagem a nao ser pelo Explorador de Arquivos.
-            ui.button({body.x + ui.px(16), body.y + ui.px(72), ui.px(180), ui.px(34)}, "Abrir imagem",
-                      Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_OPEN), Ui::Btn::PRIMARY);
-            g.text(body.x + ui.px(16), body.y + ui.px(116), "Abre o Explorador de Arquivos para escolher uma imagem.",
-                   t.text3, ui.font(Type::caption), body.w - ui.px(32));
+            int32_t is = ui.px(56);
+            int32_t cy = body.y + body.h / 2;
+            g.icon(body.x + (body.w - is) / 2, cy - ui.px(76), is, gfont::ICON_IMAGE, t.text3);
+            g.text_center({body.x + ui.px(24), cy - ui.px(10), body.w - ui.px(48), ui.px(26)},
+                          error_[0] ? "Não foi possível abrir a foto" : "Nenhuma foto aberta",
+                          error_[0] ? t.red : t.text, ui.font(Type::subtitle));
+            g.text_center({body.x + ui.px(24), cy + ui.px(18), body.w - ui.px(48), ui.px(22)},
+                          error_[0] ? error_ : "Abra uma imagem para ajustar luz, cor, curvas e retoque.",
+                          t.text2, ui.font(Type::body));
+            int32_t bw = ui.px(164), bh = ui.px(34);
+            ui.button({body.x + (body.w - bw) / 2, cy + ui.px(50), bw, bh}, "Abrir Arquivos", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_OPEN_FILES), Ui::Btn::PRIMARY, gfont::ICON_FOLDER);
             return;
         }
         int32_t th = ui.px(42);
@@ -359,10 +511,10 @@ public:
         if (lw) render_left(ui, left);
         render_viewer(ui, center);
         render_right(ui, right);
-        // Barra de status.
+        // Barra de status (exibe aviso claro se a última tentativa de abertura falhou).
         char st[160];
-        kstd::strcpy_safe(st, status_, sizeof(st));
-        g.text(body.x + ui.px(10), body.bottom() - ui.px(18), st, t.text3, ui.font(Type::caption), body.w - ui.px(20));
+        kstd::strcpy_safe(st, error_[0] ? error_ : status_, sizeof(st));
+        g.text(body.x + ui.px(10), body.bottom() - ui.px(18), st, error_[0] ? t.red : t.text3, ui.font(Type::caption), body.w - ui.px(20));
     }
 
 private:
@@ -372,7 +524,7 @@ private:
     static const SDef* sliders(int& n) {
         using P = lume::Params;
         static constexpr SDef S[] = {
-            {"Exposicao", &P::exposure, -5, 5, 0, 2, " EV", true, 0},
+            {"Exposição", &P::exposure, -5, 5, 0, 2, " EV", true, 0},
             {"Contraste", &P::contrast, -100, 100, 0, 0, "", true, 0},
             {"Realces", &P::highlights, -100, 100, 0, 0, "", true, 0},
             {"Sombras", &P::shadows, -100, 100, 0, 0, "", true, 0},
@@ -380,13 +532,13 @@ private:
             {"Pretos", &P::blacks, -100, 100, 0, 0, "", true, 0},
             {"Temperatura", &P::temp, -100, 100, 0, 0, "", true, 0},
             {"Matiz", &P::tint, -100, 100, 0, 0, "", true, 0},
-            {"Vibracao", &P::vibrance, -100, 100, 0, 0, "", true, 0},
-            {"Saturacao", &P::saturation, -100, 100, 0, 0, "", true, 0},
+            {"Vibração", &P::vibrance, -100, 100, 0, 0, "", true, 0},
+            {"Saturação", &P::saturation, -100, 100, 0, 0, "", true, 0},
             {"Claridade", nullptr, -100, 100, 0, 0, "", true, 1},
-            {"Dehaze", nullptr, 0, 100, 0, 0, "", false, 2},
+            {"Desembaçar", nullptr, 0, 100, 0, 0, "", false, 2},
             {"Nitidez", &P::sharpen, 0, 150, 0, 0, "", false, 0},
-            {"Red. ruido lum.", &P::nr_luma, 0, 100, 0, 0, "", false, 0},
-            {"Red. ruido cor", &P::nr_color, 0, 100, 0, 0, "", false, 0},
+            {"Red. ruído lum.", &P::nr_luma, 0, 100, 0, 0, "", false, 0},
+            {"Red. ruído cor", &P::nr_color, 0, 100, 0, 0, "", false, 0},
             {"Vinheta", &P::vignette, -100, 100, 0, 0, "", true, 0},
         };
         n = static_cast<int>(sizeof(S) / sizeof(S[0]));
@@ -547,7 +699,7 @@ private:
         kstd::strcat_safe(title, "%", sizeof(title));
         int32_t bx = r.right() - ui.px(8);
         struct B { const char* l; int32_t c; int32_t w; bool on; };
-        const B bs[8] = {{"Exportar PNG", C_EXPORT, 110, false}, {"Antes/depois", C_COMPARE, 108, compare_},
+        const B bs[9] = {{"JPEG", C_EXPORT_JPG, 58, false}, {"Exportar PNG", C_EXPORT, 110, false}, {"Antes/depois", C_COMPARE, 108, compare_},
                          {"Refazer", C_REDO, 74, false}, {"Desfazer", C_UNDO, 80, false},
                          {"Redefinir", C_RESET, 84, false}, {"Auto Tom", C_AUTO_TONE, 84, false},
                          {"Zoom -", C_ZOOM_OUT, 64, false}, {"Zoom +", C_ZOOM_IN, 64, false}};
@@ -569,7 +721,7 @@ private:
         Rect saved = g.clip();
         g.set_clip(r.intersect(saved));
         int32_t y = r.y - lscroll_;
-        ui.section(r.x + ui.px(10), y, "Predefinicoes");
+        ui.section(r.x + ui.px(10), y, "Predefinições");
         y += ui.px(24);
         for (int i = 0; i < photoed::BUILTIN_PRESETS; ++i) {
             Rect it = {r.x + ui.px(8), y, r.w - ui.px(16), ui.px(22)};
@@ -580,7 +732,7 @@ private:
             y += ui.px(24);
         }
         y += ui.px(8);
-        ui.section(r.x + ui.px(10), y, "Historico");
+        ui.section(r.x + ui.px(10), y, "Histórico");
         y += ui.px(24);
         int depth = ed_.history().undo_depth();
         for (int i = 0; i < depth && i < 32; ++i) {
@@ -592,7 +744,7 @@ private:
             g.text(it.x + ui.px(8), g.vcenter(it, ui.font(Type::caption)), label, t.text, ui.font(Type::caption), it.w - ui.px(12));
             y += ui.px(24);
         }
-        if (!depth) g.text(r.x + ui.px(10), y, "Sem alteracoes ainda.", t.text3, ui.font(Type::caption), r.w - ui.px(20));
+        if (!depth) g.text(r.x + ui.px(10), y, "Sem alterações ainda.", t.text3, ui.font(Type::caption), r.w - ui.px(20));
         g.set_clip(saved);
     }
 
@@ -652,7 +804,7 @@ private:
         const Theme& t = *ui.t;
         g.fill_rect(r, t.dark ? rgba(28, 28, 33) : rgba(240, 240, 244));
         g.vline(r.x, r.y, r.bottom(), t.divider);
-        static const char* TABS[6] = {"Basico", "Curva", "HSL", "Camadas", "Historico", "Detalhe"};
+        static const char* TABS[6] = {"Básico", "Curva", "HSL", "Camadas", "Histórico", "Detalhe"};
         {
             int32_t tw = (r.w - ui.px(16) - ui.px(5) * 5) / 6;
             for (int i = 0; i < 6; ++i) {
@@ -708,7 +860,7 @@ private:
             Rect cr = {x, y, w, w};
             curve_r_ = cr;
             g.fill_rect(cr, t.dark ? rgba(20, 20, 24) : rgba(255, 255, 255));
-            g.text(cr.x + ui.px(4), cr.y + ui.px(4), "Arraste um ponto; duplo clique adiciona (em integracao).", t.text3, ui.font(Type::caption), cr.w - ui.px(8));
+            g.text(cr.x + ui.px(4), cr.y + ui.px(4), "Arraste um ponto para ajustar a curva.", t.text3, ui.font(Type::caption), cr.w - ui.px(8));
             const photoed::Curve& c = ed_.curves().master;
             for (int i = 0; i < 3; ++i) {
                 int32_t gx = cr.x + cr.w * (i + 1) / 4;
@@ -796,12 +948,12 @@ private:
                     y += ui.px(22);
                 }
                 y += ui.px(6);
-                ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Pincel de mascara", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_TOOL_BRUSH),
+                ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Pincel de máscara", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_TOOL_BRUSH),
                           tool_ == T_BRUSH ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
                 ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Subir/descer", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_LAYER_UP), Ui::Btn::SECONDARY);
             }
         } else if (panel_ == P_HISTORY) {
-            ui.section(x, y, "Historico (toque para voltar)");
+            ui.section(x, y, "Histórico (toque para voltar)");
             y += ui.px(22);
             int depth = ed_.history().undo_depth();
             for (int i = 0; i < depth && i < 32; ++i) {
@@ -813,29 +965,68 @@ private:
                 g.text(it.x + ui.px(8), g.vcenter(it, ui.font(Type::caption)), label, t.text, ui.font(Type::caption), it.w - ui.px(12));
                 y += ui.px(24);
             }
-            if (!depth) g.text(x, y, "Sem alteracoes ainda.", t.text3, ui.font(Type::caption), w);
+            if (!depth) g.text(x, y, "Sem alterações ainda.", t.text3, ui.font(Type::caption), w);
         } else {  // P_DETAIL: upscale + retoque
-            ui.section(x, y, "Ampliacao (classica, sem IA)");
+            ui.section(x, y, "Ampliação (clássica)");
             y += ui.px(22);
-            g.text(x, y, "Lanczos-3 + nitidez guiada por borda. Nao cria detalhe novo.", t.text3, ui.font(Type::caption), w);
+            g.text(x, y, "Ampliação clássica com nitidez guiada por borda. Não cria detalhe novo.", t.text3, ui.font(Type::caption), w);
             y += ui.px(30);
             ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Ampliar 2x", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_UPSCALE2), Ui::Btn::SECONDARY);
             ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Ampliar 4x", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_UPSCALE4), Ui::Btn::SECONDARY);
             y += ui.px(40);
+            ui.section(x, y, "Correção automática");
+            y += ui.px(22);
+            ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Contraste local", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_CLAHE), Ui::Btn::SECONDARY, gfont::ICON_SUN);
+            ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Branco automático", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_AWB), Ui::Btn::SECONDARY);
+            y += ui.px(32);
+            g.text(x, y, "Ajuste de contraste local e balanço de branco. Ctrl+Z desfaz as alterações.", t.text3, ui.font(Type::caption), w);
+            y += ui.px(30);
             ui.section(x, y, "Retoque");
             y += ui.px(22);
             ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Pincel de retoque", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_TOOL_HEAL),
                       tool_ == T_HEAL ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
-            ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Limpar mascara", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_HEAL_CLEAR), Ui::Btn::SECONDARY);
+            ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Limpar máscara", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_HEAL_CLEAR), Ui::Btn::SECONDARY);
             y += ui.px(34);
-            ui.button({x, y, w, ui.px(28)}, "Aplicar retoque (inpainting)", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_HEAL_APPLY), Ui::Btn::SECONDARY);
+            ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Suavizar (difusão)", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_HEAL_APPLY), Ui::Btn::SECONDARY);
+            ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Refazer textura", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_HEAL_TEX), Ui::Btn::PRIMARY);
             y += ui.px(34);
             ui.button({x, y, w / 2 - ui.px(4), ui.px(28)}, "Olhos vermelhos", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_TOOL_REDEYE),
                       tool_ == T_REDEYE ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
             ui.button({x + w / 2 + ui.px(4), y, w / 2 - ui.px(4), ui.px(28)}, "Corrigir auto", Hit::APP, app_ctrl(WIN_PHOTO_EDITOR, C_REDEYE_AUTO), Ui::Btn::SECONDARY);
             y += ui.px(40);
-            g.text(x, y, "Retoque: pinte a mancha e aplique. Olhos vermelhos: clique no olho ou use o automatico.", t.text3, ui.font(Type::caption), w);
+            g.text(x, y, "Retoque: pinte a área. Suavizar = poeira e riscos; Refazer textura = grama, tecido e parede.", t.text3, ui.font(Type::caption), w);
         }
         g.set_clip(saved);
     }
+    // ---- instantaneos de pixels para desfazer operacoes destrutivas
+    struct Snap { img::Image im; int depth = 0; };
+    static constexpr int PXS = 4;
+    Snap past_[PXS]{}, fut_[PXS]{};
+    int np_ = 0, nf_ = 0;
+    static void push_snap(Snap* st, int& n, img::Image& im, int depth) {
+        if (n == PXS) { st[0].im.release(); for (int i = 1; i < PXS; ++i) st[i - 1] = st[i]; --n; }
+        st[n].im = im; st[n].depth = depth; ++n;
+        im = img::Image{};
+    }
+    void clear_future() { for (int i = 0; i < nf_; ++i) fut_[i].im.release(); nf_ = 0; }
+    void px_clear() { for (int i = 0; i < np_; ++i) past_[i].im.release(); np_ = 0; clear_future(); }
+    // troca src_ pelo instantaneo; o atual volta em `im`
+    void swap_src(img::Image& im) { img::Image cur = src_; src_ = im; im = cur; }
+    void begin_pixel_op() {
+        ed_.push_history();
+        img::Image copy; const char* err = nullptr;
+        if (img::alloc(copy, src_.w, src_.h, &err)) {
+            for (size_t i = 0, n = static_cast<size_t>(src_.w) * static_cast<size_t>(src_.h); i < n; ++i) copy.px[i] = src_.px[i];
+            push_snap(past_, np_, copy, ed_.history().undo_depth());
+        }
+        clear_future();
+    }
+    void end_pixel_op(const char* msg) { ed_.set_source(src_, prev_w_, prev_h_); dirty_ = true; set_status(msg); redraw(); }
+    static void cat_fix(char* o, float v) {
+        int64_t c = static_cast<int64_t>(v * 100 + 0.5f);
+        kstd::cat_u64(o, static_cast<uint64_t>(c / 100), 112); kstd::strcat_safe(o, ".", 112);
+        if (c % 100 < 10) kstd::strcat_safe(o, "0", 112);
+        kstd::cat_u64(o, static_cast<uint64_t>(c % 100), 112);
+    }
+
 };

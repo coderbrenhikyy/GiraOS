@@ -15,6 +15,7 @@
 //   * respostas DHCP/DNS precisam casar xid/id, porta e servidor esperados.
 #include "proto.hpp"
 #include "nic.hpp"
+#include "ipv4_reasm.hpp"
 #include "dhcp.hpp"
 #include "dns.hpp"
 #include "ipv6.hpp"
@@ -118,8 +119,8 @@ public:
         uint64_t seed = 0x9E3779B97F4A7C15ULL;
         for (int i = 0; i < 6; ++i) seed = (seed ^ mac_[i]) * 0x100000001B3ULL;
         rng_ = seed ^ now_us_ ^ reinterpret_cast<uintptr_t>(this);
-        ping_id_ = static_cast<uint16_t>(rand());
-        next_port_ = static_cast<uint16_t>(49152 + rand() % 16384);
+        ping_id_ = static_cast<uint16_t>(rand() % 57344);   // fora da faixa do NAPT (net/router.hpp)
+        next_port_ = static_cast<uint16_t>(49152 + rand() % 8192);
         link_ = nic_->link_up();
         ipv6_.reset(mac_);
         dhcp_state_ = DhcpState::INIT;
@@ -179,6 +180,7 @@ public:
 
     // ------------------------------------------------------------ estado
     bool        has_nic() const { return nic_ != nullptr; }
+    Nic*        nic() const { return nic_; }
     bool        link() const { return nic_ && link_; }
     bool        up() const { return link() && ip_ != 0; }
     const char* nic_name() const { return nic_ ? nic_->name() : "Nenhuma placa de rede suportada (virtio-net / Intel e1000) encontrada"; }
@@ -256,9 +258,11 @@ public:
     bool udp_bound(uint16_t port) const { for (int i = 0; i < UDP_N; ++i) if (udp_[i].port == port) return true; return false; }
 
     uint16_t ephemeral_port() {
-        uint16_t start = static_cast<uint16_t>(49152 + (rand() & 16383u));
-        for (uint16_t off = 0; off < 16384; ++off) {
-            uint16_t p = static_cast<uint16_t>(49152 + ((start - 49152 + off) & 16383u));
+        // 49152..57343: a faixa 57344..65535 fica reservada ao NAPT do roteador
+        // (net/router.hpp), para que conexoes locais e traduzidas nunca colidam.
+        uint16_t start = static_cast<uint16_t>(49152 + (rand() & 8191u));
+        for (uint16_t off = 0; off < 8192; ++off) {
+            uint16_t p = static_cast<uint16_t>(49152 + ((start - 49152 + off) & 8191u));
             if (!udp_bound(p) && !tcp_port_used(p)) return p;
         }
         return 0;
@@ -452,6 +456,25 @@ public:
         wr16(h + 10, checksum(h, IP_HDR));
         memcpy(h + IP_HDR, payload, len);
 
+        return route_send(h, tot, dst);
+    }
+
+    // Envia um datagrama IPv4 JA montado (cabecalho valido), usado pelo NAPT
+    // do roteador: escolhe o proximo salto e resolve ARP como ip_send.
+    SendStatus ip_send_raw(const uint8_t* pkt, size_t tot) {
+        if (!nic_) return SendStatus::NO_NIC;
+        if (tot < IP_HDR || tot > ETH_MTU) { ++stats_.tx_failed; return SendStatus::TOO_BIG; }
+        memcpy(ippkt_, pkt, tot);
+        return route_send(ippkt_, tot, rd32(pkt + 16));
+    }
+
+    // Gancho de encaminhamento: recebe todo datagrama IPv4 integro que chega
+    // pela placa (antes da entrega local). true = consumido pelo gancho.
+    using IpHook = bool (*)(void* ctx, const uint8_t* pkt, size_t len);
+    void set_ip_hook(IpHook fn, void* ctx) { hook_ = fn; hook_ctx_ = ctx; }
+
+private:
+    SendStatus route_send(uint8_t* h, size_t tot, uint32_t dst) {
         if ((dst >> 24) == 127 || (ip_ && dst == ip_)) return loop_enqueue(h, tot);
         if (dst == IP_BROADCAST || (ip_ && mask_ && dst == (ip_ | ~mask_))) return eth_send(MAC_BROADCAST, ETH_IPV4, h, tot);
         if (!ip_ || !link_) { ++stats_.tx_failed; return SendStatus::NO_ROUTE; }
@@ -463,7 +486,6 @@ public:
         return SendStatus::QUEUED;
     }
 
-private:
     struct UdpBind { uint16_t port = 0; UdpHandler fn = nullptr; void* ctx = nullptr; };
     struct ArpQueued { uint8_t used = 0; uint32_t hop = 0; uint16_t len = 0; uint64_t t = 0; uint8_t pkt[ETH_MTU]{}; };
     struct LoopPkt { uint16_t len = 0; uint64_t seq = 0; uint8_t pkt[ETH_MTU]{}; };
@@ -644,6 +666,7 @@ private:
         uint32_t src = rd32(p + 12), dst = rd32(p + 16);
         uint8_t proto = p[9], ttl = p[8];
         if (src == IP_BROADCAST || (src >> 28) == 0xE) { ++stats_.rx_dropped; return; } // origem broadcast/multicast
+        if (hook_ && !local && hook_(hook_ctx_, p, tot)) return;                      // NAPT do roteador
         bool unicast = local || (ip_ && dst == ip_);
         bool bcast = dst == IP_BROADCAST || (ip_ && mask_ && dst == (ip_ | ~mask_));
         bool unconfigured_udp = !ip_ && proto == PROTO_UDP;                            // respostas DHCP antes do IP
@@ -1234,6 +1257,8 @@ private:
     uint16_t ip_id_ = 0;
     uint16_t ping_id_ = 0;
     uint16_t next_port_ = 0;
+    IpHook hook_ = nullptr;
+    void* hook_ctx_ = nullptr;
     uint64_t arp_ttl_us_ = 0;
 
     ArpEntry  arp_[ARP_N]{};

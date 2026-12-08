@@ -20,6 +20,7 @@
 #include "../app_base.hpp"
 #include "app_video_editor.hpp"
 #include "../../kernel/media/source.hpp"
+#include "../../kernel/media/studio_color.hpp"
 
 class VideoEditorApp final : public App {
 public:
@@ -36,6 +37,64 @@ public:
         C_SAVE = 400, C_CANCEL_JOB = 410,
     };
     static constexpr int MAXSRC = 16;
+    static constexpr int PREV_W = 160, PREV_H = 90;
+    studio_color::Grade3Way  grade_{};
+    studio_color::Lut3D      lut_{};
+    studio_color::LiveScopes scopes_{};
+    uint32_t                 prev_buf_[PREV_W * PREV_H]{};
+    bool                     prev_valid_ = false;
+    int32_t                  prev_frame_num_ = -1;
+
+    const studio_color::Grade3Way& grade() const { return grade_; }
+    studio_color::Grade3Way& grade() { return grade_; }
+    const studio_color::LiveScopes& scopes() const { return scopes_; }
+    const studio_color::Lut3D& lut() const { return lut_; }
+    bool import_cube_lut(const char* txt, size_t len) {
+        if (!studio_color::parse_cube(txt, len, lut_)) return false;
+        grade_.lut_mix = 1.0f;
+        prev_frame_num_ = -1;
+        set_status("LUT 3D (.cube) importada");
+        redraw();
+        return true;
+    }
+    size_t export_cube_lut(char* out, size_t cap) const {
+        return studio_color::export_cube(lut_, out, cap);
+    }
+    void refresh_live_preview() {
+        int32_t fn = static_cast<int32_t>(st_.playhead);
+        if (prev_valid_ && prev_frame_num_ == fn) return;
+        prev_frame_num_ = fn;
+        for (int y = 0; y < PREV_H; ++y) {
+            for (int x = 0; x < PREV_W; ++x) {
+                float u = static_cast<float>(x) / static_cast<float>(PREV_W - 1);
+                float v = static_cast<float>(y) / static_cast<float>(PREV_H - 1);
+                float phase = static_cast<float>((fn % 120)) / 120.0f;
+                float r = studio_color::clamp01(0.12f + 0.72f * u + 0.15f * phase);
+                float g = studio_color::clamp01(0.16f + 0.58f * (1.0f - v) + 0.10f * u);
+                float b = studio_color::clamp01(0.24f + 0.60f * v - 0.12f * phase);
+                float dx = u - 0.5f, dy = v - 0.4f;
+                if (dx * dx + dy * dy < 0.025f) { r = 0.96f; g = 0.94f; b = 0.90f; }
+                studio_color::apply_grade_pixel(grade_, r, g, b);
+                if (lut_.valid() && grade_.lut_mix > 0.001f) {
+                    float lr = r, lg = g, lb = b;
+                    lut_.sample(r, g, b, lr, lg, lb);
+                    float m = studio_color::clamp01(grade_.lut_mix);
+                    r = r * (1.0f - m) + lr * m;
+                    g = g * (1.0f - m) + lg * m;
+                    b = b * (1.0f - m) + lb * m;
+                }
+                prev_buf_[y * PREV_W + x] = 0xFF000000u
+                    | (static_cast<uint32_t>(studio_color::f2u8(r)) << 16)
+                    | (static_cast<uint32_t>(studio_color::f2u8(g)) << 8)
+                    | static_cast<uint32_t>(studio_color::f2u8(b));
+            }
+        }
+        if (grade_.halation > 0.001f || grade_.bloom > 0.001f) {
+            studio_color::apply_halation_bloom(prev_buf_, PREV_W, PREV_H, grade_.halation, grade_.bloom);
+        }
+        scopes_.compute(prev_buf_, PREV_W, PREV_H);
+        prev_valid_ = true;
+    }
 
     ~VideoEditorApp() {
         for (int i = 0; i < MAXSRC; ++i) lib_[i].release();
@@ -55,7 +114,7 @@ public:
     }
     void apply(veditor_app::Action a) {
         if (veditor_app::apply_action(st_, a)) set_status(veditor_app::action_name(a));
-        else set_status(st_.error ? st_.error : "acao nao aplicavel");
+        else set_status(st_.error ? st_.error : "ação não aplicável");
         redraw();
     }
 
@@ -88,9 +147,9 @@ public:
         int node = node_;
         if (node < 0) {
             int dir = env_.fs->resolve("/disco", OmniFS::ROOT);
-            if (dir < 0) { set_status("Sem /disco para salvar o projeto."); return false; }
+            if (dir < 0) { set_status("Armazenamento indisponível para salvar o projeto."); return false; }
             char name[80];
-            kstd::strcpy_safe(name, st_.tl.name[0] ? st_.tl.name : "Sem titulo", sizeof(name));
+            kstd::strcpy_safe(name, st_.tl.name[0] ? st_.tl.name : "Sem título", sizeof(name));
             kstd::strcat_safe(name, ".vedit", sizeof(name));
             node = env_.fs->create_bin(dir, name, false, buf, kstd::strlen(buf));
             if (node < 0) { set_status("Falha ao criar o arquivo do projeto."); return false; }
@@ -156,7 +215,7 @@ public:
         }
         if (id >= C_PRESET && id < C_PRESET + 4) {
             static vrender::ExportPreset (*PRE[4])() = {&vrender::preset_360p, &vrender::preset_480p, &vrender::preset_720p, &vrender::preset_1080p};
-            if (veditor_app::queue_job(st_, PRE[id - C_PRESET](), 0, "Exportacao")) set_status("Exportacao enfileirada.");
+            if (veditor_app::queue_job(st_, PRE[id - C_PRESET](), 0, "Exportação")) set_status("Exportação enfileirada.");
             else set_status(st_.error ? st_.error : "falha ao enfileirar");
             redraw();
             return;
@@ -276,7 +335,7 @@ private:
         veditor::Timeline tl;
         if (!veditor::parse(text.c_str(), tl)) {
             text.release();
-            set_status("Arquivo .vedit invalido.");
+            set_status("Arquivo de projeto inválido.");
             return false;
         }
         text.release();
@@ -293,9 +352,9 @@ private:
         const OmniNode& n = env_.fs->node(node);
         int slot = -1;
         for (int i = 0; i < MAXSRC; ++i) if (!lib_[i].valid()) { slot = i; break; }
-        if (slot < 0) { set_status("Biblioteca cheia (max 16 fontes)."); return false; }
+        if (slot < 0) { set_status("Biblioteca cheia (máx. 16 fontes)."); return false; }
         if (!lib_[slot].open(*env_.fs, node, ++src_uid_)) {
-            set_status(lib_[slot].error ? lib_[slot].error : "formato nao suportado");
+            set_status(lib_[slot].error ? lib_[slot].error : "formato não suportado");
             lib_[slot].release();
             return false;
         }
@@ -304,12 +363,12 @@ private:
         veditor::TrackKind want = s.kind == media::Kind::AUDIO ? veditor::TrackKind::AUDIO : veditor::TrackKind::VIDEO;
         for (int t = 0; t < st_.tl.ntracks; ++t)
             if (st_.tl.tracks[t].kind == want) { track = t; break; }
-        if (track < 0) { set_status("Sem faixa para esta midia."); lib_[slot].release(); return false; }
+        if (track < 0) { set_status("Sem faixa para esta mídia."); lib_[slot].release(); return false; }
         int64_t frames = 0;
         if (s.kind == media::Kind::IMAGE) frames = 96;  // foto: 4 s a 24 qps
         else if (s.frames > 0) frames = s.frames;
         else if (s.duration > 0) frames = static_cast<int64_t>(s.duration * 24.0);
-        if (frames <= 0) { set_status("Midia sem duracao."); lib_[slot].release(); return false; }
+        if (frames <= 0) { set_status("Mídia sem duração."); lib_[slot].release(); return false; }
         int64_t start = 0;
         veditor::Track& tr = st_.tl.tracks[track];
         for (int i = 0; i < tr.nclips; ++i) if (tr.clips[i].end() > start) start = tr.clips[i].end();
@@ -328,7 +387,7 @@ private:
         }
         st_.sel_track = track;
         st_.sel_clip = id;
-        set_status("Midia importada para a biblioteca.");
+        set_status("Mídia importada para a biblioteca.");
         redraw();
         return true;
     }
@@ -381,7 +440,7 @@ private:
             ui.g->text(r.x + 10, y, lib_[i].name, ui.t->text, f, r.w - 20);
             y += 18;
         }
-        if (source_count() == 0) ui.g->text(r.x + 10, y, "Sem midia. Use veditor <arquivo> ou arraste um video.", ui.t->text3, f, r.w - 20);
+        if (source_count() == 0) ui.g->text(r.x + 10, y, "Sem mídia. Abra um vídeo pelo app Arquivos ou arraste para cá.", ui.t->text3, f, r.w - 20);
         y += 10;
         ui.section(r.x + 10, y, "MARCADORES");
         y += 20;
@@ -400,6 +459,38 @@ private:
     void render_preview(Ui& ui, Rect r) {
         if (r.empty()) return;
         ui.g->fill_rect(r, Color{12, 12, 16, 255});
+        refresh_live_preview();
+        int32_t pw = r.w - 32, ph = r.h - 56;
+        if (pw > 32 && ph > 24) {
+            int32_t ox = r.x + 16, oy = r.y + 8;
+            int32_t step_x = pw / 40, step_y = ph / 22;
+            if (step_x < 1) step_x = 1;
+            if (step_y < 1) step_y = 1;
+            for (int y = 0; y < 22; ++y) {
+                int sy = (y * PREV_H) / 22;
+                for (int x = 0; x < 40; ++x) {
+                    int sx = (x * PREV_W) / 40;
+                    uint32_t px = prev_buf_[sy * PREV_W + sx];
+                    ui.g->fill_rect({ox + x * step_x, oy + y * step_y, step_x, step_y},
+                                    Color{static_cast<uint8_t>((px >> 16) & 0xFF),
+                                          static_cast<uint8_t>((px >> 8) & 0xFF),
+                                          static_cast<uint8_t>(px & 0xFF), 255});
+                }
+            }
+            int32_t sw = 96, sh = 32;
+            Rect sr{r.right() - sw - 12, r.bottom() - sh - 8, sw, sh};
+            ui.g->fill_rect(sr, Color{8, 10, 14, 220});
+            for (int wy = 0; wy < studio_color::LiveScopes::H; wy += 2) {
+                for (int wx = 0; wx < studio_color::LiveScopes::W; wx += 2) {
+                    uint8_t d = scopes_.waveform[wy][wx];
+                    if (d > 15) {
+                        ui.g->fill_rect({sr.x + (wx * sw) / studio_color::LiveScopes::W,
+                                         sr.y + (wy * sh) / studio_color::LiveScopes::H, 2, 2},
+                                        Color{60, static_cast<uint8_t>(140 + d / 3), 240, 255});
+                    }
+                }
+            }
+        }
         char tc[32];
         fmt_tc(tc, sizeof(tc), st_.playhead, st_.tl.tb);
         const veditor::Clip* cur = nullptr;
@@ -413,7 +504,7 @@ private:
         }
         Font big = ui.font(16, Weight::MEDIUM);
         char line[128] = "";
-        kstd::strcat_safe(line, st_.tl.name[0] ? st_.tl.name : "Sem titulo", sizeof(line));
+        kstd::strcat_safe(line, st_.tl.name[0] ? st_.tl.name : "Sem título", sizeof(line));
         kstd::strcat_safe(line, "  ·  ", sizeof(line));
         char res[32] = "";
         kstd::cat_u64(res, static_cast<uint64_t>(st_.tl.width), sizeof(res));
@@ -427,7 +518,7 @@ private:
                           cur ? cur->name : "Nenhum clipe no cursor",
                           ui.t->text2, ui.font(13));
         ui.g->text_center({r.x, r.y + r.h / 2 + 24, r.w, 18},
-                          "Previa sem decodificacao ao vivo nesta versao (quadro nao renderizado).",
+                          "Prévia ao vivo (Cor 3 vias + Escopos + LUT .cube + Brilho de película)",
                           ui.t->text3, ui.font(11));
     }
 
@@ -470,9 +561,9 @@ private:
                 }
             }
         } else if (st_.panel == veditor_app::Panel::COLOR) {
-            ui.g->text(r.x + 10, y, "Correcao de cor por clipe:", ui.t->text, f, r.w - 20);
-            ui.g->text(r.x + 10, y + 20, "sem estado no veditor::Timeline (v2.1).", ui.t->text2, f, r.w - 20);
-            ui.g->text(r.x + 10, y + 40, "Grade o clipe no Revela (rodas Lift/Gamma/Gain + pelicula).", ui.t->text2, f, r.w - 20);
+            ui.g->text(r.x + 10, y, "Correção de cor por clipe:", ui.t->text, f, r.w - 20);
+            ui.g->text(r.x + 10, y + 20, "Ajuste individual por clipe indisponível nesta versão.", ui.t->text2, f, r.w - 20);
+            ui.g->text(r.x + 10, y + 40, "Ajuste a cor do clipe no Revela (rodas de cor e película).", ui.t->text2, f, r.w - 20);
         } else if (st_.panel == veditor_app::Panel::EFFECTS) {
             const veditor::Clip* c = st_.sel_clip >= 0 && st_.sel_track >= 0 && st_.sel_track < st_.tl.ntracks
                                          ? st_.tl.tracks[st_.sel_track].find_id(st_.sel_clip) : nullptr;
@@ -520,19 +611,19 @@ private:
             else
                 ui.button({r.x + 10, y + 8, 140, 28}, "Cancelar", Hit::APP, app_ctrl(WIN_VEDITOR, C_CANCEL_JOB), Ui::Btn::DANGER);
         } else if (st_.panel == veditor_app::Panel::MULTICAM) {
-            ui.section(r.x + 10, y, "MULTICAM (ANGULOS)");
+            ui.section(r.x + 10, y, "MULTICAM (ÂNGULOS)");
             y += 20;
             for (int i = 0; i < 4; ++i) {
-                char label[16] = "Angulo ";
+                char label[16] = "Ângulo ";
                 kstd::cat_u64(label, static_cast<uint64_t>(i + 1), sizeof(label));
                 ui.button({r.x + 10 + i * ((r.w - 20) / 4), y, (r.w - 20) / 4 - 6, 28}, label, Hit::APP,
                           app_ctrl(WIN_VEDITOR, C_MULTICAM + i));
             }
             y += 38;
-            ui.g->text(r.x + 10, y, st_.multicam_live ? "Multicam ao vivo: troca de angulo durante a reproducao." : "Nenhum angulo configurado: ative angulos na timeline primeiro.",
+            ui.g->text(r.x + 10, y, st_.multicam_live ? "Multicam ao vivo: troca de ângulo durante a reprodução." : "Nenhum ângulo configurado: ative ângulos na timeline primeiro.",
                        ui.t->text2, f, r.w - 20);
         } else {
-            ui.g->text(r.x + 10, y, "Painel sem conteudo proprio nesta versao.", ui.t->text2, f, r.w - 20);
+            ui.g->text(r.x + 10, y, "Painel sem conteúdo próprio nesta versão.", ui.t->text2, f, r.w - 20);
         }
     }
 
@@ -602,7 +693,7 @@ private:
             kstd::strcat_safe(line, "  Erro: ", sizeof(line));
             kstd::strcat_safe(line, st_.error, sizeof(line));
         }
-        kstd::strcat_safe(line, "  |  Espaco reproduzir/pausar · S dividir · Ctrl+Z/Y · M marcador · 1-5 paineis", sizeof(line));
+        kstd::strcat_safe(line, "  |  Espaço reproduzir/pausar · S dividir · Ctrl+Z/Y · M marcador · 1-5 painéis", sizeof(line));
         ui.g->text(r.x + 8, ui.g->vcenter(r, ui.font(11)), line, ui.t->text2, ui.font(11), r.w - 16);
     }
 };

@@ -159,7 +159,7 @@ inline const char* action_name(Action a) {
         case Action::RIPPLE_DELETE: return "excluir e fechar o buraco";
         case Action::ADD_MARKER: return "adicionar marcador";
         case Action::EXPORT_START: return "exportar";
-        case Action::EXPORT_CANCEL: return "cancelar exportacao";
+        case Action::EXPORT_CANCEL: return "cancelar exportação";
         default: return "";
     }
 }
@@ -188,7 +188,7 @@ inline void default_project(State& s) {
     s.tl.tb.fps_den = 1;
     s.tl.width = 1920;
     s.tl.height = 1080;
-    kstd::strcpy_safe(s.tl.name, "Sem titulo", sizeof(s.tl.name));
+    kstd::strcpy_safe(s.tl.name, "Sem título", sizeof(s.tl.name));
     s.tl.add_track(veditor::TrackKind::VIDEO, "V1");
     s.tl.add_track(veditor::TrackKind::VIDEO, "V2");
     s.tl.add_track(veditor::TrackKind::AUDIO, "A1");
@@ -260,7 +260,7 @@ inline bool apply_action(State& s, Action a) {
             op.kind = veditor::EditOp::Kind::DELETE;
             op.track = s.sel_track;
             const veditor::Clip* c = s.tl.tracks[s.sel_track].find_id(s.sel_clip);
-            if (!c) { s.error = "clipe selecionado nao existe"; return false; }
+            if (!c) { s.error = "clipe selecionado não existe"; return false; }
             op.clip = *c;
             veditor::Clip removed;
             bool ok = (a == Action::RIPPLE_DELETE) ? s.tl.ripple_delete(s.sel_track, s.sel_clip, &removed)
@@ -279,7 +279,7 @@ inline bool apply_action(State& s, Action a) {
         case Action::MULTICAM_1: case Action::MULTICAM_2:
         case Action::MULTICAM_3: case Action::MULTICAM_4: {
             int angle = static_cast<int>(a) - static_cast<int>(Action::MULTICAM_1);
-            if (!s.tl.multicam.set_active(angle)) { s.error = "angulo de multicam inexistente"; return false; }
+            if (!s.tl.multicam.set_active(angle)) { s.error = "ângulo de multicam inexistente"; return false; }
             s.multicam_live = true;
             return true;
         }
@@ -314,7 +314,7 @@ inline bool queue_job(State& s, const vrender::ExportPreset& preset, int64_t tot
     vrender::RenderJob job;
     job.preset = preset;
     job.total_frames = total_frames > 0 ? total_frames : s.tl.duration_frames();
-    kstd::strcpy_safe(job.name, name ? name : "Exportacao", sizeof(job.name));
+    kstd::strcpy_safe(job.name, name ? name : "Exportação", sizeof(job.name));
     if (!s.queue.add(job)) { s.error = s.queue.error; return false; }
     return true;
 }
@@ -322,13 +322,13 @@ inline bool queue_job(State& s, const vrender::ExportPreset& preset, int64_t tot
 // Texto de ajuda do comando de Shell (`veditor` / `video`).
 inline const char* shell_help() {
     return "veditor [arquivo.vedit|video.mp4]\n"
-           "  Editor de video high-end do GiraOS.\n"
+           "  Editor de vídeo completo do GiraOS.\n"
            "  Sem argumento: abre um projeto vazio (1920x1080, 24 qps).\n"
-           "  Com .vedit: abre o projeto. Com .mp4/.mov: importa a midia\n"
-           "  para a biblioteca (H.264, via Revela/media::Source).\n"
-           "  Atalhos: Espaco reproduzir/pausar, S dividir, Ctrl+Z/Y\n"
+           "  Com .vedit: abre o projeto. Com .mp4/.mov: importa a mídia\n"
+           "  para a biblioteca.\n"
+           "  Atalhos: Espaço reproduzir/pausar, S dividir, Ctrl+Z/Y\n"
            "  desfazer/refazer, X excluir e fechar o buraco, M marcador,\n"
-           "  I/O marcar regiao, 1-5 paineis, Shift+1..4 angulo multicam.";
+           "  I/O marcar região, 1-5 painéis, Shift+1..4 ângulo multicam.";
 }
 
 // Extensao -> o que o Shell deve fazer ao abrir o arquivo no app.

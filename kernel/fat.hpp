@@ -70,9 +70,12 @@ public:
     uint32_t bits() const { return bits_; }
     const char* label() const { return label_; }
 
+    static constexpr uint64_t MAX_IMPORT_BYTES = 64ULL << 20;
+
     // Copia toda a arvore para `dest` no OmniFS.
     void import_into(OmniFS& fs, int dest, MountResult& r) {
         r.fat_bits = bits_;
+        if (!fs.is_valid(dest) || !fs.node(dest).is_dir) return;
         uint32_t seen[34]{};
         // Tabela hash aberta global para impedir grafos DAG exponenciais (ex.: 16^32 visitas em 33 clusters).
         uint32_t* visited = static_cast<uint32_t*>(kmalloc(VISIT_BUCKETS * sizeof(uint32_t)));
@@ -225,7 +228,7 @@ private:
                 if (r.dirs >= MAX_DIRS) { r.truncated = true; ++r.skipped; continue; }
                 int d = fs.find_child(dest, name);
                 if (d < 0) d = fs.create(dest, name, true);
-                if (d < 0) { ++r.skipped; continue; }
+                if (d < 0 || !fs.node(d).is_dir) { ++r.skipped; continue; }
                 ++r.dirs;
                 if (valid_cluster(first)) walk(fs, d, first, depth + 1, seen, visited, r);
             } else {
@@ -236,14 +239,32 @@ private:
                     r.error = "arquivo acima de 48 MiB ignorado";
                     continue;
                 }
+                if (r.bytes >= MAX_IMPORT_BYTES || static_cast<uint64_t>(fsize) > MAX_IMPORT_BYTES - r.bytes) {
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "limite total de importacao excedido";
+                    continue;
+                }
                 uint64_t got = 0;
                 uint8_t* data = nullptr;
                 if (fsize && valid_cluster(first)) data = read_chain(first, fsize, got);
+                if (got > MAX_IMPORT_BYTES - r.bytes) {
+                    kfree(data);
+                    ++r.skipped;
+                    r.truncated = true;
+                    r.error = "limite total de importacao excedido";
+                    continue;
+                }
                 int f = fs.find_child(dest, name);
-                if (f < 0) f = fs.create_bin(dest, name, false, data ? data : reinterpret_cast<const uint8_t*>(""), got);
-                else fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false);
+                bool ok = false;
+                if (f < 0) {
+                    f = fs.create_bin(dest, name, false, data ? data : reinterpret_cast<const uint8_t*>(""), got);
+                    ok = (f >= 0);
+                } else {
+                    ok = (fs.write_bin(f, data ? data : reinterpret_cast<const uint8_t*>(""), got, false) == FsError::OK);
+                }
                 kfree(data);
-                if (f >= 0) { ++r.files; r.bytes += got; }
+                if (ok) { ++r.files; r.bytes += got; }
                 else ++r.skipped;
             }
         }
@@ -277,14 +298,15 @@ inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
     if (disco < 0 || !bi.disk_entries) return r;
     const auto* e = reinterpret_cast<const DiskEntry*>(bi.disk_entries);
     for (uint32_t i = 0; i < bi.disk_entry_count; ++i) {
+        if (e[i].path[0] == '/' || e[i].path[0] == '\\') { ++r.skipped; continue; }
         char dir[240], leaf[64];
         kstd::strcpy_safe(dir, e[i].path, sizeof(dir));
         char* slash = nullptr;
         for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
         int parent = disco;
-        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs(disco, dir); }
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs_rel(disco, dir); }
         else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
-        if (parent < 0 || !leaf[0]) { ++r.skipped; continue; }
+        if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.skipped; continue; }
         if (e[i].is_dir) {
             if (fs.find_child(parent, leaf) < 0 && fs.add_node(parent, leaf, true, false, "") >= 0) ++r.dirs;
             continue;

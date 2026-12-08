@@ -140,6 +140,7 @@ inline Kind classify_device(const pci::Device& d) {
         if (d.vendor == 0x8086) return Kind::INTEL;
         if (d.vendor == 0x1002) return Kind::AMD;
         if (d.vendor == 0x10DE) return Kind::NVIDIA;
+        return Kind::OTHER_VGA;
     }
     return Kind::NONE;
 }
@@ -154,7 +155,7 @@ inline void fmt_hex4(uint16_t v, char* out, size_t cap) {
 inline void fill_name(GpuInfo& g) {
     kstd::strcpy_safe(g.name, kind_name(g.kind), sizeof(g.name));
     if (g.kind == Kind::VIRTIO_GPU || g.kind == Kind::INTEL || g.kind == Kind::AMD ||
-        g.kind == Kind::NVIDIA || g.kind == Kind::BOCHS_VGA || g.kind == Kind::VMWARE) {
+        g.kind == Kind::NVIDIA || g.kind == Kind::BOCHS_VGA || g.kind == Kind::VMWARE || g.kind == Kind::OTHER_VGA) {
         kstd::strcat_safe(g.name, " (", sizeof(g.name));
         fmt_hex4(g.vendor, g.name, sizeof(g.name));
         kstd::strcat_safe(g.name, ":", sizeof(g.name));

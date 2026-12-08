@@ -6,12 +6,41 @@ namespace {
 constinit BootInfo g_boot_info{};
 alignas(16) uint8_t g_mmap_static[64 * 1024];
 
-// Limite de resolucao escolhida automaticamente (giraos.cfg pode subir).
+// Limite de resolucao escolhida automaticamente (giraos.cfg pode definir resolucao explicita).
 constinit uint32_t g_max_w = 1920;
 constinit uint32_t g_max_h = 1080;
+constinit bool     g_res_explicit = false;
 
 void con_print(EFI_SYSTEM_TABLE* st, const char16_t* msg) {
     if (st->ConOut) st->ConOut->OutputString(st->ConOut, reinterpret_cast<const uint16_t*>(msg));
+}
+void con_debug(EFI_SYSTEM_TABLE* st, bool verbose, const char16_t* msg) {
+    if (verbose) con_print(st, msg);
+}
+
+// v2.6: registro do carregador, guardado em BootInfo::loader_log e gravado pelo kernel no
+// relatorio de diagnostico (GiraOS-Logs/diagnostico-*.md). So memoria estatica: pode ser
+// usado ate depois do ExitBootServices.
+void ldlog(const char* a, const char* b = nullptr, const char* c = nullptr, const char* d = nullptr,
+           const char* e = nullptr, const char* f = nullptr) {
+    BootInfo& bi = g_boot_info;
+    const char* parts[6] = {a, b, c, d, e, f};
+    for (const char* t : parts) {
+        if (!t) continue;
+        while (*t && bi.loader_log_len + 2 < sizeof(bi.loader_log)) bi.loader_log[bi.loader_log_len++] = *t++;
+    }
+    if (bi.loader_log_len + 1 < sizeof(bi.loader_log)) bi.loader_log[bi.loader_log_len++] = '\n';
+    bi.loader_log[bi.loader_log_len] = 0;
+}
+const char* ldnum(uint64_t v, char* buf, size_t n, bool hex = false) {
+    char t[24]; int i = 0;
+    if (!v) t[i++] = '0';
+    while (v && i < 23) { uint32_t dgt = static_cast<uint32_t>(hex ? (v & 15) : (v % 10)); t[i++] = static_cast<char>(dgt < 10 ? '0' + dgt : 'A' + dgt - 10); v = hex ? v >> 4 : v / 10; }
+    size_t k = 0;
+    if (hex && k + 2 < n) { buf[k++] = '0'; buf[k++] = 'x'; }
+    while (i && k + 1 < n) buf[k++] = t[--i];
+    buf[k] = 0;
+    return buf;
 }
 
 uint64_t current_stack_pointer() {
@@ -63,6 +92,12 @@ void read_smbios(const uint8_t* table, size_t len, size_t count, BootInfo& info)
         const uint8_t* q = strings;
         while (q + 1 < end && (q[0] || q[1])) ++q;   // fim: dois NUL
         if (type == 1 && hl >= 6) { str(strings, q, p[4], info.smbios_maker, sizeof(info.smbios_maker)); str(strings, q, p[5], info.smbios_product, sizeof(info.smbios_product)); }
+        if (type == 1 && hl >= 8) str(strings, q, p[7], info.smbios_serial, sizeof(info.smbios_serial));
+        if (type == 0 && hl >= 9 && !info.smbios_bios_version[0]) {   // v2.6: BIOS (fabricante, versao, data)
+            str(strings, q, p[4], info.smbios_bios_vendor, sizeof(info.smbios_bios_vendor));
+            str(strings, q, p[5], info.smbios_bios_version, sizeof(info.smbios_bios_version));
+            str(strings, q, p[8], info.smbios_bios_date, sizeof(info.smbios_bios_date));
+        }
         if (type == 3 && hl >= 6 && !info.smbios_chassis) info.smbios_chassis = static_cast<uint8_t>(p[5] & 0x7Fu);
         if (type == 4 && hl > 0x10 && !info.smbios_cpu[0]) str(strings, q, p[0x10], info.smbios_cpu, sizeof(info.smbios_cpu));
         if (type == 22 && hl >= 0x10 && !info.smbios_battery.present) {
@@ -192,27 +227,59 @@ void setup_graphics(EFI_BOOT_SERVICES* bs, BootInfo& info) {
     }
     info.gop_mode_count = gop->Mode->MaxMode;
 
-    // Escolhe o maior modo dentro do limite (1920x1080 ou giraos.cfg), de preferencia linear
-    // (RGBX/BGRX). Sem nenhum modo linear (virtio-gpu so oferece PixelBltOnly), fica com o
-    // maior modo so por Blt: a imagem vai por GOP.Blt, no modo firmware.
-    uint32_t best_lin = gop->Mode->Mode, best_blt = gop->Mode->Mode;
-    uint64_t area_lin = 0, area_blt = 0;
-    for (uint32_t m = 0; m < gop->Mode->MaxMode; ++m) {
-        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mi = nullptr;
-        uintptr_t sz = 0;
-        if (gop->QueryMode(gop, m, &sz, &mi) != EFI_SUCCESS || !mi) continue;
-        if (mi->HorizontalResolution > g_max_w || mi->VerticalResolution > g_max_h) continue;
-        if (mi->HorizontalResolution < 640 || mi->VerticalResolution < 480) continue;
-        uint64_t area = static_cast<uint64_t>(mi->HorizontalResolution) * mi->VerticalResolution;
-        if (mi->PixelFormat <= 1) {
-            if (area > area_lin) { area_lin = area; best_lin = m; }
-        } else if (area > area_blt) {
-            area_blt = area; best_blt = m;
+    // v4.1: Prefere a resolucao nativa do painel (modo ativo inicializado pelo firmware GOP
+    // ou modo 0 / 1366x768) sem escolher cegamente a maior resolucao disponivel.
+    // Quando giraos.cfg informa resolucao=WxH explicitamente, busca correspondencia exata primeiro.
+    const uint32_t cur_mode = gop->Mode->Mode;
+    auto is_usable_res = [](uint32_t w, uint32_t h) -> bool {
+        return w >= 640 && h >= 480 && w <= g_max_w && h <= g_max_h;
+    };
+    bool keep_current = false;
+    if (!g_res_explicit && gop->Mode->Info) {
+        const auto* ci = gop->Mode->Info;
+        if (ci->PixelFormat <= 1 && gop->Mode->FrameBufferBase != 0 &&
+            ci->HorizontalResolution >= 800 && ci->VerticalResolution >= 600 &&
+            ci->HorizontalResolution <= g_max_w && ci->VerticalResolution <= g_max_h) {
+            keep_current = true; // firmware ja inicializou o painel na resolucao nativa linear
         }
     }
-    uint32_t best = area_lin ? best_lin : best_blt;
-    if ((area_lin || area_blt) && best != gop->Mode->Mode) {
-        (void)gop->SetMode(gop, best); // mantem o modo atual se o firmware recusar
+    if (!keep_current) {
+        uint32_t exact_lin = ~0u, mode0_lin = ~0u, panel_1366 = ~0u;
+        uint32_t best_lin = cur_mode, best_blt = cur_mode;
+        uint64_t area_lin = 0, area_blt = 0;
+        for (uint32_t m = 0; m < gop->Mode->MaxMode; ++m) {
+            EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mi = nullptr;
+            uintptr_t sz = 0;
+            if (gop->QueryMode(gop, m, &sz, &mi) != EFI_SUCCESS || !mi) continue;
+            if (is_usable_res(mi->HorizontalResolution, mi->VerticalResolution)) {
+                uint64_t area = static_cast<uint64_t>(mi->HorizontalResolution) * mi->VerticalResolution;
+                if (mi->PixelFormat <= 1) {
+                    if (g_res_explicit && mi->HorizontalResolution == g_max_w && mi->VerticalResolution == g_max_h && exact_lin == ~0u) {
+                        exact_lin = m;
+                    }
+                    if (m == 0 && mi->HorizontalResolution >= 800 && mi->VerticalResolution >= 600) {
+                        mode0_lin = m;
+                    }
+                    if (mi->HorizontalResolution == 1366 && mi->VerticalResolution == 768 && panel_1366 == ~0u) {
+                        panel_1366 = m;
+                    }
+                    if (area > area_lin) { area_lin = area; best_lin = m; }
+                } else if (area > area_blt) {
+                    area_blt = area; best_blt = m;
+                }
+            }
+            bs->FreePool(mi);
+        }
+        uint32_t chosen = cur_mode;
+        bool has_choice = false;
+        if (g_res_explicit && exact_lin != ~0u) { chosen = exact_lin; has_choice = true; }
+        else if (!g_res_explicit && mode0_lin != ~0u) { chosen = mode0_lin; has_choice = true; }
+        else if (!g_res_explicit && panel_1366 != ~0u) { chosen = panel_1366; has_choice = true; }
+        else if (area_lin) { chosen = best_lin; has_choice = true; }
+        else if (area_blt) { chosen = best_blt; has_choice = true; }
+        if (has_choice && chosen != cur_mode) {
+            (void)gop->SetMode(gop, chosen); // mantem o modo atual se o firmware recusar
+        }
     }
 
     auto* mi = gop->Mode->Info;
@@ -275,7 +342,7 @@ void load_settings(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
     uint32_t attrs = 0;
     if (rt->GetVariable(giraos_settings_var_name(), &GIRAOS_VENDOR_GUID, &attrs, &size, &s) != EFI_SUCCESS) return;
     // v1 (16 bytes) e v2 (32 bytes): os campos comuns tem o mesmo leiaute.
-    if ((size == 16 || size == sizeof(s)) && s.magic == SETTINGS_MAGIC) {
+    if ((size == 16 || size == 32 || size == sizeof(s)) && s.magic == SETTINGS_MAGIC) {
         if (size == 16) s.version = 1;
         info.saved_settings  = s;
         info.settings_loaded = 1;
@@ -290,7 +357,16 @@ enum class CfgMode { AUTO, NATIVE, FIRMWARE };
 struct BootCfg {
     CfgMode mode = CfgMode::AUTO; uint32_t w = 0, h = 0, scale = 0, flags = 0;
     uint8_t data_guid[16]{}; bool has_data_guid = false;   // v1.9: dados=<GUID>
+    bool dualboot = false; bool open_installer = false; bool verbose = false; uint32_t menu_s = 5; bool default_windows = false; // v2.6/v4.1: dualboot=1 debug=1 tempo=5 padrao=windows
+    char name[48] = ""; char user[32] = ""; char host[32] = ""; char pw[128] = ""; int16_t tz = 0; bool has_tz = false;
 };
+
+// v2.6: copia o valor ate o fim da linha (sem \r), truncando com seguranca.
+void cfg_value(const char* p, char* out, size_t cap) {
+    size_t n = 0;
+    while (p[n] && p[n] != '\n' && p[n] != '\r' && n + 1 < cap) { out[n] = p[n]; ++n; }
+    out[n] = 0;
+}
 
 uint32_t parse_u32(const char*& p) {
     uint32_t v = 0;
@@ -311,16 +387,35 @@ void parse_cfg(const char* txt, BootCfg& c) {
         ++p;
         while (*p == ' ') ++p;
         if (kstd::streq(key, "modo")) {
-            if (memcmp(p, "nativo", 6) == 0) c.mode = CfgMode::NATIVE;
-            else if (memcmp(p, "firmware", 8) == 0) c.mode = CfgMode::FIRMWARE;
+            if (kstd::starts_with(p, "nativo")) c.mode = CfgMode::NATIVE;
+            else if (kstd::starts_with(p, "firmware")) c.mode = CfgMode::FIRMWARE;
         } else if (kstd::streq(key, "resolucao")) {
             c.w = parse_u32(p);
             if (*p == 'x' || *p == 'X') { ++p; c.h = parse_u32(p); }
         } else if (kstd::streq(key, "escala")) {
             c.scale = parse_u32(p);
+        } else if (kstd::streq(key, "nome")) { cfg_value(p, c.name, sizeof(c.name));
+        } else if (kstd::streq(key, "usuario")) { cfg_value(p, c.user, sizeof(c.user));
+        } else if (kstd::streq(key, "hostname")) { cfg_value(p, c.host, sizeof(c.host));
+        } else if (kstd::streq(key, "senha")) { cfg_value(p, c.pw, sizeof(c.pw));
+        } else if (kstd::streq(key, "fuso")) {
+            bool neg = *p == '-'; if (neg || *p == '+') ++p;
+            uint32_t v = parse_u32(p);
+            if (v <= 840) { c.tz = static_cast<int16_t>(neg ? -static_cast<int32_t>(v) : static_cast<int32_t>(v)); c.has_tz = true; }
+        } else if (kstd::streq(key, "instalador")) {
+            c.open_installer = *p == '1';
+        } else if (kstd::streq(key, "debug") || kstd::streq(key, "verbose")) {
+            c.verbose = *p == '1';
+        } else if (kstd::streq(key, "dualboot")) {
+            c.dualboot = *p == '1';
+        } else if (kstd::streq(key, "tempo")) {
+            c.menu_s = parse_u32(p);
+            if (c.menu_s > 60) c.menu_s = 60;
+        } else if (kstd::streq(key, "padrao")) {
+            c.default_windows = kstd::starts_with(p, "windows");
         } else if (kstd::streq(key, "teclado")) {
-            if (memcmp(p, "us", 2) == 0 || memcmp(p, "US", 2) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_US;
-            else if (memcmp(p, "abnt", 4) == 0 || memcmp(p, "ABNT", 4) == 0) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_ABNT2;
+            if (kstd::starts_with(p, "us") || kstd::starts_with(p, "US")) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_US;
+            else if (kstd::starts_with(p, "abnt") || kstd::starts_with(p, "ABNT")) c.flags = (c.flags & ~CFG_KB_MASK) | CFG_KB_ABNT2;
         } else if (kstd::streq(key, "dados")) {
             // GUID unico da particao "GiraOS Data" (8-4-4-4-12, gravado pelo instalador)
             static constexpr int order[16] = {3,2,1,0, 5,4, 7,6, 8,9, 10,11,12,13,14,15};
@@ -344,19 +439,135 @@ void parse_cfg(const char* txt, BootCfg& c) {
     }
 }
 
+// v2.6: estado do Secure Boot (variaveis globais "SecureBoot" e "SetupMode").
+void read_secure_boot(EFI_RUNTIME_SERVICES* rt, BootInfo& info) {
+    info.secure_boot = 0xFF;
+    if (!rt || !rt->GetVariable) { ldlog("secure boot: desconhecido (sem GetVariable)"); return; }
+    static const EFI_GUID GLOBAL = {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+    uint8_t v = 0; uintptr_t n = 1; uint32_t at = 0;
+    EFI_STATUS sb = rt->GetVariable(reinterpret_cast<const uint16_t*>(u"SecureBoot"), &GLOBAL, &at, &n, &v);
+    bool absent = sb == EFI_NOT_FOUND;
+    if (sb == EFI_SUCCESS) info.secure_boot = v ? 1 : 0;
+    else if (absent) info.secure_boot = 0;          // UEFI 2.10 §32.3: sem a variavel, a plataforma nao aplica Secure Boot
+    v = 0; n = 1;
+    if (rt->GetVariable(reinterpret_cast<const uint16_t*>(u"SetupMode"), &GLOBAL, &at, &n, &v) == EFI_SUCCESS) info.setup_mode = v ? 1 : 0;
+    ldlog("secure boot: ", info.secure_boot == 1 ? "LIGADO" : info.secure_boot == 0 ? (absent ? "desligado (variavel ausente: firmware sem Secure Boot)" : "desligado") : "desconhecido (erro ao ler a variavel)",
+          info.setup_mode ? " (Setup Mode)" : "");
+}
+
 void read_cfg(EFI_BOOT_SERVICES* bs, EFI_HANDLE device, BootCfg& cfg) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
     if (!device || bs->HandleProtocol(device, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) return;
     EFI_FILE_PROTOCOL* root = nullptr;
     if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) return;
     EFI_FILE_PROTOCOL* f = nullptr;
-    if (root->Open(root, &f, reinterpret_cast<const uint16_t*>(u"giraos.cfg"), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) {
+    // v2.6: na ESP do Windows (dual boot) o cfg fica em \EFI\GiraOS para nao poluir a raiz.
+    const char* where = nullptr;
+    if (root->Open(root, &f, reinterpret_cast<const uint16_t*>(u"giraos.cfg"), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) where = "\\giraos.cfg";
+    else if (root->Open(root, &f, reinterpret_cast<const uint16_t*>(u"\\EFI\\GiraOS\\giraos.cfg"), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) where = "\\EFI\\GiraOS\\giraos.cfg";
+    if (where) {
         char buf[1024];
         uintptr_t n = sizeof(buf) - 1;
-        if (f->Read(f, &n, buf) == EFI_SUCCESS) { buf[n] = 0; parse_cfg(buf, cfg); }
+        if (f->Read(f, &n, buf) == EFI_SUCCESS) {
+            buf[n] = 0; parse_cfg(buf, cfg);
+            ldlog("cfg: lido de ", where);
+            // copia para o registro, sem a senha (so o tipo do registro)
+            for (const char* p = buf; *p;) {
+                const char* e = p; while (*e && *e != '\n') ++e;
+                char line[160]; size_t k = 0;
+                for (const char* q = p; q < e && k + 1 < sizeof(line); ++q) if (*q != '\r') line[k++] = *q;
+                line[k] = 0;
+                if (k && line[0] != '#') {
+                    if (kstd::starts_with(line, "senha=")) ldlog("cfg:   senha=<registro PBKDF2 omitido>");
+                    else ldlog("cfg:   ", line);
+                }
+                p = *e ? e + 1 : e;
+            }
+        } else ldlog("cfg: ERRO ao ler ", where);
         f->Close(f);
-    }
+    } else ldlog("cfg: nenhum giraos.cfg (\\giraos.cfg nem \\EFI\\GiraOS\\giraos.cfg) — padroes");
     root->Close(root);
+}
+
+// ---- v2.6: menu de inicializacao dual boot (GiraOS / Windows) ----------------
+// Mostrado quando giraos.cfg tem dualboot=1 e o mesmo volume contem o gerenciador
+// de boot do Windows. Escolher Windows encadeia \EFI\Microsoft\Boot\bootmgfw.efi via
+// LoadImage/StartImage (o Windows inicia exatamente como pelo firmware).
+using LoadImageFn  = EFI_STATUS (*)(bool, EFI_HANDLE, void*, void*, uintptr_t, EFI_HANDLE*);
+using StartImageFn = EFI_STATUS (*)(EFI_HANDLE, uintptr_t*, uint16_t**);
+constexpr char16_t WIN_BOOT[] = u"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+
+bool volume_has(EFI_BOOT_SERVICES* bs, EFI_HANDLE dev, const char16_t* path) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = nullptr;
+    if (!dev || bs->HandleProtocol(dev, &EfiGuid::SIMPLE_FS, reinterpret_cast<void**>(&sfs)) != EFI_SUCCESS || !sfs) return false;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) return false;
+    EFI_FILE_PROTOCOL* f = nullptr;
+    bool ok = root->Open(root, &f, reinterpret_cast<const uint16_t*>(path), EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f;
+    if (ok) f->Close(f);
+    root->Close(root);
+    return ok;
+}
+
+EFI_STATUS chainload_windows(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, EFI_HANDLE dev) {
+    uint8_t* dp = nullptr;
+    if (bs->HandleProtocol(dev, &EfiGuid::DEVICE_PATH, reinterpret_cast<void**>(&dp)) != EFI_SUCCESS || !dp) return EFI_NOT_FOUND;
+    static uint8_t full[1024];
+    size_t o = 0;
+    for (const uint8_t* n = dp;;) {                          // copia ate o no final (7F FF)
+        uint16_t len = static_cast<uint16_t>(n[2] | (n[3] << 8));
+        if ((n[0] == 0x7F && n[1] == 0xFF) || len < 4) break;
+        if (o + len + 4 + sizeof(WIN_BOOT) + 4 > sizeof(full)) return EFI_BUFFER_TOO_SMALL;
+        memcpy(full + o, n, len); o += len; n += len;
+    }
+    const uint16_t flen = static_cast<uint16_t>(4 + sizeof(WIN_BOOT));
+    full[o] = 4; full[o + 1] = 4; full[o + 2] = static_cast<uint8_t>(flen); full[o + 3] = static_cast<uint8_t>(flen >> 8);
+    memcpy(full + o + 4, WIN_BOOT, sizeof(WIN_BOOT)); o += flen;
+    full[o] = 0x7F; full[o + 1] = 0xFF; full[o + 2] = 4; full[o + 3] = 0;
+    EFI_HANDLE h = nullptr;
+    EFI_STATUS st = reinterpret_cast<LoadImageFn>(bs->LoadImage)(false, image, full, nullptr, 0, &h);
+    if (st != EFI_SUCCESS || !h) return st;
+    return reinterpret_cast<StartImageFn>(bs->StartImage)(h, nullptr, nullptr);
+}
+
+// Retorna true se o usuario escolheu Windows.
+bool dualboot_menu(EFI_SYSTEM_TABLE* st, const BootCfg& cfg) {
+    EFI_BOOT_SERVICES* bs = st->BootServices;
+    auto* out = st->ConOut;
+    auto* in = st->ConIn;
+    if (!out || !in) return cfg.default_windows;
+    int sel = cfg.default_windows ? 1 : 0;
+    int left_ms = static_cast<int>(cfg.menu_s) * 1000;
+    bool touched = false;
+    if (bs->SetWatchdogTimer) bs->SetWatchdogTimer(0, 0, 0, nullptr);
+    for (;;) {
+        out->ClearScreen(out);
+        con_print(st, u"\r\n   GiraOS Elite  -  Menu de inicializacao\r\n   ------------------------------------------\r\n\r\n");
+        con_print(st, sel == 0 ? u"   > GiraOS Elite\r\n" : u"     GiraOS Elite\r\n");
+        con_print(st, sel == 1 ? u"   > Windows (Gerenciador de Inicializacao)\r\n" : u"     Windows (Gerenciador de Inicializacao)\r\n");
+        con_print(st, u"\r\n   Setas ou 1/2 para escolher, Enter para iniciar.\r\n");
+        if (!touched) {
+            char16_t msg[48] = u"   Iniciando automaticamente em   s\r\n";
+            int s = (left_ms + 999) / 1000;
+            msg[32] = static_cast<char16_t>(s >= 10 ? u'0' + s / 10 : u' ');
+            msg[33] = static_cast<char16_t>(u'0' + s % 10);
+            con_print(st, msg);
+        }
+        for (int t = 0; t < 10; ++t) {                         // ~500 ms por quadro
+            EFI_INPUT_KEY k{};
+            if (in->ReadKeyStroke(in, &k) == EFI_SUCCESS) {
+                touched = true;
+                if (k.ScanCode == 1 || k.ScanCode == 2) sel ^= 1;                  // cima/baixo
+                else if (k.UnicodeChar == u'1') sel = 0;
+                else if (k.UnicodeChar == u'2') sel = 1;
+                else if (k.UnicodeChar == u'\r' || k.UnicodeChar == u'\n') { out->ClearScreen(out); return sel == 1; }
+                break;
+            }
+            bs->Stall(50000);
+            if (!touched) left_ms -= 50;
+        }
+        if (!touched && left_ms <= 0) { out->ClearScreen(out); return sel == 1; }
+    }
 }
 
 // v1.9: inventario USB pelo firmware. Cada handle USB_IO e uma interface; guarda o
@@ -794,7 +1005,9 @@ bool reserve_firmware_heap(EFI_BOOT_SERVICES* bs, BootInfo& info) {
 }
 } // namespace
 
-extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
+// [v2.5] efi_main real. O ponto de entrada exportado (abaixo) nao tem
+// protetor de pilha e semeia __security_cookie antes de chamar esta funcao.
+[[gnu::noinline]] static EFI_STATUS efi_main_impl(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
 #if defined(__arm__)
     // Habilita VFP/NEON (CPACR cp10/cp11 = 0b11, FPEXC.EN = 1) no ARMv7 UEFI.
     {
@@ -811,8 +1024,10 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
     bs->SetWatchdogTimer(0, 0, 0, nullptr);
 
-    if (SystemTable->ConOut) SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
-    con_print(SystemTable, u"[" GIRAOS_NOME "] Sondagem de hardware...\r\n");
+    if (SystemTable->ConOut) {
+        SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
+        if (SystemTable->ConOut->EnableCursor) SystemTable->ConOut->EnableCursor(SystemTable->ConOut, false);
+    }
 
     memset(&g_boot_info, 0, sizeof(BootInfo));
     g_boot_info.magic          = 0x474952414F53454CULL;
@@ -832,12 +1047,40 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
     // 2. giraos.cfg (opcional) e CPU/firmware.
     BootCfg cfg;
     read_cfg(bs, boot_dev, cfg);
+    {
+        char nb[24];
+        ldlog("carregador: GiraOS Elite " GIRAOS_VERSAO);
+        ldlog("firmware: UEFI rev ", ldnum(SystemTable->Hdr.Revision >> 16, nb, sizeof(nb)), ".", ldnum((SystemTable->Hdr.Revision & 0xFFFF) / 10, nb + 12, 12));
+        g_boot_info.uefi_revision = SystemTable->Hdr.Revision;
+        ldlog("imagem: base ", ldnum(g_boot_info.kernel_image_base, nb, sizeof(nb), true), loaded_img ? "" : " (LOADED_IMAGE indisponivel!)");
+        read_secure_boot(SystemTable->RuntimeServices, g_boot_info);
+    }
+    if (cfg.dualboot) {
+        bool has_win = volume_has(bs, boot_dev, WIN_BOOT);
+        ldlog("dualboot: ativo; \\EFI\\Microsoft\\Boot\\bootmgfw.efi ", has_win ? "encontrado" : "NAO encontrado (menu omitido)");
+        if (has_win && dualboot_menu(SystemTable, cfg)) {
+            ldlog("dualboot: escolhido Windows; encadeando bootmgfw.efi");
+            EFI_STATUS wst = chainload_windows(ImageHandle, bs, boot_dev);
+            char nb[24];
+            ldlog("dualboot: ERRO — Windows retornou/nao iniciou, status ", ldnum(static_cast<uint64_t>(wst), nb, sizeof(nb), true), "; seguindo com o GiraOS");
+            con_print(SystemTable, u"[GiraOS Elite] Nao foi possivel iniciar o Windows; seguindo com o GiraOS.\r\n");
+        } else if (has_win) ldlog("dualboot: escolhido GiraOS");
+    }
     read_boot_efi(bs, boot_dev, g_boot_info);
     read_boot_partition_id(bs, boot_dev, g_boot_info);
     read_usb_inventory(bs, g_boot_info);
-    if (cfg.w >= 640 && cfg.h >= 480) { g_max_w = cfg.w; g_max_h = cfg.h; }
+    if (cfg.w >= 640 && cfg.h >= 480) { g_max_w = cfg.w; g_max_h = cfg.h; g_res_explicit = true; }
     g_boot_info.cfg_ui_scale = cfg.scale;
     g_boot_info.cfg_flags = cfg.flags;
+    kstd::strcpy_safe(g_boot_info.cfg_name, cfg.name, sizeof(g_boot_info.cfg_name));
+    kstd::strcpy_safe(g_boot_info.cfg_user, cfg.user, sizeof(g_boot_info.cfg_user));
+    kstd::strcpy_safe(g_boot_info.cfg_host, cfg.host, sizeof(g_boot_info.cfg_host));
+    kstd::strcpy_safe(g_boot_info.cfg_pw, cfg.pw, sizeof(g_boot_info.cfg_pw));
+    g_boot_info.cfg_tz_min = cfg.tz;
+    g_boot_info.cfg_tz_valid = cfg.has_tz ? 1 : 0;
+    g_boot_info.cfg_dualboot = cfg.dualboot ? 1 : 0;
+    g_boot_info.cfg_open_installer = cfg.open_installer ? 1 : 0;
+    if (cfg.open_installer) ldlog("cfg: instalador=1 — o Instalador abre ao entrar (modo substituir o Windows)");
     detect_cpu_identity(g_boot_info);
     g_boot_info.firmware_revision = SystemTable->FirmwareRevision;
     if (SystemTable->FirmwareVendor) {
@@ -875,6 +1118,19 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
         }
     }
     if (!g_boot_info.acpi_rsdp) g_boot_info.acpi_rsdp = acpi1;
+    {
+        char nb[24];
+        ldlog("firmware: ", g_boot_info.firmware_vendor[0] ? g_boot_info.firmware_vendor : "(sem nome)", " rev ", ldnum(g_boot_info.firmware_revision, nb, sizeof(nb), true));
+        ldlog("smbios: ", g_boot_info.smbios_maker[0] ? g_boot_info.smbios_maker : "(sem fabricante)", " / ", g_boot_info.smbios_product[0] ? g_boot_info.smbios_product : "(sem produto)");
+        ldlog("smbios: BIOS ", g_boot_info.smbios_bios_vendor, " versao ", g_boot_info.smbios_bios_version[0] ? g_boot_info.smbios_bios_version : "?");
+        ldlog("smbios: data do BIOS ", g_boot_info.smbios_bios_date, "; CPU ", g_boot_info.smbios_cpu);
+        ldlog("smbios: bateria tipo 22 ", g_boot_info.smbios_battery.present ? "presente" : "ausente");
+        ldlog("acpi: RSDP ", g_boot_info.acpi_rsdp ? ldnum(g_boot_info.acpi_rsdp, nb, sizeof(nb), true) : "NAO encontrado", acpi1 && g_boot_info.acpi_rsdp == acpi1 ? " (so ACPI 1.0)" : "");
+        if (g_boot_info.dtb_addr) ldlog("dtb: presente");
+        ldlog("usb (firmware): ", ldnum(g_boot_info.usb_fw_count, nb, sizeof(nb)), " interface(s)");
+        ldlog("boot: particao ", g_boot_info.boot_part_sig_type == 2 ? "GPT" : g_boot_info.boot_part_sig_type == 1 ? "MBR" : "sem no HD() (volume sem tabela)",
+              " inicio ", ldnum(g_boot_info.boot_part_start, nb, sizeof(nb)));
+    }
 
     // 4. Relogio de hardware e configuracoes persistidas (servicos de runtime).
     g_boot_info.runtime_services = reinterpret_cast<uintptr_t>(SystemTable->RuntimeServices);
@@ -885,14 +1141,20 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
     // 5. Video GOP.
     setup_graphics(bs, g_boot_info);
+    {
+        char a[24], b[24], c[24];
+        ldlog("gop: resolucao ", ldnum(g_boot_info.fb.width, a, sizeof(a)), "x", ldnum(g_boot_info.fb.height, b, sizeof(b)));
+        ldlog("gop: ", ldnum(g_boot_info.gop_mode_count, a, sizeof(a)), " modo(s); ",
+              g_boot_info.fb.base_addr ? "framebuffer linear em " : "SEM framebuffer linear (so Blt)", g_boot_info.fb.base_addr ? ldnum(g_boot_info.fb.base_addr, c, sizeof(c), true) : "");
+    }
     if (g_boot_info.fb.base_addr == 0 && g_boot_info.fb.blt_gop) {
-        con_print(SystemTable, u"[GiraOS Elite] Video sem framebuffer linear (ex.: virtio-gpu): imagem por GOP.Blt no modo firmware.\r\n");
+        con_debug(SystemTable, cfg.verbose, u"[GiraOS Elite] Video sem framebuffer linear (ex.: virtio-gpu): imagem por GOP.Blt no modo firmware.\r\n");
     } else if (g_boot_info.fb.base_addr == 0) {
-        con_print(SystemTable, u"[GiraOS Elite] AVISO: GOP linear indisponivel; somente serial.\r\n");
+        con_debug(SystemTable, cfg.verbose, u"[GiraOS Elite] AVISO: GOP linear indisponivel; somente serial.\r\n");
     }
 
     // 6. Volume de boot -> DiskEntry[] (copiado para /disco pelo kernel).
-    con_print(SystemTable, u"[GiraOS Elite] Importando arquivos do volume de boot...\r\n");
+    con_debug(SystemTable, cfg.verbose, u"[GiraOS Elite] Importando arquivos do volume de boot...\r\n");
     // v1.9: /disco vem da particao "GiraOS Data" quando o giraos.cfg a indica e o
     // firmware a montou; senao, do proprio volume de boot (comportamento anterior).
     EFI_HANDLE disk_dev = boot_dev;
@@ -905,12 +1167,19 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
         }
     }
     ingest_boot_volume(bs, disk_dev, g_boot_info);
+    {
+        char nb[24];
+        if (cfg.has_data_guid) ldlog("dados: particao GiraOS Data ", g_boot_info.data_part_valid ? "encontrada pelo firmware" : "NAO encontrada (o /disco cai no volume de boot)");
+        ldlog("disco: ", ldnum(g_boot_info.disk_entry_count, nb, sizeof(nb)), " arquivo(s) importados; status ",
+              g_boot_info.disk_status == 0 ? "ok" : g_boot_info.disk_status == 1 ? "sem SimpleFileSystem" : "erro ao abrir volume");
+    }
 
     // 7. Modo de operacao.
     uint32_t reason = 0;
     BootMode mode = choose_mode(bs, cfg, g_boot_info.fb.base_addr == 0 && g_boot_info.fb.blt_gop != 0, reason);
     g_boot_info.boot_mode = mode;
     g_boot_info.boot_mode_reason = reason;
+    ldlog("modo: ", mode == BootMode::FIRMWARE ? "firmware (Boot Services ativos)" : "nativo (ExitBootServices)", " — ", boot_mode_reason_str(reason));
 
     uint8_t*  map_buf = g_mmap_static;
     uintptr_t map_cap = sizeof(g_mmap_static);
@@ -927,34 +1196,83 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
             if (SystemTable->ConOut && SystemTable->ConOut->EnableCursor) SystemTable->ConOut->EnableCursor(SystemTable->ConOut, false);
             kernel_main(&g_boot_info); // nao retorna
         }
-        con_print(SystemTable, u"[GiraOS Elite] Modo firmware sem memoria; tentando modo nativo.\r\n");
+        ldlog("modo: firmware sem memoria; tentando modo nativo");
+        con_debug(SystemTable, cfg.verbose, u"[GiraOS Elite] Modo firmware sem memoria; tentando modo nativo.\r\n");
         g_boot_info.boot_mode = BootMode::NATIVE;
     }
 
-    // 8. Modo nativo: mapa de memoria + ExitBootServices. Nenhuma alocacao/impressao
-    //    entre o GetMemoryMap final e o ExitBootServices (exigencia da especificacao).
+    // 8. Modo nativo: conformidade estrita UEFI 2.10 §7.4.
+    //    Pre-aloca buffer generoso antes da primeira chamada a ExitBootServices().
+    {
+        uintptr_t probe_sz = 0, probe_key = 0, probe_dsz = 0;
+        if (!get_map(bs, map_buf, map_cap, pool_ok, probe_sz, probe_key, probe_dsz)) {
+            get_map(bs, map_buf, map_cap, pool_ok, probe_sz, probe_key, probe_dsz);
+        }
+    }
+    bool ebs_called = false;
     for (uint32_t attempt = 1; attempt <= 16; ++attempt) {
         g_boot_info.ebs_attempts = attempt;
-        uintptr_t map_size = 0, map_key = 0, desc_size = 0;
-        if (!get_map(bs, map_buf, map_cap, pool_ok, map_size, map_key, desc_size)) continue;
+        uintptr_t map_size = map_cap, map_key = 0, desc_size = 0;
+        uint32_t desc_ver = 0;
+        if (!ebs_called) {
+            if (!get_map(bs, map_buf, map_cap, pool_ok, map_size, map_key, desc_size)) continue;
+        } else {
+            // Apos a primeira chamada a ExitBootServices(), UEFI 2.10 §7.4 permite APENAS
+            // GetMemoryMap() + ExitBootServices() (zero AllocatePool/AllocatePages/ConOut).
+            EFI_STATUS st = bs->GetMemoryMap(&map_size, reinterpret_cast<EFI_MEMORY_DESCRIPTOR*>(map_buf),
+                                             &map_key, &desc_size, &desc_ver);
+            if (st != EFI_SUCCESS || desc_size < sizeof(EFI_MEMORY_DESCRIPTOR)) break;
+        }
         parse_memory_map(map_buf, map_size, desc_size, g_boot_info);
+        ebs_called = true;
         if (bs->ExitBootServices(ImageHandle, map_key) == EFI_SUCCESS) {
             g_boot_info.efi_system_table = 0; // Boot Services nao existem mais
+            char a[24], b[24];
+            ldlog("memoria: ", ldnum(g_boot_info.total_ram_bytes >> 20, a, sizeof(a)), " MiB de RAM; livres ", ldnum(g_boot_info.usable_ram_bytes >> 20, b, sizeof(b)));
+            ldlog("ExitBootServices: ok na tentativa ", ldnum(attempt, a, sizeof(a)));
             kernel_main(&g_boot_info); // nao retorna
             break;
         }
-        // Falhou: o mapa mudou. A especificacao permite apenas GetMemoryMap e nova tentativa.
     }
 
-    // ExitBootServices recusado 16 vezes: segue em modo firmware (Boot Services ativos).
-    if (reserve_firmware_heap(bs, g_boot_info)) {
-        g_boot_info.boot_mode = BootMode::FIRMWARE;
-        g_boot_info.boot_mode_reason = 7;
-        g_boot_info.efi_system_table = reinterpret_cast<uintptr_t>(SystemTable);
-        kernel_main(&g_boot_info);
+    // UEFI 2.10 §7.4: apos ExitBootServices() falhar, Boot Services nao podem mais ser invocados.
+    if (ebs_called) {
+        if (SystemTable && SystemTable->RuntimeServices && SystemTable->RuntimeServices->ResetSystem) {
+            SystemTable->RuntimeServices->ResetSystem(EfiResetCold, EFI_LOAD_ERROR, 0, nullptr);
+        }
+        for (;;) {}
     }
-    con_print(SystemTable, u"[GiraOS Elite] ERRO: ExitBootServices falhou apos 16 tentativas.\r\n");
+    con_print(SystemTable, u"[GiraOS Elite] ERRO: GetMemoryMap falhou antes de ExitBootServices.\r\n");
     if (pool_ok) bs->FreePool(map_buf);
     return EFI_LOAD_ERROR;
 }
 
+#if defined(_WIN32) || defined(_WIN64) || defined(__WINDOWS__)
+extern "C" uintptr_t __security_cookie;
+#endif
+// [v2.5] Entrada UEFI: semeia o canario da pilha com o contador do ciclo
+// (TSC/CNTVCT) antes de qualquer quadro protegido e entrega para efi_main_impl.
+extern "C" [[gnu::no_stack_protector]] EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
+#if defined(_WIN32) || defined(_WIN64) || defined(__WINDOWS__)
+    uint64_t t = 0;
+#if defined(__x86_64__)
+    uint32_t lo, hi; asm volatile("rdtsc" : "=a"(lo), "=d"(hi)); t = (static_cast<uint64_t>(hi) << 32) | lo;
+    // [GIRA-40] Mistura RDRAND na semeadura do stack canary quando CPUID.01H:ECX[30] estiver ativo
+    uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if (ecx & (1u << 30)) {
+        uint64_t r = 0; uint8_t ok = 0;
+        for (int tries = 0; tries < 8 && !ok; ++tries) {
+            asm volatile("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
+        }
+        if (ok) t ^= r;
+    }
+#elif defined(__aarch64__)
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+#endif
+    t ^= reinterpret_cast<uintptr_t>(SystemTable) * 0x9E3779B97F4A7C15ULL;
+    t ^= t >> 29; t *= 0xBF58476D1CE4E5B9ULL; t ^= t >> 32;
+    if (t) __security_cookie = static_cast<uintptr_t>(t & ~static_cast<uint64_t>(0xFF));
+#endif
+    return efi_main_impl(ImageHandle, SystemTable);
+}

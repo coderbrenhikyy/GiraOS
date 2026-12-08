@@ -1,0 +1,14 @@
+{
+  "max_iter": 6, "max_seconds": 7200, "max_files": 40, "auto_promote": false, "context_chars": 24000,
+  "gate": [
+    {"name": "freestanding-lint e abi-check", "when": ["*.hpp", "*.cpp", "*.h", "*.c"], "timeout": 120,
+     "cmd": ["make", "freestanding-lint", "abi-check"]},
+    {"name": "design lint", "when": ["*.hpp", "*.cpp", "*.h", "*.py"], "timeout": 120,
+     "cmd": ["python3", "tools/design_lint.py"]},
+    {"name": "sintaxe -Werror", "when": ["*.hpp", "*.cpp", "*.h"], "timeout": 300,
+     "cmd": ["g++", "-std=c++20", "-fsyntax-only", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror", "tests/_telq.cpp"]},
+    {"name": "host ASan+UBSan", "when": ["*.hpp", "*.cpp", "*.h"], "timeout": 900, "cmd": ["sh", "tools/giradev/gate_host.sh"]},
+    {"name": "giradev unittest", "when": ["tools/giradev/*", "tests/giradev_test.py"], "timeout": 120,
+     "cmd": ["python3", "-m", "unittest", "tests.giradev_test"]}
+  ]
+}

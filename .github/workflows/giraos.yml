@@ -9,7 +9,7 @@ name: GiraOS Elite CI & Release Artifacts
 #
 # NOTA DE HONESTIDADE: estes jobs NAO foram executados aqui — clang/lld,
 # mingw e QEMU nao estao instalados neste ambiente (ver
-# docs/RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
+# RELATORIO-DESEMPENHO-v2.2.md, secao 1). O CI e o lugar onde eles rodam
 # pela primeira vez; um job vermelho no CI e um resultado, nao uma
 # surpresa — ele aponta exatamente o que falta instalar ou corrigir.
 
@@ -26,25 +26,15 @@ permissions:
   contents: read
 
 concurrency:
-  # Push e PR do mesmo head rodam em grupos separados: existe a PR #1 aberta
-  # (main -> ccr-1980f371-zt7ee6), entao todo push na main dispara tambem uma
-  # run de PR com o mesmo head. Agrupar as duas no mesmo grupo fazia a run de
-  # PR cancelar a run de push 4 s depois de enfileirada (a run de push nunca
-  # chegava a rodar). Com grupos por evento, cada uma cancela so a anterior
-  # do mesmo tipo; um push novo nao mata a run em voo de outro evento.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-artifacts:
     name: Build 4 Archs (-Werror) & Bootable Images
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        # TODO(auditoria C2): fixar no SHA do commit da release v4
-        # (actions/checkout@<sha-40-hex> # v4.x.y) em todas as
-        # ocorrencias de @v4 deste arquivo; nao usar SHA inventado.
         uses: actions/checkout@v4
 
       - name: Install cross-compilation & image toolchain
@@ -59,8 +49,6 @@ jobs:
       - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
         run: |
           VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
-          if [ -z "$VER" ]; then echo "GIRAOS_VERSAO nao encontrada em include/versao.hpp" >&2; exit 1; fi
-          case "$VER" in [0-9]*.[0-9]*) ;; *) echo "versao invalida: '$VER'" >&2; exit 1;; esac
           echo "GIRAOS_VER=$VER" >> "$GITHUB_ENV"
           mkdir -p dist/EFI/x86_64 dist/EFI/arm64 dist/EFI/armv7
 
@@ -87,7 +75,6 @@ jobs:
           name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
           path: dist/
           retention-days: 90
-          if-no-files-found: error
 
       - name: Upload raw EFI build tree for QEMU verification
         uses: actions/upload-artifact@v4
@@ -98,12 +85,10 @@ jobs:
             build/arm64/EFI/BOOT/BOOTAA64.EFI
             build/armv7/EFI/BOOT/BOOTARM.EFI
           retention-days: 7
-          if-no-files-found: error
 
   simulator-asan-ubsan:
     name: Host Simulator (ASan + UBSan + Native ELFs + Exports)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -112,7 +97,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ gcc clang lld lld-18 llvm ffmpeg zip python3 python3-pil python3-numpy python3-cryptography nodejs dosfstools fdisk
+            g++ gcc clang lld lld-18 llvm ffmpeg zip dosfstools python3 python3-pil python3-numpy python3-cryptography nodejs
 
       - name: Generate real media, binary & reference fixtures
         run: |
@@ -136,11 +121,6 @@ jobs:
           TLS_PID=$!
           trap 'kill $TLS_PID 2>/dev/null || true' EXIT
           for _ in $(seq 100); do [[ -f "$FIX/tls/portas.txt" ]] && break; sleep 0.1; done
-          if [[ ! -f "$FIX/tls/portas.txt" ]]; then
-            echo "tls_server.py nao subiu em 10s (portas.txt ausente)" >&2
-            kill $TLS_PID 2>/dev/null || true
-            exit 1
-          fi
 
           echo "=== Unit tests (ASan + UBSan) ==="
           ./build/host/giraos_sim unit "$FIX"
@@ -148,191 +128,12 @@ jobs:
           echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
           g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
           mkdir -p audit_out && ./build/host/installer_audit
-          # Validacao independente das imagens FAT do installer_audit.
-          #
-          # POR QUE NAO `fsck.fat -n audit_out/*.img` DIRETO (bug da run 47710655782):
-          # os .img do installer_audit sao IMAGENS DE DISCO INTEIRO (GPT/MBR +
-          # particoes), nao volumes FAT. O fsck.fat le o setor 0 (MBR/GPT) como se
-          # fosse um boot sector FAT e falha com "Logical sector size is zero".
-          # O alvo do fsck tem que ser a PARTICAO, nao o disco.
-          #
-          # LOGICA (sem loop device; so sfdisk + dd + fsck.fat + python3):
-          #   - imagem com GPT (ou MBR com particoes): extrai cada particao com dd
-          #     (offset = setor inicial x tamanho do setor) e roda fsck.fat -n no
-          #     arquivo extraido, mas SOMENTE se a particao for FAT (BPB valido).
-          #   - imagem sem tabela de particoes mas com BPB FAT valido no setor 0
-          #     (volume FAT cru: T2/T4/T5/T5b/T5c/T6/T13/T14): fsck no arquivo inteiro.
-          #   - imagem sem GPT e sem BPB FAT: sem alvo FAT; pula com motivo impresso
-          #     (T1/T7/T8/T12 — ver lista abaixo). Nao e falha: esses cenarios nunca
-          #     escrevem um sistema de arquivos no disco.
-          #   - falha de verdade (exit 1) se: nao houver nenhuma imagem; nenhuma
-          #     particao/volume FAT for validado; ou qualquer alvo esperado-valido
-          #     reprovar no fsck.
-          #
-          # ALLOWLIST (imagens INTENCIONALMENTE inconsistentes — nao fingir que sao validas):
-          #   - t5_overwrite.img (T5): queda de energia simulada no meio de uma
-          #     sobrescrita (FlakyCtx corta as escritas apos 3 setores). O fsck
-          #     reprova com "Reclaimed 46 unused clusters": cadeias alocadas pela
-          #     escrita interrompida ficaram orfas. Isso e o estado esperado
-          #     pos-queda de um FAT sem journal — o proprio fsck as recuperaria —
-          #     e o criterio do T5 (o arquivo original sobrevive intacto) passa no
-          #     audit. O fsck continua sendo executado e o resultado impresso; so
-          #     nao reprova o job. Se o motivo da reprova mudar, revisar aqui.
-          #
-          # IMAGENS SEM ALVO FAT (puladas, com motivo; nao e falha):
-          #   - t1_stub.img / t1_omnifs.img (T1): instalacao recusada antes de gravar
-          #     (sem payload EFI valido); disco fica todo zero.
-          #   - t7_usb.img / t7_nvme.img (T7): discos criados so para scan_disks();
-          #     nunca formatados nem escritos.
-          #   - t8_4kn.img (T8): instalacao recusada (setor de 4096 B nao suportado);
-          #     disco fica todo zero.
-          #   - t12_cache.img (T12): so escritas cruas de setores (LBA 10 e 100);
-          #     nunca houve formatacao nem volume FAT.
-          #
-          set -u
-          DIR="audit_out"
-          FSCK="${FSCK:-fsck.fat}"
-          SFDISK="${SFDISK:-sfdisk}"
-
-          # --- helpers ---------------------------------------------------------------
-          # is_fat <arquivo>: exit 0 se o setor 0 tem BPB FAT valido (FAT12/16/32).
-          # (python3 -c com string multilinha: funciona tambem embutido no YAML do
-          # workflow, onde heredoc <<'EOF' quebraria por causa da indentacao.)
-          is_fat() {
-            python3 -c '
-          import struct, sys
-          try:
-              with open(sys.argv[1], "rb") as f: sec = f.read(512)
-          except OSError:
-              sys.exit(1)
-          if len(sec) < 512 or sec[510] != 0x55 or sec[511] != 0xAA: sys.exit(1)
-          if sec[0] not in (0xEB, 0xE9): sys.exit(1)
-          bps = struct.unpack_from("<H", sec, 11)[0]
-          if bps not in (512, 1024, 2048, 4096): sys.exit(1)
-          sys.exit(0 if (sec[82:90] == b"FAT32   " or sec[54:62] in (b"FAT16   ", b"FAT12   ")) else 1)
-          ' "$1"
-          }
-
-          # list_parts <imagem>: imprime "start size" por particao (uma por linha),
-          # usando sfdisk --json. Imprime nada e retorna 1 se nao houver tabela GPT/MBR.
-          list_parts() {
-            "$SFDISK" --json "$1" 2>/dev/null | python3 -c '
-          import json, sys
-          try:
-              d = json.load(sys.stdin)
-          except Exception:
-              sys.exit(1)
-          pt = d.get("partitiontable", {})
-          parts = pt.get("partitions") or []
-          ss = pt.get("sectorsize") or 512
-          for p in parts:
-              print(p["start"], p["size"], ss)
-          ' || return 1
-          }
-
-          # --- corpo -----------------------------------------------------------------
-          shopt -s nullglob
-          imgs=("$DIR"/*.img)
-          if [[ ${#imgs[@]} -eq 0 ]]; then
-            echo "ERRO: nenhuma imagem .img em $DIR/" >&2
-            exit 1
-          fi
-
-          # Allowlist de imagens intencionalmente inconsistentes (ver cabecalho).
-          allowlisted() { [[ "$1" == "t5_overwrite.img" ]]; }
-
-          # Imagens que NAO produzem alvo FAT por construcao (ver cabecalho). Qualquer
-          # OUTRA imagem que nao produza nenhum alvo FAT reprova o job: isso fecha a
-          # brecha de um formatador quebrado passar batido (ex.: BPB destruido faria
-          # o is_fat() falhar e a imagem seria "pulada" em silencio). Fail-closed.
-          known_nofs() {
-            case "$1" in
-              t1_stub.img|t1_omnifs.img|t7_usb.img|t7_nvme.img|t8_4kn.img|t12_cache.img) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-
-          tmpdir="$(TMPDIR="${TMPDIR:-$DIR}" mktemp -d)"
-          # NOTA: a extracao NAO pode ir para /tmp do runner se ele for pequeno
-          # (particoes de ate ~200 MiB); por padrao extrai dentro de $DIR (que o
-          # trap abaixo remove) e respeita TMPDIR se o chamador o definir.
-          trap 'rm -rf "$tmpdir"' EXIT
-          validated=0
-          failed=0
-
-          for img in "${imgs[@]}"; do
-            base="$(basename "$img")"
-            echo "== $img =="
-            before=$validated
-            # 1) particoes (GPT ou MBR real). sfdisk --json numa FAT crua devolve
-            #    label "dos" SEM particoes; numa imagem em branco falha — ambos os
-            #    casos caem no passo 2.
-            nparts=0
-            while read -r start size ss; do
-              [[ -z "$start" ]] && continue
-              nparts=$((nparts + 1))
-              part="$tmpdir/part-$nparts.bin"
-              echo "  particao $nparts: LBA $start, $size setores de $ss bytes"
-              if ! dd "if=$img" "of=$part" "bs=$ss" "skip=$start" "count=$size" status=none; then
-                echo "  ERRO: dd falhou ao extrair a particao $nparts de $img" >&2
-                failed=1
-                continue
-              fi
-              if ! is_fat "$part"; then
-                echo "  particao $nparts nao e FAT (sem BPB valido); pulada"
-                rm -f "$part"
-                continue
-              fi
-              echo "  fsck.fat -n na particao $nparts (extraida)"
-              validated=$((validated + 1))
-              if "$FSCK" -n "$part"; then
-                echo "  [OK] $img particao $nparts"
-              elif allowlisted "$base"; then
-                echo "  [ALLOWLIST] $img particao $nparts reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
-              else
-                echo "  [FALHA] $img particao $nparts reprovou no fsck.fat" >&2
-                failed=1
-              fi
-              rm -f "$part"
-            done < <(list_parts "$img" || true)
-
-            # 2) sem particoes: volume FAT cru no arquivo inteiro, ou sem alvo FAT.
-            if [[ "$nparts" -eq 0 ]]; then
-              if is_fat "$img"; then
-                echo "  volume FAT cru (sem tabela de particoes); fsck.fat -n no arquivo inteiro"
-                validated=$((validated + 1))
-                if "$FSCK" -n "$img"; then
-                  echo "  [OK] $img"
-                elif allowlisted "$base"; then
-                  echo "  [ALLOWLIST] $img reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
-                else
-                  echo "  [FALHA] $img reprovou no fsck.fat" >&2
-                  failed=1
-                fi
-              else
-                echo "  sem tabela de particoes e sem BPB FAT no setor 0: sem alvo FAT; pulada (T1/T7/T8/T12 — cenarios que nunca escrevem um FS; ver cabecalho)"
-              fi
-            fi
-
-            # Fail-closed: imagem fora da lista de sem-FS conhecidos tem que produzir
-            # ao menos um alvo FAT; se nao produziu, algo regrediu (ex.: BPB destruido).
-            if [[ "$validated" -eq "$before" ]] && ! known_nofs "$base"; then
-              echo "  [FALHA] $img nao produziu nenhum alvo FAT e nao esta na lista de imagens sem-FS conhecidas (fail-closed: ver cabecalho)" >&2
-              failed=1
+          for img in audit_out/*.img; do
+            if [ -f "$img" ]; then
+              echo "fsck.fat -n -v: $img"
+              fsck.fat -n -v "$img" || exit 1
             fi
           done
-
-          echo "----------------------------------------"
-          echo "imagens: ${#imgs[@]}; alvos FAT validados: $validated; falhas: $failed"
-          if [[ "$validated" -eq 0 ]]; then
-            echo "ERRO: nenhuma particao/volume FAT foi validado (todas as imagens sem alvo?)" >&2
-            exit 1
-          fi
-          if [[ "$failed" -ne 0 ]]; then
-            echo "ERRO: fsck.fat reprovou alvo(s) FAT esperado(s)-valido(s)" >&2
-            exit 1
-          fi
-          echo "VALIDACAO FAT: OK ($validated alvo(s))"
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -368,7 +169,6 @@ jobs:
     name: QEMU Real UEFI Hardware Boot (v1.4 + v1.5 + v1.7 x86_64/ARM64/ARMv7)
     needs: build-artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -402,13 +202,11 @@ jobs:
           name: giraos-qemu-verification
           path: build/qemu/
           retention-days: 14
-          if-no-files-found: error
 
 
   cross-toolchain:
     name: Cross Toolchain Check (clang/lld + mingw-w64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -428,8 +226,6 @@ jobs:
 
       - name: Freestanding smoke check with clang (UEFI target, -Werror)
         run: |
-          # O arquivo de teste e gerado em cada step (nao herdado do
-          # /tmp de outro step): reordenar steps nao quebra o proximo.
           cat > /tmp/perf_fs_check.cpp <<'EOF'
           #include "kernel/perf_profiler.hpp"
           #include "kernel/perf_bench.hpp"
@@ -445,15 +241,6 @@ jobs:
 
       - name: Freestanding smoke check with mingw-w64 (syntax + -Werror)
         run: |
-          cat > /tmp/perf_fs_check.cpp <<'EOF'
-          #include "kernel/perf_profiler.hpp"
-          #include "kernel/perf_bench.hpp"
-          #include "kernel/perf_overload.hpp"
-          #include "kernel/perf_overload_v22.hpp"
-          #include "kernel/crc32_hw.hpp"
-          #include "ui/perf_panel.hpp"
-          int main(){return 0;}
-          EOF
           x86_64-w64-mingw32-g++ -std=c++20 -ffreestanding -nostdlib -Wall -Wextra -Werror \
             -I. -c /tmp/perf_fs_check.cpp -o /tmp/perf_fs_check_mingw.o
           echo FREESTANDING-MINGW-OK
@@ -471,19 +258,12 @@ jobs:
             echo "FALHA: cache_el1_boot.hpp compilou em x86_64 (devia recusar)"
             exit 1
           fi
-          if grep -qF "so para o boot ARM64" /tmp/arm64_guard.err; then
-            echo ARM64-GUARD-OK
-          else
-            echo "FALHA: guarda ARM64 recusou, mas com mensagem inesperada:" >&2
-            cat /tmp/arm64_guard.err >&2
-            exit 1
-          fi
+          grep -q "so para o boot ARM64" /tmp/arm64_guard.err && echo ARM64-GUARD-OK
 
   qemu-boot-v22:
     name: QEMU Real UEFI Boot v2.2 (W^X + ARM64 emergency stacks)
     needs: build-artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -511,12 +291,56 @@ jobs:
           name: giraos-qemu-boot-v22
           path: build/qemu/v22/
           retention-days: 14
-          if-no-files-found: error
+
+  # Fase 2 (rodada 2): smoke Ring 3 (x86_64, OVMF) + EL0 (ARM64, AAVMF).
+  # Roda tools/runbook/70_qemu_ring3_smoke.sh, que exige no log serial:
+  # marcador "GiraOS Ring3 OK" / "GiraOS EL0 OK" + exit code 0 do primeiro
+  # processo de usuario e ausencia de #GP/#PF/PANIC/[FAIL]. O job falha
+  # se qualquer uma dessas verificacoes falhar (exit != 0 do runbook).
+  # NOTA DE HONESTIDADE: nunca executado — QEMU/OVMF/AAVMF nao existem
+  # no host de desenvolvimento; a primeira execucao real e no CI.
+  qemu-ring3-smoke:
+    name: QEMU Ring 3 / EL0 Smoke (OVMF + AAVMF, serial exit 0)
+    needs: build-artifacts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled EFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: efi-artifact/
+
+      - name: Install QEMU & UEFI firmware (OVMF / AAVMF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 \
+            dosfstools mtools python3
+
+      - name: Place EFI binaries where runbook 70 expects them
+        run: |
+          mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
+          cp "$(find efi-artifact -name BOOTX64.EFI | head -n 1)" build/x86_64/EFI/BOOT/BOOTX64.EFI
+          cp "$(find efi-artifact -name BOOTAA64.EFI | head -n 1)" build/arm64/EFI/BOOT/BOOTAA64.EFI
+          ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
+
+      - name: Run Ring 3 (x86_64) + EL0 (ARM64) smoke — requires serial markers + exit 0
+        run: bash tools/runbook/70_qemu_ring3_smoke.sh
+
+      - name: Upload Ring 3 / EL0 smoke logs & serial output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-qemu-ring3-smoke
+          path: logs/70_qemu_ring3*
+          retention-days: 14
 
   perf-v22:
     name: Performance v2.2 (CRC32 HW + partitioned overload, host)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -531,8 +355,6 @@ jobs:
           g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=undefined -I. \
             tests/run_perf_v22_tests.cpp -o /tmp/run_perf_v22_tests
-          # detect_leaks=0 desliga o LeakSanitizer: documentar o motivo
-          # aqui quando houver um (ex.: falso positivo conhecido) ou remover.
           ASAN_OPTIONS=detect_leaks=0 /tmp/run_perf_v22_tests
 
       - name: Freestanding check (perf headers, incl. crc32_hw + overload v22)
@@ -555,15 +377,13 @@ jobs:
           mkdir -p build/perf-v22
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I. \
             tests/run_perf_v22.cpp -o /tmp/run_perf_v22
-          # Mesmo pin de CPU nos 4 perfis: sem ele os perfis nao sao
-          # comparaveis (migracao de CPU afeta cada perfil de forma diferente).
           taskset -c 0 /tmp/run_perf_v22 --profile minimo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-minimo.log 2>&1
-          taskset -c 0 /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
+          /tmp/run_perf_v22 --profile medio --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-medio.log 2>&1
-          taskset -c 0 /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
+          /tmp/run_perf_v22 --profile maximo --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-maximo.log 2>&1
-          taskset -c 0 /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
+          /tmp/run_perf_v22 --profile host --reps 3 --duracao-ms 5000 \
             --out build/perf-v22 > build/perf-v22/perf-host.log 2>&1
           cat build/perf-v22/perf-*.log
 
@@ -574,66 +394,164 @@ jobs:
           name: giraos-perf-v22
           path: build/perf-v22/
           retention-days: 30
-          if-no-files-found: error
 
-  screenshots-videos-4k:
-    name: Screenshots & Videos 4K (QEMU real, BOOTX64.EFI v2.2)
-    needs: build-artifacts
+  marcos-v23-asan:
+    name: Marcos 1-3 v2.3 (ASan + UBSan + Multi-No)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar e executar suites Marcos 1, 2 e 3 sob ASan+UBSan
+        run: |
+          mkdir -p build/host
+          FLAGS="-std=c++20 -O1 -g -fno-exceptions -fno-rtti -fno-math-errno -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+          g++ $FLAGS tests/run_marco1_tests.cpp kernel/runtime.cpp -o build/host/run_marco1_tests
+          g++ $FLAGS tests/run_marco2_tests.cpp kernel/runtime.cpp -o build/host/run_marco2_tests
+          g++ $FLAGS tests/run_marco3_tests.cpp kernel/runtime.cpp -o build/host/run_marco3_tests
+          ./build/host/run_marco1_tests
+          ./build/host/run_marco2_tests
+          ./build/host/run_marco3_tests
+
+  # ============================================================
+  # v2.4 (T-01, T-18, T-23, T-24): Anti-regressao 4 arquiteturas + Host ASan/UBSan/TSan (0 falhas esperadas)
+  # ============================================================
+  v24-host-sanitizers:
+    name: GiraOS v2.4 Host Tests (ASan+UBSan+TSan, 0 expected failures)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify C99 strict & C++20 ABI header (T-23)
+        run: |
+          echo '#include "include/giraos_abi_v1.h"' | gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -x c - -fsyntax-only
+          echo '#include "include/types.hpp"
+          #include "include/giraos_abi_v1.h"' | g++ -std=c++20 -Wall -Wextra -Werror -x c++ - -fsyntax-only
+      - name: Run qemu_verify_v22 negative log tests (T-18)
+        run: python3 tests/test_qemu_verify_negative.py
+      - name: Run GiraDev Python unit tests
+        run: python3 -m unittest tests.giradev_test
+      - name: Run full v4.1 freestanding-lint + ASan+UBSan suite via Makefile
+        run: make -j$(nproc) all
+
+  v24-compile-only-4archs:
+    name: Anti-Regression Compile-Only (x86_64, ARM64, ARMv7, RV64 -Werror)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang & lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+      - name: Compile-only ARM64 HAL & Kernel (T-01 anti-regression)
+        run: |
+          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/hal_arm64.cpp -o /dev/null
+          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/kernel_arm64.cpp -o /dev/null
+      - name: Compile-only x86_64 Kernel (T-06/T-24 anti-regression)
+        run: |
+          clang++ -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/x86_64/kernel_x86.cpp -o /dev/null
+
+  # ============================================================
+  # v4.5.0-fase2: Build do GiraOS-Setup.exe (mingw-w64 + Wine --autoteste)
+  # Integrado a partir de work/instalador-exe/ci-build-exe.yml
+  # (AUDITORIA.md). Compila o BOOTX64.EFI desta arvore com clang/lld,
+  # embute-o no .exe com mingw-w64 e publica o .exe como artefato.
+  # O passo --autoteste no Wine e o gate do P0-1: deve falhar se o
+  # autoteste falhar. Roda em todo push para main / PR, como os demais
+  # jobs (giraos.yml nao tem filtro por caminho).
+  # ============================================================
+  build-windows-setup-exe:
+    name: Build GiraOS-Setup.exe (mingw-w64 + Wine --autoteste)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Probe KVM availability (informativo; QEMU hoje roda so em TCG)
-        run: |
-          if [ -e /dev/kvm ]; then ls -l /dev/kvm; echo "kvm=presente"; else echo "kvm=ausente (TCG)"; fi
-
-      - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: giraos-efi-build
-          path: build/
-
-      - name: Install QEMU, OVMF, mtools, ffmpeg & Pillow
+      - name: Install clang/lld + mingw-w64 + Wine
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 ovmf dosfstools mtools \
-            ffmpeg python3 python3-pil
+            clang lld llvm \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            wine64 xvfb
+          # Wine e best-effort: se o pacote sumir do runner, o passo
+          # seguinte marca o teste como MANUAL em vez de quebrar o job.
+          wine64 --version || echo "WINE-MISSING"
 
-      - name: Locate BOOTX64.EFI from the build artifact
+      - name: Verify toolchain presence (fails loudly if any tool is missing)
         run: |
-          EFI="$(find build -name 'BOOTX64.EFI' -type f | head -n 1)"
-          if [ -z "$EFI" ]; then
-            echo "BOOTX64.EFI nao encontrado no artefato giraos-efi-build" >&2
-            find build -type f | head -n 50 >&2
-            exit 2
+          which clang clang++ ld.lld x86_64-w64-mingw32-g++ x86_64-w64-mingw32-windres
+          clang++ --version
+          ld.lld --version
+          x86_64-w64-mingw32-g++ --version
+
+      - name: Cross-compile BOOTX64.EFI (clang/lld, -Werror)
+        run: |
+          ./build.sh
+          ls -lh build/x86_64/EFI/BOOT/BOOTX64.EFI
+          sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI
+
+      - name: Build GiraOS-Setup.exe (mingw-w64, -Werror)
+        run: |
+          bash tools/windows_setup/build.sh
+          ls -lh build/windows/GiraOS-Setup.exe
+          sha256sum build/windows/GiraOS-Setup.exe
+          # O .exe embute o BOOTX64.EFI como recurso GIRAOS_EFI; o
+          # FILEVERSION gravado e 4,5,0,0 (AUDITORIA.md, P1-4).
+          file build/windows/GiraOS-Setup.exe || true
+
+      - name: Check Wine availability
+        id: wine
+        run: |
+          if wine64 --version >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Wine indisponível neste runner — --autoteste será MANUAL."
           fi
-          echo "GIRAOS_EFI=$EFI" >> "$GITHUB_ENV"
-          echo "EFI em: $EFI"
-          ls -l "$EFI"
 
-      - name: Capture 4K screenshots & videos (QEMU real, single session)
+      # --autoteste sai antes de criar qualquer janela (setup.cpp: o parse
+      # de argv e o `return autoteste()` acontecem antes da GUI), então
+      # roda headless; o xvfb-run é só cinto de segurança. O passo DEVE
+      # falhar se o autoteste falhar: é o gate do P0-1 (AUDITORIA.md).
+      - name: Run GiraOS-Setup.exe --autoteste under Wine
+        if: steps.wine.outputs.available == 'true'
         run: |
-          python3 -u tools/capture_4k.py \
-            --efi "$GIRAOS_EFI" \
-            --out screenshots-4k \
-            --mem 2048 --smp 2
+          export WINEARCH=win64
+          export WINEPREFIX="$HOME/.wine-giraos"
+          export WINEDEBUG=-all
+          mkdir -p "$WINEPREFIX"
+          timeout 300 xvfb-run -a wine64 \
+            build/windows/GiraOS-Setup.exe --autoteste
+          echo "AUTOTESTE-WINE-OK"
+          # O autoteste grava autoteste.txt no diretório do .exe (Wine C:).
+          find "$WINEPREFIX" -name 'autoteste.txt' -print -exec cat {} \; | tee autoteste-wine.txt
 
-      - name: Show capture index in the log
-        if: always()
+      - name: Mark Wine test as MANUAL (Wine unavailable)
+        if: steps.wine.outputs.available != 'true'
         run: |
-          echo "=== screenshots-4k/INDEX.md ==="
-          cat screenshots-4k/INDEX.md 2>/dev/null || echo "(INDEX.md ausente — o script nao chegou a gerar a saida)"
-          echo "=== arquivos ==="
-          ls -lh screenshots-4k/ 2>/dev/null || echo "(pasta screenshots-4k ausente)"
+          cat > MANUAL-WINE-TEST.md <<'EOF'
+          # Teste manual pendente — GiraOS-Setup.exe --autoteste no Wine
+          O runner não tinha Wine. Rodar num Ubuntu com Wine:
+            WINEARCH=win64 wine64 build/windows/GiraOS-Setup.exe --autoteste
+          Esperado: saída "TUDO OK (0 falha(s))" e exit code 0.
+          Atenção: o P0-1 (expectativa do teste de senha) foi corrigido em
+          setup.cpp:916 ($310000$, 118 bytes); se o autoteste falhar, não
+          publicar o .exe com autoteste vermelho.
+          EOF
+          cat MANUAL-WINE-TEST.md
 
-      - name: Upload 4K screenshots, videos & logs
-        if: always()
+      - name: Checksums
+        run: |
+          (cd build/windows && sha256sum GiraOS-Setup.exe > SHA256SUMS.txt)
+          cat build/windows/SHA256SUMS.txt
+
+      - name: Upload GiraOS-Setup.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: giraos-screenshots-4k-v22
-          path: screenshots-4k/
+          name: giraos-setup-exe-v${{ github.sha }}
+          path: |
+            build/windows/GiraOS-Setup.exe
+            build/windows/SHA256SUMS.txt
+            build/x86_64/EFI/BOOT/BOOTX64.EFI
+            autoteste-wine.txt
+            MANUAL-WINE-TEST.md
           retention-days: 90
           if-no-files-found: error

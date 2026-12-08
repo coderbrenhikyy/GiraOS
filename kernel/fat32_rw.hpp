@@ -8,19 +8,19 @@
 //   * Formatador FAT32 completo para o instalador de disco x86_64.
 #include "block.hpp"
 #include "crypto/random.hpp"
+#include "../arch/hash_accel.hpp"  // [FASE2-R2 dedup Nota 7] CRC-32/IEEE canonico
 
 namespace fat32 {
 
 // CRC32 IEEE 802.3 para cabecalhos e tabela de particoes GPT.
 // crc32_update permite calcular o CRC de uma tabela lida setor a setor:
 //   crc32(A||B) == ~crc32_update(crc32_update(0xFFFFFFFF, A), B)
+// [FASE2-R2 dedup Nota 7] Delega ao CRC-32/IEEE canonico
+// (`hashaccel::crc32_ieee_update`). CONVENCAO PRESERVADA: `c` aqui e o
+// estado BRUTO (0xFFFFFFFF no inicio); o canonico usa o estado final
+// acumulado, logo estado_bruto == ~estado_final nos dois sentidos.
 inline uint32_t crc32_update(uint32_t c, const void* data, size_t len) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        c ^= p[i];
-        for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-    }
-    return c;
+    return ~hashaccel::crc32_ieee_update(~c, static_cast<const uint8_t*>(data), len);
 }
 inline uint32_t crc32(const void* data, size_t len) { return ~crc32_update(0xFFFFFFFFu, data, len); }
 
@@ -30,7 +30,7 @@ inline uint32_t crc32(const void* data, size_t len) { return ~crc32_update(0xFFF
 inline void random_id(uint8_t* out, size_t n) {
     uint64_t t = hal::read_ticks();
     crypto::rng().add_entropy(&t, sizeof(t));
-    crypto::rng().fill(out, n);
+    crypto::rng().fill_non_crypto(out, n);
 }
 inline void random_guid_v4(uint8_t g[16]) {
     random_id(g, 16);
@@ -85,11 +85,30 @@ inline constexpr uint8_t GUID_ESP[16] = {
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
     0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
 };
-// Microsoft Basic Data / FAT32 Data Partition: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+// Microsoft Basic Data / FAT32/NTFS Data Partition: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
 inline constexpr uint8_t GUID_BASIC_DATA[16] = {
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
     0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
 };
+// Microsoft Reserved Partition (MSR): E3C9E316-0B5C-4DB8-817D-F92DF00215AE
+inline constexpr uint8_t GUID_MSR[16] = {
+    0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D,
+    0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE
+};
+// Windows Recovery Environment (WinRE): DE94BBA4-06D1-4D40-A16A-BFD50179D6AC
+inline constexpr uint8_t GUID_WIN_RE[16] = {
+    0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D,
+    0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC
+};
+
+// Detecta boot sector NTFS ("NTFS    " em offset 3 + assinatura 0x55AA).
+inline bool has_ntfs_boot_sector(block::Device& dev, uint64_t start_lba) {
+    if (!dev.active || dev.sector_bytes != 512 || start_lba >= dev.sector_count) return false;
+    uint8_t sec[512]{};
+    if (!dev.read(start_lba, 1, sec)) return false;
+    if (sec[510] != 0x55 || sec[511] != 0xAA) return false;
+    return memcmp(sec + 3, "NTFS    ", 8) == 0 || memcmp(sec + 3, "-FVE-FS-", 8) == 0;
+}
 
 struct PartitionInfo {
     bool     valid = false;
@@ -107,7 +126,9 @@ struct PartitionInfo {
 // v1.9: valida um cabecalho GPT (UEFI 2.10, secao 5.3.2): assinatura, revisao,
 // tamanho, CRC do cabecalho, MyLBA e CRC da tabela de entradas.
 inline bool gpt_header_valid(block::Device& dev, const uint8_t* h, uint64_t my_lba) {
+    if (!dev.active || dev.sector_bytes != 512 || dev.sector_count < 64) return false;
     if (memcmp(h, "EFI PART", 8) != 0) return false;
+    if (rd32(h + 8) < 0x00010000u) return false;
     uint32_t hsz = rd32(h + 12);
     if (hsz < 92 || hsz > 512) return false;
     uint8_t tmp[512];
@@ -115,11 +136,16 @@ inline bool gpt_header_valid(block::Device& dev, const uint8_t* h, uint64_t my_l
     wr32(tmp + 16, 0);
     if (crc32(tmp, hsz) != rd32(h + 16)) return false;
     if (rd64(h + 24) != my_lba) return false;
+    uint64_t alt_lba = rd64(h + 32);
+    uint64_t first_usable = rd64(h + 40);
+    uint64_t last_usable = rd64(h + 48);
+    if (alt_lba == my_lba || alt_lba >= dev.sector_count) return false;
+    if (first_usable < 34 || last_usable < first_usable || last_usable >= dev.sector_count) return false;
     uint64_t part_lba = rd64(h + 72);
     uint32_t num = rd32(h + 80), esz = rd32(h + 84);
     if (esz != 128 || num == 0 || num > 1024 || part_lba < 2 || part_lba >= dev.sector_count) return false;
     uint32_t secs = (num * esz + 511) / 512;
-    if (part_lba + secs > dev.sector_count) return false;
+    if (secs > dev.sector_count - part_lba) return false;
     uint32_t c = 0xFFFFFFFFu;
     uint8_t sec[512];
     uint32_t left = num * esz;
@@ -215,19 +241,15 @@ inline bool write_gpt_layout(block::Device& dev, uint64_t esp_start, uint64_t es
     uint64_t last_lba = dev.sector_count - 1;
     uint64_t first_usable = 34;
     uint64_t last_usable = last_lba - 33;
-    if (esp_start < first_usable || esp_start + esp_sectors - 1 > last_usable) return false;
-    if (data_sectors > 0 && (data_start < esp_start + esp_sectors || data_start + data_sectors - 1 > last_usable))
-        return false;
+    if (esp_sectors == 0 || esp_start < first_usable || esp_start > last_usable ||
+        esp_sectors > last_usable - esp_start + 1) return false;
+    if (data_sectors > 0) {
+        uint64_t esp_end = esp_start + esp_sectors;
+        if (data_start < esp_end || data_start > last_usable ||
+            data_sectors > last_usable - data_start + 1) return false;
+    }
 
-    // 1. Protective MBR (LBA 0)
-    uint8_t mbr[512]{};
-    mbr[446 + 4] = 0xEE; // GPT Protective
-    wr32(mbr + 446 + 8, 1);
-    wr32(mbr + 446 + 12, dev.sector_count > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(dev.sector_count - 1));
-    mbr[510] = 0x55; mbr[511] = 0xAA;
-    if (!dev.write(0, 1, mbr)) return false;
-
-    // 2. Tabela de 128 particoes (32 setores = 16 KiB)
+    // Monta tabela de 128 particoes (32 setores = 16 KiB) em RAM antes de tocar no disco
     uint8_t* ptable = static_cast<uint8_t*>(kmalloc(128 * 128));
     if (!ptable) return false;
     memset(ptable, 0, 128 * 128);
@@ -250,14 +272,6 @@ inline bool write_gpt_layout(block::Device& dev, uint64_t esp_start, uint64_t es
     }
     uint32_t ptable_crc = crc32(ptable, 128 * 128);
 
-    // Grava tabela primaria (LBA 2..33) e backup (last_lba - 32 .. last_lba - 1)
-    for (uint32_t s = 0; s < 32; ++s) {
-        if (!dev.write(2 + s, 1, ptable + s * 512)) { kfree(ptable); return false; }
-        if (!dev.write(last_lba - 32 + s, 1, ptable + s * 512)) { kfree(ptable); return false; }
-    }
-    kfree(ptable);
-
-    // 3. Cabecalho GPT Primario (LBA 1) e Backup (last_lba): mesmo Disk GUID nos dois
     uint8_t disk_guid[16];
     random_guid_v4(disk_guid);
     auto write_hdr = [&](uint64_t my_lba, uint64_t alt_lba, uint64_t entries_lba) -> bool {
@@ -278,15 +292,40 @@ inline bool write_gpt_layout(block::Device& dev, uint64_t esp_start, uint64_t es
         return dev.write(my_lba, 1, hdr);
     };
 
-    if (!write_hdr(1, last_lba, 2)) return false;
-    if (!write_hdr(last_lba, 1, last_lba - 32)) return false;
+    // Ordem segura contra queda de energia (UEFI 2.10):
+    // 1. Tabela de entradas de backup (last_lba - 32 .. last_lba - 1) + flush
+    for (uint32_t s = 0; s < 32; ++s) {
+        if (!dev.write(last_lba - 32 + s, 1, ptable + s * 512)) { kfree(ptable); return false; }
+    }
+    if (!dev.flush()) { kfree(ptable); return false; }
+
+    // 2. Cabecalho GPT Backup (last_lba) + flush
+    if (!write_hdr(last_lba, 1, last_lba - 32) || !dev.flush()) { kfree(ptable); return false; }
+
+    // 3. Tabela de entradas primaria (LBA 2..33) + flush
+    for (uint32_t s = 0; s < 32; ++s) {
+        if (!dev.write(2 + s, 1, ptable + s * 512)) { kfree(ptable); return false; }
+    }
+    kfree(ptable);
+    if (!dev.flush()) return false;
+
+    // 4. Cabecalho GPT Primario (LBA 1) + flush
+    if (!write_hdr(1, last_lba, 2) || !dev.flush()) return false;
+
+    // 5. Protective MBR (LBA 0) + flush
+    uint8_t mbr[512]{};
+    mbr[446 + 4] = 0xEE; // GPT Protective
+    wr32(mbr + 446 + 8, 1);
+    wr32(mbr + 446 + 12, dev.sector_count > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(dev.sector_count - 1));
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+    if (!dev.write(0, 1, mbr)) return false;
     return dev.flush();
 }
 
 // Formata uma faixa de setores como FAT32 valido (BPB + FSInfo + Backup Boot + FAT1/FAT2 + Root Cluster 2).
 inline bool format_fat32(block::Device& dev, uint64_t part_lba, uint64_t part_sectors, const char* label = "GIRAOS") {
     if (!dev.active || dev.read_only || dev.sector_bytes != 512) return false;
-    if (part_sectors < 2048 || part_lba + part_sectors > dev.sector_count) return false;
+    if (part_sectors < 2048 || part_lba >= dev.sector_count || part_sectors > dev.sector_count - part_lba) return false;
     // BPB_TotSec32 tem 32 bits: particoes > 2 TiB nao cabem em FAT32 (antes eram truncadas em silencio).
     if (part_sectors > 0xFFFFFFFFULL) return false;
 
@@ -306,8 +345,9 @@ inline bool format_fat32(block::Device& dev, uint64_t part_lba, uint64_t part_se
     uint32_t tmp2 = (256u * spc + nfats) / 2u;
     uint32_t fatsz = (tmp1 + tmp2 - 1) / tmp2;
     if (fatsz < 1) fatsz = 1;
-    uint32_t data_start = reserved + nfats * fatsz;
-    if (data_start + spc * 4 >= total32) return false;
+    uint64_t data_start64 = static_cast<uint64_t>(reserved) + static_cast<uint64_t>(nfats) * fatsz;
+    if (data_start64 + static_cast<uint64_t>(spc) * 4ULL >= total32) return false;
+    uint32_t data_start = static_cast<uint32_t>(data_start64);
     uint32_t total_clusters = (total32 - data_start) / spc;
     // Pela especificacao, o tipo FAT e decidido SO pela contagem de clusters:
     // < 65525 seria FAT16 para qualquer firmware/SO; > 0x0FFFFFF5 nao cabe em FAT32.
@@ -356,22 +396,17 @@ inline bool format_fat32(block::Device& dev, uint64_t part_lba, uint64_t part_se
     wr32(fsi + 508, 0xAA550000u);
 
     uint8_t zero[512]{};
-    // Limpa area reservada
+    // 1. Limpa area reservada (invalida assinatura BPB antiga no setor 0) + flush
     for (uint32_t s = 0; s < reserved; ++s) {
         if (!dev.write(part_lba + s, 1, zero)) return false;
     }
-    if (!dev.write(part_lba + 0, 1, bpb)) return false;
-    if (!dev.write(part_lba + 1, 1, fsi)) return false;
-    if (!dev.write(part_lba + 6, 1, bpb)) return false;
-    if (!dev.write(part_lba + 7, 1, fsi)) return false;
+    if (!dev.flush()) return false;
 
-    // 3. Zera FAT1 e FAT2 e inicializa clusters 0, 1, 2 (root)
+    // 2. Zera FAT1 e FAT2 e inicializa clusters 0, 1, 2 (root) + flush
     uint8_t fat0[512]{};
     wr32(fat0 + 0, 0x0FFFFFF8u);
     wr32(fat0 + 4, 0x0FFFFFFFu);
     wr32(fat0 + 8, 0x0FFFFFFFu); // cluster 2 (root dir) = EOC
-    // Zera as DUAS FATs inteiras (um disco usado traz lixo que viraria cadeias falsas),
-    // em blocos de ate 128 setores para nao fazer milhoes de E/S de 512 B.
     {
         constexpr uint32_t CHUNK = 128;
         uint8_t* zbuf = static_cast<uint8_t*>(kmalloc(CHUNK * 512));
@@ -390,14 +425,13 @@ inline bool format_fat32(block::Device& dev, uint64_t part_lba, uint64_t part_se
             if (!dev.write(fbase, 1, fat0)) return false;
         }
     }
+    if (!dev.flush()) return false;
 
-    // 4. Zera o cluster raiz (cluster 2)
+    // 3. Zera o cluster raiz (cluster 2) e grava rotulo de volume + flush
     uint64_t root_lba = part_lba + data_start;
     for (uint8_t s = 0; s < spc; ++s) {
         if (!dev.write(root_lba + s, 1, zero)) return false;
     }
-    // Entrada de rotulo de volume (atributo 0x08) igual ao BPB: sem ela, fsck.fat/Windows
-    // consideram o rotulo do BPB invalido e o removem.
     {
         uint8_t vl[512]{};
         memcpy(vl, bpb + 71, 11);
@@ -405,6 +439,16 @@ inline bool format_fat32(block::Device& dev, uint64_t part_lba, uint64_t part_se
         wr16(vl + 24, 0x5B21);   // data valida (2025-09-01); campo zerado = 1980-00-00, invalido
         if (!dev.write(root_lba, 1, vl)) return false;
     }
+    if (!dev.flush()) return false;
+
+    // 4. Backup BPB + FSInfo (setores 6 e 7) + flush
+    if (!dev.write(part_lba + 6, 1, bpb)) return false;
+    if (!dev.write(part_lba + 7, 1, fsi)) return false;
+    if (!dev.flush()) return false;
+
+    // 5. Por ultimo, ativa BPB + FSInfo primarios (setores 0 e 1) + flush
+    if (!dev.write(part_lba + 1, 1, fsi)) return false;
+    if (!dev.write(part_lba + 0, 1, bpb)) return false;
     return dev.flush();
 }
 
@@ -580,7 +624,7 @@ public:
     bool open(block::Device* dev, uint64_t part_lba = 0) {
         mounted_ = false;
         dev_ = dev;
-        if (!dev_ || !dev_->active || dev_->sector_bytes != 512) return false;
+        if (!dev_ || !dev_->active || dev_->sector_bytes != 512 || part_lba >= dev_->sector_count) return false;
         part_lba_ = part_lba;
 
         // Se part_lba == 0, verifica se LBA 0 e MBR/GPT e entra automaticamente na 1a particao valida
@@ -609,9 +653,13 @@ public:
         total_sectors_ = rd32(bpb + 32) ? rd32(bpb + 32) : rd16(bpb + 19);
         root_cluster_ = rd32(bpb + 44);
         fsinfo_sec_ = rd16(bpb + 48);
-        if (spc_ == 0 || (spc_ & (spc_ - 1)) != 0 || nfats_ == 0 || fatsz_ == 0 || root_cluster_ < 2) return false;
-        data_start_ = reserved_ + static_cast<uint32_t>(nfats_) * fatsz_;
-        if (data_start_ >= total_sectors_) return false;
+        if (rd16(bpb + 17) != 0 || rd16(bpb + 22) != 0) return false; // FAT32 exige RootEntCnt==0 e FATSz16==0
+        if (spc_ == 0 || (spc_ & (spc_ - 1)) != 0 || reserved_ == 0 || nfats_ == 0 || nfats_ > 4 || fatsz_ == 0 || root_cluster_ < 2) return false;
+        if (total_sectors_ == 0 || part_lba_ >= dev_->sector_count ||
+            static_cast<uint64_t>(total_sectors_) > (dev_->sector_count - part_lba_)) return false;
+        uint64_t data_start64 = static_cast<uint64_t>(reserved_) + static_cast<uint64_t>(nfats_) * fatsz_;
+        if (data_start64 >= total_sectors_) return false;
+        data_start_ = static_cast<uint32_t>(data_start64);
         total_clusters_ = (total_sectors_ - data_start_) / spc_;
         if (total_clusters_ < 2) return false;
         // Nunca enderecar clusters alem do que a FAT comporta (volumes da v1.8 tinham FAT
@@ -623,6 +671,7 @@ public:
             if (static_cast<uint64_t>(total_clusters_) + 2u > fat_entries)
                 total_clusters_ = static_cast<uint32_t>(fat_entries - 2u);
         }
+        if (root_cluster_ >= total_clusters_ + 2u) return false;
 
         memcpy(label_, bpb + 71, 11);
         label_[11] = '\0';
@@ -712,7 +761,9 @@ public:
         if (len == 0) return true;
 
         uint32_t cbytes = cluster_bytes();
-        uint32_t skip_clusters = static_cast<uint32_t>(offset / cbytes);
+        uint64_t skip64 = offset / cbytes;
+        if (skip64 > total_clusters_) return false;
+        uint32_t skip_clusters = static_cast<uint32_t>(skip64);
         uint32_t in_off = static_cast<uint32_t>(offset % cbytes);
         uint32_t c = info.first_cluster;
         for (uint32_t i = 0; i < skip_clusters && is_valid_cluster(c); ++i) c = get_fat(c);
@@ -722,6 +773,7 @@ public:
         uint32_t guard = 0;
         while (len > 0 && is_valid_cluster(c) && guard++ <= total_clusters_) {
             uint64_t clba = cluster_lba(c);
+            if (!lba_in_volume(clba, spc_)) return false;
             uint32_t s_start = in_off / 512u;
             uint32_t b_off   = in_off % 512u;
             for (uint32_t s = s_start; s < spc_ && len > 0; ++s) {
@@ -777,7 +829,7 @@ public:
         uint32_t first_c = 0;
         if (size > 0) {
             uint32_t cbytes = cluster_bytes();
-            uint32_t needed = static_cast<uint32_t>((size + cbytes - 1) / cbytes);
+            uint32_t needed = static_cast<uint32_t>((static_cast<uint64_t>(size) + cbytes - 1ULL) / cbytes);
             if (needed > free_clusters_ + 0u && needed > count_free_quick(needed)) return false;  // falha cedo, sem gastar E/S
             uint32_t prev_c = 0;
             const auto* src = static_cast<const uint8_t*>(data);
@@ -787,10 +839,11 @@ public:
                 uint32_t c = alloc_cluster();
                 if (!c) { if (first_c) free_chain(first_c); return false; }
                 if (!first_c) first_c = c;
-                if (prev_c) set_fat(prev_c, c);
-                set_fat(c, 0x0FFFFFFFu);
+                if (prev_c && !set_fat(prev_c, c)) { free_chain(first_c); return false; }
+                if (!set_fat(c, 0x0FFFFFFFu)) { free_chain(first_c); return false; }
                 prev_c = c;
                 uint64_t clba = cluster_lba(c);
+                if (!lba_in_volume(clba, spc_)) { free_chain(first_c); return false; }
                 // Setores inteiros do cluster vao numa unica E/S multissetor.
                 uint32_t full = static_cast<uint32_t>(rem / 512u);
                 if (full > spc_) full = spc_;
@@ -925,6 +978,12 @@ private:
 
     bool is_valid_cluster(uint32_t c) const { return c >= 2 && c < total_clusters_ + 2; }
     uint64_t cluster_lba(uint32_t c) const { return part_lba_ + data_start_ + static_cast<uint64_t>(c - 2) * spc_; }
+    bool lba_in_volume(uint64_t lba, uint32_t count) const {
+        if (!mounted_ || !dev_ || count == 0) return false;
+        const uint64_t vol_end = part_lba_ + total_sectors_;
+        if (lba < part_lba_ || lba >= vol_end || count > vol_end - lba) return false;
+        return lba < dev_->sector_count && count <= dev_->sector_count - lba;
+    }
     uint32_t entries_per_cluster() const { return static_cast<uint32_t>(spc_) * 16u; }
 
     static bool is_dot_entry(const DirEntryInfo& e) {
@@ -942,7 +1001,10 @@ private:
     uint32_t get_fat(uint32_t c) {
         if (!is_valid_cluster(c)) return 0x0FFFFFFFu;
         uint64_t fat_off = static_cast<uint64_t>(c) * 4ULL;
-        uint64_t sec_lba = part_lba_ + reserved_ + (fat_off / 512ULL);
+        uint64_t sec_idx = fat_off / 512ULL;
+        if (sec_idx >= fatsz_) return 0x0FFFFFFFu;
+        uint64_t sec_lba = part_lba_ + reserved_ + sec_idx;
+        if (!lba_in_volume(sec_lba, 1)) return 0x0FFFFFFFu;
         uint32_t in_sec  = static_cast<uint32_t>(fat_off % 512ULL);
         uint8_t sec[512]{};
         if (!dev_->read(sec_lba, 1, sec)) return 0x0FFFFFFFu;
@@ -953,11 +1015,13 @@ private:
     bool set_fat(uint32_t c, uint32_t val) {
         if (!is_valid_cluster(c)) return false;
         uint64_t fat_off = static_cast<uint64_t>(c) * 4ULL;
-        uint32_t sec_idx = static_cast<uint32_t>(fat_off / 512ULL);
+        uint64_t sec_idx = fat_off / 512ULL;
+        if (sec_idx >= fatsz_) return false;
         uint32_t in_sec  = static_cast<uint32_t>(fat_off % 512ULL);
         uint8_t sec[512]{};
         for (uint8_t f = 0; f < nfats_; ++f) {
             uint64_t lba = part_lba_ + reserved_ + static_cast<uint64_t>(f) * fatsz_ + sec_idx;
+            if (!lba_in_volume(lba, 1)) return false;
             if (!dev_->read(lba, 1, sec)) return false;
             uint32_t cur = rd32(sec + in_sec);
             wr32(sec + in_sec, (cur & 0xF0000000u) | (val & 0x0FFFFFFFu));
@@ -974,7 +1038,7 @@ private:
             uint32_t end   = (pass == 0) ? limit : start;
             for (uint32_t c = begin; c < end; ++c) {
                 if (get_fat(c) == 0) {
-                    set_fat(c, 0x0FFFFFFFu);
+                    if (!set_fat(c, 0x0FFFFFFFu)) return 0;
                     next_free_ = (c + 1 < limit) ? c + 1 : 2;
                     if (free_clusters_ > 0) --free_clusters_;
                     return c;
@@ -1059,8 +1123,10 @@ private:
         bool lfn_done = false;
         uint32_t lfn_first = 0, idx = 0;
         DirEntryInfo info{};
-        while (is_valid_cluster(c) && idx < MAX_DIR_ENTRIES) {
+        uint32_t cguard = 0;
+        while (is_valid_cluster(c) && idx < MAX_DIR_ENTRIES && cguard++ <= total_clusters_) {
             uint64_t clba = cluster_lba(c);
+            if (!lba_in_volume(clba, spc_)) return false;
             for (uint32_t s = 0; s < spc_; ++s) {
                 if (!dev_->read(clba + s, 1, sec)) return false;
                 for (uint32_t off = 0; off < 512; off += 32, ++idx) {
@@ -1275,8 +1341,7 @@ private:
                 if (!nc) return false;
                 uint64_t nlba = cluster_lba(nc);
                 for (uint32_t s = 0; s < spc_; ++s) if (!dev_->write(nlba + s, 1, zero)) { free_chain(nc); return false; }
-                set_fat(nc, 0x0FFFFFFFu);
-                set_fat(prev, nc);
+                if (!set_fat(nc, 0x0FFFFFFFu) || !set_fat(prev, nc)) { free_chain(nc); return false; }
                 prev = nc;
             }
         }
@@ -1407,6 +1472,32 @@ private:
     char     label_[12] = "";
 };
 
+// Identifica particoes Windows existentes (MSR, WinRE, NTFS Basic Data ou ESP com bootmgfw.efi).
+inline bool is_windows_partition(block::Device& dev, const PartitionInfo& p) {
+    if (!p.valid) return false;
+    if (p.is_gpt) {
+        if (memcmp(p.type_guid, GUID_MSR, 16) == 0) return true;
+        if (memcmp(p.type_guid, GUID_WIN_RE, 16) == 0) return true;
+        if (memcmp(p.type_guid, GUID_BASIC_DATA, 16) == 0 && has_ntfs_boot_sector(dev, p.start_lba)) return true;
+    } else {
+        if (has_ntfs_boot_sector(dev, p.start_lba)) return true;
+    }
+    if (p.is_esp) {
+        Volume v{};
+        if (v.open(&dev, p.start_lba) && v.exists("EFI/Microsoft/Boot/bootmgfw.efi")) return true;
+    }
+    return false;
+}
+
+inline bool disk_has_windows(block::Device& dev) {
+    PartitionInfo parts[64]{};
+    int np = read_partitions(dev, parts, 64);
+    for (int i = 0; i < np; ++i) {
+        if (is_windows_partition(dev, parts[i])) return true;
+    }
+    return false;
+}
+
 // Volume de boot nativo global (unifica persistencia no Modo Nativo sem g_fw_mode).
 inline Volume& native_boot_volume() {
     static Volume v;
@@ -1446,6 +1537,7 @@ struct BootPartId {
     uint8_t  sig_type = 0;
     uint8_t  sig[16]{};
     uint64_t start_lba = 0;
+    uint64_t size_sectors = 0;   // [v2.5] tamanho do no HD() do firmware (0 = desconhecido)
 };
 
 inline bool partition_matches(const PartitionInfo& p, const BootPartId& id) {
@@ -1481,20 +1573,80 @@ inline bool auto_mount_native_data(const uint8_t guid[16]) {
     return mount_partition_by_id(native_data_volume(), id) >= 0;
 }
 
-inline bool auto_mount_native_boot(const BootPartId& id = BootPartId{}) {
+// [v2.5] Identifica o disco de boot SEM depender de conseguir montar a FAT32.
+// A v2.4 so marcava o disco de boot quando a montagem FAT32 dava certo; com um
+// ESP FAT16 (mtools/QEMU, varios pendrives) ou "superfloppy" (sem tabela de
+// particoes) o disco ficava sem marca e o Instalador o oferecia como destino.
+inline bool looks_like_fat_bpb(const uint8_t* s) {
+    if (s[510] != 0x55 || s[511] != 0xAA) return false;
+    if (s[0] != 0xEB && s[0] != 0xE9) return false;
+    uint16_t bps = rd16(s + 11);
+    return (bps == 512 || bps == 1024 || bps == 2048 || bps == 4096) && s[13] != 0 && rd16(s + 14) != 0 && s[16] != 0;
+}
+
+inline int find_boot_device(const BootPartId& id, uint64_t* part_start = nullptr) {
     auto& bm = block::manager();
     if (id.sig_type == 1 || id.sig_type == 2) {
-        int i = mount_partition_by_id(native_boot_volume(), id);
-        if (i < 0) return false;
-        bm.set_boot_device(i);
-        return true;
+        for (int i = 0; i < bm.count(); ++i) {
+            block::Device* d = bm.get(i);
+            if (!d || !d->active) continue;
+            PartitionInfo parts[16]{};
+            int np = read_partitions(*d, parts, 16);
+            for (int k = 0; k < np; ++k)
+                if (partition_matches(parts[k], id)) { if (part_start) *part_start = parts[k].start_lba; return i; }
+        }
     }
+    // Superfloppy: o firmware descreve HD(1,MBR,...,inicio 0, tamanho = disco inteiro).
+    if (id.sig_type && id.start_lba == 0) {
+        int cand = -1, n = 0;
+        uint8_t sec[512];
+        for (int i = 0; i < bm.count(); ++i) {
+            block::Device* d = bm.get(i);
+            if (!d || !d->active || d->sector_bytes != 512) continue;
+            if (id.size_sectors && d->sector_count != id.size_sectors) continue;
+            if (!d->read(0, 1, sec) || !looks_like_fat_bpb(sec)) continue;
+            cand = i; ++n;
+        }
+        if (n == 1) { if (part_start) *part_start = 0; return cand; }
+    }
+    return -1;
+}
+
+inline bool auto_mount_native_boot(const BootPartId& id = BootPartId{}) {
+    auto& bm = block::manager();
+    uint64_t start = 0;
+    int idx = find_boot_device(id, &start);
+    if (idx >= 0) {
+        bm.set_boot_device(idx);   // protege o disco de boot mesmo que a FAT nao seja FAT32
+        block::Device* d = bm.get(idx);
+        return d && !d->read_only && native_boot_volume().open(d, start);
+    }
+    // Sem identidade do firmware (ex.: pendrive sem tabela de particoes: o firmware nao cria
+    // no HD() no caminho da imagem). v2.6: antes valia "o unico volume FAT32 com EFI/BOOT", mas
+    // Volume::open(d, 0) entra sozinho na 1a particao de discos GPT/MBR — num notebook com
+    // Windows a ESP do Windows (\EFI\Boot\bootx64.efi) vencia, o GiraOS gravava nela e o
+    // pendrive de boot aparecia como destino da instalacao (achado no teste de dual boot no QEMU).
+    // 1) Volume FAT "superfloppy" (BPB no setor 0, sem tabela): se for unico, E o disco de boot,
+    //    e fica protegido mesmo que seja FAT12/16 (que nao montamos para gravar).
+    int sf = -1, nsf = 0;
+    uint8_t sec[512];
+    for (int i = 0; i < bm.count(); ++i) {
+        block::Device* d = bm.get(i);
+        if (!d || !d->active || d->sector_bytes != 512) continue;
+        if (d->read(0, 1, sec) && looks_like_fat_bpb(sec)) { sf = i; ++nsf; }
+    }
+    if (nsf == 1) {
+        bm.set_boot_device(sf);
+        block::Device* d = bm.get(sf);
+        return d && !d->read_only && native_boot_volume().open(d, 0) && native_boot_volume().exists("EFI/BOOT");
+    }
+    // 2) Discos particionados: EFI/BOOT unico e que nao seja a ESP do Windows.
     int candidate = -1, n = 0;
     for (int i = 0; i < bm.count(); ++i) {
         block::Device* d = bm.get(i);
         if (!d || !d->active || d->read_only) continue;
         Volume probe;
-        if (probe.open(d, 0)) { candidate = i; ++n; }
+        if (probe.open(d, 0) && probe.exists("EFI/BOOT") && !probe.exists("EFI/Microsoft/Boot/bootmgfw.efi")) { candidate = i; ++n; }
     }
     if (n != 1) return false;    // ambiguo: prefere nao persistir a gravar no disco errado
     if (!native_boot_volume().open(bm.get(candidate), 0)) return false;

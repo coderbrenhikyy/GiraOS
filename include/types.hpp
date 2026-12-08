@@ -2,16 +2,18 @@
 // GiraOS Elite 1.0 — tipos primitivos freestanding e utilitarios seguros.
 // size_t vem de sizeof (portavel: PE/UEFI e simulador hospedeiro).
 
-using uint8_t   = unsigned char;
-using uint16_t  = unsigned short;
-using uint32_t  = unsigned int;
-using uint64_t  = unsigned long long;
-using int8_t    = signed char;
-using int16_t   = short;
-using int32_t   = int;
-using int64_t   = long long;
-using size_t    = decltype(sizeof(0));
-using uintptr_t = size_t;
+// [T-23] Usa tipos exatos do compilador (__UINT64_TYPE__/__INT64_TYPE__) para
+// evitar colisao com glibc (<stdint.h>/<stdlib.h>) em builds hospedeiro LP64.
+using uint8_t   = __UINT8_TYPE__;
+using uint16_t  = __UINT16_TYPE__;
+using uint32_t  = __UINT32_TYPE__;
+using uint64_t  = __UINT64_TYPE__;
+using int8_t    = __INT8_TYPE__;
+using int16_t   = __INT16_TYPE__;
+using int32_t   = __INT32_TYPE__;
+using int64_t   = __INT64_TYPE__;
+using size_t    = __SIZE_TYPE__;
+using uintptr_t = __UINTPTR_TYPE__;
 
 static_assert(sizeof(uint64_t) == 8 && sizeof(uint32_t) == 4 && sizeof(uint16_t) == 2, "tipos");
 static_assert(sizeof(void*) == 8 || sizeof(void*) == 4, "GiraOS Elite suporta arquiteturas de 32 e 64 bits");
@@ -53,10 +55,17 @@ inline void imul128(int64_t a, int64_t b, int64_t& hi, uint64_t& lo) {
 } // namespace kstd
 
 extern "C" {
-void* memset(void* dest, int val, size_t len);
-void* memcpy(void* dest, const void* src, size_t len);
-void* memmove(void* dest, const void* src, size_t len);
-int   memcmp(const void* a, const void* b, size_t len);
+void* memset(void* dest, int val, size_t len) noexcept;
+inline void secure_zero(void* dst, size_t n) {
+    if (!dst || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+    asm volatile("" ::: "memory");
+}
+
+void* memcpy(void* dest, const void* src, size_t len) noexcept;
+void* memmove(void* dest, const void* src, size_t len) noexcept;
+int   memcmp(const void* a, const void* b, size_t len) noexcept;
 }
 
 namespace kstd {
@@ -220,20 +229,24 @@ inline uint32_t utf8_next(const char*& s) {
     if (c < 0x80) { s += 1; return c; }
     int extra = 0;
     uint32_t cp = 0;
-    if ((c & 0xE0) == 0xC0)      { extra = 1; cp = c & 0x1F; }
-    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; }
-    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; }
+    uint32_t min_cp = 0;
+    if ((c & 0xE0) == 0xC0)      { extra = 1; cp = c & 0x1F; min_cp = 0x80; }
+    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; min_cp = 0x800; }
+    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; min_cp = 0x10000; }
     else { s += 1; return 0xFFFD; }
     for (int i = 1; i <= extra; ++i) {
         if ((p[i] & 0xC0) != 0x80) { s += i; return 0xFFFD; }
         cp = (cp << 6) | (p[i] & 0x3F);
     }
     s += extra + 1;
+    // [T-14] Rejeita sobrelongos, surrogates UTF-16 (U+D800..U+DFFF) e > U+10FFFF.
+    if (cp < min_cp || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return 0xFFFD;
     return cp;
 }
 
-// Codifica ponto de codigo em UTF-8. Retorna quantidade de bytes (0 se invalido).
+// [T-14] Codifica ponto de codigo em UTF-8 (1 a 4 bytes). Retorna 0 se invalido.
 inline int utf8_encode(uint32_t cp, char* out) {
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return 0;
     if (cp < 0x80) { out[0] = static_cast<char>(cp); return 1; }
     if (cp < 0x800) {
         out[0] = static_cast<char>(0xC0 | (cp >> 6));
@@ -246,7 +259,11 @@ inline int utf8_encode(uint32_t cp, char* out) {
         out[2] = static_cast<char>(0x80 | (cp & 0x3F));
         return 3;
     }
-    return 0;
+    out[0] = static_cast<char>(0xF0 | (cp >> 18));
+    out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return 4;
 }
 } // namespace kstd
 

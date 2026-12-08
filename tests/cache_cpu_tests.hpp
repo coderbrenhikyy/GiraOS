@@ -366,7 +366,7 @@ void test_cache_cpu() {
         CHECK(!cache::parse_ctr((7u << 16) | 4u, dmin, imin),
               "arm64: CTR com DminLine 7 (> 128 B) e invalido");
         uint8_t ctype[4]{};
-        const uint64_t clidr = (3u << 3) | (4u << 6) | (4u << 9);  // L1 separado, L2/L3 unificados
+        const uint64_t clidr = 3u | (4u << 3) | (4u << 6);  // L1 separado, L2/L3 unificados (Ctype1 = bits [2:0])
         CHECK(cache::parse_clidr(clidr, ctype) && ctype[1] == 3 && ctype[2] == 4 && ctype[3] == 4,
               "arm64: CLIDR le L1 separado, L2 e L3 unificados");
         CHECK(!cache::parse_clidr(0, ctype), "arm64: CLIDR zerado nao tem nenhum nivel");

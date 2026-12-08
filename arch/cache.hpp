@@ -279,7 +279,10 @@ inline bool parse_clidr(uint64_t clidr, uint8_t ctype[4]) {
     bool any = false;
     for (int lv = 0; lv < 4; ++lv) ctype[lv] = 0;
     for (uint8_t lv = 1; lv <= 3; ++lv) {
-        const uint32_t t = static_cast<uint32_t>((clidr >> (3 * lv)) & 0x7u);
+        // [v2.5] Ctype<n> ocupa os bits [3n-1:3n-3] (ARM ARM D19.2): Ctype1 = [2:0].
+        // A v2.4 deslocava 3*lv e lia a L1 no campo da L2 (QEMU cortex-a72:
+        // L1d=0, L2=0 no boot). Corrigido, com o teste do host ajustado.
+        const uint32_t t = static_cast<uint32_t>((clidr >> (3 * (lv - 1))) & 0x7u);
         ctype[lv] = static_cast<uint8_t>(t <= 4 ? t : 0);
         if (ctype[lv] != 0) any = true;
     }
@@ -371,6 +374,14 @@ inline CpuidFn& cpuid_source() {
     return fn;
 }
 inline void set_fake_cpuid(CpuidFn fn) { cpuid_source() = fn; }
+// [T-23] Guarda RAII para restaurar fonte CPUID automaticamente ao sair do escopo.
+struct FakeCpuidGuard {
+    CpuidFn prev;
+    explicit FakeCpuidGuard(CpuidFn fn) noexcept : prev(cpuid_source()) { cpuid_source() = fn; }
+    ~FakeCpuidGuard() noexcept { cpuid_source() = prev; }
+    FakeCpuidGuard(const FakeCpuidGuard&) = delete;
+    FakeCpuidGuard& operator=(const FakeCpuidGuard&) = delete;
+};
 inline void clear_fake_cpuid() { cpuid_source() = nullptr; }
 inline bool cpuid_is_fake() { return cpuid_source() != nullptr; }
 

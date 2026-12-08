@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+def _gira_read(*a, **kw):
+    with open(*a, **kw) as _rf:
+        return _rf.read()
+
 """Confere arquivos exportados pelos apps com decodificadores independentes.
 
 Uso: check_exports.py <exportado.jpg> <exportado.png> [estudio.wav] [--revela <video.mp4> <quadros.yuv> <trilha.wav>]
@@ -29,7 +33,7 @@ def check_revela(mp4, yuv, wav):
         a = tmp + "/a.s16"
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p", v], check=True)
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-map", "0:a", "-f", "s16le", a], check=True)
-        got, want = open(v, "rb").read(), open(yuv, "rb").read()
+        got, want = _gira_read(v, "rb"), _gira_read(yuv, "rb")
         if got != want:
             print(f"  [FALHA] Revela: video do MP4 decodificado pelo ffmpeg ({len(got)} B) difere do GiraOS ({len(want)} B)")
             ok = False
@@ -37,7 +41,7 @@ def check_revela(mp4, yuv, wav):
             print(f"  [OK] ffmpeg decodifica o MP4 do Revela igual ao GiraOS, bit a bit ({len(got) // (640 * 360 * 3 // 2)} quadros H.264)")
         with wave.open(wav, "rb") as w:
             pcm = w.readframes(w.getnframes())
-        fl = open(a, "rb").read()
+        fl = _gira_read(a, "rb")
         if fl != pcm:
             print(f"  [FALHA] Revela: audio FLAC do MP4 ({len(fl)} B) difere da mistura em WAV ({len(pcm)} B)")
             ok = False

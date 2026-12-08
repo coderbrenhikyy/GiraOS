@@ -1,6 +1,6 @@
 #pragma once
 // Extensao v2.1 do instalador do GiraOS Elite.
-// NAO edita kernel/installer.hpp nem ui/apps/app_installer.hpp (v1.13):
+// Camada de seguranca sobre kernel/installer.hpp:
 // este arquivo ADICIONA, sobre o instalador existente, o que faltava:
 //   1. verificacao pre-instalacao (espaco, integridade SHA-256 do payload,
 //      bateria minima) — run_prechecks();
@@ -16,8 +16,8 @@
 // ("../kernel/crypto/sha2.hpp"). A instalacao em si continua sendo
 // installer::install_to_disk(), injetada aqui como InstallBackend para
 // que os testes usem um backend falso sem tocar em disco de verdade.
-// A fusao com a GUI (subclasse InstallerAppV21) e o gancho do Shell
-// estao documentados com o codigo exato em INTEGRACAO.md.
+// A GUI (ui/apps/app_installer.hpp) e o comando `instalar` do Shell
+// (ui/shell.hpp, cmd_install_text) usam este fluxo.
 #include "../../include/types.hpp"
 #include "../../kernel/crypto/sha2.hpp"
 
@@ -42,7 +42,7 @@ struct PrecheckInput {
     uint64_t required_mib = 0;              // ver required_mib_for()
     const uint8_t* payload = nullptr;       // BOOTX64.EFI
     size_t   payload_size = 0;
-    bool     payload_pe_valid = false;      // installer::is_valid_efi_x64()
+    bool     payload_pe_valid = false;      // installer::is_valid_efi_native()
     const char* expected_sha256_hex = nullptr;  // nullptr = so calcula, nao compara
     int      battery_pct = -1;              // -1 = telemetria indisponivel
     bool     on_ac = false;
@@ -78,14 +78,14 @@ inline void sha256_hex_of(const uint8_t* data, size_t n, char out[65]) {
 // Comparacao de dois hex de 64 caracteres sem diferenciar caixa.
 inline bool hex_equal_ci(const char* a, const char* b) {
     if (!a || !b) return false;
-    for (int i = 0; i < 64; ++i) {
-        if (!a[i] || !b[i]) return false;
+    if (kstd::strlen(a) != 64 || kstd::strlen(b) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
         char ca = a[i], cb = b[i];
         if (ca >= 'A' && ca <= 'F') ca = static_cast<char>(ca + 32);
         if (cb >= 'A' && cb <= 'F') cb = static_cast<char>(cb + 32);
         if (ca != cb) return false;
     }
-    return a[64] == 0 && b[64] == 0;
+    return true;
 }
 
 inline PrecheckResult run_prechecks(const PrecheckInput& in) {
@@ -105,8 +105,8 @@ inline PrecheckResult run_prechecks(const PrecheckInput& in) {
         kstd::strcat_safe(m, " MiB.", sizeof(m));
         return fail(m);
     }
-    if (!in.payload || in.payload_size == 0) return fail("Payload BOOTX64.EFI indisponivel; nada foi gravado.");
-    if (!in.payload_pe_valid) return fail("Payload BOOTX64.EFI invalido (MZ/PE x86_64); nada foi gravado.");
+    if (!in.payload || in.payload_size == 0) return fail("Carregador EFI indisponivel na memoria; nada foi gravado.");
+    if (!in.payload_pe_valid) return fail("Carregador EFI invalido para esta arquitetura (MZ/PE); nada foi gravado.");
     sha256_hex_of(in.payload, in.payload_size, r.payload_sha256_hex);
     r.sha_computed = true;
     if (in.expected_sha256_hex && in.expected_sha256_hex[0] &&
@@ -147,7 +147,7 @@ inline const char* stage_name(Stage s) {
         case Stage::GPT: return "Gravando tabela GPT";
         case Stage::FORMAT_ESP: return "Formatando EFI System Partition";
         case Stage::FORMAT_DATA: return "Formatando particao de dados";
-        case Stage::COPY_EFI: return "Gravando BOOTX64.EFI";
+        case Stage::COPY_EFI: return "Gravando carregador EFI";
         case Stage::COPY_CFG: return "Gravando giraos.cfg";
         case Stage::COPY_FILES: return "Copiando arquivos para /disco";
         case Stage::VERIFY: return "Verificando SHA-256";
@@ -167,7 +167,7 @@ inline Stage stage_from_text(const char* msg) {
     if (kstd::contains(msg, "GPT")) return Stage::GPT;
     if (kstd::contains(msg, "EFI System Partition")) return Stage::FORMAT_ESP;
     if (kstd::contains(msg, "dados GiraOS")) return Stage::FORMAT_DATA;
-    if (kstd::contains(msg, "BOOTX64.EFI") && kstd::contains(msg, "Gravando")) return Stage::COPY_EFI;
+    if (kstd::contains(msg, "EFI/BOOT/BOOT") && kstd::contains(msg, "Gravando")) return Stage::COPY_EFI;
     if (kstd::contains(msg, "giraos.cfg")) return Stage::COPY_CFG;
     if (kstd::contains(msg, "Copiando arquivos")) return Stage::COPY_FILES;
     if (kstd::contains(msg, "SHA-256")) return Stage::VERIFY;
@@ -194,14 +194,19 @@ public:
         Stage s = stage_from_text(stage_text);
         if (s != stage_) {
             stage_ = s;
-            if (history_n_ < 16) history_[history_n_++] = s;
+            // [v2.5] sem duplicatas: "Montando" e "Calculando" voltam a etapas ja vistas
+            if (!seen(s) && history_n_ < 16) history_[history_n_++] = s;
         }
         pct_ = kstd::clamp_i32(pct, 0, 100);
         kstd::strcpy_safe(msg_, stage_text ? stage_text : "", sizeof(msg_));
         return !cancel_requested_;
     }
+    bool seen(Stage s) const {
+        for (int i = 0; i < history_n_; ++i) if (history_[i] == s) return true;
+        return false;
+    }
     void set_stage(Stage s, int pct, const char* msg) {
-        if (s != stage_ && history_n_ < 16) history_[history_n_++] = s;
+        if (s != stage_ && !seen(s) && history_n_ < 16) history_[history_n_++] = s;
         stage_ = s; pct_ = kstd::clamp_i32(pct, 0, 100);
         kstd::strcpy_safe(msg_, msg ? msg : "", sizeof(msg_));
     }
@@ -338,8 +343,8 @@ inline void format_summary(const Outcome& o, const PrecheckResult& pre,
     kstd::strcat_safe(line, " · Total: ", sizeof(line));
     kstd::cat_u64(line, o.bytes_written, sizeof(line));
     kstd::strcat_safe(line, " bytes · Tempo: ", sizeof(line));
-    kstd::cat_u64(line, duration_ms / 1000, sizeof(line));
-    kstd::strcat_safe(line, " s\n", sizeof(line));
+    if (duration_ms < 1000) kstd::strcat_safe(line, "menos de 1 s\n", sizeof(line));
+    else { kstd::cat_u64(line, duration_ms / 1000, sizeof(line)); kstd::strcat_safe(line, " s\n", sizeof(line)); }
     kstd::strcat_safe(out, line, n);
     if (pre.sha_computed) {
         kstd::strcat_safe(out, "SHA-256 do payload: ", n);
@@ -394,7 +399,7 @@ inline bool parse_install_args(int argc, const char** argv, InstallArgs& out) {
 }
 
 // Backend da instalacao real (adaptador fino sobre installer::install_to_disk,
-// escrito no Shell — ver INTEGRACAO.md). Nos testes, um backend falso.
+// ver Shell::install_backend em ui/shell.hpp). Nos testes, um backend falso.
 struct InstallBackend {
     void* ctx = nullptr;
     // progress_cb(ctx, pct, stage) no formato installer::ProgressFn.

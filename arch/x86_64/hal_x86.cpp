@@ -2,8 +2,10 @@
 // GiraOS Elite v1.0 — HAL x86_64: TSC calibrado, PS/2 8042 (teclado+mouse),
 // virtio-input, UART COM1 com decodificador ANSI, ACPI MADT, reset via
 // UEFI/8042 e "modo firmware" (entrada USB pelos Boot Services).
+#include "../../kernel/diaglog.hpp"
 #include "../hal.hpp"
 #include "../acpi.hpp"
+#include "../acpi_ec.hpp"
 #include "../cpu.hpp"
 #include "../soc.hpp"
 #include "../efi_runtime.hpp"
@@ -12,6 +14,7 @@
 #include "../ps2_mouse.hpp"
 #include "../serial_decoder.hpp"
 #include "../virtio_input.hpp"
+#include "../virtio_rng.hpp"
 #include "../xhci.hpp"
 #include "../nvme.hpp"
 #include "../ahci.hpp"
@@ -211,7 +214,7 @@ void drain_hardware() {
             if (st == 0xFF || !(st & 0x01)) break;
             uint8_t data = inb(0x60);
             if (st & 0x20) g_mouse.feed(data, g_events);
-            else g_kbd.feed(data, g_events);
+            else if (data != 0xFA) g_kbd.feed(data, g_events);   // 0xFA = ACK (ex.: comando de LEDs)
         }
     }
 }
@@ -232,6 +235,7 @@ void init(const BootInfo& info) {
     // Modo firmware: as interrupcoes do firmware (timer/USB) precisam continuar.
     if (!g_fw_mode) asm volatile("cli");
     init_serial();
+    acpiec::ops() = acpiec::Ops{inb, outb};   // EC: somente leitura (relatorio e comando `ec`)
     calibrate_tsc_frequency();
     cpu::detect(true);
     // [INTEGRACAO v2.2] Boot: cache L1/L2/L3 detectada por CPUID + soc::tune()
@@ -269,10 +273,17 @@ void init(const BootInfo& info) {
             serial_write("\n");
         }
         g_vin.init(*pa);
+        if (virtio_rng::device().init(*pa)) serial_write("[GiraOS] virtio-rng: fonte de entropia de hardware ativa\n");
         g_usb.init(*pa);        // v1.3: xHCI nativo (teclado/mouse/tablet/toque/controle USB)
         serial_write("[GiraOS] xHCI nativo: ");
         serial_write(g_usb.desc);
         serial_write("\n");
+        if (int nd = g_usb.register_disks()) {            // v2.5: armazenamento USB (Bulk-Only)
+            serial_write("[GiraOS] USB armazenamento: ");
+            char t[4] = {static_cast<char>('0' + nd), 0, 0, 0};
+            serial_write(t);
+            serial_write(nd == 1 ? " disco registrado (usb0)\n" : " discos registrados\n");
+        }
         g_nvme.init(*pa);       // v1.3: NVMe nativo (disco PCIe)
         serial_write("[GiraOS] NVMe nativo: ");
         serial_write(g_nvme.desc);
@@ -305,8 +316,11 @@ void init(const BootInfo& info) {
         bid.sig_type = info.boot_part_sig_type;
         memcpy(bid.sig, info.boot_part_sig, 16);
         bid.start_lba = info.boot_part_start;
+        bid.size_sectors = info.boot_part_size;
         if (fat32::auto_mount_native_boot(bid)) {
             serial_write("[GiraOS] Persistencia nativa FAT32 R/W: ativa (ESP de boot)\n");
+        } else if (block::manager().boot_device()) {
+            serial_write("[GiraOS] Disco de boot identificado e protegido (volume nao FAT32: persistencia pelo firmware)\n");
         } else if (bid.sig_type) {
             serial_write("[GiraOS] Persistencia nativa: particao de boot nao encontrada entre os discos nativos\n");
         }
@@ -398,6 +412,7 @@ bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uin
 }
 
 void serial_write(const char* str) {
+    diaglog::capture(str);   // v2.6: registro de diagnostico (tambem sem porta serial)
     if (!g_has_serial) return;
     while (str && *str) {
         uint32_t timeout = 0;
@@ -417,6 +432,7 @@ InputEvent poll_input() {
 }
 
 void reboot(const BootInfo& info) {
+    block::manager().flush_all();
     efi_rt::reset(info, EfiResetCold);
     if (g_fw_mode) return;
     if (g_has_i8042) { i8042_cmd(0xFE); }          // pulso de reset do 8042
@@ -426,6 +442,7 @@ void reboot(const BootInfo& info) {
 }
 
 void shutdown(const BootInfo& info) {
+    block::manager().flush_all();
     efi_rt::reset(info, EfiResetShutdown);
     if (g_fw_mode) return;
     outw(0x604, 0x2000);  // QEMU (PIIX4/ICH9 ACPI)
@@ -433,9 +450,11 @@ void shutdown(const BootInfo& info) {
 }
 
 bool save_settings(const BootInfo& info, const PersistedSettings& s) { return efi_rt::save_settings(info, s); }
+int efi_add_boot_entry(const BootInfo& info, const uint8_t* o, size_t n, bool f) { return efi_rt::add_boot_entry(info, o, n, f); }
 
 void      net_init(const BootInfo& info) { net_native::init(info, g_fw_mode); }
 net::Nic* net_nic() { return net_native::g_nic; }
+net::Nic*   net_lan_nic() { return net_native::g_lan; }
 const char* net_status() { return net_native::g_status; }
 size_t entropy(uint8_t* out, size_t n) {
     const cpu::Features& f = cpu::features();
@@ -446,12 +465,49 @@ size_t entropy(uint8_t* out, size_t n) {
         for (int tries = 0; tries < 16 && !ok; ++tries) {           // RDSEED pode faltar momentaneamente
             if (f.rdseed) asm volatile("rdseed %0; setc %1" : "=r"(v), "=qm"(ok) :: "cc");
             else if (f.rdrand) asm volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok) :: "cc");
-            else return got;
+            else return got + virtio_rng::device().read(out + got, n - got);   // [v2.5] virtio-rng
         }
         if (!ok) return got;
         for (int i = 0; i < 8 && got < n; ++i) out[got++] = static_cast<uint8_t>(v >> (8 * i));
     }
     return got;
+}
+
+// v2.6: COM2 (0x2F8) para o modem celular. Detecta pela memoria de rascunho,
+// 115200 8N1, FIFO; leitura nao bloqueante (o Modem AT faz polling).
+namespace { constexpr uint16_t COM2 = 0x2F8; int g_com2 = -1; }
+bool modem_port_open() {
+    if (g_com2 >= 0) return g_com2 == 1;
+    outb(COM2 + 7, 0xA5);
+    if (inb(COM2 + 7) != 0xA5) { g_com2 = 0; return false; }
+    outb(COM2 + 1, 0x00); outb(COM2 + 3, 0x80); outb(COM2 + 0, 0x01); outb(COM2 + 1, 0x00);
+    outb(COM2 + 3, 0x03); outb(COM2 + 2, 0xC7); outb(COM2 + 4, 0x03);   // DTR + RTS
+    g_com2 = 1; return true;
+}
+size_t modem_port_read(uint8_t* out, size_t cap) {
+    if (g_com2 != 1) return 0;
+    size_t n = 0;
+    while (n < cap && (inb(COM2 + 5) & 0x01)) out[n++] = inb(COM2);
+    return n;
+}
+bool modem_port_write(const uint8_t* d, size_t n) {
+    if (g_com2 != 1) return false;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t spin = 0;
+        while (!(inb(COM2 + 5) & 0x20)) { if (++spin > 2000000) return false; }
+        outb(COM2, d[i]);
+    }
+    return true;
+}
+
+// v2.6: LEDs do teclado (bit0 Scroll, bit1 Num, bit2 Caps) — usados pela
+// Lanterna como sinalizador fisico (SOS/Morse). O ACK 0xFA e descartado no dreno.
+bool kbd_leds(uint8_t mask) {
+    if (!g_has_i8042 || !wait_i8042_write()) return false;
+    outb(0x60, 0xED);
+    if (!wait_i8042_write()) return false;
+    outb(0x60, static_cast<uint8_t>(mask & 7));
+    return true;
 }
 } // namespace hal
 #endif

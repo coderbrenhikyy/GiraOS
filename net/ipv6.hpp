@@ -396,12 +396,21 @@ public:
         if (type == ICMP6_NA && code == 0 && plen >= 24 && hop == 255) {
             Ipv6Addr target;
             memcpy(target.b, ic + 8, 16);
+            const uint8_t na_flags = ic[4];
+            const bool solicited = (na_flags & 0x40u) != 0;
             if (!target.is_zero() && target.b[0] != 0xFF) {
-                const uint8_t* tlla = find_ndp_opt(ic + 24, plen - 24, 2);
-                ndp_learn(target, tlla ? tlla : eth_src, now_us);
+                // [GIRA-37] Ignora NA nao solicitado tentando sobrescrever entrada NDP ja valida (anti-spoofing)
+                uint8_t existing_mac[6]{};
+                const bool known = ndp_lookup(target, existing_mac, now_us);
+                if (solicited || !known) {
+                    const uint8_t* tlla = find_ndp_opt(ic + 24, plen - 24, 2);
+                    ndp_learn(target, tlla ? tlla : eth_src, now_us);
+                }
             }
         }
         if (type == ICMP6_RA && code == 0 && plen >= 16 && hop == 255) {
+            // [GIRA-37] Permite desabilitar SLAAC/RA em redes nao confiaveis
+            if (!accept_ra_) return 0;
             // RFC 4861 6.1.2: origem de Router Advertisement DEVE ser link-local (fe80::/10).
             if (src.b[0] != 0xFE || (src.b[1] & 0xC0) != 0x80) return 0;
             router_ = src;
@@ -460,6 +469,11 @@ private:
     Ipv6Addr  router_{};
     uint8_t   prefix_len_ = 0;
     bool      rs_sent_ = false;
+    bool      accept_ra_ = true;
+public:
+    void set_accept_ra(bool on) { accept_ra_ = on; }
+    bool accept_ra() const { return accept_ra_; }
+private:
     uint64_t  rx_pkts_ = 0, tx_pkts_ = 0;
     NdpEntry  ndp_[NDP_CAP]{};
     bool      ping_wait_ = false;

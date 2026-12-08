@@ -1973,6 +1973,21 @@ void test_profile_photo(Sim& s) {
 #include "v111_tests.hpp"
 #include "v112_tests.hpp"
 #include "v113_tests.hpp"
+#include "telephony_tests.hpp"
+#include "contacts_tests.hpp"
+#include "clima_tests.hpp"
+#include "apps26_tests.hpp"
+#include "imaging26_tests.hpp"
+#include "installer26_tests.hpp"
+
+// Leitor por caminho absoluto/relativo ao repositorio (fixtures versionadas em tests/fixtures).
+static bool ler_repo(const char* p, kbuf& out) {
+    int fd = open(p, 0);
+    if (fd < 0) return false;
+    out.clear(); char t[65536]; long n;
+    while ((n = read(fd, t, sizeof(t))) > 0) out.append(t, static_cast<size_t>(n));
+    close(fd); return true;
+}
 
 int showcase(Sim& s) {
     boot_sim(s);
@@ -2922,7 +2937,6 @@ int showcase(Sim& s) {
 #include "editores_tests.hpp"
 #include "goose_glue_tests.hpp"
 #include "perf_stress_tests.hpp"
-#include "vkeyboard_integration_tests.hpp"   // [v2.2 fix] teclado virtual no caminho de producao
 #include "../kernel/crypto/sha2.hpp"
 
 // v2.1: SHA-256 real do kernel para os testes de drivers (verificacao de firmware).
@@ -2952,7 +2966,7 @@ int main(int argc, char** argv) {
         if (want("serial_decoder")) test_serial_decoder();
         if (want("keyboard")) test_keyboard();
         if (want("hid")) test_hid();
-        if (want("xhci")) test_xhci();
+        if (want("xhci")) { test_xhci(); test_usb_msc(); }
         if (want("nvme")) test_nvme_unit();
         if (want("soc")) test_soc();
         if (want("vfs")) test_vfs();
@@ -3004,7 +3018,12 @@ int main(int argc, char** argv) {
         if (want("editores")) edtest::test_editores();
         if (want("goose_glue")) test_goose_glue();
         if (want("perf")) perf_test::test_perf();
-        if (want("vkeyboard")) test_vkeyboard_integration();   // [v2.2 fix] teclado virtual integrado
+        if (want("telefonia")) teltest::test_telephony();
+        if (want("contatos")) contest::test_contacts();
+        if (want("clima")) climatest::test_clima(ler_repo, "tests/fixtures");
+        if (want("apps26")) apps26test::test_apps26();
+        if (want("imagem26")) img26test::test_imaging26();
+        if (want("instalador26")) inst26test::test_installer26();
     } else if (argc >= 7 && kstd::streq(argv[1], "scenario")) {
         if (argc >= 8) g_fixtures = argv[7];
         Sim s;

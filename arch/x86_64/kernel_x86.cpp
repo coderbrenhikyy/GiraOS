@@ -19,9 +19,13 @@
 #include "../hal.hpp"
 #include "../irq.hpp"
 #include "../acpi.hpp"
+#include "../intel_pm.hpp"
 #include "../pci_access.hpp"
 #include "../../kernel/kthread.hpp"
+#include "../../kernel/slot_pool.hpp"
 #include "../../kernel/heap.hpp"
+#include "../../kernel/diaglog.hpp"
+#include "ring3_x86.hpp"
 
 void kernel_panic_screen(const char* text);   // kernel/main.cpp
 
@@ -31,6 +35,16 @@ struct Frame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax;
     uint64_t vec, err, rip, cs, rflags, rsp, ss;
 };
+
+// [P1/ARCH-05] Sinalizacao da entrada paranoica (NMI/#MC) no quadro de excecao.
+// A entrada paranoica (gira_isr_paranoid) marca o bit 8 do slot `vec` quando
+// precisou normalizar GS_BASE via RDMSR/WRMSR (GS interrompido era de usuario);
+// a saida comum le esse bit e restaura GS com um unico SWAPGS atomico. O vetor
+// real tem 8 bits (0..255), entao o bit 8 nunca colide com um vetor valido.
+// TODO leitor de Frame::vec: mascarar com kVecRealMask (panic, on_exception,
+// gira_isr_dispatch) — o bit 8 e estado interno, nao parte do vetor.
+inline constexpr uint64_t kParanoidGsVecFlag = 1ULL << 8;
+inline constexpr uint64_t kVecRealMask       = 0xFFULL;
 
 struct [[gnu::packed]] Tss {
     uint32_t r0;
@@ -50,9 +64,11 @@ struct alignas(64) PerCpu {
     PerCpu*           self;      // gs:16
     uint32_t          index;     // gs:24
     uint32_t          apic_id;
-    uint32_t          depth;     // aninhamento dentro do tratador
-    uint32_t          nmi;
-    alignas(8) uint64_t gdt[5];
+    uint32_t          depth;     // gs:32 aninhamento dentro do tratador
+    uint32_t          nmi;       // gs:36
+    uint32_t          fpu_depth; // gs:40 [T-06] profundidade de salvamento FPU/XSAVE
+    uint32_t          _pad_fpu;  // gs:44
+    alignas(8) uint64_t gdt[7];
     Tss               tss;
     uint8_t*          ist_top;
 };
@@ -60,6 +76,7 @@ static_assert(__builtin_offsetof(PerCpu, fpu_cur) == 0, "gs:0");
 static_assert(__builtin_offsetof(PerCpu, release) == 8, "gs:8");
 static_assert(__builtin_offsetof(PerCpu, self) == 16, "gs:16");
 static_assert(__builtin_offsetof(PerCpu, index) == 24, "gs:24");
+static_assert(__builtin_offsetof(PerCpu, fpu_depth) == 40, "gs:40");
 
 struct [[gnu::packed]] IdtEntry {
     uint16_t off0, sel;
@@ -99,14 +116,85 @@ gira_isr_stubs:
     pushq $0
     .endif
     pushq $gira_v
+    .if (gira_v == 2) || (gira_v == 18)
+    jmp gira_isr_paranoid
+    .else
     jmp gira_isr_common
+    .endif
     .set gira_v, gira_v + 1
     .endr
     .globl gira_isr_stubs_end
 gira_isr_stubs_end:
 
     .balign 16
+// ------------------------------------------------------------------ entrada paranoica (P1/ARCH-05)
+// NMI (vetor 2) e #MC (vetor 18) sao as unicas excecoes assincronas que podem
+// interromper gira_isr_common com IF=0 — inclusive DENTRO da janela do SWAPGS
+// (entre a entrada do stub e o `swapgs`, ou entre o `swapgs` de saida e o
+// `iretq`). Nessa janela GS_BASE ainda e o de usuario, mas o CS empilhado ja e
+// de kernel (RPL 0): o teste `testb $3, 24(%rsp)` da entrada comum concluiria
+// (errado) que nao ha swapgs a fazer, e o tratador executaria `incl %gs:40` /
+// `movq %gs:0, %rbx` sobre a base GS de usuario — corrupcao de TLS de usuario,
+// XSAVE para endereco de usuario, ou falta dentro do tratador de NMI/#MC.
+// A decisao por CS/RPL e INERENTEMENTE ambigua nessa janela (o mesmo RIP do
+// stub executa com GS de usuario numa entrada vinda de Ring 3 e com GS de
+// kernel numa entrada vinda de Ring 0), entao esta entrada NAO usa SWAPGS
+// condicional: ela le o proprio GS_BASE (RDMSR IA32_GS_BASE) e decide pelo
+// endereco — base de usuario (bit 63 == 0) => GS e de usuario e precisa ser
+// normalizada; base de kernel (bit 63 == 1) => GS ja e de kernel. O teste pelo
+// bit 63 vale para LA48 e LA57 (meio alto = kernel nos dois); a base GS de
+// usuario neste kernel e 0 (load_cpu_tables zera KERNEL_GS_BASE) ou um
+// endereco baixo de TLS, nunca um endereco de kernel.
+//
+// Normalizacao (so quando a base atual e de usuario):
+//   cur = RDMSR(GS_BASE); other = RDMSR(KERNEL_GS_BASE);
+//   WRMSR(GS_BASE, other); WRMSR(KERNEL_GS_BASE, cur);
+//   marca o bit 8 do slot `vec` do quadro (kParanoidGsVecFlag).
+// Invariante do par (GS_BASE, KERNEL_GS_BASE): fora das sequencias abaixo ele
+// e sempre {base_de_usuario, PerCpu} em alguma ordem (ou (PerCpu, 0) antes da
+// primeira entrada de usuario); o unico estado intermediario e (PerCpu,
+// PerCpu), que e benigno — uma entrada paranoica aninhada ve GS_BASE de
+// kernel e nao faz nada. Em particular NUNCA ocorre (usuario, usuario), ou
+// seja, quando a base atual e de usuario, KERNEL_GS_BASE e sempre o PerCpu
+// desta CPU. A saida restaura o par com UM UNICO SWAPGS (atomico, sem janela)
+// quando o bit 8 de `vec` esta marcado; sem a marca, a saida e a normal.
+// A marca vive no proprio quadro (um slot por invocacao), logo e segura contra
+// aninhamento (NMI dentro de #MC e vice-versa); vetores paranoicos nunca
+// fazem resched, entao o quadro devolvido pelo despacho e sempre o proprio.
+// #DF (vetor 8) NAO usa esta entrada: e falta de entrega (o CS/RIP salvos
+// sao do contexto original, nao do stub), ja tem IST1, e pode fazer resched
+// via isolate_fault — a entrada comum decide corretamente para ele.
+gira_isr_paranoid:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    movl $0xC0000101, %ecx   # IA32_GS_BASE
+    rdmsr                    # edx:eax = GS_BASE atual
+    testl $0x80000000, %edx  # bit 63: 1 = endereco de kernel, 0 = de usuario
+    jnz 8f                   # GS ja e de kernel: nada a normalizar
+    pushq %rax               # salva GS_BASE atual (base de usuario)
+    pushq %rdx
+    movl $0xC0000102, %ecx   # IA32_KERNEL_GS_BASE
+    rdmsr                    # edx:eax = PerCpu desta CPU
+    movl $0xC0000101, %ecx   # IA32_GS_BASE
+    wrmsr                    # GS_BASE = PerCpu (estado intermediario: (PerCpu, PerCpu))
+    movl $0xC0000102, %ecx   # IA32_KERNEL_GS_BASE
+    popq %rdx                # restaura GS_BASE de usuario (parte alta)
+    popq %rax                # (parte baixa)
+    wrmsr                    # KERNEL_GS_BASE = base de usuario (par final: (PerCpu, usuario))
+    orq $0x100, 24(%rsp)     # marca bit 8 do slot vec (3 pushes vivos: vec em 24(%rsp))
+8:  popq %rdx
+    popq %rcx
+    popq %rax
+    jmp gira_isr_body
+
+    .balign 16
 gira_isr_common:
+    testb $3, 24(%rsp)
+    jz 6f
+    swapgs
+6:
+gira_isr_body:
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -123,6 +211,9 @@ gira_isr_common:
     pushq %r14
     pushq %r15
     cld
+    incl %gs:40
+    cmpl $1, %gs:40
+    jne 1f
     movq %gs:0, %rbx
     testq %rbx, %rbx
     jz 1f
@@ -143,7 +234,9 @@ gira_isr_common:
     jz 3f
     movl $-1, (%rcx)
     movq $0, %gs:8
-3:  movq %gs:0, %rbx
+3:  decl %gs:40
+    jnz 4f
+    movq %gs:0, %rbx
     testq %rbx, %rbx
     jz 4f
     cmpb $0, gira_kt_xsave(%rip)
@@ -168,9 +261,65 @@ gira_isr_common:
     popq %rcx
     popq %rbx
     popq %rax
+    # [P1/ARCH-05] Saida: rsp -> [vec, err, rip, cs, rflags, rsp, ss].
+    # Se a entrada paranoica normalizou GS (bit 8 de `vec` marcado), o par
+    # (GS_BASE, KERNEL_GS_BASE) esta em (PerCpu, base_de_usuario) e volta a
+    # (base_de_usuario, PerCpu) com UM UNICO SWAPGS atomico — sem janela e
+    # sem depender do CS de retorno (o contexto interrompido pode ser o
+    # proprio stub, na janela de SWAPGS, com CS de kernel mas GS de usuario).
+    # Sem a marca, a saida e a normal (SWAPGS se o retorno for para Ring 3).
+    # Vetores reais tem 8 bits, entao o bit 8 nunca esta marcado num quadro
+    # comum; vetores paranoicos nunca fazem resched, entao o quadro aqui e
+    # sempre o proprio (o bit lido e o marcado na entrada).
+    testq $0x100, (%rsp)
+    jz 9f
     addq $16, %rsp
-    iretq
+    swapgs
+    jmp 7f
+9:  addq $16, %rsp
+    testb $3, 8(%rsp)
+    jz 7f
+    swapgs
+7:  iretq
 )");
+
+// v2.6: RDMSR/WRMSR "seguros". Se o MSR nao existir neste modelo a CPU gera #GP; o tratador
+// (on_exception) reconhece o endereco da instrucao e retoma no rotulo *_fault, que devolve 0.
+// ABI x64 da Microsoft (alvo PE/UEFI): ecx = MSR, rdx = ponteiro (leitura) ou valor (escrita).
+asm(R"(
+    .text
+    .globl gira_msr_read
+    .globl gira_msr_rd_insn
+    .globl gira_msr_rd_fault
+gira_msr_read:
+    movq %rdx, %r8
+gira_msr_rd_insn:
+    rdmsr
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, (%r8)
+    movl $1, %eax
+    ret
+gira_msr_rd_fault:
+    xorl %eax, %eax
+    ret
+    .globl gira_msr_write
+    .globl gira_msr_wr_insn
+    .globl gira_msr_wr_fault
+gira_msr_write:
+    movl %edx, %eax
+    shrq $32, %rdx
+gira_msr_wr_insn:
+    wrmsr
+    movl $1, %eax
+    ret
+gira_msr_wr_fault:
+    xorl %eax, %eax
+    ret
+)");
+extern "C" int gira_msr_read(uint32_t msr, uint64_t* out);
+extern "C" int gira_msr_write(uint32_t msr, uint64_t v);
+extern "C" char gira_msr_rd_insn[], gira_msr_rd_fault[], gira_msr_wr_insn[], gira_msr_wr_fault[];
 
 // Trampolim dos outros nucleos. E copiado para uma pagina abaixo de 1 MiB (o
 // SIPI so aponta para la) e corrigido na copia: base da GDT, destino do salto,
@@ -253,7 +402,7 @@ gira_ap_tramp_end:
 namespace {
 using namespace x86k;
 
-constexpr uint16_t SEL_TSS      = 0x18;
+constexpr uint16_t SEL_TSS      = ring3_x86::SEL_TSS;
 constexpr uint32_t VEC_TIMER    = 0x20;
 constexpr uint32_t VEC_YIELD    = 0x22;
 constexpr uint32_t VEC_STOP     = 0xF2;
@@ -305,10 +454,11 @@ constinit uint32_t g_phys_bits = 0;
 constinit uint64_t g_map_top = 0;
 constinit uint64_t g_tramp = 0;           // pagina do trampolim (< 1 MiB); +4 KiB = copia da PML4
 constinit uint8_t* g_slots = nullptr;
-constinit uint64_t g_slot_used = 0;       // bitmap (so a thread 0 mexe)
+constinit gira::SlotPool<NUM_SLOTS> g_slot_pool{};       // bitmap (so a thread 0 mexe)
 constinit uint64_t g_bsp_cr0 = 0, g_bsp_cr4 = 0, g_bsp_xcr0 = 0, g_bsp_pat = 0;
 constinit uint64_t g_img_base = 0, g_img_size = 0;
 constinit volatile uint32_t g_panicking = 0;
+constinit volatile uint32_t g_msr_faults = 0;   // #GP recuperados em RDMSR/WRMSR seguros
 constinit uint32_t g_ap_failed = 0;       // nucleos que nao responderam ao SIPI
 constinit uint32_t g_guards = 0;          // paginas de guarda ativas
 constinit char     g_status[256] = "multitarefa cooperativa (preempcao nao iniciada)";
@@ -400,14 +550,22 @@ void build_idt() {
 void load_cpu_tables(PerCpu& pc) {
     pc.self = &pc;
     pc.gdt[0] = 0;
-    pc.gdt[1] = 0x00AF9A000000FFFFULL;             // codigo 64 bits
-    pc.gdt[2] = 0x00CF92000000FFFFULL;             // dados
+    pc.gdt[1] = 0x00AF9A000000FFFFULL;             // Kernel CS (0x08, DPL=0)
+    pc.gdt[2] = 0x00CF92000000FFFFULL;             // Kernel DS (0x10, DPL=0)
+    pc.gdt[3] = ring3_x86::make_user_data_desc();  // User DS   (0x1B, DPL=3)
+    pc.gdt[4] = ring3_x86::make_user_code_desc();  // User CS   (0x23, DPL=3)
     uint64_t base = reinterpret_cast<uint64_t>(&pc.tss);
     uint64_t lim = sizeof(Tss) - 1;
-    pc.gdt[3] = (lim & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ULL << 40) | (((lim >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
-    pc.gdt[4] = base >> 32;
+    pc.gdt[5] = (lim & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ULL << 40) | (((lim >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
+    pc.gdt[6] = base >> 32;
     memset(&pc.tss, 0, sizeof(pc.tss));
     pc.tss.iomap = sizeof(Tss);
+    // ARCH-01: fallback pre-thread apenas. rsp[0] e a pilha que a CPU usa na
+    // transicao Ring 3 -> Ring 0; apontar para o topo da IST1 aqui so vale
+    // enquanto nenhuma thread existe. Assim que uma thread passa a ser a
+    // atual, set_kernel_stack() aponta rsp[0] para a pilha kernel dela
+    // (stack_hi) — nunca mais para a IST1. ist[0] fica com a IST1.
+    pc.tss.rsp[0] = reinterpret_cast<uint64_t>(pc.ist_top);
     pc.tss.ist[0] = reinterpret_cast<uint64_t>(pc.ist_top);
     struct [[gnu::packed]] { uint16_t lim; uint64_t base; } gdtr{sizeof(pc.gdt) - 1, reinterpret_cast<uint64_t>(pc.gdt)};
     asm volatile("lgdt %0" :: "m"(gdtr) : "memory");
@@ -622,7 +780,7 @@ bool build_page_tables(const BootInfo& bi, uint64_t& note_flags) {
             if (g_gb) { pdpt[i3] = (gib << 30) | PT_P | PT_RW | PT_PS | nx; continue; }
             uint64_t* pd = pool_page();
             pdpt[i3] = reinterpret_cast<uint64_t>(pd) | PT_P | PT_RW;
-            for (uint64_t j = 0; j < 512; ++j) pd[j] = (gib << 30) + (j << 21) | PT_P | PT_RW | PT_PS | nx;
+            for (uint64_t j = 0; j < 512; ++j) pd[j] = ((gib << 30) + (j << 21)) | PT_P | PT_RW | PT_PS | nx;
         }
     }
     g_extra_gib = 0;
@@ -632,7 +790,8 @@ bool build_page_tables(const BootInfo& bi, uint64_t& note_flags) {
     // Codigo de runtime do UEFI continua executavel (ResetSystem, SetVariable).
     for (uint32_t i = 0; i < bi.region_count; ++i) {
         const MemoryRegion& r = bi.regions[i];
-        if (r.efi_type == 5 && g_nx && !set_pages(r.base, r.base + r.pages * PAGE, 0, PT_NX)) { g_pml4 = 0; return false; }
+        // [GIRA-31] W^X estrito: EfiRuntimeServicesCode mapeado como RX (limpa PT_NX e PT_RW)
+        if (r.efi_type == 5 && g_nx && !set_pages(r.base, r.base + r.pages * PAGE, 0, PT_NX | PT_RW)) { g_pml4 = 0; return false; }
     }
     if (!protect_image()) { g_pml4 = 0; g_paging_note = "imagem PE do kernel nao reconhecida"; return false; }
     if (!set_pages(0, PAGE, 0, PT_P)) { g_pml4 = 0; return false; }             // pagina 0 ausente
@@ -656,11 +815,10 @@ void load_page_tables() {
 }
 
 // ------------------------------------------------------------------ pilhas e FPU das threads
-int slot_alloc() {
-    for (int i = 0; i < NUM_SLOTS; ++i) if (!(g_slot_used & (1ULL << i))) { g_slot_used |= 1ULL << i; return i; }
-    return -1;
-}
-void slot_free(int i) { if (i >= 0 && i < NUM_SLOTS) g_slot_used &= ~(1ULL << i); }
+int slot_alloc() { return g_slot_pool.alloc(); }
+void slot_free(int i) { g_slot_pool.free(i); }
+uint32_t slots_free_count() { return static_cast<uint32_t>(g_slot_pool.free_count()); }
+uint64_t slots_exhausted_count() { return g_slot_pool.exhausted(); }
 uint64_t slot_lo(int i) { return reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(i) * SLOT_BYTES + PAGE; }
 uint64_t slot_hi(int i) { return reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(i + 1) * SLOT_BYTES; }
 
@@ -721,6 +879,7 @@ void hex(char* out, size_t n, const char* label, uint64_t v) {
 [[noreturn]] void panic(Frame* f, const char* why, PerCpu& pc) {
     asm volatile("cli");
     if (__atomic_exchange_n(&g_panicking, 1u, __ATOMIC_ACQ_REL)) halt_forever();
+    diaglog::enter_panic();
     if (kt::online_cpus() > 1) send_ipi(0, VEC_STOP | (1u << 14) | (3u << 18));   // para os outros nucleos
     static char text[2048];
     text[0] = '\0';
@@ -729,8 +888,8 @@ void hex(char* out, size_t n, const char* label, uint64_t v) {
     kstd::strcat_safe(text, "PANICO DO NUCLEO - GiraOS Elite\n", N);
     kstd::strcat_safe(text, why, N);
     kstd::strcat_safe(text, ": ", N);
-    kstd::strcat_safe(text, kt::vector_name(static_cast<uint32_t>(f->vec)), N);
-    kstd::strcat_safe(text, " (vetor ", N); kstd::cat_u64(text, f->vec, N);
+    kstd::strcat_safe(text, kt::vector_name(static_cast<uint32_t>(f->vec & kVecRealMask)), N);
+    kstd::strcat_safe(text, " (vetor ", N); kstd::cat_u64(text, f->vec & kVecRealMask, N);
     hex(text, N, ", codigo de erro ", f->err);
     kstd::strcat_safe(text, ")\nCPU ", N); kstd::cat_u64(text, pc.index, N);
     kstd::strcat_safe(text, " (APIC ", N); kstd::cat_u64(text, pc.apic_id, N); kstd::strcat_safe(text, ")", N);
@@ -751,7 +910,7 @@ void hex(char* out, size_t n, const char* label, uint64_t v) {
     hex(text, N, "\nR10 ", f->r10); hex(text, N, " R11 ", f->r11); hex(text, N, " R12 ", f->r12);
     hex(text, N, "\nR13 ", f->r13); hex(text, N, " R14 ", f->r14); hex(text, N, " R15 ", f->r15);
     hex(text, N, "\nImagem do kernel em ", g_img_base);
-    if (f->vec != 8 && (f->rsp & 7) == 0 && mapped(f->rsp) && mapped(f->rsp + 63)) {
+    if ((f->vec & kVecRealMask) != 8 && (f->rsp & 7) == 0 && mapped(f->rsp) && mapped(f->rsp + 63)) {
         kstd::strcat_safe(text, "\nPilha:", N);
         const uint64_t* sp = reinterpret_cast<const uint64_t*>(f->rsp);
         for (int i = 0; i < 8; ++i) hex(text, N, i == 4 ? "\n      " : " ", sp[i]);
@@ -764,18 +923,34 @@ void hex(char* out, size_t n, const char* label, uint64_t v) {
 }
 
 // ------------------------------------------------------------------ despacho
+// ARCH-01: TSS.rsp[0] por thread. A CPU carrega rsp[0] como pilha do kernel
+// em toda transicao Ring 3 -> Ring 0 (interrupcao, excecao, syscall), entao
+// ele precisa ser o topo da pilha kernel da thread atual (stack_hi: pilha do
+// slot, ou a pilha de boot para a thread 0) — e nunca a IST1, que e exclusiva
+// de #DF/#MC (ist[0]). Se rsp[0] == ist[0], uma interrupcao vinda de Ring 3
+// cai na pilha de #DF e uma #DF aninhada nao tem pilha limpa: falha tripla.
+// ist[0] nunca e tocado aqui.
+void set_kernel_stack(PerCpu& pc, const kt::Thread* t) {
+    if (t && t->stack_hi) pc.tss.rsp[0] = t->stack_hi;
+}
+
 uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
     kt::Thread* prev = kt::sys().cpu[pc.index].cur;
     kt::Thread* next = kt::schedule(pc.index, reinterpret_cast<uint64_t>(f), why);
     if (next != prev) {
         pc.release = prev ? &prev->on_cpu : nullptr;
         pc.fpu_cur = next->fpu;
+        set_kernel_stack(pc, next);   // ARCH-01: rsp[0] acompanha a thread atual
     }
     return next->ctx;
 }
 
 uint64_t on_exception(PerCpu& pc, Frame* f) {
-    uint32_t v = static_cast<uint32_t>(f->vec);
+    uint32_t v = static_cast<uint32_t>(f->vec & kVecRealMask);
+    if (v == 13) {   // #GP de RDMSR/WRMSR seguro: MSR inexistente -> retorna 0 ao chamador
+        if (f->rip == reinterpret_cast<uint64_t>(gira_msr_rd_insn)) { f->rip = reinterpret_cast<uint64_t>(gira_msr_rd_fault); __atomic_add_fetch(&g_msr_faults, 1u, __ATOMIC_RELAXED); return reinterpret_cast<uint64_t>(f); }
+        if (f->rip == reinterpret_cast<uint64_t>(gira_msr_wr_insn)) { f->rip = reinterpret_cast<uint64_t>(gira_msr_wr_fault); __atomic_add_fetch(&g_msr_faults, 1u, __ATOMIC_RELAXED); return reinterpret_cast<uint64_t>(f); }
+    }
     if (pc.depth > 1) panic(f, "excecao dentro do tratador de interrupcao", pc);
     if (v == 18) panic(f, "erro de hardware", pc);                 // #MC
     uint64_t addr = (v == 14 || v == 8) ? rd_cr2() : 0;
@@ -788,7 +963,7 @@ uint64_t on_exception(PerCpu& pc, Frame* f) {
 
 extern "C" uint64_t gira_isr_dispatch(Frame* f) {
     PerCpu& pc = this_pc();
-    uint32_t v = static_cast<uint32_t>(f->vec);
+    uint32_t v = static_cast<uint32_t>(f->vec & kVecRealMask);
     ++pc.depth;
     uint64_t r = reinterpret_cast<uint64_t>(f);
     if (v == VEC_TIMER) { lapic_eoi(); r = kt::available() ? resched(pc, f, kt::Why::TICK) : r; }
@@ -814,7 +989,16 @@ extern "C" [[noreturn]] void gira_thread_start(kt::Thread* t) {
 }
 
 namespace {
-void idle_loop(void*) { for (;;) asm volatile("sti; hlt"); }
+uint32_t arch_this_cpu();
+uint32_t g_pm_gen[64]{};
+void idle_loop(void*) {
+    for (;;) {
+        // aplica a configuracao de "desempenho" neste nucleo (POWER_CTL/CLOCK_MODULATION sao por nucleo)
+        const uint32_t me = arch_this_cpu();
+        if (me < 64) intelpm::manager().apply_local(&g_pm_gen[me]);
+        asm volatile("sti; hlt");
+    }
+}
 
 uint64_t arch_now() { return hal::read_ticks(); }
 uint64_t arch_irq_save() { uint64_t f; asm volatile("pushfq; popq %0; cli" : "=r"(f) :: "memory"); return f; }
@@ -905,6 +1089,11 @@ void start_aps(const BootInfo& bi, uint32_t bsp_id) {
         }
         ++idx;
     }
+    // [GIRA-31] Revoga permissao executavel/gravavel da pagina de trampolim apos boot dos APs (W^X)
+    if (g_tramp) {
+        set_pages(g_tramp, g_tramp + PAGE, g_nx ? PT_NX : 0, PT_RW);
+        wr_cr3(g_pml4);
+    }
 }
 } // namespace
 
@@ -916,6 +1105,9 @@ extern "C" [[noreturn]] void gira_ap_main(uint64_t idx) {
     wrmsr(0x277, g_bsp_pat);
     wr_cr3(g_pml4);
     load_cpu_tables(pc);
+    // ARCH-01: a ociosa deste nucleo ja e a thread atual (start_aps); rsp[0]
+    // e a pilha kernel dela, nao a IST1.
+    set_kernel_stack(pc, kt::sys().cpu[idx].cur);
     if (g_x2apic && !(rdmsr(0x1B) & (1ULL << 10))) wrmsr(0x1B, rdmsr(0x1B) | (1ULL << 11) | (1ULL << 10));
     lapic_enable();
     timer_start();
@@ -923,6 +1115,39 @@ extern "C" [[noreturn]] void gira_ap_main(uint64_t idx) {
     idle_loop(nullptr);
     halt_forever();
 }
+
+namespace {
+bool pm_rd(uint32_t m, uint64_t& v) { return gira_msr_read(m, &v) != 0; }
+bool pm_wr(uint32_t m, uint64_t v) { return gira_msr_write(m, v) != 0; }
+uint64_t pm_now_us() { const uint64_t tps = hal::ticks_per_second(); return tps ? hal::read_ticks() / (tps / 1000000 ? tps / 1000000 : 1) : 0; }
+void pm_num(uint64_t v, char* t, int base) {
+    char r[24]; int n = 0;
+    do { const int x = static_cast<int>(v % static_cast<uint64_t>(base)); r[n++] = static_cast<char>(x < 10 ? '0' + x : 'A' + x - 10); v /= static_cast<uint64_t>(base); } while (v && n < 23);
+    for (int i = 0; i < n; ++i) t[i] = r[n - 1 - i];
+    t[n] = 0;
+}
+void probe_intel_pm() {
+    uint32_t a, b, c, d;
+    cpuid(0, 0, a, b, c, d);
+    const bool intel = b == 0x756E6547u && d == 0x49656E69u && c == 0x6C65746Eu;   // "GenuineIntel"
+    cpuid(1, 0, a, b, c, d);
+    uint32_t fam = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
+    if (fam == 6 || fam == 15) model |= ((a >> 16) & 0xF) << 4;
+    if (fam == 15) fam += (a >> 20) & 0xFF;
+    const bool hv = (c >> 31) & 1, msr = (d >> 5) & 1;
+    intelpm::Manager& m = intelpm::manager();
+    m.set_ops(intelpm::Ops{pm_rd, pm_wr, pm_now_us});
+    const bool ok = m.probe(intel, hv, msr, fam, model, a & 0xF);
+    hal::serial_write("[desempenho] CPU familia ");
+    char t[64]; pm_num(fam, t, 10); hal::serial_write(t);
+    hal::serial_write(" modelo 0x"); pm_num(model, t, 16); hal::serial_write(t);
+    hal::serial_write(ok ? " suportada (" : " nao suportada: ");
+    hal::serial_write(ok ? m.cpu().gen : m.cpu().why);
+    hal::serial_write(ok ? "); BD PROCHOT do firmware = " : "\n");
+    if (ok) { hal::serial_write((m.fw_power_ctl() & 1) ? "ligado\n" : "desligado\n"); }
+    if (g_msr_faults) { hal::serial_write("[desempenho] AVISO: MSR inexistente (#GP recuperado) x"); pm_num(g_msr_faults, t, 10); hal::serial_write(t); hal::serial_write("\n"); }
+}
+} // namespace
 
 namespace hal {
 bool threads_start(const BootInfo& bi) {
@@ -967,6 +1192,7 @@ bool threads_start(const BootInfo& bi) {
     pc.ist_top = static_cast<uint8_t*>(ist) + IST_BYTES;
     pc.index = 0;
     load_cpu_tables(pc);
+    probe_intel_pm();   // IDT propria ativa: #GP de MSR agora e recuperavel
 
     // LAPIC
     uint64_t apic_base = rdmsr(0x1B);
@@ -986,6 +1212,8 @@ bool threads_start(const BootInfo& bi) {
     s.arch.now = arch_now;
     s.arch.irq_save = arch_irq_save;
     s.arch.irq_restore = arch_irq_restore;
+    auto arch_in_isr = +[]() -> bool { return this_pc().depth > 0; };
+    gira::register_irq_hooks(arch_irq_save, arch_irq_restore, arch_in_isr, true);
     s.arch.yield = arch_yield;
     s.arch.this_cpu = arch_this_cpu;
     kt::Thread* t0;
@@ -1014,6 +1242,7 @@ bool threads_start(const BootInfo& bi) {
         s.window_start = now;
     }
     pc.fpu_cur = t0->fpu;
+    set_kernel_stack(pc, t0);   // ARCH-01: a thread 0 ja e a atual; rsp[0] e a pilha de boot
     s.running = true;
     timer_start();
     asm volatile("sti" ::: "memory");
@@ -1105,7 +1334,21 @@ void idle() {
     else asm volatile("pause");
 }
 
-const char* kernel_status() { return g_status; }
+const char* kernel_status() {
+    static char buf[320];
+    kstd::strcpy_safe(buf, g_status, sizeof(buf));
+    char tmp[32];
+    kstd::strcat_safe(buf, " | slots=", sizeof(buf));
+    kstd::u64_to_str(slots_free_count(), tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    kstd::strcat_safe(buf, "/", sizeof(buf));
+    kstd::u64_to_str(NUM_SLOTS, tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    kstd::strcat_safe(buf, " exh=", sizeof(buf));
+    kstd::u64_to_str(slots_exhausted_count(), tmp);
+    kstd::strcat_safe(buf, tmp, sizeof(buf));
+    return buf;
+}
 } // namespace hal
 #endif
 

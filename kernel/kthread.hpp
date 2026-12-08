@@ -1,5 +1,6 @@
 #pragma once
 #include "../include/types.hpp"
+#include "spinlock.hpp"
 
 // GiraOS Elite v1.3 — threads de kernel preemptivas (nucleo portavel).
 //
@@ -35,8 +36,8 @@ constexpr int MAX_CPUS    = 16;
 enum class St : uint8_t { FREE = 0, READY, RUNNING, SLEEPING, PAUSED, DEAD, FAULTED };
 enum Prio : uint8_t { P_IDLE = 0, P_NORMAL = 1, P_HIGH = 2 };
 
-struct Thread {
-    volatile int32_t on_cpu;   // CPU em que esta (ou da qual ainda nao saiu); -1 = nenhuma
+struct alignas(64) Thread { // [T-28] evita false sharing entre CPUs a 1 kHz
+    int32_t   on_cpu;   // CPU em que esta (ou da qual ainda nao saiu); -1 = nenhuma
     uint32_t  id;
     St        st;
     uint8_t   prio;
@@ -66,7 +67,7 @@ struct Thread {
     char      name[24];
 };
 
-struct Cpu {
+struct alignas(64) Cpu {
     uint32_t index;
     uint32_t apic_id;
     volatile uint32_t online;
@@ -79,21 +80,7 @@ struct Cpu {
     uint32_t busy_pct_x10;    // ultima janela (100% - ocioso)
 };
 
-struct Spin {
-    volatile uint32_t v = 0;
-    void lock() {
-        while (__atomic_exchange_n(&v, 1u, __ATOMIC_ACQUIRE)) {
-            while (__atomic_load_n(&v, __ATOMIC_RELAXED)) {
-#if defined(__x86_64__)
-                asm volatile("pause");
-#elif defined(__aarch64__)
-                asm volatile("yield");
-#endif
-            }
-        }
-    }
-    void unlock() { __atomic_store_n(&v, 0u, __ATOMIC_RELEASE); }
-};
+using Spin = gira::Spinlock;
 
 // Ganchos da arquitetura (definidos por quem chama init()).
 struct Arch {
@@ -105,7 +92,7 @@ struct Arch {
 };
 
 struct System {
-    Spin     lock{};
+    alignas(64) Spin lock{};
     Arch     arch{};
     bool     running = false;     // preempcao ativa
     uint32_t ncpu = 1;
@@ -130,6 +117,8 @@ struct Guard {
     uint64_t flags;
     Guard() : flags(sys().arch.irq_save ? sys().arch.irq_save() : 0) { sys().lock.lock(); }
     ~Guard() { sys().lock.unlock(); if (sys().arch.irq_restore) sys().arch.irq_restore(flags); }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
 };
 
 inline Thread* by_id(uint32_t id) {
@@ -146,7 +135,7 @@ inline Thread* alloc_locked(const char* name, uint8_t prio, int8_t pin) {
     for (auto& t : s.th) {
         if (t.st != St::FREE) continue;
         memset(&t, 0, sizeof(t));
-        t.on_cpu = -1;
+        __atomic_store_n(&t.on_cpu, -1, __ATOMIC_RELEASE);
         t.id = s.next_id++;
         if (s.next_id == 0) s.next_id = 1;
         t.prio = prio;
@@ -168,7 +157,7 @@ inline Thread* alloc_locked(const char* name, uint8_t prio, int8_t pin) {
 // -smp 1 e dois "laco"; teste em tests/kthread_tests.hpp).
 inline bool eligible(const Thread& t, uint32_t c, const Thread* cur) {
     if (t.st != St::READY || t.prio == P_IDLE) return false;              // ociosas so como ultimo recurso
-    if (t.on_cpu != -1 && &t != cur) return false;                        // ainda saindo de outra CPU
+    if (__atomic_load_n(&t.on_cpu, __ATOMIC_ACQUIRE) != -1 && &t != cur) return false;                        // ainda saindo de outra CPU
     return t.pin < 0 || static_cast<uint32_t>(t.pin) == c;
 }
 
@@ -237,7 +226,7 @@ inline Thread* schedule(uint32_t c, uint64_t saved_ctx, Why why) {
         ++next->switches;
     }
     next->st = St::RUNNING;
-    next->on_cpu = static_cast<int32_t>(c);
+    __atomic_store_n(&next->on_cpu, static_cast<int32_t>(c), __ATOMIC_RELEASE);
     next->last_cpu = static_cast<int32_t>(c);
     next->run_start = now;
     cpu.cur = next;
@@ -335,7 +324,7 @@ inline void make_ready(Thread* t, bool start_paused) {
 
 // A thread terminou ou falhou e ja saiu de todas as CPUs? (pronta para o reap)
 inline bool gone(const Thread& t) {
-    return (t.st == St::DEAD || t.st == St::FAULTED) && t.on_cpu == -1;
+    return (t.st == St::DEAD || t.st == St::FAULTED) && __atomic_load_n(&t.on_cpu, __ATOMIC_ACQUIRE) == -1;
 }
 
 inline bool is_gone(uint32_t id) {

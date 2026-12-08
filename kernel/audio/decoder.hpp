@@ -125,11 +125,19 @@ protected:
         pend_.size = static_cast<size_t>(frames) * out_ch_;
         return true;
     }
+    static int16_t safe_float_to_i16(double f) {
+        // NaN (f != f) ou +/-Inf (f - f != 0) viram silencio seguro (sem UB de float-cast-overflow).
+        if (!(f == f) || (f - f) != 0.0) return 0;
+        if (f >= 1.0) return 32767;
+        if (f <= -1.0) return -32768;
+        double s = f * 32768.0;
+        return kmath::clip16(static_cast<int32_t>(s >= 0.0 ? s + 0.5 : s - 0.5));
+    }
     bool push_planar_float(float* const* chans, int frames) {
         if (!pend_.reserve(static_cast<size_t>(frames) * out_ch_)) return fail("sem memoria");
         int16_t* o = pend_.data;
         for (int i = 0; i < frames; ++i)
-            for (uint32_t c = 0; c < out_ch_; ++c) *o++ = kmath::clip16f(chans[c][i]);
+            for (uint32_t c = 0; c < out_ch_; ++c) *o++ = safe_float_to_i16(static_cast<double>(chans[c][i]));
         pend_frames_ = frames;
         pend_pos_ = 0;
         pend_.size = static_cast<size_t>(frames) * out_ch_;
@@ -212,7 +220,10 @@ class WavDecoder : public Decoder {
 public:
     bool open(const uint8_t* d, size_t n) override {
         d_ = d; n_ = n;
-        if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) return fail("nao e RIFF/WAVE");
+        data_ = 0; data_len_ = 0; fmt_ = 0; block_ = 0; frame_ = 0;
+        rate_ = 0; src_ch_ = 0; out_ch_ = 0; bits_ = 0; kbps_ = 0; total_ = 0;
+        err_ = nullptr; meta_ = Meta{}; reset_pending();
+        if (!d || n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) return fail("nao e RIFF/WAVE");
         bool have_fmt = false;
         for (size_t p = 12; p + 8 <= n;) {
             uint32_t sz = rd32(d + p + 4);
@@ -232,21 +243,26 @@ public:
             } else if (!memcmp(d + p, "LIST", 4) && sz >= 4 && avail >= sz && !memcmp(c, "INFO", 4)) {
                 for (size_t q = 4; q + 8 <= sz;) {
                     uint32_t isz = rd32(c + q + 4);
-                    if (q + 8 + isz > sz) break;
+                    if (isz > sz - q - 8) break;
                     if (!memcmp(c + q, "INAM", 4)) copy_tag(meta_.title, sizeof(meta_.title), c + q + 8, isz);
                     if (!memcmp(c + q, "IART", 4)) copy_tag(meta_.artist, sizeof(meta_.artist), c + q + 8, isz);
                     if (!memcmp(c + q, "IPRD", 4)) copy_tag(meta_.album, sizeof(meta_.album), c + q + 8, isz);
-                    q += 8 + isz + (isz & 1);
+                    size_t istep = 8 + static_cast<size_t>(isz) + static_cast<size_t>(isz & 1);
+                    if (istep > sz - q) break;
+                    q += istep;
                 }
             }
             // em 64 bits: com sz perto de 4 GiB a soma em 32 bits dava zero e o laco nao andava
-            p += 8 + static_cast<size_t>(sz) + (sz & 1);
+            size_t step = 8 + static_cast<size_t>(sz) + static_cast<size_t>(sz & 1);
+            if (step > n - p) break;
+            p += step;
         }
-        if (!have_fmt || !data_) return fail("faltam chunks fmt/data");
+        if (!have_fmt || !data_ || data_ > n_ || data_len_ > n_ - data_) return fail("faltam chunks fmt/data");
         bool pcm = fmt_ == 1 && (bits_ == 8 || bits_ == 16 || bits_ == 24 || bits_ == 32);
         bool flt = fmt_ == 3 && (bits_ == 32 || bits_ == 64);
         if (!pcm && !flt) return fail("codificacao WAV nao suportada (use PCM ou float)");
-        if (src_ch_ == 0 || src_ch_ > 8 || rate_ == 0 || block_ != src_ch_ * (bits_ / 8)) return fail("cabecalho fmt invalido");
+        if (src_ch_ == 0 || src_ch_ > 8 || rate_ == 0 || rate_ > 384000 || block_ == 0 || block_ != src_ch_ * (bits_ / 8))
+            return fail("cabecalho fmt invalido");
         out_ch_ = src_ch_ > 2 ? 2 : src_ch_;
         total_ = data_len_ / block_;
         kbps_ = static_cast<uint32_t>(static_cast<uint64_t>(rate_) * block_ * 8 / 1000);
@@ -265,19 +281,28 @@ protected:
         int16_t* o = pend_.data;
         uint32_t bps = bits_ / 8;
         for (int i = 0; i < frames; ++i) {
-            const uint8_t* fr = d_ + data_ + (frame_ + i) * block_;
+            uint64_t off = (frame_ + static_cast<uint64_t>(i)) * static_cast<uint64_t>(block_);
+            if (off + block_ > data_len_) break;
+            const uint8_t* fr = d_ + data_ + static_cast<size_t>(off);
             int32_t acc[2] = {0, 0};
             for (uint32_t c = 0; c < src_ch_; ++c) {
-                const uint8_t* s = fr + c * bps;
-                int32_t v;
+                const uint8_t* s = fr + static_cast<size_t>(c) * bps;
+                int32_t v = 0;
                 if (fmt_ == 3) {
-                    double f;
-                    if (bits_ == 32) { float x; memcpy(&x, s, 4); f = x; } else memcpy(&f, s, 8);
-                    v = kmath::clip16f(static_cast<float>(f));
+                    if (bits_ == 32) {
+                        float x; memcpy(&x, s, 4);
+                        v = safe_float_to_i16(static_cast<double>(x));
+                    } else if (bits_ == 64) {
+                        double f; memcpy(&f, s, 8);
+                        v = safe_float_to_i16(f);
+                    } else {
+                        v = 0; // bits invalidos -> silencio seguro
+                    }
                 } else if (bits_ == 8) v = (static_cast<int32_t>(s[0]) - 128) << 8;
                 else if (bits_ == 16) v = static_cast<int16_t>(rd16(s));
                 else if (bits_ == 24) v = static_cast<int32_t>((static_cast<uint32_t>(s[0]) << 8) | (static_cast<uint32_t>(s[1]) << 16) | (static_cast<uint32_t>(s[2]) << 24)) >> 16;
-                else v = static_cast<int32_t>(rd32(s)) >> 16;
+                else if (bits_ == 32) v = static_cast<int32_t>(rd32(s)) >> 16;
+                else v = 0; // bits invalidos -> silencio seguro
                 acc[out_ch_ == 2 ? (c & 1) : 0] += v;
             }
             uint32_t per = src_ch_ > 2 ? (src_ch_ + 1) / 2 : 1;
