@@ -273,7 +273,7 @@ void test_v112_showcase(Sim& s) {
     key(Key::F9);
     settle();
     bool tr0 = kernel_settings().transparency;
-    key(Key::TAB); key(Key::TAB); key(Key::TAB);   // foco no 3o mosaico (Transparencia)
+    key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB);   // foco no 6o mosaico (Transparencia; na v2.2 era o 3o — Bluetooth e Nao perturbe entraram antes dele)
     settle();
     shot(s, "v112_central_foco_teclado");
     key(Key::ENTER);

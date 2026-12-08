@@ -260,7 +260,16 @@ void test_v113_showcase(Sim& s) {
     }
     printf("    [diag] MP4 %ux%u, %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
            vw, vh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
-    CHECK(is_mp4 && vw == 682 && vh == 384 && vframes >= 15 && bad == 0, "v1.13 MP4: 1366x768 vira 682x384 H.264 e todos os quadros decodificam no leitor do GiraOS");
+    // Dimensoes esperadas pela mesma regra do gravador (ui/screen_rec.hpp):
+    // s = teto(max(L,A)/960), saida (L/s, A/s) com lados pares. 1366x768 vira
+    // 682x384, mas a vitrine roda a 1280x720 e vira 640x360 — o teste fixava
+    // 682x384 e reprovava em qualquer tela que nao fosse 1366x768.
+    int32_t rw = g.width(), rh = g.height();
+    int32_t rm = rw > rh ? rw : rh;
+    int32_t rs = (rm + 959) / 960;
+    if (rs < 1) rs = 1;
+    int32_t ew = (rw / rs) & ~1, eh = (rh / rs) & ~1;
+    CHECK(is_mp4 && vw == static_cast<uint32_t>(ew) && vh == static_cast<uint32_t>(eh) && vframes >= 15 && bad == 0, "v1.13 MP4: tela vira H.264 reduzido por media de caixa e todos os quadros decodificam no leitor do GiraOS");
     CHECK(arate == 48000 && vdur > 2.2 && vdur < 4.5 && kmath::fabs(adur - vdur) < 0.2 && cap > 24000, "v1.13 MP4: faixa FLAC 48 kHz com o som do sistema, sincronizada com o video (|dA-dV| < 0,2 s)");
 
     // --- gravacao de area (Win+Shift+R)

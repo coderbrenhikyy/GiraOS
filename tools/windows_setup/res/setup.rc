@@ -1,5 +1,5 @@
 #include <winres.h>
-APP ICON "giraos.ico"
+// Sem icone proprio: giraos.ico nao existe na arvore; o Setup usa IDI_APPLICATION (setup.cpp).
 1 RT_MANIFEST "setup.manifest"
 GIRAOS_EFI RCDATA "../../../build/x86_64/EFI/BOOT/BOOTX64.EFI"
 1 VERSIONINFO

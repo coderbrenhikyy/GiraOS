@@ -66,7 +66,11 @@ def run_x64_v15():
         "--res", "1280x800",
         "--extra", "-netdev user,id=e0 -device e1000,netdev=e0",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    # Timeout do harness com folga sobre o pior caso do roteiro (2 esperas
+    # `serial` de ate 120 s + ~14 s de waits = ~254 s); 300 ja cobria, mas
+    # deixava so ~46 s de margem para um boot lento no TCG. 480 uniformiza
+    # com o v14 e iguala o guarda interno do qemu_run.py (timeout*4 = 480 s).
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "x86_64_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""

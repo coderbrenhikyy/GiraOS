@@ -2280,7 +2280,11 @@ int showcase(Sim& s) {
     CHECK(has_c(d.browser().title(), "Servidor n"), "dominio inexistente: pagina de erro");
     d.browser().type_address("servidor.giraos.test/sobre");
     for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
-    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre"), "endereco digitado sem http:// recebe o esquema");
+    // O Navegador usa https:// por padrao desde a v2.6/HTTPS (ui/apps/app_browser.hpp:
+    // submit_address poe "https://" salvo "localhost"); o teste fixava "http://",
+    // que era o padrao da v2.2. A intencao do CHECK e "endereco sem esquema recebe
+    // um esquema" — o esquema agora e https.
+    CHECK(kstd::streq(d.browser().url(), "https://servidor.giraos.test/sobre"), "endereco digitado sem esquema recebe https:// (padrao do Navegador)");
     d.browser().navigate("gira://inicio", true);
     settle();
     shot(s, "v18_navegador_inicio");
@@ -2660,6 +2664,11 @@ int showcase(Sim& s) {
     shot(s, "v35_snap_lado_a_lado");
     {
         Rect mx = d.hit_rect(Hit::WIN_MAX, WIN_TERMINAL);
+        // O banner "Gravacao de tela" do teste v1.13 (logo acima) ainda esta na
+        // tela quando este bloco comeca: ele vive 3,6 s e cobre o botao verde
+        // (o hover cai em NOTIF, nao em WIN_MAX). Esperar ele expirar antes
+        // de mirar o botao, senao o flyout nunca arma.
+        run_ms(4000);
         if (!mx.empty()) { move_to(s, mx.x + mx.w / 2, mx.y + mx.h / 2); run_ms(800); }
         CHECK(d.popup() == Popup::SNAP, "segurar o mouse no botao verde mostra os Layouts de Snap");
         settle();

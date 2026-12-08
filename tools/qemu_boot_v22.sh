@@ -92,12 +92,19 @@ check_efi() {
 # --- roteiro: boot ate a sessao grafica + reimpressao do status -----------
 # `sys` reimprime o status do kernel (W^X + guardas) na serial; a linha
 # do boot ja basta para o verificador, o `sys` e redundancia.
+# `send` digita na janela em foco: sem abrir o terminal antes (F4), as
+# teclas caem na area de trabalho — onde "sys" nao executa (na area de
+# trabalho, letras nao fazem nada e Enter foca o Explorador) — e o `sys`
+# nunca chega ao shell. F4 foca o Terminal primeiro (mesmo padrao dos
+# roteiros v14/v15/v17, que fazem `key f4` antes de `send`).
 roteiro() {
     local out="$1"
     cat > "$out" <<'ROTEIRO'
 serial Tela: bloqueio
 key ret
 serial Tela: sessao iniciada
+wait 2
+key f4
 wait 2
 send sys
 wait 2

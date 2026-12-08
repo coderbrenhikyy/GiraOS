@@ -123,7 +123,10 @@ def run_x64_e1000_and_drivers():
             "--res", "1280x800",
             "--extra", "-netdev user,id=e0 -device e1000,netdev=e0",
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        # Timeout do harness >= pior caso do roteiro: 3 esperas `serial` de
+        # ate 120 s cada (Rede: IPv4, bloqueio, sessao) + ~25 s de waits =
+        # ~385 s. Com 300 o harness matava a run antes do roteiro terminar.
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
         print(r.stdout[-1200:])
         log = open(os.path.join(out, "x86_64_serial.log"), errors="replace").read().replace("\r", "")
     finally:
@@ -178,7 +181,10 @@ def run_armv7_boot():
         "--res", "1024x768",
         "--cfg", "modo=firmware;teclado=us",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    # Uniformiza com o x86_64 (480): o pior caso aqui e ~251 s (2 esperas
+    # `serial` de 120 s + waits) e ja cabia em 300, mas 480 da margem para
+    # um boot lento no TCG e iguala o guarda interno do qemu_run.py (480 s).
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "armv7_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""

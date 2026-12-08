@@ -304,6 +304,20 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     Font bold = F(Type::body_bold);
     bool narrow = sw() * 100 / ui_pct_ < 900;
     x = g.text(x, g.vcenter(bar, bold), app, fg, bold, sw() / 3) + px(14);
+    // Menus do aplicativo (Arquivo/Editar/Exibir/Janela/Ajuda) — restaurado da v2.2
+    // (b5631ab): a Fase 2 redesenhou a barra e perdeu o desenho e o registro dos
+    // hot rects Hit::MENUBAR_MENU; sem eles o clique no menu nunca chega ao
+    // handler (desktop_impl.hpp:1740) e o showcase ("menu Arquivo da barra
+    // global") reprova sempre, no CI inclusive.
+    static constexpr const char* MENUS[5] = {"Arquivo", "Editar", "Exibir", "Janela", "Ajuda"};
+    for (int i = 0; i < 5 && !narrow; ++i) {
+        int32_t w = g.text_width(MENUS[i], bf) + px(18);
+        Rect mr = {x, px(3), w, MB() - px(6)};
+        bool hv = ui_.hot(mr, Hit::MENUBAR_MENU, i);
+        if ((popup_ == Popup::APP_MENU && menu_open_ == i) || hv) g.fill_round(mr, px(5), theme_.hover);
+        g.text_center(mr, MENUS[i], fg, bf);
+        x += w;
+    }
     // direita: relogio, central de controle, busca, volume, rede, bateria/energia, metricas
     wallclock::DateTime dt = Shell::now_local(*info_, *settings_, stats_->uptime_sec);
     static constexpr const char* WD[7] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};

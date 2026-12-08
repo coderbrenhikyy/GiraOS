@@ -2716,7 +2716,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ gcc clang lld lld-18 llvm ffmpeg zip dosfstools python3 python3-pil python3-numpy python3-cryptography nodejs
+            g++ gcc clang lld lld-18 llvm ffmpeg zip dosfstools python3 python3-pil python3-numpy python3-cryptography nodejs fdisk
 
       - name: Generate real media, binary & reference fixtures
         run: |
@@ -2747,12 +2747,195 @@ jobs:
           echo "=== Installer & FAT32 audit (23 scenarios, ASan + UBSan) ==="
           g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/installer_audit.cpp tests/audit_bridge.cpp build/host/hal_host.o build/host/sock_bridge.o -o build/host/installer_audit
           mkdir -p audit_out && ./build/host/installer_audit
-          for img in audit_out/*.img; do
-            if [ -f "$img" ]; then
-              echo "fsck.fat -n -v: $img"
-              fsck.fat -n -v "$img" || exit 1
+          # Validacao independente das imagens FAT do installer_audit.
+          #
+          # RESTAURADO do commit b5631ab (main v2.2): o bloco foi perdido na migracao
+          # v4.4 -> Fase 2, que trouxe de volta o loop ingenuo `fsck.fat -n audit_out/*.img`
+          # — o mesmo bug reapareceu na run 48015976218 (head 24cf916c).
+          #
+          # POR QUE NAO `fsck.fat -n audit_out/*.img` DIRETO (bug das runs 47710655782 e 48015976218):
+          # os .img do installer_audit sao IMAGENS DE DISCO INTEIRO (GPT/MBR +
+          # particoes), nao volumes FAT. O fsck.fat le o setor 0 (MBR/GPT) como se
+          # fosse um boot sector FAT e falha com "Logical sector size is zero".
+          # O alvo do fsck tem que ser a PARTICAO, nao o disco.
+          #
+          # LOGICA (sem loop device; so sfdisk + dd + fsck.fat + python3):
+          #   - imagem com GPT (ou MBR com particoes): extrai cada particao com dd
+          #     (offset = setor inicial x tamanho do setor) e roda fsck.fat -n no
+          #     arquivo extraido, mas SOMENTE se a particao for FAT (BPB valido).
+          #   - imagem sem tabela de particoes mas com BPB FAT valido no setor 0
+          #     (volume FAT cru: T2/T4/T5/T5b/T5c/T6/T13/T14): fsck no arquivo inteiro.
+          #   - imagem sem GPT e sem BPB FAT: sem alvo FAT; pula com motivo impresso
+          #     (T1/T7/T8/T12 — ver lista abaixo). Nao e falha: esses cenarios nunca
+          #     escrevem um sistema de arquivos no disco.
+          #   - falha de verdade (exit 1) se: nao houver nenhuma imagem; nenhuma
+          #     particao/volume FAT for validado; ou qualquer alvo esperado-valido
+          #     reprovar no fsck.
+          #
+          # ALLOWLIST (imagens INTENCIONALMENTE inconsistentes — nao fingir que sao validas):
+          #   - t5_overwrite.img (T5): queda de energia simulada no meio de uma
+          #     sobrescrita (FlakyCtx corta as escritas apos 3 setores). O fsck
+          #     reprova com "Reclaimed 46 unused clusters": cadeias alocadas pela
+          #     escrita interrompida ficaram orfas. Isso e o estado esperado
+          #     pos-queda de um FAT sem journal — o proprio fsck as recuperaria —
+          #     e o criterio do T5 (o arquivo original sobrevive intacto) passa no
+          #     audit. O fsck continua sendo executado e o resultado impresso; so
+          #     nao reprova o job. Se o motivo da reprova mudar, revisar aqui.
+          #
+          # IMAGENS SEM ALVO FAT (puladas, com motivo; nao e falha):
+          #   - t1_stub.img / t1_omnifs.img (T1): instalacao recusada antes de gravar
+          #     (sem payload EFI valido); disco fica todo zero.
+          #   - t7_usb.img / t7_nvme.img (T7): discos criados so para scan_disks();
+          #     nunca formatados nem escritos.
+          #   - t8_4kn.img (T8): instalacao recusada (setor de 4096 B nao suportado);
+          #     disco fica todo zero.
+          #   - t12_cache.img (T12): so escritas cruas de setores (LBA 10 e 100);
+          #     nunca houve formatacao nem volume FAT.
+          #
+          set -u
+          DIR="audit_out"
+          FSCK="${FSCK:-fsck.fat}"
+          SFDISK="${SFDISK:-sfdisk}"
+
+          # --- helpers ---------------------------------------------------------------
+          # is_fat <arquivo>: exit 0 se o setor 0 tem BPB FAT valido (FAT12/16/32).
+          # (python3 -c com string multilinha: funciona tambem embutido no YAML do
+          # workflow, onde heredoc <<'EOF' quebraria por causa da indentacao.)
+          is_fat() {
+            python3 -c '
+          import struct, sys
+          try:
+              with open(sys.argv[1], "rb") as f: sec = f.read(512)
+          except OSError:
+              sys.exit(1)
+          if len(sec) < 512 or sec[510] != 0x55 or sec[511] != 0xAA: sys.exit(1)
+          if sec[0] not in (0xEB, 0xE9): sys.exit(1)
+          bps = struct.unpack_from("<H", sec, 11)[0]
+          if bps not in (512, 1024, 2048, 4096): sys.exit(1)
+          sys.exit(0 if (sec[82:90] == b"FAT32   " or sec[54:62] in (b"FAT16   ", b"FAT12   ")) else 1)
+          ' "$1"
+          }
+
+          # list_parts <imagem>: imprime "start size" por particao (uma por linha),
+          # usando sfdisk --json. Imprime nada e retorna 1 se nao houver tabela GPT/MBR.
+          list_parts() {
+            "$SFDISK" --json "$1" 2>/dev/null | python3 -c '
+          import json, sys
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              sys.exit(1)
+          pt = d.get("partitiontable", {})
+          parts = pt.get("partitions") or []
+          ss = pt.get("sectorsize") or 512
+          for p in parts:
+              print(p["start"], p["size"], ss)
+          ' || return 1
+          }
+
+          # --- corpo -----------------------------------------------------------------
+          shopt -s nullglob
+          imgs=("$DIR"/*.img)
+          if [[ ${#imgs[@]} -eq 0 ]]; then
+            echo "ERRO: nenhuma imagem .img em $DIR/" >&2
+            exit 1
+          fi
+
+          # Allowlist de imagens intencionalmente inconsistentes (ver cabecalho).
+          allowlisted() { [[ "$1" == "t5_overwrite.img" ]]; }
+
+          # Imagens que NAO produzem alvo FAT por construcao (ver cabecalho). Qualquer
+          # OUTRA imagem que nao produza nenhum alvo FAT reprova o job: isso fecha a
+          # brecha de um formatador quebrado passar batido (ex.: BPB destruido faria
+          # o is_fat() falhar e a imagem seria "pulada" em silencio). Fail-closed.
+          known_nofs() {
+            case "$1" in
+              t1_stub.img|t1_omnifs.img|t7_usb.img|t7_nvme.img|t8_4kn.img|t12_cache.img) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          tmpdir="$(TMPDIR="${TMPDIR:-$DIR}" mktemp -d)"
+          # NOTA: a extracao NAO pode ir para /tmp do runner se ele for pequeno
+          # (particoes de ate ~200 MiB); por padrao extrai dentro de $DIR (que o
+          # trap abaixo remove) e respeita TMPDIR se o chamador o definir.
+          trap 'rm -rf "$tmpdir"' EXIT
+          validated=0
+          failed=0
+
+          for img in "${imgs[@]}"; do
+            base="$(basename "$img")"
+            echo "== $img =="
+            before=$validated
+            # 1) particoes (GPT ou MBR real). sfdisk --json numa FAT crua devolve
+            #    label "dos" SEM particoes; numa imagem em branco falha — ambos os
+            #    casos caem no passo 2.
+            nparts=0
+            while read -r start size ss; do
+              [[ -z "$start" ]] && continue
+              nparts=$((nparts + 1))
+              part="$tmpdir/part-$nparts.bin"
+              echo "  particao $nparts: LBA $start, $size setores de $ss bytes"
+              if ! dd "if=$img" "of=$part" "bs=$ss" "skip=$start" "count=$size" status=none; then
+                echo "  ERRO: dd falhou ao extrair a particao $nparts de $img" >&2
+                failed=1
+                continue
+              fi
+              if ! is_fat "$part"; then
+                echo "  particao $nparts nao e FAT (sem BPB valido); pulada"
+                rm -f "$part"
+                continue
+              fi
+              echo "  fsck.fat -n na particao $nparts (extraida)"
+              validated=$((validated + 1))
+              if "$FSCK" -n "$part"; then
+                echo "  [OK] $img particao $nparts"
+              elif allowlisted "$base"; then
+                echo "  [ALLOWLIST] $img particao $nparts reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
+              else
+                echo "  [FALHA] $img particao $nparts reprovou no fsck.fat" >&2
+                failed=1
+              fi
+              rm -f "$part"
+            done < <(list_parts "$img" || true)
+
+            # 2) sem particoes: volume FAT cru no arquivo inteiro, ou sem alvo FAT.
+            if [[ "$nparts" -eq 0 ]]; then
+              if is_fat "$img"; then
+                echo "  volume FAT cru (sem tabela de particoes); fsck.fat -n no arquivo inteiro"
+                validated=$((validated + 1))
+                if "$FSCK" -n "$img"; then
+                  echo "  [OK] $img"
+                elif allowlisted "$base"; then
+                  echo "  [ALLOWLIST] $img reprovou no fsck, mas e intencionalmente inconsistente (T5: queda de energia no meio da sobrescrita; ver cabecalho). Resultado acima, sem reprovar o job."
+                else
+                  echo "  [FALHA] $img reprovou no fsck.fat" >&2
+                  failed=1
+                fi
+              else
+                echo "  sem tabela de particoes e sem BPB FAT no setor 0: sem alvo FAT; pulada (T1/T7/T8/T12 — cenarios que nunca escrevem um FS; ver cabecalho)"
+              fi
+            fi
+
+            # Fail-closed: imagem fora da lista de sem-FS conhecidos tem que produzir
+            # ao menos um alvo FAT; se nao produziu, algo regrediu (ex.: BPB destruido).
+            if [[ "$validated" -eq "$before" ]] && ! known_nofs "$base"; then
+              echo "  [FALHA] $img nao produziu nenhum alvo FAT e nao esta na lista de imagens sem-FS conhecidas (fail-closed: ver cabecalho)" >&2
+              failed=1
             fi
           done
+
+          echo "----------------------------------------"
+          echo "imagens: ${#imgs[@]}; alvos FAT validados: $validated; falhas: $failed"
+          if [[ "$validated" -eq 0 ]]; then
+            echo "ERRO: nenhuma particao/volume FAT foi validado (todas as imagens sem alvo?)" >&2
+            exit 1
+          fi
+          if [[ "$failed" -ne 0 ]]; then
+            echo "ERRO: fsck.fat reprovou alvo(s) FAT esperado(s)-valido(s)" >&2
+            exit 1
+          fi
+          echo "VALIDACAO FAT: OK ($validated alvo(s))"
 
           echo "=== Native x86_64 ELF execution (GiraForge CC vs gcc/g++) ==="
           for app in c_app c_torture conta_cpp; do
@@ -121938,7 +122121,11 @@ int showcase(Sim& s) {
     CHECK(has_c(d.browser().title(), "Servidor n"), "dominio inexistente: pagina de erro");
     d.browser().type_address("servidor.giraos.test/sobre");
     for (int i = 0; i < 100 && d.browser().loading(); ++i) run_ms(10);
-    CHECK(kstd::streq(d.browser().url(), "http://servidor.giraos.test/sobre"), "endereco digitado sem http:// recebe o esquema");
+    // O Navegador usa https:// por padrao desde a v2.6/HTTPS (ui/apps/app_browser.hpp:
+    // submit_address poe "https://" salvo "localhost"); o teste fixava "http://",
+    // que era o padrao da v2.2. A intencao do CHECK e "endereco sem esquema recebe
+    // um esquema" — o esquema agora e https.
+    CHECK(kstd::streq(d.browser().url(), "https://servidor.giraos.test/sobre"), "endereco digitado sem esquema recebe https:// (padrao do Navegador)");
     d.browser().navigate("gira://inicio", true);
     settle();
     shot(s, "v18_navegador_inicio");
@@ -122318,6 +122505,11 @@ int showcase(Sim& s) {
     shot(s, "v35_snap_lado_a_lado");
     {
         Rect mx = d.hit_rect(Hit::WIN_MAX, WIN_TERMINAL);
+        // O banner "Gravacao de tela" do teste v1.13 (logo acima) ainda esta na
+        // tela quando este bloco comeca: ele vive 3,6 s e cobre o botao verde
+        // (o hover cai em NOTIF, nao em WIN_MAX). Esperar ele expirar antes
+        // de mirar o botao, senao o flyout nunca arma.
+        run_ms(4000);
         if (!mx.empty()) { move_to(s, mx.x + mx.w / 2, mx.y + mx.h / 2); run_ms(800); }
         CHECK(d.popup() == Popup::SNAP, "segurar o mouse no botao verde mostra os Layouts de Snap");
         settle();
@@ -131526,7 +131718,10 @@ def run_x64_e1000_and_drivers():
             "--res", "1280x800",
             "--extra", "-netdev user,id=e0 -device e1000,netdev=e0",
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        # Timeout do harness >= pior caso do roteiro: 3 esperas `serial` de
+        # ate 120 s cada (Rede: IPv4, bloqueio, sessao) + ~25 s de waits =
+        # ~385 s. Com 300 o harness matava a run antes do roteiro terminar.
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
         print(r.stdout[-1200:])
         log = open(os.path.join(out, "x86_64_serial.log"), errors="replace").read().replace("\r", "")
     finally:
@@ -131581,7 +131776,10 @@ def run_armv7_boot():
         "--res", "1024x768",
         "--cfg", "modo=firmware;teclado=us",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    # Uniformiza com o x86_64 (480): o pior caso aqui e ~251 s (2 esperas
+    # `serial` de 120 s + waits) e ja cabia em 300, mas 480 da margem para
+    # um boot lento no TCG e iguala o guarda interno do qemu_run.py (480 s).
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "armv7_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
@@ -131674,7 +131872,11 @@ def run_x64_v15():
         "--res", "1280x800",
         "--extra", "-netdev user,id=e0 -device e1000,netdev=e0",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    # Timeout do harness com folga sobre o pior caso do roteiro (2 esperas
+    # `serial` de ate 120 s + ~14 s de waits = ~254 s); 300 ja cobria, mas
+    # deixava so ~46 s de margem para um boot lento no TCG. 480 uniformiza
+    # com o v14 e iguala o guarda interno do qemu_run.py (timeout*4 = 480 s).
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
     print(r.stdout[-1200:])
     log_path = os.path.join(out, "x86_64_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
@@ -131751,7 +131953,11 @@ def run_arch(arch, expected_aes, expected_sha, timeout_s):
             "send audit",
             "wait 2",
             "send bench all",
-            "wait 4",
+            # Esperar o fim do bench pela ultima linha dele ("OmniFS VFS",
+            # kernel/bench.hpp: run_vfs e a ultima suite de run()) em vez
+            # de um `wait` fixo: o bench no TCG pode levar mais que 4 s e o
+            # `quit` do roteiro cortaria o pipeline antes de ele rodar.
+            "serial OmniFS VFS",
             "send mkdir /tmp",
             "wait 1",
             "send echo zeta\\nalfa\\nbeta\\nalfa > /tmp/in.txt ; cat /tmp/in.txt | sort | uniq -c | head 2 > /tmp/out.txt ; cat /tmp/out.txt",
@@ -131766,7 +131972,11 @@ def run_arch(arch, expected_aes, expected_sha, timeout_s):
         "--timeout", str(timeout_s),
         "--res", "1280x800",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 180)
+    # Timeout do harness = guarda interno do qemu_run.py (timeout*4): o
+    # harness nunca pode matar a run antes do roteiro. Antes, no ARM64
+    # (timeout_s=180), o harness vencia aos 360 s mas o pior caso do
+    # roteiro e 2 esperas `serial` de 180 s + ~11 s de waits = ~371 s.
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s * 4)
     print(r.stdout[-1500:])
     log_path = os.path.join(out, f"{arch}_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
@@ -138332,7 +138542,7 @@ void test_v112_showcase(Sim& s) {
     key(Key::F9);
     settle();
     bool tr0 = kernel_settings().transparency;
-    key(Key::TAB); key(Key::TAB); key(Key::TAB);   // foco no 3o mosaico (Transparencia)
+    key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB); key(Key::TAB);   // foco no 6o mosaico (Transparencia; na v2.2 era o 3o — Bluetooth e Nao perturbe entraram antes dele)
     settle();
     shot(s, "v112_central_foco_teclado");
     key(Key::ENTER);
@@ -138634,7 +138844,16 @@ void test_v113_showcase(Sim& s) {
     }
     printf("    [diag] MP4 %ux%u, %d quadros decodificados (%d ruins), video %.2f s, audio FLAC %u Hz %.2f s, %zu bytes, %llu quadros de som capturados\n",
            vw, vh, vframes, bad, vdur, arate, adur, d.last_recording_bytes(), static_cast<unsigned long long>(cap));
-    CHECK(is_mp4 && vw == 682 && vh == 384 && vframes >= 15 && bad == 0, "v1.13 MP4: 1366x768 vira 682x384 H.264 e todos os quadros decodificam no leitor do GiraOS");
+    // Dimensoes esperadas pela mesma regra do gravador (ui/screen_rec.hpp):
+    // s = teto(max(L,A)/960), saida (L/s, A/s) com lados pares. 1366x768 vira
+    // 682x384, mas a vitrine roda a 1280x720 e vira 640x360 — o teste fixava
+    // 682x384 e reprovava em qualquer tela que nao fosse 1366x768.
+    int32_t rw = g.width(), rh = g.height();
+    int32_t rm = rw > rh ? rw : rh;
+    int32_t rs = (rm + 959) / 960;
+    if (rs < 1) rs = 1;
+    int32_t ew = (rw / rs) & ~1, eh = (rh / rs) & ~1;
+    CHECK(is_mp4 && vw == static_cast<uint32_t>(ew) && vh == static_cast<uint32_t>(eh) && vframes >= 15 && bad == 0, "v1.13 MP4: tela vira H.264 reduzido por media de caixa e todos os quadros decodificam no leitor do GiraOS");
     CHECK(arate == 48000 && vdur > 2.2 && vdur < 4.5 && kmath::fabs(adur - vdur) < 0.2 && cap > 24000, "v1.13 MP4: faixa FLAC 48 kHz com o som do sistema, sincronizada com o video (|dA-dV| < 0,2 s)");
 
     // --- gravacao de area (Win+Shift+R)
@@ -148631,12 +148850,19 @@ check_efi() {
 # --- roteiro: boot ate a sessao grafica + reimpressao do status -----------
 # `sys` reimprime o status do kernel (W^X + guardas) na serial; a linha
 # do boot ja basta para o verificador, o `sys` e redundancia.
+# `send` digita na janela em foco: sem abrir o terminal antes (F4), as
+# teclas caem na area de trabalho — onde "sys" nao executa (na area de
+# trabalho, letras nao fazem nada e Enter foca o Explorador) — e o `sys`
+# nunca chega ao shell. F4 foca o Terminal primeiro (mesmo padrao dos
+# roteiros v14/v15/v17, que fazem `key f4` antes de `send`).
 roteiro() {
     local out="$1"
     cat > "$out" <<'ROTEIRO'
 serial Tela: bloqueio
 key ret
 serial Tela: sessao iniciada
+wait 2
+key f4
 wait 2
 send sys
 wait 2
@@ -149681,19 +149907,21 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "DRY-RUN: comandos exatos que seriam executados em ambiente com QEMU/OVMF/AAVMF:"
     echo ""
     echo "[x86_64 QEMU/OVMF]"
-    echo "timeout 45 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \\"
+    echo "montar ESP FAT real com tools/make_iso.py montar_esp (sem vvfat do QEMU)"
+    echo "timeout 120 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \\"
     echo "  -drive if=pflash,format=raw,readonly=on,file=\"$OVMF_DEFAULT\" \\"
-    echo "  -drive format=raw,file=\"fat:rw:$ROOT/build/x86_64\" \\"
+    echo "  -drive format=raw,file=\"\$ESP_IMG_X86\" \\"
     echo "  -serial \"file:$SERIAL_X86\" -monitor none"
     echo "DRY-RUN [x86_64]: verificaria no log serial ($SERIAL_X86):"
     echo "  - marcador obrigatorio: 'GiraOS Ring3 OK'"
     echo "  - codigo de saida 0 do primeiro processo de usuario (ex.: exit=0 / exit_code=0 / SYS_EXIT(0))"
-    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]'"
+    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]' (exceto a linha benigna 'MSR inexistente (#GP recuperado)')"
     echo ""
     echo "[ARM64 QEMU/AAVMF]"
-    echo "timeout 45 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \\"
+    echo "montar ESP FAT real com tools/make_iso.py montar_esp (sem vvfat do QEMU)"
+    echo "timeout 120 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \\"
     echo "  -bios \"$AAVMF_DEFAULT\" \\"
-    echo "  -drive format=raw,file=\"fat:rw:$ROOT/build/arm64\" \\"
+    echo "  -drive format=raw,file=\"\$ESP_IMG_ARM64\" \\"
     echo "  -serial \"file:$SERIAL_ARM64\" -monitor none"
     echo "DRY-RUN [ARM64]: verificaria no log serial ($SERIAL_ARM64):"
     echo "  - marcador obrigatorio: 'GiraOS EL0 OK'"
@@ -149715,6 +149943,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
   QEMU_EFI="$(ls /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/AAVMF/AAVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
   [ -n "$QEMU_EFI" ] || MISSING+=("QEMU_EFI.fd")
 
+  command -v python3 >/dev/null 2>&1 || MISSING+=("python3")
+  command -v mformat >/dev/null 2>&1 || MISSING+=("mformat")
+  command -v mcopy >/dev/null 2>&1 || MISSING+=("mcopy")
+  [ -f "$ROOT/tools/make_iso.py" ] || MISSING+=("tools/make_iso.py")
+
   if [ "${#MISSING[@]}" -gt 0 ]; then
     echo "PENDENTE HARDWARE/QEMU: dependencia(s) ausente(s): ${MISSING[*]}"
     echo "Instale QEMU/OVMF/AAVMF no host de validacao (ver tools/runbook/00-ambiente.sh) antes de rodar este smoke test."
@@ -149728,18 +149961,34 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     exit 2
   fi
 
+  # ESP em imagem FAT real (mtools, via tools/make_iso.py — o mesmo caminho
+  # de tools/qemu_run.py): o vvfat do QEMU 8.2 (fat:rw:) estoura a pilha de
+  # uma corrotina dele ao ler de volta o que o convidado gravou (SIGSEGV no
+  # proprio QEMU). O GiraOS grava no volume de boot (WAL/persistencia), entao
+  # o vvfat podia matar o QEMU no meio do boot e truncar o log serial.
+  ESP_DIR_X86="$LOG_DIR/70_qemu_ring3_x86_esp"
+  ESP_DIR_ARM64="$LOG_DIR/70_qemu_ring3_arm64_esp"
+  ESP_IMG_X86="$LOG_DIR/70_qemu_ring3_x86_esp.img"
+  ESP_IMG_ARM64="$LOG_DIR/70_qemu_ring3_arm64_esp.img"
+  rm -rf "$ESP_DIR_X86" "$ESP_DIR_ARM64" "$ESP_IMG_X86" "$ESP_IMG_ARM64"
+  mkdir -p "$ESP_DIR_X86/EFI/BOOT" "$ESP_DIR_ARM64/EFI/BOOT"
+  cp "$IMG_X86" "$ESP_DIR_X86/EFI/BOOT/BOOTX64.EFI"
+  cp "$IMG_ARM64" "$ESP_DIR_ARM64/EFI/BOOT/BOOTAA64.EFI"
+  python3 -c "import sys; sys.path.insert(0, '$ROOT/tools'); import make_iso; make_iso.montar_esp('$ESP_DIR_X86', '$ESP_IMG_X86', folga=32 << 20)"
+  python3 -c "import sys; sys.path.insert(0, '$ROOT/tools'); import make_iso; make_iso.montar_esp('$ESP_DIR_ARM64', '$ESP_IMG_ARM64', folga=32 << 20)"
+
   rm -f "$SERIAL_X86" "$SERIAL_ARM64"
 
   echo "=== [1/2] Executando QEMU x86_64 (OVMF: $OVMF) ==="
-  timeout 45 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \
+  timeout 120 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
-    -drive format=raw,file="fat:rw:$ROOT/build/x86_64" \
+    -drive format=raw,file="$ESP_IMG_X86" \
     -serial "file:$SERIAL_X86" -monitor none || true
 
   echo "=== [2/2] Executando QEMU ARM64 (AAVMF: $QEMU_EFI) ==="
-  timeout 45 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \
+  timeout 120 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \
     -bios "$QEMU_EFI" \
-    -drive format=raw,file="fat:rw:$ROOT/build/arm64" \
+    -drive format=raw,file="$ESP_IMG_ARM64" \
     -serial "file:$SERIAL_ARM64" -monitor none || true
 
   FAIL=0
@@ -149757,7 +150006,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "[FAIL] x86_64 codigo de saida 0 do processo de usuario nao confirmado"
     FAIL=1
   fi
-  if grep -Eq '#GP|#PF|PANIC|\[FAIL\]' "$SERIAL_X86" 2>/dev/null; then
+  # A linha "[desempenho] AVISO: MSR inexistente (#GP recuperado) xN"
+  # (arch/x86_64/kernel_x86.cpp:1148) e um aviso benigno do boot — #GP
+  # recuperado em RDMSR/WRMSR seguro — e NAO e falha fatal. Filtra-la antes
+  # do grep, senao o smoke reprova um boot saudavel.
+  if grep -v 'MSR inexistente (#GP recuperado)' "$SERIAL_X86" 2>/dev/null | grep -Eq '#GP|#PF|PANIC|\[FAIL\]'; then
     echo "[FAIL] x86_64 falha fatal detectada no log serial (#GP/#PF/PANIC/[FAIL])"
     FAIL=1
   fi
@@ -150857,7 +151110,7 @@ echo "ok: $OUT ($(wc -c < "$OUT") bytes)"
 
 ```text
 #include <winres.h>
-APP ICON "giraos.ico"
+// Sem icone proprio: giraos.ico nao existe na arvore; o Setup usa IDI_APPLICATION (setup.cpp).
 1 RT_MANIFEST "setup.manifest"
 GIRAOS_EFI RCDATA "../../../build/x86_64/EFI/BOOT/BOOTX64.EFI"
 1 VERSIONINFO
@@ -151903,7 +152156,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gs::log().info(g_quick_machine);
 
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DROPSHADOW; wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = L"GiraOSSetup";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(inst, L"APP"); wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon; // "APP" era o icone do setup.rc (giraos.ico, inexistente na arvore); usa o icone padrao do Windows.
     RegisterClassExW(&wc);
     const int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2, sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     g_wnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"GiraOS Setup", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN, sx, sy, W, H, nullptr, nullptr, inst, nullptr);
@@ -179697,6 +179950,20 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     Font bold = F(Type::body_bold);
     bool narrow = sw() * 100 / ui_pct_ < 900;
     x = g.text(x, g.vcenter(bar, bold), app, fg, bold, sw() / 3) + px(14);
+    // Menus do aplicativo (Arquivo/Editar/Exibir/Janela/Ajuda) — restaurado da v2.2
+    // (b5631ab): a Fase 2 redesenhou a barra e perdeu o desenho e o registro dos
+    // hot rects Hit::MENUBAR_MENU; sem eles o clique no menu nunca chega ao
+    // handler (desktop_impl.hpp:1740) e o showcase ("menu Arquivo da barra
+    // global") reprova sempre, no CI inclusive.
+    static constexpr const char* MENUS[5] = {"Arquivo", "Editar", "Exibir", "Janela", "Ajuda"};
+    for (int i = 0; i < 5 && !narrow; ++i) {
+        int32_t w = g.text_width(MENUS[i], bf) + px(18);
+        Rect mr = {x, px(3), w, MB() - px(6)};
+        bool hv = ui_.hot(mr, Hit::MENUBAR_MENU, i);
+        if ((popup_ == Popup::APP_MENU && menu_open_ == i) || hv) g.fill_round(mr, px(5), theme_.hover);
+        g.text_center(mr, MENUS[i], fg, bf);
+        x += w;
+    }
     // direita: relogio, central de controle, busca, volume, rede, bateria/energia, metricas
     wallclock::DateTime dt = Shell::now_local(*info_, *settings_, stats_->uptime_sec);
     static constexpr const char* WD[7] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};

@@ -48,7 +48,11 @@ def run_arch(arch, expected_aes, expected_sha, timeout_s):
             "send audit",
             "wait 2",
             "send bench all",
-            "wait 4",
+            # Esperar o fim do bench pela ultima linha dele ("OmniFS VFS",
+            # kernel/bench.hpp: run_vfs e a ultima suite de run()) em vez
+            # de um `wait` fixo: o bench no TCG pode levar mais que 4 s e o
+            # `quit` do roteiro cortaria o pipeline antes de ele rodar.
+            "serial OmniFS VFS",
             "send mkdir /tmp",
             "wait 1",
             "send echo zeta\\nalfa\\nbeta\\nalfa > /tmp/in.txt ; cat /tmp/in.txt | sort | uniq -c | head 2 > /tmp/out.txt ; cat /tmp/out.txt",
@@ -63,7 +67,11 @@ def run_arch(arch, expected_aes, expected_sha, timeout_s):
         "--timeout", str(timeout_s),
         "--res", "1280x800",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 180)
+    # Timeout do harness = guarda interno do qemu_run.py (timeout*4): o
+    # harness nunca pode matar a run antes do roteiro. Antes, no ARM64
+    # (timeout_s=180), o harness vencia aos 360 s mas o pior caso do
+    # roteiro e 2 esperas `serial` de 180 s + ~11 s de waits = ~371 s.
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s * 4)
     print(r.stdout[-1500:])
     log_path = os.path.join(out, f"{arch}_serial.log")
     log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""

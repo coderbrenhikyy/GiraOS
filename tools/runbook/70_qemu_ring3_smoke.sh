@@ -34,19 +34,21 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "DRY-RUN: comandos exatos que seriam executados em ambiente com QEMU/OVMF/AAVMF:"
     echo ""
     echo "[x86_64 QEMU/OVMF]"
-    echo "timeout 45 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \\"
+    echo "montar ESP FAT real com tools/make_iso.py montar_esp (sem vvfat do QEMU)"
+    echo "timeout 120 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \\"
     echo "  -drive if=pflash,format=raw,readonly=on,file=\"$OVMF_DEFAULT\" \\"
-    echo "  -drive format=raw,file=\"fat:rw:$ROOT/build/x86_64\" \\"
+    echo "  -drive format=raw,file=\"\$ESP_IMG_X86\" \\"
     echo "  -serial \"file:$SERIAL_X86\" -monitor none"
     echo "DRY-RUN [x86_64]: verificaria no log serial ($SERIAL_X86):"
     echo "  - marcador obrigatorio: 'GiraOS Ring3 OK'"
     echo "  - codigo de saida 0 do primeiro processo de usuario (ex.: exit=0 / exit_code=0 / SYS_EXIT(0))"
-    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]'"
+    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]' (exceto a linha benigna 'MSR inexistente (#GP recuperado)')"
     echo ""
     echo "[ARM64 QEMU/AAVMF]"
-    echo "timeout 45 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \\"
+    echo "montar ESP FAT real com tools/make_iso.py montar_esp (sem vvfat do QEMU)"
+    echo "timeout 120 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \\"
     echo "  -bios \"$AAVMF_DEFAULT\" \\"
-    echo "  -drive format=raw,file=\"fat:rw:$ROOT/build/arm64\" \\"
+    echo "  -drive format=raw,file=\"\$ESP_IMG_ARM64\" \\"
     echo "  -serial \"file:$SERIAL_ARM64\" -monitor none"
     echo "DRY-RUN [ARM64]: verificaria no log serial ($SERIAL_ARM64):"
     echo "  - marcador obrigatorio: 'GiraOS EL0 OK'"
@@ -68,6 +70,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
   QEMU_EFI="$(ls /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/AAVMF/AAVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
   [ -n "$QEMU_EFI" ] || MISSING+=("QEMU_EFI.fd")
 
+  command -v python3 >/dev/null 2>&1 || MISSING+=("python3")
+  command -v mformat >/dev/null 2>&1 || MISSING+=("mformat")
+  command -v mcopy >/dev/null 2>&1 || MISSING+=("mcopy")
+  [ -f "$ROOT/tools/make_iso.py" ] || MISSING+=("tools/make_iso.py")
+
   if [ "${#MISSING[@]}" -gt 0 ]; then
     echo "PENDENTE HARDWARE/QEMU: dependencia(s) ausente(s): ${MISSING[*]}"
     echo "Instale QEMU/OVMF/AAVMF no host de validacao (ver tools/runbook/00-ambiente.sh) antes de rodar este smoke test."
@@ -81,18 +88,34 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     exit 2
   fi
 
+  # ESP em imagem FAT real (mtools, via tools/make_iso.py — o mesmo caminho
+  # de tools/qemu_run.py): o vvfat do QEMU 8.2 (fat:rw:) estoura a pilha de
+  # uma corrotina dele ao ler de volta o que o convidado gravou (SIGSEGV no
+  # proprio QEMU). O GiraOS grava no volume de boot (WAL/persistencia), entao
+  # o vvfat podia matar o QEMU no meio do boot e truncar o log serial.
+  ESP_DIR_X86="$LOG_DIR/70_qemu_ring3_x86_esp"
+  ESP_DIR_ARM64="$LOG_DIR/70_qemu_ring3_arm64_esp"
+  ESP_IMG_X86="$LOG_DIR/70_qemu_ring3_x86_esp.img"
+  ESP_IMG_ARM64="$LOG_DIR/70_qemu_ring3_arm64_esp.img"
+  rm -rf "$ESP_DIR_X86" "$ESP_DIR_ARM64" "$ESP_IMG_X86" "$ESP_IMG_ARM64"
+  mkdir -p "$ESP_DIR_X86/EFI/BOOT" "$ESP_DIR_ARM64/EFI/BOOT"
+  cp "$IMG_X86" "$ESP_DIR_X86/EFI/BOOT/BOOTX64.EFI"
+  cp "$IMG_ARM64" "$ESP_DIR_ARM64/EFI/BOOT/BOOTAA64.EFI"
+  python3 -c "import sys; sys.path.insert(0, '$ROOT/tools'); import make_iso; make_iso.montar_esp('$ESP_DIR_X86', '$ESP_IMG_X86', folga=32 << 20)"
+  python3 -c "import sys; sys.path.insert(0, '$ROOT/tools'); import make_iso; make_iso.montar_esp('$ESP_DIR_ARM64', '$ESP_IMG_ARM64', folga=32 << 20)"
+
   rm -f "$SERIAL_X86" "$SERIAL_ARM64"
 
   echo "=== [1/2] Executando QEMU x86_64 (OVMF: $OVMF) ==="
-  timeout 45 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \
+  timeout 120 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
-    -drive format=raw,file="fat:rw:$ROOT/build/x86_64" \
+    -drive format=raw,file="$ESP_IMG_X86" \
     -serial "file:$SERIAL_X86" -monitor none || true
 
   echo "=== [2/2] Executando QEMU ARM64 (AAVMF: $QEMU_EFI) ==="
-  timeout 45 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \
+  timeout 120 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \
     -bios "$QEMU_EFI" \
-    -drive format=raw,file="fat:rw:$ROOT/build/arm64" \
+    -drive format=raw,file="$ESP_IMG_ARM64" \
     -serial "file:$SERIAL_ARM64" -monitor none || true
 
   FAIL=0
@@ -110,7 +133,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "[FAIL] x86_64 codigo de saida 0 do processo de usuario nao confirmado"
     FAIL=1
   fi
-  if grep -Eq '#GP|#PF|PANIC|\[FAIL\]' "$SERIAL_X86" 2>/dev/null; then
+  # A linha "[desempenho] AVISO: MSR inexistente (#GP recuperado) xN"
+  # (arch/x86_64/kernel_x86.cpp:1148) e um aviso benigno do boot — #GP
+  # recuperado em RDMSR/WRMSR seguro — e NAO e falha fatal. Filtra-la antes
+  # do grep, senao o smoke reprova um boot saudavel.
+  if grep -v 'MSR inexistente (#GP recuperado)' "$SERIAL_X86" 2>/dev/null | grep -Eq '#GP|#PF|PANIC|\[FAIL\]'; then
     echo "[FAIL] x86_64 falha fatal detectada no log serial (#GP/#PF/PANIC/[FAIL])"
     FAIL=1
   fi

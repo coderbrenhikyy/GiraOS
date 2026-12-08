@@ -1012,7 +1012,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gs::log().info(g_quick_machine);
 
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DROPSHADOW; wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = L"GiraOSSetup";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(inst, L"APP"); wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon; // "APP" era o icone do setup.rc (giraos.ico, inexistente na arvore); usa o icone padrao do Windows.
     RegisterClassExW(&wc);
     const int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2, sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     g_wnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"GiraOS Setup", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN, sx, sy, W, H, nullptr, nullptr, inst, nullptr);
