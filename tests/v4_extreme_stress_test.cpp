@@ -8,12 +8,18 @@
 
 #include "../include/versao.hpp"
 #include "../ui/shell_v4.hpp"
+#include "../kernel/crypto/sha2.hpp"
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, msg) do { \
     if (cond) { ++g_pass; } \
     else { ++g_fail; std::fprintf(stderr, "[FAIL] %s (linha %d)\n", msg, __LINE__); } \
 } while (0)
+
+// [WIFI-BT 2026-12-08] C1 P1-6: init_with_firmware (sem verificacao) foi removido; so o caminho verificado.
+static void bt_sha256_fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+    crypto::Sha256::hash(data, len, out);
+}
 
 namespace sim_ext {
     uint64_t msr_ctl = 1ULL;
@@ -142,8 +148,13 @@ static void test_gpu_overflow_and_installer_edges() {
     static uint32_t fb[64 * 32]{};
     intel_gpu::BroadwellGpu gpu;
     intel_gpu::MmioOps m{nullptr, gpu_rd, gpu_wr};
-    CHECK(gpu.init(0x8086u, 0x1616u, m, fb, 0xE0000000u), "GPU Extreme: init");
+    CHECK(gpu.init(0x8086u, 0x1616u, m, fb, 0xE0000000u, sizeof(fb)), "GPU Extreme: init");
     CHECK(gpu.set_mode(64, 32, 60, intel_gpu::OutputConnector::HDMI_EXTERNAL), "GPU Extreme: HDMI mode");
+    CHECK(gpu.mode_verified(), "GPU Extreme: modeset verificado por leitura");
+    CHECK(!gpu.set_mode(1920, 1080, 60, intel_gpu::OutputConnector::EDP_INTERNAL),
+          "GPU Extreme: modo maior que o buffer recusado (R-3)");
+    CHECK(!gpu.mode_verified(),
+          "P2-2: modo recusado por R-3 zera mode_verified_ (nao fica 'verificado' de um modo antigo)");
     gpu.blt_fill(10, 5, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00ABCDEFu);
     gpu.blt_copy(10, 5, 20, 10, 0xFFFFFFFFu, 0xFFFFFFFFu);
     gpu.blt_fill(64, 32, 10, 10, 0x00111111u); // fora da tela -> no-op seguro
@@ -247,13 +258,17 @@ static void test_inspiron5558_extra_drivers_and_highend_ux() {
     persist::SilentPersistStore st;
     st.mount_rw(1000u);
     wifi_ath9k::Ath9kPcieDriver wifi;
-    const uint8_t wmac[6] = {1,2,3,4,5,6};
+    // [WIFI-BT 2026-12-08] MAC unicast administrado localmente: {1,2,3,4,5,6} tem o bit
+    // multicast ligado (0x01) e o init do driver recusa MAC multicast (C1 P1-8).
+    const uint8_t wmac[6] = {0x02,2,3,4,5,6};
     wifi_ath9k::MmioOps wmmio{nullptr, gpu_rd, gpu_wr};
     wifi.init(0x168Cu, 0x0036u, wmmio, wmac);
     wifi.set_radio_enabled(true);
     bt_stack::Ar3012BluetoothStack bt;
     const uint8_t fw[16] = {1};
-    bt.init_with_firmware(0x0CF3u, 0xE005u, fw, sizeof(fw));
+    uint8_t fw_sha[32];
+    bt_sha256_fn(fw, sizeof(fw), fw_sha);
+    bt.init_with_firmware_verified_blob(0x0CF3u, 0xE005u, fw, sizeof(fw), fw_sha, bt_sha256_fn);
 
     high_end_ux::ControlCenter cc;
     cc.bind(&ui_v4::system_bar(), &wifi, &bt, &audio, &pnl, &st);

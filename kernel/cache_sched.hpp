@@ -7,6 +7,12 @@
 // o par::rows (kernel/parallel.hpp) passam a consultá-las; nada aqui
 // migra threads sozinho, porque a migração pertence ao escalonador.
 //
+// [cache-l1l2l3] LIGADO: kthread::pick_locked() usa affinity_score()/
+// same_l3_group() como DESEMPATE LIMITADO entre os dois primeiros do
+// round-robin (nunca como passada absoluta, que mataria a justica do
+// round-robin) e par::for_range() usa grain_for_parallel() (Passo 3).
+// As funções abaixo continuam puras e testáveis no host.
+//
 // Política (a mesma documentada em arch/cache_topo.hpp):
 //   1. L1d/L1i e, em geral, L2 são privados do núcleo (só as threads SMT
 //      do mesmo núcleo os compartilham): prefira manter uma thread e os
@@ -19,8 +25,10 @@
 //      degrada para "qualquer CPU livre", nunca para um grupo inventado.
 //
 // Contadores por CPU sem false sharing: use cache::CacheAligned<T> (uma
-// instância por linha de 64 B) para Pool::rows_by em parallel.hpp e para
-// as estatísticas por CPU em kthread.hpp — ver INTEGRACAO.md.
+// instância por linha de 128 B) para Pool::rows_by em parallel.hpp e para
+// as estatísticas por CPU em kthread.hpp — ver INTEGRACAO.md. [S-09]
+// CacheAligned isola linhas de ate 128 B; linhas de 256 B (ex.: A64FX)
+// precisam de alinhamento em tempo de execucao (cache_aligned_ptr).
 //
 // Freestanding: só "../arch/cache.hpp" e "../include/types.hpp".
 #include "../arch/cache.hpp"

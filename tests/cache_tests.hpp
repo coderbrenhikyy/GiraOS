@@ -107,16 +107,18 @@ void test_cache() {
         CHECK(cache::is_power_of_two(64) && !cache::is_power_of_two(48) &&
                   !cache::is_power_of_two(0),
               "cache: is_power_of_two (64 sim, 48 e 0 nao)");
-        // CacheAligned<T>: uma instância por linha de 64 B, sem false sharing.
-        CHECK(sizeof(cache::CacheAligned<uint64_t>) % 64 == 0 &&
-                  alignof(cache::CacheAligned<uint64_t>) == 64,
-              "cache: CacheAligned<uint64_t> tem tamanho multiplo de 64 e alinhamento 64");
+        // CacheAligned<T>: uma instância por linha de 128 B, sem false sharing.
+        // [S-09] Antes era 64 B e o teste afirmava 64 B; com linha de 128 B
+        // dois slots de 64 B dividiriam a linha.
+        CHECK(sizeof(cache::CacheAligned<uint64_t>) % 128 == 0 &&
+                  alignof(cache::CacheAligned<uint64_t>) == 128,
+              "cache: CacheAligned<uint64_t> tem tamanho multiplo de 128 e alinhamento 128");
         cache::CacheAligned<uint64_t> arr[3];
         const uintptr_t a0 = reinterpret_cast<uintptr_t>(&arr[0]);
         const uintptr_t a1 = reinterpret_cast<uintptr_t>(&arr[1]);
         const uintptr_t a2 = reinterpret_cast<uintptr_t>(&arr[2]);
-        CHECK(a0 % 64 == 0 && a1 % 64 == 0 && a2 % 64 == 0 && a1 - a0 == 64 && a2 - a1 == 64,
-              "cache: tres CacheAligned seguidos ocupam tres linhas de 64 B distintas");
+        CHECK(a0 % 128 == 0 && a1 % 128 == 0 && a2 % 128 == 0 && a1 - a0 == 128 && a2 - a1 == 128,
+              "cache: tres CacheAligned seguidos ocupam tres linhas de 128 B distintas");
         CHECK(cache::cache_aligned_size(1) == 64 && cache::cache_aligned_size(65) == 128,
               "cache: cache_aligned_size arredonda para a linha (padrao 64 B sem deteccao)");
         // cache_aligned_ptr dentro de um buffer bruto.
@@ -138,6 +140,24 @@ void test_cache() {
         cache::prefetch_write(buf + 64);
         cache::prefetch0(nullptr);
         CHECK(true, "cache: prefetch0/prefetch_write executam sem falhar");
+        // [cache-l1l2l3, Passo 7, H-07] icache_sync: o contador prova que
+        // a funcao REAL roda no caminho de teste (um stub vazio nao
+        // incrementaria nada); o buffer intacto prova que ela nao
+        // corrompe memoria. O teste NAO prova o efeito do flush no
+        // hardware: no host x86 sao clflush por linha + mfence (icache
+        // coerente por arquitetura) e o efeito so seria observavel em
+        // ARM64 nao-coerente ou QEMU.
+        alignas(64) static uint8_t code_buf[256];
+        for (size_t i = 0; i < sizeof(code_buf); ++i) code_buf[i] = static_cast<uint8_t>(i);
+        const uint64_t ic0 = cache::icache_sync_count();
+        cache::icache_sync(code_buf, sizeof(code_buf));
+        cache::icache_sync(nullptr, 0);
+        cache::icache_sync(code_buf, 0);
+        CHECK(cache::icache_sync_count() == ic0 + 3,
+              "cache: icache_sync executa no caminho real (contador +3, detecta stub vazio)");
+        bool intact = true;
+        for (size_t i = 0; i < sizeof(code_buf); ++i) intact = intact && code_buf[i] == static_cast<uint8_t>(i);
+        CHECK(intact, "cache: icache_sync executa sem falhar nem modificar o buffer");
     }
 
     // ---- detecção real: só quando há CPUID; sem ele, SKIP ----

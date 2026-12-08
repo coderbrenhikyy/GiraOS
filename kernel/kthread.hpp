@@ -1,6 +1,7 @@
 #pragma once
 #include "../include/types.hpp"
 #include "spinlock.hpp"
+#include "cache_sched.hpp"  // [cache-l1l2l3] afinidade por grupo L3 em pick_locked
 
 // GiraOS Elite v1.3 — threads de kernel preemptivas (nucleo portavel).
 //
@@ -58,6 +59,9 @@ struct alignas(64) Thread { // [T-28] evita false sharing entre CPUs a 1 kHz
     uint64_t  ticks_last;      // ticks da ultima janela fechada
     uint64_t  switches;        // vezes em que entrou numa CPU
     int32_t   last_cpu;
+    uint32_t  affinity_skips;  // [cache-l1l2l3, S-04] vezes seguidas em que o
+                               // desempate por afinidade pulou esta thread em
+                               // favor de outra; zera quando ela roda
     uint32_t  cpu_pct_x10;     // ultima janela (100% = uma CPU inteira)
     // falha isolada (st == FAULTED)
     uint32_t  fault_vec;
@@ -169,11 +173,68 @@ inline Thread* pick_locked(uint32_t c, Thread* cur, uint64_t now) {
         if (eligible(t, c, cur) && t.prio > top) top = t.prio;
     }
     if (top < 0) return s.cpu[c].idle;
-    for (int k = 0; k < MAX_THREADS; ++k) {
+    // [cache-l1l2l3, Passo 3 / GAP-01] Afinidade por cache como DESEMPATE
+    // LIMITADO, nunca como passada absoluta: uma preferencia absoluta por
+    // last_cpu==c re-escolheria a thread que acabou de rodar e mataria o
+    // round-robin justo (3 workers numa CPU: a mesma ganhava sempre).
+    // Regra: toma os dois primeiros elegiveis da maior prioridade na
+    // ordem do round-robin; se o PRIMEIRO rodou por ultimo em outro
+    // nucleo/grupo L3 (pontuacao 0: a cache dele esta quente la, nao
+    // aqui) e o SEGUNDO rodou por ultimo nesta CPU ou no mesmo grupo L3,
+    // escolhe o segundo. Em qualquer outro caso vale o round-robin puro.
+    // [S-04] O desempate tem LIMITE: cada vez que uma thread e pulada por
+    // afinidade, affinity_skips dela incrementa; com kAffinitySkipLimit
+    // pulos seguidos o proximo pick IGNORA a afinidade e devolve o
+    // primeiro do round-robin (a thread fria volta a ter CPU). Sem o
+    // limite, 2 threads de mesma prioridade (A fria, B quente em c)
+    // deixavam A com 0% da CPU c para sempre. Quando a thread escolhida
+    // roda, o contador dela zera. O limite e por thread e por CPU: o
+    // contador so e lido aqui, no pick desta CPU.
+    // Pontuacao do candidato para a CPU c (so para este desempate):
+    //   3 = rodou por ultimo em c (L1/L2 quentes);
+    //   2 = rodou por ultimo noutra CPU do MESMO grupo L3 que c
+    //       (so com topologia detectada e L3 compartilhada);
+    //   1 = nunca rodou (sem cache a perder em lugar nenhum);
+    //   0 = rodou por ultimo noutra CPU / noutro grupo L3.
+    // Threads com pin continuam restritas pelo eligible(); o rr[top] so
+    // avanca na thread escolhida. Sem topologia, a pontuacao 2 nao existe
+    // e a 3 continua valendo (last_cpu e dado real, nao da cache).
+    const uint32_t l3_shared = cache::shared_logical(3);
+    const bool use_l3 = s.ncpu > 1 && l3_shared > 1;
+    const uint32_t apic_c = s.cpu[c].apic_id;
+    auto score = [&](const Thread& t) -> int {
+        if (t.last_cpu == static_cast<int32_t>(c)) return 3;
+        if (t.last_cpu < 0) return 1;
+        if (static_cast<uint32_t>(t.last_cpu) >= kt::MAX_CPUS) return 0;
+        // [S-04, nota] So pontua 2 quando o slot da ultima CPU JA
+        // INICIOU (last_cpu < ncpu): slots nunca iniciados tem apic_id 0,
+        // igual ao do BSP, e dariam score 2 espurio por grupo inventado.
+        if (static_cast<uint32_t>(t.last_cpu) >= s.ncpu) return 0;
+        if (use_l3 && cache::same_l3_group(s.cpu[static_cast<uint32_t>(t.last_cpu)].apic_id, apic_c, l3_shared)) return 2;
+        return 0;
+    };
+    Thread* first = nullptr;
+    Thread* second = nullptr;
+    uint32_t first_i = 0, second_i = 0;
+    for (int k = 0; k < MAX_THREADS && !second; ++k) {
         uint32_t i = (s.rr[top] + 1 + static_cast<uint32_t>(k)) % MAX_THREADS;
         Thread& t = s.th[i];
-        if (t.prio == top && eligible(t, c, cur)) { s.rr[top] = i; return &t; }
+        if (t.prio != top || !eligible(t, c, cur)) continue;
+        if (!first) { first = &t; first_i = i; }
+        else { second = &t; second_i = i; }
     }
+    Thread* pick = first;
+    uint32_t pick_i = first_i;
+    // Limite de afinidade (S-04): com affinity_skips no limite, a
+    // thread fria NAO pode ser pulada de novo — o round-robin decide.
+    constexpr uint32_t kAffinitySkipLimit = 2;
+    if (first && second && score(*first) == 0 && score(*second) > 0 &&
+        first->affinity_skips < kAffinitySkipLimit) {
+        pick = second;
+        pick_i = second_i;
+        ++first->affinity_skips;
+    }
+    if (pick) { pick->affinity_skips = 0; s.rr[top] = pick_i; return pick; }
     return s.cpu[c].idle;
 }
 

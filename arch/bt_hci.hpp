@@ -77,6 +77,7 @@ public:
     void reset_state() {
         ready_ = false; scanning_ = false; has_addr_ = false;
         hci_ver_ = 0; manufacturer_ = 0; last_status_ = 0;
+        last_complete_op_ = 0; last_was_complete_ = false;
         memset(bd_addr_, 0, 6);
         n_peers_ = 0;
     }
@@ -100,11 +101,17 @@ public:
         uint8_t plen = pkt[1];
         if (static_cast<size_t>(2 + plen) > len) return false;
         const uint8_t* p = pkt + 2;
+        // [WIFI-BT 2026-12-08] O transporte casa comando <-> evento
+        // (C1 P2-7): registra qual Complete chegou por ultimo.
+        last_was_complete_ = false;
+        last_complete_op_ = 0;
 
         if (evt == HCI_EVT_CMD_COMPLETE && plen >= 4) {
             uint16_t op = static_cast<uint16_t>(p[1] | (static_cast<uint16_t>(p[2]) << 8));
             uint8_t st = p[3];
             last_status_ = st;
+            last_complete_op_ = op;
+            last_was_complete_ = true;
             if (st != 0) return true;
             if (op == HCI_OP_RESET) {
                 ready_ = true;
@@ -167,6 +174,12 @@ public:
     uint8_t  hci_version() const { return hci_ver_; }
     uint16_t manufacturer() const { return manufacturer_; }
     uint8_t  last_status() const { return last_status_; }
+    // [WIFI-BT 2026-12-08] Ultimo Command Complete visto (C1 P2-7):
+    // opcode do comando que ele responde, ou 0 quando o ultimo evento
+    // nao foi um Complete. O transporte so avanca quando o opcode casa
+    // com o comando pendente.
+    uint16_t last_complete_op() const { return last_complete_op_; }
+    bool     last_was_complete() const { return last_was_complete_; }
     int      peer_count() const { return n_peers_; }
     const Peer& peer(int i) const {  // [S-04] indice sem limite -> sentinela vazia
         static const Peer empty{};
@@ -220,6 +233,8 @@ private:
     bool ready_ = false, scanning_ = false, has_addr_ = false;
     uint8_t hci_ver_ = 0, last_status_ = 0;
     uint16_t manufacturer_ = 0;
+    uint16_t last_complete_op_ = 0;
+    bool last_was_complete_ = false;
     uint8_t bd_addr_[6] = {};
     Peer peers_[MAX_PEERS]{};
     int n_peers_ = 0;

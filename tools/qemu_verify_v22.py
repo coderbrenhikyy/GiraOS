@@ -12,9 +12,11 @@ Exit: 0 = todas as verificacoes obrigatorias passaram;
 Marcadores (a fonte de cada um esta no codigo citado):
   x86_64:
     OBRIGATORIO boot: "Tela: sessao iniciada"
-    OBRIGATORIO wx:   "W^X na imagem, pagina 0 ausente," (threads_start,
-                      arch/x86_64/kernel_x86.cpp; escrito na serial no
-                      boot, kernel/main.cpp:160)
+    OBRIGATORIO wx:   "W^X na imagem, pagina 0 ausente," (a linha W^X e
+                      montada em arch/x86_64/kernel_x86.cpp e escrita na
+                      serial em kernel_init, logo apos threads_start() —
+                      citada por funcao, nao por numero de linha, para nao
+                      derivar a cada Passo do lancador)
     OBRIGATORIO guardas: "guardas de pilha)" com N > 0 na mesma linha
   arm64:
     OBRIGATORIO boot: "Tela: sessao iniciada"
@@ -63,6 +65,16 @@ def main():
     log = _gira_read(log_path, errors="replace").replace("\r", "")
     results = []
     print(f"=== Verificacao QEMU v2.2: {arch} (log: {log_path}, {len(log)} bytes) ===")
+    # [P-RING3-1 Passo 5] Estagios de diagnostico (nao mudam o veredito,
+    # so dizem onde o boot parou): banner -> bloqueio -> sessao -> W^X.
+    check(results, f"QEMU {arch} v2.2: estagio banner do kernel",
+          "Arquitetura:" in log,
+          "banner presente" if "Arquitetura:" in log else "banner ausente — EFI nao chegou ao kernel",
+          nivel=OPCIONAL)
+    check(results, f"QEMU {arch} v2.2: estagio tela de bloqueio",
+          "Tela: bloqueio" in log,
+          "bloqueio presente" if "Tela: bloqueio" in log else "bloqueio ausente — desktop nao chegou ao splash",
+          nivel=OPCIONAL)
     check(results, f"QEMU {arch} v2.2: boot UEFI real ate sessao grafica",
           "Tela: sessao iniciada" in log)
     if arch == "x86_64":
@@ -72,6 +84,9 @@ def main():
         check(results, f"QEMU {arch} v2.2: guardas de pilha presentes (N>0)",
               m is not None and int(m.group(1)) > 0,
               f"N={m.group(1) if m else '?'}")
+        if m is None and "tabelas de pagina do firmware" in log:
+            print("  [INFO] fallback de paginacao detectado: o kernel seguiu com as "
+                  "tabelas do firmware — o motivo esta na linha de status (Nucleo:).")
     elif arch == "arm64":
         m = re.search(r"TTBR0 proprio \(W\^X, pag\.0, (\d+) guardas de pilha\)", log)
         check(results, f"QEMU {arch} v2.2: W^X (TTBR0 proprio)",
@@ -79,6 +94,9 @@ def main():
         check(results, f"QEMU {arch} v2.2: guardas de pilha presentes (N>0)",
               m is not None and int(m.group(1)) > 0,
               f"N={m.group(1) if m else '?'}")
+        if m is None and "tabelas de pagina do firmware" in log:
+            print("  [INFO] fallback de paginacao detectado: o kernel seguiu com as "
+                  "tabelas do firmware — o motivo esta na linha de status (Nucleo:).")
         cm = re.search(r"Cache ARM64: (.+)", log)
         check(results, f"QEMU {arch} v2.2: topologia de cache ARM64 no boot",
               cm is not None, cm.group(1) if cm else "sem integracao do boot ARM64 ainda",

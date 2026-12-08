@@ -257,6 +257,27 @@ void test_cpu_gpu() {
               "gpu: Intel sem GOP => somente CPU (buffer sombra)");
     }
     {
+        // [GPU-HD5500] Broadwell 8086:1616: sem driver ligado continua GOP_2D;
+        // com o driver ligado (flag do boot) vira INTEL_2D com has_accel().
+        FakeAccess fa;
+        fa.add(0, 2, 0, 0x8086, 0x1616, 0x03); // HD Graphics 5500 do 5558
+        gpu::set_intel_driver_ready(false);
+        CHECK(gpu::detect(&fa, true) && gpu::info().kind == gpu::Kind::INTEL,
+              "gpu: HD 5500 (8086:1616) detectada como Intel");
+        CHECK(!gpu::has_accel() && gpu::accel_mode() == gpu::Accel::GOP_2D,
+              "gpu: HD 5500 sem driver ligado => GOP_2D (has_accel false)");
+        gpu::set_intel_driver_ready(true);
+        CHECK(gpu::has_accel() && gpu::accel_mode() == gpu::Accel::INTEL_2D,
+              "gpu: HD 5500 com driver ligado => INTEL_2D (has_accel true, so 2D)");
+        char rep[256];
+        gpu::format_gpu(rep, sizeof(rep));
+        CHECK(kstd::contains(rep, "2D por driver Intel") && kstd::contains(rep, "sem 3D"),
+              "gpu: relatorio HD 5500 ligada diz 2D por driver, sem 3D");
+        gpu::set_intel_driver_ready(false);
+        CHECK(!gpu::has_accel() && gpu::accel_mode() == gpu::Accel::GOP_2D,
+              "gpu: HD 5500 com driver desligado volta a GOP_2D");
+    }
+    {
         FakeAccess fa;
         fa.add(0, 2, 0, 0x10DE, 0x1234, 0x03); // so NVIDIA
         CHECK(gpu::detect(&fa, true) && gpu::info().kind == gpu::Kind::NVIDIA,

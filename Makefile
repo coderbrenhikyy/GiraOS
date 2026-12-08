@@ -36,7 +36,7 @@ MARCOS := marco1 marco2 marco3
 
 .PHONY: all freestanding-lint test-v24 test-v4 test-v4-extreme test-tsan test-goose clean abi-check
 
-all: freestanding-lint test-v24 test-v4 test-v4-extreme
+all: freestanding-lint test-v24 test-v4 test-v4-extreme verify-ring3-smoke
 
 freestanding-lint:
 	@echo ">>> Verificando headers libc/STL proibidos em codigo freestanding..."
@@ -48,6 +48,20 @@ freestanding-lint:
 	@echo ">>> Verificando sintaxe freestanding C++20 (kernel/main.cpp arch/x86_64/kernel_x86.cpp)..."
 	$(CXX) -std=c++20 -ffreestanding -Wall -Wextra -Werror -fsyntax-only kernel/main.cpp arch/x86_64/kernel_x86.cpp
 	@echo "PASS: freestanding-lint (sintaxe C++20 freestanding ok)"
+	@echo ">>> Verificando que o kernel nunca executa 'syscall' em Ring 0 (P2-9 seg)..."
+	@if grep -rnE '^[[:space:]]*syscall[[:space:]]*(;|#|$$)' kernel arch/x86_64 arch/arm64 --include='*.cpp' --include='*.hpp' | grep -v 'ring3_x86.hpp'; then \
+		echo "FAIL: instrucao 'syscall' fora do payload Ring 3 (o swapgs do tratador LSTAR assume que o kernel nunca executa syscall)!"; \
+		exit 1; \
+	fi
+	@if grep -rn '"syscall"' kernel arch/x86_64 arch/arm64 --include='*.cpp' --include='*.hpp' | grep -v 'ring3_x86.hpp'; then \
+		echo "FAIL: string 'syscall' em asm fora do payload Ring 3!"; \
+		exit 1; \
+	fi
+	@if grep -rn '0x0F, 0x05\|0x0f, 0x05' kernel arch --include='*.cpp' --include='*.hpp' | grep -v 'ring3_x86.hpp'; then \
+		echo "FAIL: bytes 0F 05 (syscall) fora do payload Ring 3!"; \
+		exit 1; \
+	fi
+	@echo "PASS: freestanding-lint (nenhum 'syscall' fora do payload Ring 3)"
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -265,6 +279,131 @@ test-fase2-dedup: $(BUILD)/fase2_dedup_test
 
 verify-fase2: test-fase2-abi test-fase2-arch01 test-fase2-arch02 test-fase2-p1a test-fase2-p1b test-fase2-dedup
 	@echo "=== GiraOS v4.5.0-fase2 VERIFY-FASE2 GATE PASSED (0 FAIL) ==="
+
+# === GiraLink L1: agente plug-and-play (passos 0-11 + A/B) ===
+# Um teste host por passo, no padrao dos demais. O teste de integracao
+# (passo 11) e dirigido pelo driver Python (operador) contra o binario
+# do aparelho; o Python precisa de `cryptography` (H9: dependencia
+# declarada — venv em /home/hatch/.venv-l1, ou L1_PYTHON=... para outro
+# interpretador com `cryptography` instalada; sem ela o alvo falha).
+# Correcoes L1 (H6): test-giralink-corrections (um caso por achado dos
+# criticos) e test-giralink-transport (HttpMailboxTransport real contra o
+# roteador virtual) entram no gate verify-giralink.
+.PHONY: test-giralink-roots test-giralink-fsm test-giralink-identity test-giralink-sealed \
+	test-giralink-mailbox test-giralink-pairing test-giralink-jobs test-giralink-audit \
+	test-giralink-chunks test-giralink-screenshot test-giralink-status test-giralink-ab \
+	test-giralink-integration test-giralink-corrections test-giralink-transport verify-giralink
+
+$(BUILD)/giralink_roots_test: tests/giralink_roots_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-roots: $(BUILD)/giralink_roots_test
+	./$(BUILD)/giralink_roots_test
+
+$(BUILD)/giralink_agent_fsm_test: tests/giralink_agent_fsm_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-fsm: $(BUILD)/giralink_agent_fsm_test
+	./$(BUILD)/giralink_agent_fsm_test
+
+$(BUILD)/giralink_identity_test: tests/giralink_identity_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-identity: $(BUILD)/giralink_identity_test
+	./$(BUILD)/giralink_identity_test
+
+$(BUILD)/giralink_sealed_test: tests/giralink_sealed_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-sealed: $(BUILD)/giralink_sealed_test
+	./$(BUILD)/giralink_sealed_test
+
+$(BUILD)/giralink_mailbox_test: tests/giralink_mailbox_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-mailbox: $(BUILD)/giralink_mailbox_test
+	./$(BUILD)/giralink_mailbox_test
+
+$(BUILD)/giralink_pairing_test: tests/giralink_pairing_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-pairing: $(BUILD)/giralink_pairing_test
+	./$(BUILD)/giralink_pairing_test
+
+$(BUILD)/giralink_jobs_test: tests/giralink_jobs_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-jobs: $(BUILD)/giralink_jobs_test
+	./$(BUILD)/giralink_jobs_test
+
+$(BUILD)/giralink_audit_test: tests/giralink_audit_test.cpp arch/host/hal_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. tests/giralink_audit_test.cpp arch/host/hal_host.cpp -o $@
+
+test-giralink-audit: $(BUILD)/giralink_audit_test
+	./$(BUILD)/giralink_audit_test
+
+$(BUILD)/giralink_chunks_test: tests/giralink_chunks_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-chunks: $(BUILD)/giralink_chunks_test
+	./$(BUILD)/giralink_chunks_test
+
+$(BUILD)/giralink_screenshot_test: tests/giralink_screenshot_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-screenshot: $(BUILD)/giralink_screenshot_test
+	./$(BUILD)/giralink_screenshot_test
+
+$(BUILD)/giralink_status_test: tests/giralink_status_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-status: $(BUILD)/giralink_status_test
+	./$(BUILD)/giralink_status_test
+
+$(BUILD)/giralink_ab_test: tests/giralink_ab_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-ab: $(BUILD)/giralink_ab_test
+	./$(BUILD)/giralink_ab_test
+
+$(BUILD)/giralink_integration_test: tests/giralink_integration_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-integration: $(BUILD)/giralink_integration_test
+	@if [ -x /home/hatch/.venv-l1/bin/python ]; then PY=/home/hatch/.venv-l1/bin/python; else PY=$${L1_PYTHON:-python3}; fi; \
+	$$PY tools/l1_integration_driver.py $(BUILD)/giralink_integration_test
+
+$(BUILD)/giralink_corrections_test: tests/giralink_corrections_test.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-giralink-corrections: $(BUILD)/giralink_corrections_test
+	./$(BUILD)/giralink_corrections_test
+
+$(BUILD)/giralink_transport_test: tests/giralink_transport_test.cpp arch/host/hal_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. tests/giralink_transport_test.cpp arch/host/hal_host.cpp -o $@
+
+test-giralink-transport: $(BUILD)/giralink_transport_test
+	./$(BUILD)/giralink_transport_test
+
+verify-giralink: test-giralink-roots test-giralink-fsm test-giralink-identity test-giralink-sealed \
+	test-giralink-mailbox test-giralink-pairing test-giralink-jobs test-giralink-audit \
+	test-giralink-chunks test-giralink-screenshot test-giralink-status test-giralink-ab \
+	test-giralink-integration test-giralink-corrections test-giralink-transport
+	@echo "=== GiraLink L1 VERIFY-GIRALINK GATE PASSED (0 FAIL) ==="
+# === Frente P-RING3-1: gate host verify-ring3-smoke (ANALISE.md §8.1) ===
+# Um comando so: `make verify-ring3-smoke`. O binario prova os checks 1-16
+# sem QEMU; o alvo encadeia a regressao (check 11). O gate NAO prova a
+# entrada real em Ring 3/EL0 no QEMU — so a proxima run do CI prova (§9).
+.PHONY: test-ring3-smoke verify-ring3-smoke
+
+$(BUILD)/ring3_smoke_gate: tests/ring3_smoke_gate.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-ring3-smoke: $(BUILD)/ring3_smoke_gate
+	./$(BUILD)/ring3_smoke_gate
+
+verify-ring3-smoke: test-ring3-smoke verify-fase2 test-fase1-ring3 test-fase1-process test-fase1-e2e
+	@echo "=== GiraOS v4.5.0-ring3 VERIFY-RING3-SMOKE GATE PASSED (0 FAIL) ==="
 
 verify-fase1: verify-r3 verify-fase2 test-fase1-pmm-pf test-fase1-vmm test-fase1-process test-fase1-ring3 test-fase1-e2e
 	@echo "=== GiraOS v4.5.0-fase1 VERIFY-FASE1 GATE PASSED (0 FAIL) ==="

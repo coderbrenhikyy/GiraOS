@@ -370,6 +370,52 @@ def main():
             op, _, arg = ln.partition(" ")
             if proc.poll() is not None:
                 print("[qemu] processo terminou cedo, rc=", proc.returncode)
+                # G3-E (Equipe QEMU Verde): o stderr do QEMU — mesclado no
+                # stdout pelo stderr=subprocess.STDOUT do Popen — so era
+                # impresso no bloco finally (ultimos 2000 caracteres, apos
+                # o quit), entao o log do job mostrava o rc sem o motivo.
+                # O returncode JA e impresso acima (qemu_run.py:372); a
+                # divida real e so o stderr (o motivo da morte precoce).
+                # Leitura com prazo (P2-1 seg): poll() != None prova so
+                # que o processo morreu, NAO o EOF do pipe — um
+                # descendente sobrevivente com o stdout herdado seguraria
+                # o EOF e um read() direto bloquearia para sempre, furando
+                # o guarda a.timeout * 4 e o finally. communicate(timeout=5)
+                # poe o prazo; em TimeoutExpired, kill() e segue-se com
+                # "<vazia>". communicate() fecha proc.stdout (provado em
+                # host: um read() posterior levanta ValueError) e, no
+                # timeout, o read() do finally bloquearia no descendente
+                # (provado com select): por isso o pipe e neutralizado
+                # aqui (close + None) para o finally pular a leitura
+                # (o guarda `if proc.stdout else ""` ja existe la).
+                # Efeito cosmetico declarado (P2-3 hon): o "[qemu stdout]"
+                # do finally passa a sair vazio no rc 3 — a leitura aqui
+                # consome o pipe; o diagnostico muda de lugar, nao duplica.
+                # Leitura pos-morte limitada a ~64 KiB (capacidade do pipe).
+                try:
+                    _saida_b, _ = proc.communicate(timeout=5)
+                    _saida = _saida_b.decode(errors="replace")
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    _saida = ""
+                except Exception:
+                    _saida = ""
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                proc.stdout = None
+                try:
+                    if _saida.strip():
+                        print("[qemu] saida do QEMU (rc 3):\n%s" % _saida[-2000:])
+                    else:
+                        print("[qemu] saida do QEMU (rc 3): <vazia>")
+                except BrokenPipeError:
+                    pass
                 rc = 3
                 break
             if op == "wait":

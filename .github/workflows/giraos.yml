@@ -352,6 +352,7 @@ jobs:
     name: QEMU Real UEFI Hardware Boot (v1.4 + v1.5 + v1.7 x86_64/ARM64/ARMv7)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 90  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -447,6 +448,7 @@ jobs:
     name: QEMU Real UEFI Boot v2.2 (W^X + ARM64 emergency stacks)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -486,6 +488,7 @@ jobs:
     name: QEMU Ring 3 / EL0 Smoke (OVMF + AAVMF, serial exit 0)
     needs: build-artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -613,6 +616,12 @@ jobs:
         run: python3 -m unittest tests.giradev_test
       - name: Run full v4.1 freestanding-lint + ASan+UBSan suite via Makefile
         run: make -j$(nproc) all
+      # [P-RING3-1, correcao P1-4 seg] O gate verify-ring3-smoke ja roda
+      # dentro de `make all` (Makefile: `all` inclui verify-ring3-smoke);
+      # este passo o roda de novo, isolado, para que uma falha dele apareca
+      # com o nome do gate no resumo do job (e nao escondida no `all`).
+      - name: Run Ring 3 / EL0 smoke gate (host, P-RING3-1)
+        run: make verify-ring3-smoke
 
   v24-compile-only-4archs:
     name: Anti-Regression Compile-Only (x86_64, ARM64, ARMv7, RV64 -Werror)
@@ -625,11 +634,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang lld llvm
       - name: Compile-only ARM64 HAL & Kernel (T-01 anti-regression)
         run: |
-          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/hal_arm64.cpp -o /dev/null
-          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/kernel_arm64.cpp -o /dev/null
+          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -DGIRAOS_BARE_METAL -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/hal_arm64.cpp -o /dev/null
+          clang++ -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 -DGIRAOS_BARE_METAL -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/arm64/kernel_arm64.cpp -o /dev/null
       - name: Compile-only x86_64 Kernel (T-06/T-24 anti-regression)
         run: |
-          clang++ -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/x86_64/kernel_x86.cpp -o /dev/null
+          clang++ -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full -DGIRAOS_BARE_METAL -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c arch/x86_64/kernel_x86.cpp -o /dev/null
+      # [P-RING3-1, correcao] kernel/main.cpp tambem compila com
+      # -DGIRAOS_BARE_METAL: ele instancia enter_ring3_iretq (asm inline
+      # com clobbers) e o -fsyntax-only do lint NAO pega erro de restricao
+      # de asm ("bp cannot be used in 'asm'") — so o -c real pega. Sem
+      # esta linha, o CI nunca compilava main.cpp bare-metal.
+      - name: Compile-only x86_64 main.cpp bare-metal (P-RING3-1 asm constraints)
+        run: |
+          clang++ -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full -DGIRAOS_BARE_METAL -std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror -c kernel/main.cpp -o /dev/null
 
   # ============================================================
   # v4.5.0-fase2: Build do GiraOS-Setup.exe (mingw-w64 + Wine --autoteste)

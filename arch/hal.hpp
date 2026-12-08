@@ -1,5 +1,6 @@
 #pragma once
 #include "../include/boot_info.hpp"
+#include "cache.hpp"  // [cache-l1l2l3] dma_cache_line_bytes() usa a linha detectada
 
 // Interface unificada de abstracao de hardware (HAL) — v0.4.
 
@@ -140,9 +141,12 @@ const char* nvme_status();
 struct EventQueue {
     static constexpr uint32_t CAP = 512;
     InputEvent q[CAP]{};
-    alignas(64) uint32_t head = 0;
-    alignas(64) uint32_t tail = 0;
-    alignas(64) uint64_t dropped = 0;
+    // [cache-l1l2l3, Passo 4 / GAP-11, S-09] alignas(128): isola linhas de ate 128 B; em
+    // CPU com linha de 128 B, alignas(64) deixaria head/tail/dropped na
+    // mesma linha (false sharing produtor/consumidor a cada evento).
+    alignas(128) uint32_t head = 0;
+    alignas(128) uint32_t tail = 0;
+    alignas(128) uint64_t dropped = 0;
     bool push(const InputEvent& e) {
         uint32_t t = __atomic_load_n(&tail, __ATOMIC_RELAXED);
         uint32_t n = (t + 1) % CAP;
@@ -181,6 +185,18 @@ namespace hal {
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 } // namespace hal
 
+// Frente GPU-HD5500 (x86_64): tenta ligar o driver nativo Intel HD Graphics
+// 5500 (modeset eDP + backlight) reutilizando o framebuffer GOP. Em sucesso,
+// reescreve bi->fb com os valores do modo nativo e devolve true; em qualquer
+// falha, bi->fb fica INTACTO (GOP) e devolve false — nunca tela preta.
+// Chamar em kernel_init() depois de hal::init() e antes de g_gfx.init().
+// So existe em x86_64 (o HAL de host tambem o implementa como stub).
+#if defined(__x86_64__)
+namespace hal {
+bool gpu_try_native(BootInfo* bi);
+} // namespace hal
+#endif
+
 
 // [T-09] Coerencia de cache DMA unificada (ARM64: dc cvac / dc civac + dsb sy com linha de CTR_EL0; x86_64: coerente).
 namespace hal {
@@ -201,7 +217,10 @@ inline size_t dma_cache_line_bytes() noexcept {
     size_t line = static_cast<size_t>(4u) << dmin;
     return line >= 16 ? line : 64;
 #else
-    return 64;
+    // [cache-l1l2l3, GAP-11] Linha DETECTADA, nao 64 fixo: em CPU com
+    // linha de 128 B o passo de 64 ainda limpa tudo (so mais devagar),
+    // mas o valor passa a ser o mesmo que o resto do kernel usa.
+    return cache::cache_line_size();
 #endif
 }
 // Limpa cache D para PoC antes do dispositivo LER memoria escrita pela CPU.

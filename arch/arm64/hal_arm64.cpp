@@ -175,9 +175,13 @@ void init(const BootInfo& info) {
         // [INTEGRACAO v2.2] Boot: cache L1/L2/L3 detectada por MRS/CTR +
         // soc::tune() aplicado de uma vez (cache_tune::configure_from_detected).
         // Se a deteccao falhar, o tune cai para os defaults seguros.
+        // [cache-l1l2l3, Passo 8 / GAP-14] Ordem invertida: primeiro
+        // detecta+aplica o tune (UMA vez), depois gera o relatorio a
+        // partir da topologia ja detectada. Antes o relatorio detectava
+        // de novo e o configure detectava outra vez.
         uint32_t zva = (info.dczid & 0x10) ? 0u : (4u << (info.dczid & 0xF));
-        giraos_arm64_boot::giraos_cache_arm64_boot(g_boot_cache_report, sizeof(g_boot_cache_report));
         cache_tune::configure_from_detected(soc::core_class((info.midr >> 24) & 0xFF, (info.midr >> 4) & 0xFFF), false, false, zva);
+        giraos_arm64_boot::giraos_cache_arm64_boot(g_boot_cache_report, sizeof(g_boot_cache_report));
     }
     uint64_t frq = 0;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frq));

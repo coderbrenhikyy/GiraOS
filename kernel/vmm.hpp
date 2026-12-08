@@ -509,6 +509,22 @@ public:
         return violations == 0u;
     }
 
+    // Visita cada folha presente (ou guarda) da arvore, em ordem de VA
+    // crescente, chamando fn(va, paddr, perms, raw_pte). Devolve o numero de
+    // folhas visitadas. Usado pelo espelho Ring 3 (P-RING3-1, correcao
+    // P0-1): enumerar exatamente as paginas do processo sem varrer o
+    // espaco de enderecos inteiro. A folha de guarda e visitada com
+    // PERM_GUARD (o chamador decide se a espelha — o espelho NAO a inclui).
+    template <typename Fn>
+    size_t for_each_leaf(Fn&& fn) const noexcept {
+        gira::IrqSpinGuard guard(lock_);
+        size_t visited = 0u;
+        if (root_phys_ != 0ULL) {
+            for_each_leaf_level(root_phys_, 0u, 0ULL, fn, visited);
+        }
+        return visited;
+    }
+
     uint64_t root_phys() const noexcept {
         gira::IrqSpinGuard guard(lock_);
         return root_phys_;
@@ -823,6 +839,35 @@ private:
         root_phys_    = 0ULL;
         mapped_pages_ = 0u;
         table_frames_ = 0u;
+    }
+
+    // Caminha a arvore chamando fn(va, paddr, perms, raw_pte) por folha
+    // presente ou guarda. `base_va` e o VA do inicio da sub-arvore.
+    template <typename Fn>
+    void for_each_leaf_level(uint64_t table_phys, uint8_t level, uint64_t base_va,
+                             Fn&& fn, size_t& visited) const noexcept {
+        const auto* table = table_ptr(table_phys);
+        if (table == nullptr) {
+            return;
+        }
+        const uint64_t span = (level < 3u) ? (1ULL << (39u - static_cast<uint32_t>(level) * 9u))
+                                           : PAGE_SIZE;
+        for (size_t i = 0; i < ENTRIES_PER_TABLE; ++i) {
+            const uint64_t entry = table[i];
+            const uint64_t va = base_va + static_cast<uint64_t>(i) * span;
+            if (level < 3u) {
+                if (is_table_present(entry)) {
+                    const uint64_t child_phys = entry & addr_mask();
+                    if (child_phys != 0ULL) {
+                        for_each_leaf_level(child_phys, static_cast<uint8_t>(level + 1u), va, fn,
+                                            visited);
+                    }
+                }
+            } else if (is_leaf_occupied(entry)) {
+                fn(va, entry & addr_mask(), decode_leaf_perms(entry), entry);
+                ++visited;
+            }
+        }
     }
 
     void audit_level(uint64_t table_phys,

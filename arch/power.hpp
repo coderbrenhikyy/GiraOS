@@ -240,26 +240,80 @@ public:
 
     void detach_settings() { settings_ = nullptr; bi_ = nullptr; }
 
+    // [cache-l1l2l3, GAP-03, H-10] O perfil de energia aplica um DELTA
+    // sobre a linha de base derivada da cache (soc::tune().cache_prefetch/
+    // cache_rep_min, preenchida por cache_tune::apply_to_tune() no boot),
+    // nunca constantes cruas por cima dela — COM AS EXCECOES DOCUMENTADAS
+    // ABAIXO. Sem base de cache (cache_tuned=false) valem os legados
+    // exatos de sempre, para nao mudar o comportamento de maquinas sem
+    // deteccao. A BASE NUNCA E DESTRUIDA: set_profile() so escreve
+    // tn.prefetch/tn.rep_min; cache_prefetch/cache_rep_min ficam intactos
+    // e BALANCED os restaura (o teste da secao 12 prova isso).
+    //   BALANCED:     prefetch/rep_min = a propria base (prevalece total).
+    //   POWER_SAVER:  prefetch = base/4 (piso 64, teto 256) — delta;
+    //                 rep_min = max(base, 512) — delta com piso: o piso
+    //                 512 e DECISAO DO PERFIL (evitar rep movsb em
+    //                 copias curtas para economizar energia), nao dado da
+    //                 cache: com base 64/256 o rep_min derivado NAO
+    //                 prevalece neste perfil, por desenho.
+    //   PERFORMANCE:  prefetch = min(512, base*2) — delta; rep_min = 64
+    //                 FIXO — DECISAO DO PERFIL (usar rep movsb ate em
+    //                 copias curtas, custe o que custar): com base 256/
+    //                 512 o rep_min derivado NAO prevalece neste perfil,
+    //                 por desenho.
+    //   ARMv7/RISC-V: sem base de cache (hal_arm32/hal_riscv64 chamam
+    //   soc::configure() direto, sem configure_from_detected()): la
+    //   cache_tuned fica falso e valem os legados. A afirmacao "o tune
+    //   derivado sobrevive ao boot" vale para x86_64/ARM64/host, perfil
+    //   BALANCED; nos demais perfis vale para o prefetch e para a base
+    //   preservada, nao para o rep_min em vigor.
+    // Com base 256/512 (Broadwell/Haswell) os valores sao os legados
+    // (64/512, 512/64, 256/512) — so a ORIGEM mudou.
     void set_profile(Profile p, Settings* s = nullptr) {
         snap_.profile = p;
         if (s) s->power_profile = static_cast<uint8_t>(p);
         else if (settings_) settings_->power_profile = static_cast<uint8_t>(p);
 
+        soc::Tune& tn = soc::tune();
+        if (!tn.cache_tuned) {
+            switch (p) {
+                case Profile::POWER_SAVER:
+                    snap_.target_hz = 30;
+                    tn.prefetch = 64;
+                    tn.rep_min = 512;
+                    break;
+                case Profile::PERFORMANCE:
+                    snap_.target_hz = 60;
+                    tn.prefetch = 512;
+                    tn.rep_min = 64;
+                    break;
+                default:
+                    snap_.target_hz = 60;
+                    tn.prefetch = 256;
+                    tn.rep_min = 256;
+                    break;
+            }
+            return;
+        }
         switch (p) {
-            case Profile::POWER_SAVER:
+            case Profile::POWER_SAVER: {
                 snap_.target_hz = 30;
-                soc::tune().prefetch = 64;
-                soc::tune().rep_min = 512;
+                uint32_t pf = tn.cache_prefetch / 4;
+                tn.prefetch = pf < 64 ? 64 : (pf > 256 ? 256 : pf);
+                tn.rep_min = tn.cache_rep_min < 512 ? 512 : tn.cache_rep_min;
                 break;
-            case Profile::PERFORMANCE:
+            }
+            case Profile::PERFORMANCE: {
                 snap_.target_hz = 60;
-                soc::tune().prefetch = 512;
-                soc::tune().rep_min = 64;
+                uint32_t pf = tn.cache_prefetch * 2;
+                tn.prefetch = pf > 512 ? 512 : pf;
+                tn.rep_min = 64;
                 break;
+            }
             default:
                 snap_.target_hz = 60;
-                soc::tune().prefetch = 256;
-                soc::tune().rep_min = 256;
+                tn.prefetch = tn.cache_prefetch;
+                tn.rep_min = tn.cache_rep_min;
                 break;
         }
     }

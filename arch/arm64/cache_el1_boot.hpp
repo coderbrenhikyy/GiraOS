@@ -60,6 +60,13 @@ namespace giraos_arm64_boot {
 constexpr size_t kCacheBootReportBytes = 512;
 
 // Le a topologia de cache ARM64 no boot e formata o relatorio.
+// [cache-l1l2l3, Passo 8 / GAP-14] So RELATORIO, a partir da topologia
+// JA detectada: quem detecta e aplica o tune e
+// cache_tune::configure_from_detected(), chamado pelo HAL ANTES desta
+// funcao. Antes, detectar() chamava cache::detect() + apply_to_tune()
+// e o HAL chamava configure_from_detected() em seguida — a deteccao
+// rodava DUAS vezes no boot. Sem topologia detectada, o relatorio diz
+// isso em vez de inventar numeros.
 // Devolve true quando a topologia completa foi lida (EL1 ativo e
 // pelo menos um nivel decodificado); false quando so CTR_EL0 foi
 // lido ou quando a flag EL1 nao estava definida — o buffer explica
@@ -74,16 +81,12 @@ inline bool detectar(char* buf, size_t cap) {
                       cap);
     return false;
 #else
-    cache::detect();
     const cache::CacheTopology& t = cache::topology();
     if (!t.detected) {
         kstd::strcpy_safe(buf, "Cache ARM64: CTR_EL0/CLIDR_EL1/CCSIDR_EL1 nao "
                                "informaram nenhum nivel valido", cap);
         return false;
     }
-    // Aplica a topologia detectada a sintonia (prefetch/rep_min) e ao
-    // bloco de copia — e a ordem documentada em kernel/cache_tune.hpp.
-    cache_tune::apply_to_tune();
     // Linha unica, estavel para o verificador QEMU procurar na serial.
     kstd::strcpy_safe(buf, "Cache ARM64: ", cap);
     kstd::strcat_safe(buf, cache::source_name(t.source), cap);
@@ -110,8 +113,9 @@ inline bool detectar(char* buf, size_t cap) {
 }
 
 // Ponto de entrada do boot: chama `detectar()` e guarda o resultado
-// para o log serial. `ok` devolvido para o HAL decidir se segue com
-// a sintonia (soc::tune) baseada na topologia real.
+// para o log serial. Chamar DEPOIS de cache_tune::configure_from_detected()
+// (o HAL faz isso): o relatorio reflete a topologia ja detectada e o
+// tune ja aplicado; `ok` so diz se o relatorio esta completo.
 inline bool giraos_cache_arm64_boot(char* buf, size_t cap) {
     return detectar(buf, cap);
 }

@@ -173,7 +173,7 @@ class TaskScheduler {
 public:
     static constexpr size_t MAX_TASKS = 32;
     // Indices fixos dos servicos do kernel (contabilidade real).
-    enum Service : uint32_t { SVC_IDLE = 0, SVC_COMPOSITOR = 1, SVC_INPUT = 2, SVC_FS = 3, SVC_SHELL = 4, SVC_SCHED = 5 };
+    enum Service : uint32_t { SVC_IDLE = 0, SVC_COMPOSITOR = 1, SVC_INPUT = 2, SVC_FS = 3, SVC_SHELL = 4, SVC_SCHED = 5, SVC_GIRALINK = 6 };
 
     void init() {
         memset(tasks_, 0, sizeof(tasks_));
@@ -184,6 +184,7 @@ public:
         spawn_kernel("DriverEntrada",  128);
         spawn_kernel("OmniFS_Serv",    256);
         spawn_kernel("GiraShell",      192);
+        spawn_kernel("GiraLink",       256);   // v4.5 L1: agente remoto (servico do kernel, nao Ring 3)
         spawn_kernel("Escalonador",    64);
     }
 

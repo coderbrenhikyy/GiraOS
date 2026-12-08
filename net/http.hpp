@@ -276,6 +276,18 @@ public:
     int         status() const { return status_; }
     const kbuf& body() const { return body_; }
     const char* content_type() const { return ctype_; }
+    // ---- v4.5 GiraLink L1: cabeçalhos de resposta (Date:/ETag:/Retry-After:) ----
+    // Antes o parse_head() so extraia content-length/transfer-encoding/
+    // location/content-type/icy-* e head_ era privado sem acessor (analise
+    // L1 3.3). Sem ETag nao ha If-None-Match (poll gastaria quota cheia) e
+    // sem Date: nao ha refinamento do relogio (R3). "" = ausente.
+    const char* header(const char* name) const {
+        if (!name) return "";
+        if (kstd::strcasecmp(name, "date") == 0) return date_;
+        if (kstd::strcasecmp(name, "etag") == 0) return etag_;
+        if (kstd::strcasecmp(name, "retry-after") == 0) return retry_after_;
+        return "";
+    }
     const char* error() const { return err_; }
     const char* url() const { return url_str_; }       // URL final (depois de redirecionamentos)
     uint64_t    received() const { return received_; }
@@ -318,7 +330,7 @@ private:
         interim_1xx_ = 0;
         icy_metaint_ = 0; icy_br_ = 0; icy_name_[0] = 0; icy_genre_[0] = 0;
         cstate_ = C_SIZE; chunk_left_ = 0; chunk_digits_ = 0; ext_len_ = 0; trailer_len_ = 0; trailer_total_ = 0;
-        ctype_[0] = 0; location_[0] = 0; err_[0] = 0;
+        ctype_[0] = 0; location_[0] = 0; err_[0] = 0; date_[0] = 0; etag_[0] = 0; retry_after_[0] = 0;
         received_ = 0;
         body_.clear(); body_got_ = 0;
         last_us_ = s.now_us();
@@ -417,6 +429,15 @@ private:
             } else if (header_is(line, n, "content-type", v, vl)) {
                 size_t c = vl < sizeof(ctype_) - 1 ? vl : sizeof(ctype_) - 1;
                 memcpy(ctype_, v, c); ctype_[c] = 0;
+            } else if (header_is(line, n, "date", v, vl)) {
+                size_t c = vl < sizeof(date_) - 1 ? vl : sizeof(date_) - 1;
+                memcpy(date_, v, c); date_[c] = 0;
+            } else if (header_is(line, n, "etag", v, vl)) {
+                size_t c = vl < sizeof(etag_) - 1 ? vl : sizeof(etag_) - 1;
+                memcpy(etag_, v, c); etag_[c] = 0;
+            } else if (header_is(line, n, "retry-after", v, vl)) {
+                size_t c = vl < sizeof(retry_after_) - 1 ? vl : sizeof(retry_after_) - 1;
+                memcpy(retry_after_, v, c); retry_after_[c] = 0;
             } else if (header_is(line, n, "icy-metaint", v, vl)) {
                 uint32_t m = 0; size_t k = 0;
                 for (; k < vl && k < 7 && v[k] >= '0' && v[k] <= '9'; ++k) m = m * 10 + static_cast<uint32_t>(v[k] - '0');
@@ -464,7 +485,7 @@ private:
                 head_.size = rest;
                 if (head_.data) head_.data[rest] = '\0';
                 head_done_ = false; status_ = 0; clen_ = -1; chunked_ = false;
-                location_[0] = 0; ctype_[0] = 0;
+                location_[0] = 0; ctype_[0] = 0; date_[0] = 0; etag_[0] = 0; retry_after_[0] = 0;
                 old = 0;
                 if (!rest) return true;
                 continue;
@@ -605,6 +626,9 @@ private:
     size_t   trailer_total_ = 0;
     kbuf     body_{};
     char     ctype_[96] = "";
+    char     date_[64] = "";        // v4.5 GiraLink L1: Date: (refino do relogio, R3)
+    char     etag_[128] = "";       // v4.5 GiraLink L1: ETag: (If-None-Match, R5)
+    char     retry_after_[32] = ""; // v4.5 GiraLink L1: Retry-After: (rate limit 429)
     char     location_[URL_MAX] = "";
     char     err_[200] = "";
     uint64_t last_us_ = 0;

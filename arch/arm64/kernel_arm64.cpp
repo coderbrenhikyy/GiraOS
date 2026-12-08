@@ -25,6 +25,7 @@
 #include "../../kernel/heap.hpp"
 #include "../../kernel/diaglog.hpp"
 #include "el0_arm64.hpp"
+#include "../../kernel/ring3_launch.hpp"
 
 void kernel_panic_screen(const char* text);   // kernel/main.cpp
 
@@ -46,7 +47,9 @@ static_assert(sizeof(Frame) == 848, "quadro de 848 bytes (multiplo de 16)");
 static_assert(__builtin_offsetof(Frame, elr) == 256 && __builtin_offsetof(Frame, q) == 288 && __builtin_offsetof(Frame, fpcr) == 800 && __builtin_offsetof(Frame, tpidr_el0) == 816 && __builtin_offsetof(Frame, sp_el0) == 832, "offsets do assembly");
 
 // Estrutura por CPU, apontada por TPIDR_EL1 (o stub le [tpidr + 8]).
-struct alignas(64) PerCpu {
+// [cache-l1l2l3, Passo 4, S-09] alignas(128): isola linhas de ate 128 B, como no x86_64
+// (CACHE_LINE_MAX e 256 B; linhas de 256 B nao sao isoladas por alignas estatico).
+struct alignas(128) PerCpu {
     PerCpu*           self;      // +0
     volatile int32_t* release;   // +8  on_cpu da thread que acabou de sair (o stub grava -1)
     uint32_t          index;     // +16
@@ -62,7 +65,9 @@ static_assert(__builtin_offsetof(PerCpu, release) == 8, "tpidr+8");
 static_assert(__builtin_offsetof(PerCpu, stk_lo) == 40 && __builtin_offsetof(PerCpu, emerg_top) == 48 && __builtin_offsetof(PerCpu, scratch_x1) == 56 && __builtin_offsetof(PerCpu, scratch_x0) == 64, "tpidr+40/+48/+56/+64 (vetores)");
 
 // Dados de partida de um nucleo secundario (lidos com a MMU desligada).
-struct alignas(64) ApBoot {
+// [cache-l1l2l3, Passo 4] alignas(128): um ApBoot por nucleo, sem dividir
+// linha com o vizinho quando o BSP escreve e o AP le com a MMU desligada.
+struct alignas(128) ApBoot {
     uint64_t ttbr0, tcr, mair, sctlr, cpacr, sp, tpidr, vbar, index;
 };
 
@@ -73,6 +78,7 @@ using namespace a64k;
 extern "C" {
 extern uint8_t gira_arm_vectors[];
 void gira_arm_ap_entry();
+void gira_arm_ap_entry_end();
 uint64_t gira_arm_dispatch(Frame* f);
 [[noreturn]] void gira_arm_ap_main(uint64_t idx);
 [[noreturn]] void gira_arm_thread_start(kt::Thread* t);
@@ -283,6 +289,8 @@ gira_arm_ap_entry:
     isb
     ldr x0, [x0, #64]
     b gira_arm_ap_main
+    .globl gira_arm_ap_entry_end
+gira_arm_ap_entry_end:
 )");
 
 namespace {
@@ -513,6 +521,37 @@ uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
 uint64_t on_el0_svc0(PerCpu& pc, Frame* f) {
     const uint32_t nr = (f->x[8] > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(f->x[8]);
     f->spsr = el0_arm64::sanitize_spsr_el0(f->spsr);
+    // [P0-2 seg] O ERET volta para o ELR — que aponta para o proprio
+    // `svc`. Avanca UMA instrucao AArch64 (4 bytes) ANTES de qualquer
+    // retorno/resched: sem isso o WRITE entra em loop infinito e o EXIT
+    // nunca e alcancado. So chega aqui EC 0x15 (on_sync filtra); faltas
+    // (Data Abort, BRK) passam por on_sync e NAO avancam.
+    f->elr += 4u;
+    // [P-RING3-1 Passo 3] Um so dispatcher: quando ha um processo de usuario
+    // corrente (o primeiro processo do lancador), o SVC #0 de EL0 vai para a
+    // ProcessTable — WRITE espelha via callback, EXIT termina de verdade e
+    // NAO retoma o processo (volta para a thread lancadora). Sem processo
+    // corrente, mantem o comportamento paralelo anterior. O svc #0x22 do
+    // arch_yield nunca chega aqui (on_sync o desvia antes, :556-557).
+    // [P0-1 hon] A decisao e route_production_svc() — a mesma que o gate
+    // testa — e nao uma condicao duplicada aqui.
+    if (ring3::route_production_svc(f->esr, f->spsr)) {
+        el0_arm64::El0TrapFrame tf{};
+        for (size_t i = 0; i < 30u; ++i) tf.x[i] = f->x[i];
+        tf.x[30] = f->lr;
+        bool exited = false;
+        const int64_t ret = ring3::dispatch_el0_svc(ring3::first_pid(), tf, &exited);
+        f->x[0] = tf.x[0];
+        if (exited) {
+            ring3::gira_ring3_restore_launcher();
+        }
+        // YIELD via tabela nao reagenda sozinho: reproduz o comportamento
+        // anterior (resched) quando o dispatcher aceitou o YIELD.
+        if (nr == GIRA_SYS_YIELD && ret == GIRA_OK && kt::available()) {
+            return resched(pc, f, kt::Why::YIELD);
+        }
+        return reinterpret_cast<uint64_t>(f);
+    }
     int64_t ret = GIRA_EINVAL;
     switch (nr) {
         case GIRA_SYS_YIELD:
@@ -558,6 +597,44 @@ uint64_t on_sync(PerCpu& pc, Frame* f) {
     if (pc.depth > 1) panic(f, "excecao dentro do tratador de interrupcao", pc);
     uint32_t v = ec_vector(f->esr);
     uint64_t addr = (ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25 || ec == 0x22) ? SYSREG_RD(far_el1) : 0;
+    // [P-RING3-1, correcao P1-3] Falta vinda de EL0 na thread lancadora
+    // (ex.: o `brk #0` de seguranca do payload se o EXIT falhasse):
+    // marca o primeiro processo como KILLED e restaura o lancador, em
+    // vez de isolar a thread para sempre. --pc.depth antes do restore:
+    // gira_arm_dispatch incrementou na entrada e o restore desvia do
+    // epilogo (que decrementaria).
+    if (el0_arm64::is_valid_el0_spsr(f->spsr) && ring3::first_pid() != 0u && kt::available()) {
+        const kt::Thread* cur = kt::sys().cpu[pc.index].cur;
+        bool is_launcher = false;
+        if (cur != nullptr) {
+            const char* want = "Ring3Primeiro";
+            size_t i = 0;
+            for (; want[i] != '\0' && cur->name[i] == want[i]; ++i) {}
+            is_launcher = (want[i] == '\0' && cur->name[i] == '\0');
+        }
+        if (is_launcher) {
+            pf::FaultContext ctx{};
+            if (ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25) {
+                ctx = pf::decode_arm64_abort(addr, f->elr, f->esr, ring3::first_pid());
+            } else {
+                // BRK/outras excecoes sincronas de EL0: falta sintetica
+                // de usuario no proprio ELR — handle_fault mata o processo.
+                ctx.fault_addr = f->elr;
+                ctx.rip_or_elr = f->elr;
+                ctx.raw_error = f->esr;
+                ctx.access = pf::AccessType::EXEC;
+                ctx.from_user = true;
+                ctx.present = false;
+                ctx.reserved_bit = false;
+                ctx.pid = ring3::first_pid();
+            }
+            const pf::FaultResult res = kernel_dispatch_page_fault(ctx);
+            if (res.action == pf::Action::KILL_USER_PROCESS) {
+                --pc.depth;
+                ring3::gira_ring3_restore_launcher();  // [[noreturn]]
+            }
+        }
+    }
     if (!kt::available() || !kt::isolate_fault(pc.index, v == 0x120 ? 0x121 : (v == 0x124 ? 0x125 : v), f->elr, addr, f->esr))
         panic(f, "excecao numa thread do sistema", pc);
     return resched(pc, f, kt::Why::FAULT);
@@ -636,6 +713,7 @@ constinit uint64_t  g_attr_norm = 0, g_attr_dev = 0, g_attr_nc = 0;
 constinit uint64_t  g_fb_lo = 0, g_fb_hi = 0;
 constinit const BootInfo* g_a64_bi = nullptr;
 constinit char      g_a64_note[96] = "";
+constinit bool      g_sctlr_cache_ok = false;  // [cache-l1l2l3] SCTLR.C/I conferidos no BSP
 
 uint64_t* a64_alloc_table() {
     if (g_a64_pool_used >= g_a64_pool_cap) return nullptr;
@@ -792,6 +870,27 @@ bool a64_geometry() {
     uint64_t tcr = SYSREG_RD(tcr_el1);
     uint64_t sctlr = SYSREG_RD(sctlr_el1);
     if (!(sctlr & 1)) { kstd::strcpy_safe(g_a64_note, "MMU desligada pelo firmware", sizeof(g_a64_note)); return false; }
+    // [cache-l1l2l3, Passo 2 / GAP-07] SCTLR.C (bit 2, cache de dados) e
+    // SCTLR.I (bit 12, cache de instrucao) nunca eram programados nem
+    // verificados: o valor vinha do firmware e era copiado para os APs.
+    // Se ja estao ligados, so verifica. Se estao desligados, invalida a
+    // icache, liga os dois bits, e confere por leitura; se nao ligar,
+    // falha com nota legivel em vez de rodar sem cache em silencio. Os
+    // APs recebem o SCTLR ja corrigido via ApBoot (start_aps), entao a
+    // correcao vale para todos os nucleos.
+    constexpr uint64_t SCTLR_C = 1ULL << 2, SCTLR_I = 1ULL << 12;
+    g_sctlr_cache_ok = (sctlr & (SCTLR_C | SCTLR_I)) == (SCTLR_C | SCTLR_I);
+    if (!g_sctlr_cache_ok) {
+        asm volatile("ic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+        asm volatile("msr sctlr_el1, %0\n\tisb" :: "r"(sctlr | SCTLR_C | SCTLR_I) : "memory");
+        sctlr = SYSREG_RD(sctlr_el1);
+        g_sctlr_cache_ok = (sctlr & (SCTLR_C | SCTLR_I)) == (SCTLR_C | SCTLR_I);
+        if (!g_sctlr_cache_ok) {
+            kstd::strcpy_safe(g_a64_note, "SCTLR.C/I nao ligaram (cache desligado)", sizeof(g_a64_note));
+            return false;
+        }
+        kstd::strcpy_safe(g_a64_note, "SCTLR.C/I ligados pelo GiraOS (bits conferidos por releitura; cache nao verificada alem dos bits)", sizeof(g_a64_note));
+    }
     if (((tcr >> 14) & 3) != 0) { kstd::strcpy_safe(g_a64_note, "granulo do firmware nao e 4 KiB", sizeof(g_a64_note)); return false; }
     uint32_t t0sz = static_cast<uint32_t>(tcr & 0x3F);
     uint32_t va_bits = 64 - t0sz;
@@ -907,7 +1006,16 @@ void start_aps(const acpi::GicInfo& gi) {
         b.index = idx;
         clean_to_poc(&b, sizeof(b));
         clean_to_poc(&pc, sizeof(pc));
-        clean_to_poc(reinterpret_cast<const void*>(&gira_arm_ap_entry), 256);   // codigo lido com a MMU desligada
+        // [S-08/H-08] O tamanho do stub vem do simbolo de fim
+        // (gira_arm_ap_entry_end), nao do literal 256: se a entrada
+        // crescer numa edicao futura, o sync continua cobrindo tudo.
+        const size_t ap_entry_len = static_cast<size_t>(
+            reinterpret_cast<const uint8_t*>(&gira_arm_ap_entry_end) -
+            reinterpret_cast<const uint8_t*>(&gira_arm_ap_entry));
+        clean_to_poc(reinterpret_cast<const void*>(&gira_arm_ap_entry), ap_entry_len);   // codigo lido com a MMU desligada
+        // [cache-l1l2l3, Passo 7] A entrada do AP e codigo: sincroniza a
+        // icache com ela (dc cvau + ic ialluis) antes do PSCI CPU_ON.
+        cache::icache_sync(reinterpret_cast<const void*>(&gira_arm_ap_entry), ap_entry_len);
         int64_t r = psci_call(0xC4000003ULL, target, reinterpret_cast<uint64_t>(&gira_arm_ap_entry), reinterpret_cast<uint64_t>(&b));
         uint64_t until = hal::read_ticks() + hal::ticks_per_second() / 5;
         while (r == 0 && !__atomic_load_n(&s.cpu[idx].online, __ATOMIC_ACQUIRE) && hal::read_ticks() < until) asm volatile("yield");

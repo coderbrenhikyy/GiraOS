@@ -207,18 +207,28 @@ inline void put_u64_le(uint8_t* p, uint64_t v) noexcept {
 
 } // namespace detail
 
+// Constantes do ELF minimo ARM64 (namespace, para o gate testar o tamanho
+// exato como no x86_64 — P2-2 hon.: antes eram `constexpr` locais dentro
+// de build_minimal_arm64_elf64 e o check 2 so afirmava `> 0x2000`).
+inline constexpr uint64_t MINIMAL_ELF_TEXT_VADDR   = 0x0000000000400000ULL;
+inline constexpr uint64_t MINIMAL_ELF_RODATA_VADDR = 0x0000000000401000ULL;
+inline constexpr size_t   MINIMAL_ELF_TEXT_OFF     = 0x1000u;
+inline constexpr size_t   MINIMAL_ELF_RODATA_OFF   = 0x2000u;
+inline constexpr size_t   MINIMAL_ELF_MSG_LEN      = 14u;  // "GiraOS EL0 OK\n"
+inline constexpr size_t   MINIMAL_ELF_TOTAL_SIZE   = MINIMAL_ELF_RODATA_OFF + MINIMAL_ELF_MSG_LEN;
+
 // Gera um binario ELF64 valido para AArch64 (EM_AARCH64) com 2 segmentos PT_LOAD W^X:
 // - .text   em VA 0x400000 (PF_R | PF_X, offset 0x1000)
 // - .rodata em VA 0x401000 (PF_R,        offset 0x2000) contendo "GiraOS EL0 OK\n"
 // Retorna o tamanho total gravado em bytes, ou 0 se out_buf for nulo ou out_cap insuficiente.
 inline size_t build_minimal_arm64_elf64(uint8_t* out_buf, size_t out_cap) noexcept {
-    constexpr uint64_t TEXT_VA       = 0x0000000000400000ULL;
-    constexpr uint64_t RODATA_VA     = 0x0000000000401000ULL;
+    constexpr uint64_t TEXT_VA       = MINIMAL_ELF_TEXT_VADDR;
+    constexpr uint64_t RODATA_VA     = MINIMAL_ELF_RODATA_VADDR;
     constexpr uint64_t PAGE_ALIGN    = 0x1000ULL;
     constexpr size_t   EHDR_SIZE     = 64u;
     constexpr size_t   PHDR_SIZE     = 56u;
-    constexpr size_t   TEXT_OFFSET   = 0x1000u;
-    constexpr size_t   RODATA_OFFSET = 0x2000u;
+    constexpr size_t   TEXT_OFFSET   = MINIMAL_ELF_TEXT_OFF;
+    constexpr size_t   RODATA_OFFSET = MINIMAL_ELF_RODATA_OFF;
 
     constexpr uint16_t ET_EXEC       = 2u;
     constexpr uint16_t EM_AARCH64    = 183u;
@@ -229,7 +239,7 @@ inline size_t build_minimal_arm64_elf64(uint8_t* out_buf, size_t out_cap) noexce
 
     static constexpr char MSG[] = "GiraOS EL0 OK\n";
     constexpr size_t MSG_LEN    = sizeof(MSG) - 1u; // 14 bytes
-    static_assert(MSG_LEN == 14u, "Comprimento esperado da mensagem EL0 e 14 bytes");
+    static_assert(MSG_LEN == MINIMAL_ELF_MSG_LEN, "Comprimento esperado da mensagem EL0 e 14 bytes");
 
     // Opcodes AArch64 reais (32-bit little-endian), numeracao canonica ABI v1
     // (include/giraos_abi_v1.h: GIRA_SYS_EXIT == 1, GIRA_SYS_WRITE == 2).
@@ -260,7 +270,8 @@ inline size_t build_minimal_arm64_elf64(uint8_t* out_buf, size_t out_cap) noexce
         0xD4200000u  // brk  #0
     };
     constexpr size_t CODE_BYTES = sizeof(CODE); // 40 bytes
-    constexpr size_t TOTAL_SIZE = RODATA_OFFSET + MSG_LEN;
+    constexpr size_t TOTAL_SIZE = MINIMAL_ELF_TOTAL_SIZE;
+    static_assert(TOTAL_SIZE == RODATA_OFFSET + MSG_LEN, "tamanho total do ELF ARM64");
 
     if (!out_buf || out_cap < TOTAL_SIZE) return 0u;
 

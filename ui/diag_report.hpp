@@ -152,6 +152,13 @@ inline void build(Ctx& c, kbuf& md) {
         t[0] = 0; kstd::cat_u64(t, bi.fb.width, sizeof(t)); kstd::strcat_safe(t, "x", sizeof(t)); kstd::cat_u64(t, bi.fb.height, sizeof(t));
         kstd::strcat_safe(t, bi.fb.base_addr ? ", framebuffer linear" : ", so GOP.Blt", sizeof(t));
         row(md, "Video (GOP)", bi.fb.width ? 0 : 2, t);
+        // [GPU-HD5500] Estado do driver nativo lido de hd5500()/gpu::info().
+        {
+            char gt[256];
+            shell_v4::gpu_status(gt, sizeof(gt));
+            const auto& hg = intel_gpu::hd5500();
+            row(md, "Video (driver HD 5500)", hg.ready() ? 0 : 1, gt);
+        }
         t[0] = 0; kstd::cat_u64(t, bi.total_ram_bytes >> 20, sizeof(t)); kstd::strcat_safe(t, " MiB de RAM", sizeof(t));
         row(md, "Memoria", bi.total_ram_bytes >= (512ull << 20) ? 0 : 1, t);
         block::Device* bd = block::manager().boot_device();

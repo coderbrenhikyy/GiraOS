@@ -72,6 +72,7 @@ public:
     void reset() {
         hci_.reset_state();
         state_ = TransportState::IDLE;
+        pending_op_ = 0;
         last_error_[0] = 0;
     }
 
@@ -91,12 +92,20 @@ public:
         uint8_t cmd[4];
         size_t n = bt::HciController::cmd_reset(cmd);
         if (!io_->control_out(io_->ctx, cmd, n)) return fail("falha ao enviar Reset");
+        pending_op_ = bt::HCI_OP_RESET;
         state_ = TransportState::RESETTING;
         return true;
     }
 
     // Processa eventos pendentes e avanca a sequencia. Deve ser chamado
     // pelo loop (ou pelo poll da Central) ate READY ou FAILED.
+    // [WIFI-BT 2026-12-08] C1 P2-7: o transporte guarda o opcode do
+    // comando pendente e so aceita o Command Complete correspondente.
+    // Um Complete repetido/antigo (outro opcode) e ignorado, sem
+    // avancar a maquina nem fixar versao/endereco forjados. Um Complete
+    // com status != 0 falha SO o passo (o estado e mantido e o erro
+    // fica em last_error()); so a falha do Reset mata o transporte —
+    // sem Reset nao ha sequencia.
     bool pump() {
         if (state_ == TransportState::IDLE || state_ == TransportState::READY ||
             state_ == TransportState::FAILED)
@@ -105,11 +114,21 @@ public:
         size_t len = 0;
         if (!io_->interrupt_in(io_->ctx, buf, sizeof(buf), &len)) return true; // aguardando
         if (!hci_.feed_event(buf, len)) return fail("evento HCI invalido");
-        if (hci_.last_status() != 0) return fail("controlador respondeu erro HCI");
+        if (!hci_.last_was_complete()) return true;  // nao e Complete: nada a casar
+        if (hci_.last_complete_op() != pending_op_) return true;  // Complete de outro comando: ignora
+        if (hci_.last_status() != 0) {
+            kstd::strcpy_safe(last_error_, "controlador respondeu erro HCI no passo", sizeof(last_error_));
+            if (state_ == TransportState::RESETTING) {
+                state_ = TransportState::FAILED;
+                return false;
+            }
+            return false;  // passo falhou; estado mantido para retry pelo chamador
+        }
         if (state_ == TransportState::RESETTING && hci_.ready()) {
             uint8_t cmd[4];
             size_t n = bt::HciController::cmd_read_local_version(cmd);
             if (!io_->control_out(io_->ctx, cmd, n)) return fail("falha ao enviar Read Local Version");
+            pending_op_ = bt::HCI_OP_READ_LOCAL_VERSION;
             state_ = TransportState::READING_VERSION;
             return true;
         }
@@ -117,6 +136,7 @@ public:
             uint8_t cmd[4];
             size_t n = bt::HciController::cmd_read_bd_addr(cmd);
             if (!io_->control_out(io_->ctx, cmd, n)) return fail("falha ao enviar Read BD_ADDR");
+            pending_op_ = bt::HCI_OP_READ_BD_ADDR;
             state_ = TransportState::READING_ADDR;
             return true;
         }
@@ -127,10 +147,38 @@ public:
                 ctl_->hci_version = hci_.hci_version();
                 ctl_->state = btdet::State::READY;
             }
+            pending_op_ = 0;
             state_ = TransportState::READY;
             return true;
         }
         return true;
+    }
+
+    // Reenvia o comando do passo corrente apos uma falha de status
+    // (pump() devolveu false sem matar o transporte). false quando nao
+    // ha passo pendente ou o envio falhou. O chamador decide quantas
+    // vezes tenta; sem retry, o transporte fica no passo falhado.
+    bool retry_step() {
+        if (!ctl_ || !io_ || !io_->control_out) return false;
+        uint8_t cmd[4];
+        size_t n = 0;
+        switch (state_) {
+            case TransportState::RESETTING:
+                n = bt::HciController::cmd_reset(cmd);
+                pending_op_ = bt::HCI_OP_RESET;
+                break;
+            case TransportState::READING_VERSION:
+                n = bt::HciController::cmd_read_local_version(cmd);
+                pending_op_ = bt::HCI_OP_READ_LOCAL_VERSION;
+                break;
+            case TransportState::READING_ADDR:
+                n = bt::HciController::cmd_read_bd_addr(cmd);
+                pending_op_ = bt::HCI_OP_READ_BD_ADDR;
+                break;
+            default: return false;
+        }
+        if (n == 0) return false;
+        return io_->control_out(io_->ctx, cmd, n);
     }
 
     // Inicia uma varredura (inquiry) quando READY. Os pares aparecem em
@@ -163,6 +211,9 @@ private:
     UsbHciIo* io_ = nullptr;
     bt::HciController hci_{};
     TransportState state_ = TransportState::IDLE;
+    // Opcode do comando aguardado (C1 P2-7): so o Complete com este
+    // opcode avanca a sequencia.
+    uint16_t pending_op_ = 0;
     char last_error_[96] = "";
 };
 

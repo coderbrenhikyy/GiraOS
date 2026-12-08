@@ -3,6 +3,7 @@
 // como chamadas recursivas a memset/memcpy.
 #include "../include/types.hpp"
 #include "../arch/soc.hpp"
+#include "../arch/cache.hpp"  // [cache-l1l2l3] linha detectada para o prefetch do memcpy
 
 // Caminhos rapidos escolhidos em tempo de execucao (soc::configure):
 //  * x86_64 com ERMS/FSRM: rep stosb / rep movsb (microcodigo de copia em linhas inteiras);
@@ -43,6 +44,21 @@ void* memcpy(void* dest, const void* src, size_t len) noexcept {
     const auto* s = static_cast<const uint8_t*>(src);
 #if defined(__x86_64__)
     if (soc::tune().erms && len >= soc::tune().rep_min) {
+        // [cache-l1l2l3, Passo 8 / GAP-04, H-15] O prefetch do caminho
+        // escalar (abaixo) era inalcancavel com ERMS: o rep movsb tomava
+        // o caminho antes e o __builtin_prefetch nunca executava (deducao
+        // da leitura do codigo, nao medicao no 5558 — o GiraOS nunca
+        // executou la). Prefetcha as primeiras linhas ANTES do rep
+        // movsb, na distancia derivada da cache (tune().prefetch) e em
+        // passos da linha detectada. O microcodigo do rep movsb ja
+        // pre-busca sozinho; este prefetch so adianta a primeira janela
+        // de linhas.
+        if (len >= 2048) {
+            const size_t line = cache::cache_line_size();
+            const size_t dist = soc::tune().prefetch;
+            for (size_t off = 0; off < dist && off < len; off += line)
+                __builtin_prefetch(s + off, 0, 0);
+        }
         void* pd = dest;
         const void* ps = src;
         size_t n = len;

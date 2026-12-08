@@ -6,7 +6,7 @@
 //   1) WifiFlyout: toggle Ligar/Desligar, lista em tempo real de redes disponiveis (RSSI + cadeado),
 //      secao separada de redes salvas (conectar, esquecer, auto-conectar) e modal limpo de senha.
 //   2) BluetoothFlyout: toggle Ligar/Desligar, dispositivos pareados/salvos, dispositivos proximos
-//      em tempo real, pareamento em 1 clique e toggle de Internet via Bluetooth (PAN/BNEP).
+//      em tempo real, pareamento SSP com confirmacao numerica e toggle de Internet via Bluetooth (PAN/BNEP).
 //   3) UnifiedFileManager: barra lateral inteligente com Disco Interno (SSD/NVMe), Unidades USB
 //      Externas, Smartphones Conectados (MTP/PTP) e integracao com GiraDrop, GiraSync e GiraContinuo.
 //   4) BatteryBarWidget: telemetria real SMBus (%, status de carga segura, Watts e tempo estimado).
@@ -126,9 +126,14 @@ public:
 
     bool powered() const { return bt_ && bt_->powered(); }
 
-    // Pareamento em 1 clique
+    // Pareamento SSP (confirmacao numerica de 6 digitos): o clique
+    // inicia o Secure Simple Pairing na pilha; a conclusao passa por
+    // confirmacao + link key salva cifrada. O caminho de 1 clique sem
+    // SSP foi removido (C1 P0-3): sem sink HCI ligado, o pareamento
+    // recusa em vez de marcar pareado, e nada e persistido por nome.
     bool pair_device(const uint8_t bdaddr[6], uint32_t now_ms) {
-        return bt_ ? bt_->pair_one_click(bdaddr, now_ms, store_) : false;
+        (void)now_ms;
+        return bt_ ? bt_->pair_via_ssp(bdaddr) : false;
     }
 
     // Ativa ou desativa Internet via Bluetooth (PAN / BNEP)

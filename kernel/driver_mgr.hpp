@@ -173,6 +173,23 @@ public:
             o.prefetch = 128;
         }
 
+        // [cache-l1l2l3, GAP-03] A sugestao por formato de dispositivo e um
+        // TETO em relacao a base derivada da cache, nunca uma constante por
+        // cima dela: com base de cache, o prefetch fica em
+        // [base/2, base] (ex.: notebook 256 sobre base 256 = 256; VM 384
+        // sobre base 256 = 256; celular 128 sobre base 256 = 128). Sem
+        // base de cache, a sugestao vale como antes. rep_min nao e tocado
+        // aqui (o.rep_min ja e o corrente). A otimizacao explicita por
+        // pacote .gdrv (apply_directives) continua podendo pedir valores,
+        // mas e TRAVADA a uma banda em torno da base (ver apply_directives):
+        // um pacote nao pode mais escrever prefetch/rep_min arbitrarios
+        // que destruam o tune derivado (H-10).
+        if (tn.cache_tuned && tn.cache_prefetch > 0) {
+            const uint32_t lo = tn.cache_prefetch / 2;
+            const uint32_t hi = tn.cache_prefetch;
+            if (o.prefetch < lo) o.prefetch = lo;
+            if (o.prefetch > hi) o.prefetch = hi;
+        }
         tn.prefetch = o.prefetch;
         tn.rep_min = o.rep_min;
 
@@ -543,10 +560,34 @@ private:
             v[vi] = 0;
             int64_t num = 0;
             bool is_num = kstd::parse_i64(v, num);
+            // [H-10] Pacote .gdrv e ordem explicita, mas NAO pode escrever
+            // prefetch/rep_min arbitrarios por cima da base derivada da
+            // cache: com cache_tuned, o valor do pacote e TRAVADO a uma
+            // banda em torno da base (prefetch [base/4, base*2],
+            // rep_min [base/8, base*4], sempre dentro dos limites
+            // absolutos antigos). A BASE (cache_prefetch/cache_rep_min)
+            // nunca e tocada aqui: BALANCED continua podendo restaura-la.
+            // Sem base de cache valem os limites absolutos de antes.
             if (kstd::streq(k, "prefetch") && is_num && num >= 64 && num <= 1024) {
+                int64_t lo = 64, hi = 1024;
+                if (soc::tune().cache_tuned && soc::tune().cache_prefetch > 0) {
+                    const int64_t b = soc::tune().cache_prefetch;
+                    if (b / 4 > lo) lo = b / 4;
+                    if (b * 2 < hi) hi = b * 2;
+                }
+                if (num < lo) num = lo;
+                if (num > hi) num = hi;
                 soc::tune().prefetch = static_cast<uint32_t>(num);
                 opt_.prefetch = static_cast<uint32_t>(num);
             } else if (kstd::streq(k, "rep_min") && is_num && num >= 32 && num <= 4096) {
+                int64_t lo = 32, hi = 4096;
+                if (soc::tune().cache_tuned && soc::tune().cache_rep_min > 0) {
+                    const int64_t b = soc::tune().cache_rep_min;
+                    if (b / 8 > lo) lo = b / 8;
+                    if (b * 4 < hi) hi = b * 4;
+                }
+                if (num < lo) num = lo;
+                if (num > hi) num = hi;
                 soc::tune().rep_min = static_cast<uint32_t>(num);
                 opt_.rep_min = static_cast<uint32_t>(num);
             } else if (kstd::streq(k, "transp") && is_num && settings_) {

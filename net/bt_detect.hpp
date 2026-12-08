@@ -105,10 +105,15 @@ inline void from_chip(Controller& out, bool usb, uint16_t vid, uint16_t pid,
     // [FUSAO-M1] from_chip() reescreve TUDO: sem este reset, reutilizar um
     // Controller ja preenchido deixava chip/combo/fw_reason velhos — bug
     // encontrado pelo harness integrate-m1 (mesmo caso do Wi-Fi).
+    // [WIFI-BT 2026-12-08] O reset inclui o hash fixado: sem ele, um
+    // Controller reutilizado manteria `has_pinned_sha` de outro chip e
+    // `check_firmware()` aceitaria um hash que nao e deste controlador.
     out.chip = nullptr;
     out.combo = false;
     out.fw_reason = fwverify::Reason::MISSING;
     out.fw_size_bytes = 0;
+    out.has_pinned_sha = false;
+    for (int i = 0; i < 32; ++i) out.pinned_sha256[i] = 0;
     if (chip) {
         kstd::strcpy_safe(out.name, chip->name, sizeof(out.name));
         kstd::strcpy_safe(out.driver, chip->driver, sizeof(out.driver));
@@ -158,6 +163,22 @@ inline bool scan_pci_one(uint16_t vid, uint16_t did, uint8_t cls, uint8_t sub,
 
 // Verifica o firmware exigido e atualiza o estado (mesma politica do Wi-Fi:
 // so READY com SHA-256 OK; sem firmware exigido, READY direto).
+//
+// [WIFI-BT 2026-12-08] Hash fixado do AR3012 (C1 P1-6): NAO EXISTE nenhum
+// SHA-256 fixado do firmware AR3012 nesta arvore — `arch/wireless_db.hpp`
+// nao tem entrada para o AR3012 (0CF3:E005/3004/311D) e `wdb::Chip` nao
+// tem campo de hash; o manifesto de firmware (`docs/MANIFESTO-FIRMWARE.md`)
+// so traz vetores de exemplo (NIST), nunca o hash real do blob do
+// fabricante. Por isso `has_pinned_sha` nunca e ligado por `from_chip()`
+// e `check_firmware()` devolve UNPINNED para um controlador que exige
+// firmware — e o radio NAO deve subir nesse caso. Para ligar o AR3012
+// de verdade: (1) obter o blob oficial do fabricante com a origem
+// registrada; (2) fixar o SHA-256 real no manifesto
+// (`/disco/firmware/manifest.txt`, procedimento em
+// docs/MANIFESTO-FIRMWARE.md §3); (3) o boot ler o manifesto e passar
+// o hash para `load_firmware_verified()` (net/bt_ar3012_stack.hpp).
+// NUNCA inventar um hash nem carregar o blob sem verificar: o caminho
+// nao-verificado (`init_with_firmware`) foi REMOVIDO da pilha.
 inline fwverify::Status check_firmware(Controller& ctl, const fwverify::Reader* reader,
                                        fwverify::Sha256Fn sha256,
                                        uint8_t* buf, size_t buf_cap) {

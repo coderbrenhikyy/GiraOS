@@ -11,8 +11,12 @@ VER="$(sed -n 's/^#define GIRAOS_VERSAO "\(.*\)"/\1/p' include/versao.hpp)"
 mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/riscv64
 
 # v0.3 nao linkava: faltava -nostdlib (o lld-link procurava libcmt.lib).
+# GIRAOS_BARE_METAL liga o codigo de entrada Ring 3/EL0 e de syscall
+# (arch/x86_64/ring3_x86.hpp, arch/arm64/el0_arm64.hpp — P-RING3-1): sem
+# ele, enter_ring3_iretq/enter_el0_eret/setup_syscall_msrs sao codigo morto
+# em todos os builds. So afeta x86_64/ARM64 (os guardas checam a arch).
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
+  -DGIRAOS_BARE_METAL -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
 LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
 SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 

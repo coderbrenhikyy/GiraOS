@@ -3,6 +3,7 @@
 #include "../arch/intel_pm.hpp"
 #include "../arch/acpi_ec.hpp"
 #include "../tools/dell_adaptador_id/ds2502_core.h"
+#include "../ui/shell_desempenho.hpp"
 namespace power26test {
 
 // ---------- MSRs simulados (Broadwell-U i5-5200U, como no Inspiron 5558) ----------
@@ -15,6 +16,7 @@ inline FakeMsr* find(uint32_t id) { for (int i = 0; i < g_nmsr; ++i) if (g_msr[i
 inline void set(uint32_t id, uint64_t v) { FakeMsr* m = find(id); if (m) m->v = v; else g_msr[g_nmsr++] = {id, v, false}; }
 inline uint64_t get(uint32_t id) { FakeMsr* m = find(id); return m ? m->v : 0; }
 inline bool rd(uint32_t id, uint64_t& v) { FakeMsr* m = find(id); if (!m) return false; v = m->v; return true; }
+inline bool rd_no_clockmod(uint32_t id, uint64_t& v) { if (id == intelpm::MSR_CLOCK_MOD) return false; return rd(id, v); }  // P2-6
 inline bool wr(uint32_t id, uint64_t v) {
     FakeMsr* m = find(id); if (!m) return false; ++g_writes;
     if (id == intelpm::MSR_POWER_CTL && g_ignore_power_ctl) return true; // firmware/SMM que desfaz a escrita
@@ -28,7 +30,7 @@ inline void reset_cpu() {
     set(intelpm::MSR_PKG_LIMIT, 0x00DD8078'00DD8078ull & ~(1ull << 63)); // valores tipicos
     set(intelpm::MSR_RAPL_UNIT, 0x000A0E03ull);                 // PU=3 (1/8 W), ESU=14, TU=10
     set(intelpm::MSR_PKG_INFO, 120);                            // 15 W
-    set(intelpm::MSR_CLOCK_MOD, 0x1Aull);                       // modulacao ligada (bit 4), ciclo 5
+    set(intelpm::MSR_CLOCK_MOD, 0x1Aull);                       // modulacao ligada (bit 4), campo 101b = 62,5% (SDM)
     set(intelpm::MSR_MISC_ENABLE, 0x850089ull | (1ull << 38));  // turbo desligado pelo EC
     set(intelpm::MSR_TEMP_TARGET, 105ull << 16);
     set(intelpm::MSR_PERF_STATUS, 8ull << 8);                   // 800 MHz: preso pelo PROCHOT
@@ -58,6 +60,10 @@ inline void test_intel_pm() {
     CHECK(p > 0.49 && p < 0.51, "desempenho: contador de energia de 32 bits com volta (0x2000 * 61 uJ = 0,5 W)");
     Config cl{}; cl.pl1_w = 80; cl.pl2_w = 90; cl.adapter_w = 45; clamp_limits(cl, 15);
     CHECK(cl.pl1_w == 22.5 && cl.pl2_w > 28.2 && cl.pl2_w < 28.3, "desempenho: PL1 <= 1,5xTDP e PL2 <= 45 W x 0,85 - 10 (carregador fraco protegido)");
+    Config cl7{}; cl7.pl1_w = 80; cl7.pl2_w = 90; clamp_limits(cl7, 0, 0x3D);
+    CHECK(cl7.pl1_w == 22.5 && cl7.pl2_w > 37.4 && cl7.pl2_w < 37.6, "desempenho P2-7: sem TDP, Broadwell-U usa 15 W (PL1<=22,5 W, PL2<=37,5 W)");
+    Config cl8{}; cl8.pl1_w = 80; cl8.pl2_w = 90; clamp_limits(cl8, 0, 0);
+    CHECK(cl8.pl1_w == 0 && cl8.pl2_w == 0, "desempenho P2-7: sem TDP e sem modelo conhecido, PL manual recusado (firmware)");
 
     Ops o{rd, wr, now_us};
     Manager m; m.set_ops(o);
@@ -98,6 +104,54 @@ inline void test_intel_pm() {
     const uint64_t before = get(MSR_PKG_LIMIT); Config c4{}; c4.pl1_w = 20; msg[0] = 0;
     m3.configure(c4, msg, sizeof msg);
     CHECK(get(MSR_PKG_LIMIT) == before && kstd::contains(msg, "travados"), "desempenho: PL travado pelo BIOS e respeitado e avisado");
+    // P1-2: configure() recusa desligar BD PROCHOT perto de TjMax (mesma recusa do setter)
+    reset_cpu(); Manager m4; m4.set_ops(o); m4.probe(true, false, true, 6, 0x3D, 4);
+    temp(100); msg[0] = 0;
+    CHECK(!m4.configure(Config{}, msg, sizeof msg) && kstd::contains(msg, "guarda termica"), "desempenho P1-2: configure a 100 C recusa desligar o BD PROCHOT");
+    CHECK((get(MSR_POWER_CTL) & 1) == 1, "desempenho P1-2: POWER_CTL intacto apos a recusa termica");
+    // P1-3: temperatura ilegivel (bit 31 de THERM_STATUS limpo) = insegura
+    set(MSR_THERM_STATUS, (uint64_t(105 - 55) << 16) | (1ull << 2));   // PROCHOT ativo, sem leitura valida
+    const BdProchotDiag dg4 = m4.diagnose_bd_prochot();
+    CHECK(dg4.temp_c < 0 && !dg4.ec_throttle_suspected, "desempenho P1-3: temperatura desconhecida nao e suspeita de EC (fail-closed)");
+    msg[0] = 0;
+    CHECK(!m4.set_bd_prochot(false, msg, sizeof msg) && kstd::contains(msg, "ilegivel"), "desempenho P1-3: set_bd_prochot sem temperatura legivel recusa");
+    msg[0] = 0;
+    CHECK(!m4.configure(Config{}, msg, sizeof msg) && kstd::contains(msg, "ilegivel"), "desempenho P1-3: configure sem temperatura legivel recusa");
+    // P1-4: restauracao confirmada por nucleo (mascara por geracao) + denuncia de atraso
+    reset_cpu(); Manager m5; m5.set_ops(o); m5.probe(true, false, true, 6, 0x3D, 4);
+    Config c5{}; msg[0] = 0;
+    CHECK(m5.configure(c5, msg, sizeof msg), "desempenho P1-4: configure para a restauracao");
+    m5.restore_firmware("teste P1-4");
+    uint32_t g0 = 0, g1 = 0;
+    CHECK(!m5.restore_confirmed(2), "desempenho P1-4: restauracao pendente (nucleo 1 ainda nao confirmou)");
+    m5.apply_local(&g0, 0);
+    CHECK(m5.applied_mask() == 0x1 && !m5.restore_confirmed(2), "desempenho P1-4: so o nucleo 0 confirmou");
+    m5.apply_local(&g1, 1);
+    CHECK(m5.restore_confirmed(2) && m5.applied_mask() == 0x3, "desempenho P1-4: nucleos 0 e 1 confirmaram a restauracao");
+    m5.restore_firmware("teste P1-4 overdue");
+    g_us += 3000000;
+    CHECK(m5.restore_overdue(2, g_us), "desempenho P1-4: restauracao sem confirmacao ha 3 s e denunciavel");
+    // P1-5: cao-de-guarda da guarda termica
+    reset_cpu(); Manager m6; m6.set_ops(o); m6.probe(true, false, true, 6, 0x3D, 4);
+    Config c6{}; msg[0] = 0;
+    CHECK(m6.configure(c6, msg, sizeof msg) && m6.active(), "desempenho P1-5: configure ativa o controle");
+    g_us += 1000000;
+    CHECK(!m6.guard_tick(), "desempenho P1-5: guarda a 55 C nao dispara (e marca a ultima guarda)");
+    g_us += 3000000;   // 3 s sem ninguem chamar a guarda
+    CHECK(m6.guard_watchdog() && !m6.active() && (get(MSR_POWER_CTL) & 1) == 1, "desempenho P1-5: cao-de-guarda restaura apos 3 s sem guarda");
+    CHECK(m6.last_guard_age_ms() >= 3000, "desempenho P1-5: idade da ultima guarda visivel (>= 3000 ms)");
+    // P2-5: apply_local confere por releitura e registra o MSR que falhou
+    reset_cpu(); Manager m7; m7.set_ops(o); m7.probe(true, false, true, 6, 0x3D, 4);
+    Config c7{}; msg[0] = 0;
+    CHECK(m7.configure(c7, msg, sizeof msg), "desempenho P2-5: configure ok");
+    g_ignore_power_ctl = true;
+    m7.restore_firmware("teste P2-5");
+    CHECK(m7.apply_fail_msr() == intelpm::MSR_POWER_CTL, "desempenho P2-5: escrita revertida registrada (MSR_POWER_CTL nao confirmou)");
+    g_ignore_power_ctl = false;
+    // P2-6: probe recusa snapshot do firmware ilegivel
+    reset_cpu(); Ops o_bad{rd_no_clockmod, wr, now_us};
+    Manager m8; m8.set_ops(o_bad);
+    CHECK(!m8.probe(true, false, true, 6, 0x3D, 4), "desempenho P2-6: probe recusa MSR_CLOCK_MOD ilegivel (sem escrever 0 no restore)");
 }
 
 // ---------- EC ----------
@@ -175,5 +229,111 @@ inline void test_ds2502() {
     CHECK(crc == 0xFB && a == '0' && b == '6' && c == '5', "id dell: notebook le \"065\" no endereco 8");
 }
 
-inline void test_power26() { test_intel_pm(); test_ec(); test_ds2502(); }
+static char g_perf_cap[2048]; static int g_perf_capn = 0;
+inline void perf_cap_line(void*, const char* t, int) { for (const char* p = t; *p && g_perf_capn < 2040; ++p) g_perf_cap[g_perf_capn++] = *p; g_perf_cap[g_perf_capn++] = '\n'; g_perf_cap[g_perf_capn] = 0; }
+
+inline void test_desempenho_auto() {
+    using namespace intelpm;
+    // Predicado puro do automatico (A1)
+    CHECK(perfui::auto_wanted(false, false, true, true, true), "desempenho auto: sem cfg + 5558 + EC limitando dispara");
+    CHECK(!perfui::auto_wanted(true, false, false, true, true), "desempenho auto: boot off (auto=0) inibe o automatico");
+    CHECK(!perfui::auto_wanted(true, false, true, false, true), "desempenho auto: fora do 5558 nao dispara");
+    CHECK(!perfui::auto_wanted(true, false, true, true, false), "desempenho auto: sem EC limitando nao dispara");
+    CHECK(!perfui::auto_wanted(true, true, true, true, true), "desempenho auto: cfg ativo usa o caminho do cfg, nao o auto");
+    // cfg "auto" ida e volta
+    {
+        Config c{}; c.enabled = false; c.auto_boot = false;
+        kbuf b; perfui::cfg_serialize(c, b);
+        Config r{}; r.auto_boot = true;
+        CHECK(perfui::cfg_parse(b.data, b.size, r) && !r.auto_boot && !r.enabled, "desempenho: cfg auto=0 salvo e relido");
+        b.release();
+        Config d{}; CHECK(d.auto_boot, "desempenho: auto_boot padrao e true");
+    }
+    // Diagnostico ec_throttle_suspected (o gatilho do auto)
+    {
+        Ops o{rd, wr, now_us};
+        Manager m; m.set_ops(o); reset_cpu();
+        CHECK(m.probe(true, false, true, 6, 0x3D, 4), "desempenho auto: probe p/ diagnose");
+        const BdProchotDiag dg = m.diagnose_bd_prochot();
+        CHECK(dg.valid && dg.ec_throttle_suspected && dg.temp_c == 55, "desempenho auto: EC limitando (PROCHOT ativo a 55 C) detectado");
+        temp(100); const BdProchotDiag dg2 = m.diagnose_bd_prochot();
+        CHECK(!dg2.ec_throttle_suspected, "desempenho auto: PROCHOT a 100 C (= TjMax-5) nao e suspeito de EC");
+        reset_cpu(); set(MSR_POWER_CTL, get(MSR_POWER_CTL) & ~1ull);
+        const BdProchotDiag dg3 = m.diagnose_bd_prochot();
+        CHECK(!dg3.ec_throttle_suspected, "desempenho auto: BD PROCHOT ja desligado nao dispara o auto");
+    }
+    // C0% (novo) e Mod% (novo)
+    {
+        Ops o{rd, wr, now_us};
+        Manager m; m.set_ops(o); reset_cpu();
+        CHECK(m.probe(true, false, true, 6, 0x3D, 4), "desempenho C0: probe");
+        Status s0 = m.read();
+        CHECK(s0.clock_mod_pct == 62 && s0.c0_pct < 0, "desempenho H-01: Mod 62% (CLOCK_MOD 0x1A, campo 101b = 62,5% pelo SDM)");
+        g_us += 1000000; set(MSR_APERF, 1000 + 550000000); set(MSR_MPERF, 1000 + 1100000000);
+        Status s1 = m.read();
+        CHECK(s1.c0_pct > 49 && s1.c0_pct < 51, "desempenho: C0% 50% (dMPERF 1,1e9 em 1 s a 2,2 GHz)");
+        CHECK(s1.freq_eff_mhz > 1099 && s1.freq_eff_mhz < 1101, "desempenho: freq efetiva 1100 MHz no mesmo intervalo");
+        g_us += 1000000;   // MPERF nao avanca: nucleo dormiu o intervalo inteiro
+        Status s2 = m.read();
+        CHECK(s2.c0_pct == 0, "desempenho H-06: C0% vai a 0 quando MPERF nao avanca (nao mantem valor obsoleto)");
+    }
+    // apply_saved de ponta a ponta (gerenciador global + OmniFS + BootInfo)
+    {
+        BootInfo bi{}; kstd::strcpy_safe(bi.smbios_maker, "Dell Inc.", sizeof bi.smbios_maker); kstd::strcpy_safe(bi.smbios_product, "Inspiron 5558", sizeof bi.smbios_product);
+        static OmniFS fs; fs.init(bi, "x", "y");
+        shelldrv::LineSink sink{nullptr, perf_cap_line};
+        Ops o{rd, wr, now_us};
+        intelpm::manager().set_ops(o);
+        // (a) sem cfg: auto aplica em memoria e NAO grava cfg
+        reset_cpu(); CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho auto: probe global");
+        g_perf_capn = 0; g_perf_cap[0] = 0;
+        CHECK(perfui::apply_saved(fs, sink, &bi), "desempenho auto: sem cfg, 5558 com EC limitando aplica no boot");
+        CHECK(intelpm::manager().active() && (get(MSR_POWER_CTL) & 1) == 0, "desempenho auto: BD PROCHOT desligado");
+        CHECK(kstd::contains(g_perf_cap, "auto:"), "desempenho auto: log serial marca o automatico");
+        CHECK(kstd::contains(g_perf_cap, "Dell Inc. Inspiron 5558"), "desempenho P2-9: log registra fabricante + produto que casaram a porta");
+        intelpm::Config tmp{}; CHECK(!perfui::cfg_load(fs, tmp), "desempenho auto: deteccao nao grava cfg silenciosamente");
+        // (b) cfg auto=0: boot off inibe
+        intelpm::manager().restore_firmware("teste");
+        reset_cpu(); CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho auto: re-probe");
+        intelpm::Config off{}; off.enabled = false; off.auto_boot = false;
+        CHECK(perfui::cfg_save(fs, off, &bi), "desempenho auto: grava cfg auto=0");
+        CHECK(!perfui::apply_saved(fs, sink, &bi) && !intelpm::manager().active(), "desempenho auto: boot off inibe o automatico");
+        // (c) cfg ativo=1: caminho do cfg
+        intelpm::Config on{}; on.enabled = true;
+        CHECK(perfui::cfg_save(fs, on, &bi), "desempenho auto: grava cfg ativo=1");
+        CHECK(perfui::apply_saved(fs, sink, &bi) && intelpm::manager().active(), "desempenho auto: cfg ativo=1 aplica");
+        // (d) fora do 5558: nao dispara
+        intelpm::manager().restore_firmware("teste");
+        reset_cpu(); CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho auto: re-probe 2");
+        BootInfo bi2{}; kstd::strcpy_safe(bi2.smbios_maker, "Dell Inc.", sizeof bi2.smbios_maker); kstd::strcpy_safe(bi2.smbios_product, "XPS 13", sizeof bi2.smbios_product);
+        intelpm::Config off2{}; off2.enabled = false; off2.auto_boot = true;
+        CHECK(perfui::cfg_save(fs, off2, &bi2), "desempenho auto: grava cfg p/ XPS");
+        CHECK(!perfui::apply_saved(fs, sink, &bi2) && !intelpm::manager().active(), "desempenho auto: fora do 5558 nao dispara");
+        // (d2) P2-9: substring solta "5558" sem "Inspiron" nao ancora a porta
+        BootInfo bi3{}; kstd::strcpy_safe(bi3.smbios_maker, "Dell Inc.", sizeof bi3.smbios_maker); kstd::strcpy_safe(bi3.smbios_product, "5558", sizeof bi3.smbios_product);
+        CHECK(!perfui::apply_saved(fs, sink, &bi3) && !intelpm::manager().active(), "desempenho P2-9: produto so '5558' nao dispara o auto");
+        // (e) 5558 sem suspeita: nao dispara
+        reset_cpu(); set(MSR_THERM_STATUS, (1ull << 31) | (uint64_t(105 - 55) << 16)); // PROCHOT ausente
+        CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho auto: re-probe 3");
+        CHECK(!perfui::apply_saved(fs, sink, &bi) && !intelpm::manager().active(), "desempenho auto: sem EC limitando nao dispara");
+        // (e2) P2-10: reavaliacao — a suspeita aparece depois, o auto dispara sem reboot
+        reset_cpu();   // PROCHOT ativo a 55 C de novo
+        CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho P2-10: re-probe");
+        CHECK(perfui::apply_saved(fs, sink, &bi) && intelpm::manager().active(), "desempenho P2-10: suspeita tardia dispara o auto na reavaliacao");
+        intelpm::manager().restore_firmware("teste");
+        // (e3) P2-11: inibicao em memoria vale mesmo sem cfg salvo
+        reset_cpu(); CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho P2-11: re-probe");
+        perfui::session_inhibit() = true;
+        CHECK(!perfui::apply_saved(fs, sink, &bi) && !intelpm::manager().active(), "desempenho P2-11: inibicao em memoria inibe o auto");
+        perfui::session_inhibit() = false;
+        perfui::session_inhibit_unsaved() = false;
+        // (f) `desempenho ligar` implica boot (A2)
+        char a0[] = "desempenho", a1[] = "ligar"; char* av[] = {a0, a1};
+        perfui::cmd(2, av, &fs, &bi, sink);
+        intelpm::Config sv{}; CHECK(perfui::cfg_load(fs, sv) && sv.enabled, "desempenho A2: `ligar` grava ativo=1 (implica boot)");
+        intelpm::manager().restore_firmware("fim do teste");
+    }
+}
+
+inline void test_power26() { test_intel_pm(); test_ec(); test_ds2502(); test_desempenho_auto(); }
 } // namespace power26test

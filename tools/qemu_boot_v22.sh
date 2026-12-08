@@ -18,7 +18,9 @@
 #   x86_64: "Tela: sessao iniciada" + status do kernel na serial com
 #           "W^X na imagem, pagina 0 ausente, N guardas de pilha"
 #           (arch/x86_64/kernel_x86.cpp, threads_start; a linha e
-#           escrita na serial no boot, kernel/main.cpp:160).
+#           escrita na serial no boot, em kernel_init, logo apos
+#           threads_start() — citada por funcao, nao por numero de
+#           linha, para nao derivar a cada Passo do lancador).
 #   arm64:  "Tela: sessao iniciada" + "TTBR0 proprio (W^X, pag.0, N
 #           guardas de pilha)" (arch/arm64/kernel_arm64.cpp) + linha
 #           "Cache ARM64: ..." (arch/arm64/cache_el1_boot.hpp, apos
@@ -129,7 +131,34 @@ boot_arch() {
     python3 "$VERIFY" "$arch" "$out"
     local vrc=$?
     echo "[qemu_boot_v22] verificacao $arch exit=$vrc"
+    # [P-RING3-1 Passo 5] Propaga o exit 2 do verificador (log ausente —
+    # NAO TESTADO, nao "falhou") em vez de colapsar em 1, e imprime o fim
+    # do serial quando a verificacao falha.
+    # [P2-5 hon] Mas se o qemu_run.py falhou (rc != 0, ex.: QEMU morreu
+    # com exit 3), isso e FALHA de execucao, nao "nao testado" — o rc
+    # domina o vrc==2. O step do CI continua vermelho de qualquer forma;
+    # o que muda e o diagnostico (FALHA vs NAO TESTADO).
+    if [[ "$rc" != 0 ]]; then
+        echo "[qemu_boot_v22] $arch: FALHA (qemu_run.py exit=$rc)"
+        return 1
+    fi
+    if [[ "$vrc" == 2 ]]; then
+        echo "[qemu_boot_v22] $arch: NAO TESTADO (log serial ausente)"
+        return 2
+    fi
+    if [[ "$vrc" != 0 ]]; then
+        echo "[qemu_boot_v22] $arch: tail -n 40 do serial:"
+        tail -n 40 "$out/${arch}_serial.log" 2>/dev/null || echo "(log ausente)"
+    fi
     return $(( rc == 0 && vrc == 0 ? 0 : 1 ))
+}
+
+# Roda um boot e acumula o resultado em rc (variavel local de main, visivel
+# aqui por escopo dinamico do bash): 1 (falha) domina 2 (nao testado).
+boot_one() {
+    local brc=0
+    boot_arch "$@" || brc=$?
+    if [[ $brc == 1 ]]; then rc=1; elif [[ $brc == 2 && $rc != 1 ]]; then rc=2; fi
 }
 
 main() {
@@ -147,17 +176,20 @@ main() {
     done
     local rc=0
     case "$alvo" in
-        x86_64) boot_arch x86_64 "$base/x86_64" "$mem" "$smp" || rc=1 ;;
-        arm64)  boot_arch arm64  "$base/arm64"  "$mem" "$smp" || rc=1 ;;
-        armv7)  boot_arch armv7  "$base/armv7"  512 1 || rc=1 ;;
+        x86_64) boot_one x86_64 "$base/x86_64" "$mem" "$smp" ;;
+        arm64)  boot_one arm64  "$base/arm64"  "$mem" "$smp" ;;
+        armv7)  boot_one armv7  "$base/armv7"  512 1 ;;
         todos)
-            boot_arch x86_64 "$base/x86_64" "$mem" "$smp" || rc=1
-            boot_arch arm64  "$base/arm64"  "$mem" "$smp" || rc=1
-            boot_arch armv7  "$base/armv7"  512 1 || rc=1
+            boot_one x86_64 "$base/x86_64" "$mem" "$smp"
+            boot_one arm64  "$base/arm64"  "$mem" "$smp"
+            boot_one armv7  "$base/armv7"  512 1
             ;;
         *) echo "[qemu_boot_v22] arquitetura desconhecida: $alvo (x86_64|arm64|armv7|todos)" >&2; exit 2 ;;
     esac
-    echo "[qemu_boot_v22] resultado final: $([[ $rc == 0 ]] && echo OK || echo FALHA) (saida em $base)"
+    local resultado=OK
+    [[ $rc == 1 ]] && resultado=FALHA
+    [[ $rc == 2 ]] && resultado="NAO TESTADO"
+    echo "[qemu_boot_v22] resultado final: $resultado (saida em $base)"
     exit $rc
 }
 

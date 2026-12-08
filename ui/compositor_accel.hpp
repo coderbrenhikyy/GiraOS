@@ -91,12 +91,16 @@ inline Tile tile_for_cache(const CacheParams& p) {
     return Tile{w, h};
 }
 
-// Distancia de prefetch em linhas de cache: 4 linhas a frente (256 B com
-// linha de 64 B). Heuristica documentada, nao medida por modelo: o
-// suficiente para cobrir a latencia da RAM sem poluir a L1d.
+// Distancia de prefetch em linhas de cache: 256 B a frente, em passos da
+// linha DETECTADA (p.line_bytes): 4 linhas com linha de 64 B, 8 com 32 B,
+// 2 com 128 B. Antes retornava 4 fixo e ignorava o parametro; a distancia
+// em bytes continua 256 B — so o numero de linhas muda com a linha real.
+// Heuristica documentada, nao medida por modelo: o suficiente para cobrir
+// a latencia da RAM sem poluir a L1d.
 inline uint32_t prefetch_lines(const CacheParams& p) {
-    (void)p;
-    return 4;
+    uint32_t line = p.line_bytes;
+    if (line < 32 || line > 128) line = 64;
+    return 256 / line;
 }
 
 inline void prefetch(const void* ptr) {

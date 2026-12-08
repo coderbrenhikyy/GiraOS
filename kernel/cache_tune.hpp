@@ -46,14 +46,27 @@ inline uint32_t rep_min_for(bool fsrm, uint32_t l2_bytes) {
 
 // Aplica a topologia detectada ao Tune global. Só toca em prefetch e
 // rep_min; erms/fsrm/zva/core ficam como soc::configure() deixou.
+// Também grava a linha de base (cache_prefetch/cache_rep_min) para que
+// power::set_profile() e driver_mgr apliquem perfis como DELTAS sobre
+// ela, em vez de sobrescrevê-la com constantes (GAP-03).
 inline void apply_to_tune() {
     soc::Tune& t = soc::tune();
     t.prefetch = prefetch_for_line(cache::cache_line_size());
     t.rep_min = rep_min_for(t.fsrm, cache::l2_size());
+    t.cache_prefetch = t.prefetch;
+    t.cache_rep_min = t.rep_min;
+    t.cache_tuned = true;
 }
 
 // Atalho para o boot: configure() (classe do núcleo) + detect() +
 // apply_to_tune(), nesta ordem. Chamar uma vez, depois de cpu::detect().
+// [H-10] So x86_64/ARM64/host usam este atalho (hal_x86/hal_arm64/
+// hal_host). ARMv7 e RISC-V chamam soc::configure() direto (hal_arm32/
+// hal_riscv64) e NAO tem base de cache: la cache_tuned fica falso e
+// valem os legados de power::set_profile(). Nao foi ligado la porque
+// cache::detect() nessas arquiteturas nao tem fonte de topologia (so
+// o padrao de 64 B), e uma "base" inventada seria menos honesta que
+// admitir que nao ha base.
 inline void configure_from_detected(soc::CoreClass core, bool erms, bool fsrm, uint32_t zva) {
     soc::configure(core, erms, fsrm, zva);
     cache::detect();

@@ -8,6 +8,8 @@
 constexpr uint32_t CFG_KB_MASK = 3, CFG_KB_ABNT2 = 1, CFG_KB_US = 2;
 // v1.3: rotacao=0|90|180|270 (bits 2-3 = quartos de volta no sentido horario).
 constexpr uint32_t CFG_ROT_SHIFT = 2, CFG_ROT_MASK = 3u << CFG_ROT_SHIFT;
+// v4.5 GiraLink L1: gira_link=off desliga o agente remoto (bit 4).
+constexpr uint32_t CFG_GIRALINK_OFF = 1u << 4;
 
 // Contrato entre o bootloader UEFI e o kernel (v1.0).
 

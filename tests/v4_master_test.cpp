@@ -23,6 +23,7 @@
 #include "../net/wifi_ath9k_pcie.hpp"
 #include "../net/rtl8168.hpp"
 #include "../net/bt_ar3012_stack.hpp"
+#include "../kernel/crypto/sha2.hpp"
 #include "../arch/usb_universal.hpp"
 #include "../net/usb_tethering.hpp"
 #include "../ui/flyouts_v4.hpp"
@@ -33,9 +34,48 @@ static int g_pass = 0, g_fail = 0;
     else { ++g_fail; std::fprintf(stderr, "[FAIL] %s (linha %d)\n", msg, __LINE__); } \
 } while (0)
 
+// [WIFI-BT 2026-12-08] C1 P1-6/P0-3: helpers do fluxo SSP verificado
+// (mesmo padrao de tests/wifi_bt_bt_tests.hpp::test_stack_ssp).
+static void bt_sha256_fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+    crypto::Sha256::hash(data, len, out);
+}
+struct BtFakeCmdSink {
+    uint8_t last_pkt[32] = {};
+    size_t last_len = 0;
+    static bool send_fn(void* ctx, const uint8_t* pkt, size_t len) {
+        BtFakeCmdSink* f = static_cast<BtFakeCmdSink*>(ctx);
+        if (!pkt || len > sizeof(f->last_pkt)) return false;
+        memcpy(f->last_pkt, pkt, len);
+        f->last_len = len;
+        return true;
+    }
+    btprof::CmdSink sink() {
+        btprof::CmdSink s{};
+        s.ctx = this;
+        s.send = &send_fn;
+        return s;
+    }
+};
+static uint64_t g_bt_test_rng = 0x9E3779B97F4A7C15ull;
+static bool bt_test_entropy(void*, uint8_t* out, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        g_bt_test_rng ^= g_bt_test_rng << 13;
+        g_bt_test_rng ^= g_bt_test_rng >> 7;
+        g_bt_test_rng ^= g_bt_test_rng << 17;
+        out[i] = static_cast<uint8_t>(g_bt_test_rng >> 56);
+    }
+    return true;
+}
+
 // ================= 1. SIMULADOR DE HARDWARE DELL INSPIRON 5558 =================
 namespace sim_dell {
     uint64_t msr_power_ctl = 0x0000000000000001ULL; // BD PROCHOT inicialmente ATIVO (bit 0 = 1)
+    // MSRs do intelpm::Manager (P2-13, frente Desempenho): probe() le o snapshot do
+    // firmware e diagnose_bd_prochot() precisa de THERM_STATUS valido (bit 31 set +
+    // readout). TjMax 100 C (TEMP_TARGET), 48 C lidos -> readout 52.
+    uint64_t msr_pkg_limit = 0, msr_clock_mod = 0, msr_misc_enable = 0;
+    uint64_t msr_therm_status = (1ULL << 31) | (52ULL << 16);
+    uint64_t msr_temp_target = (100ULL << 16);
     bool ac_connected = true;
     int cpu_temp = 48;
 
@@ -53,10 +93,18 @@ namespace sim_dell {
 
     bool msr_rd(uint32_t msr, uint64_t& v) {
         if (msr == intelpm::MSR_POWER_CTL) { v = msr_power_ctl; return true; }
+        if (msr == intelpm::MSR_PKG_LIMIT) { v = msr_pkg_limit; return true; }
+        if (msr == intelpm::MSR_CLOCK_MOD) { v = msr_clock_mod; return true; }
+        if (msr == intelpm::MSR_MISC_ENABLE) { v = msr_misc_enable; return true; }
+        if (msr == intelpm::MSR_THERM_STATUS) { v = msr_therm_status; return true; }
+        if (msr == intelpm::MSR_TEMP_TARGET) { v = msr_temp_target; return true; }
         return false;
     }
     bool msr_wr(uint32_t msr, uint64_t v) {
         if (msr == intelpm::MSR_POWER_CTL) { msr_power_ctl = v; return true; }
+        if (msr == intelpm::MSR_PKG_LIMIT) { msr_pkg_limit = v; return true; }
+        if (msr == intelpm::MSR_CLOCK_MOD) { msr_clock_mod = v; return true; }
+        if (msr == intelpm::MSR_MISC_ENABLE) { msr_misc_enable = v; return true; }
         return false;
     }
     uint32_t pci_rd32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) {
@@ -141,6 +189,12 @@ static void test_dell_5558_safe_charge() {
     acpiec::Ports ecp{0x62, 0x66};
     intelpm::Ops mops{sim_dell::msr_rd, sim_dell::msr_wr, nullptr};
     ctrl.set_backends(sops, ecp, mops, sim_dell::ac_fn, sim_dell::cpu_t_fn);
+    // P2-13 (frente Desempenho): o unlock de BD PROCHOT passa pelo intelpm::Manager
+    // (dono unico do MSR 0x1FC); sem delegado o unlock recusa. O teste delega o
+    // gerenciador global, como a producao (kernel_x86.cpp) e o teste carga P1-10.
+    intelpm::manager().set_ops(mops);
+    CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "Dell 5558: probe do gerenciador global (Broadwell-U)");
+    ctrl.set_pm_manager(&intelpm::manager());
 
     SafeChargeConfig cfg{};
     cfg.allow_charge_voltage_write = true;
@@ -191,6 +245,7 @@ static void test_dell_5558_safe_charge() {
     CHECK(!ctrl.tick(22000u), "Dell 5558: corte termico em 46 C");
     CHECK(ctrl.stage() == ChargeStage::FAULT_CUTOFF && !ctrl.active(), "Dell 5558: FAULT_CUTOFF ativo");
     CHECK((sim_dell::bq_regs[CHG_REG_OPTION] & CHG_OPT_INHIBIT) == 1u, "Dell 5558: ChargeOption restaurado");
+    intelpm::manager().restore_firmware("fim do teste Dell 5558");
 }
 
 // ================= 2. INSTALADOR 64-BIT LBA48 (> 6 GiB) =================
@@ -279,17 +334,42 @@ static uint8_t  mock_rd8(void*, uint32_t r) {
 static void     mock_wr8(void*, uint32_t r, uint8_t v) { g_mmio_regs[(r >> 2) & 4095u] = v; }
 
 static void test_drivers_and_ui() {
-    // 4. GPU Intel HD 5500 (Broadwell GT2)
+    // 4. GPU Intel HD 5500 (Broadwell GT2) — classe isolada + caminho ligado
     static uint32_t fb[128 * 64]{};
     intel_gpu::BroadwellGpu gpu;
     intel_gpu::MmioOps gmmio{nullptr, mock_rd32, mock_wr32};
-    CHECK(gpu.init(0x8086u, 0x1616u, gmmio, fb, 0xE0000000u), "GPU: Intel HD 5500 (8086:1616) inicializada");
+    CHECK(gpu.init(0x8086u, 0x1616u, gmmio, fb, 0xE0000000u, sizeof(fb)), "GPU: Intel HD 5500 (8086:1616) inicializada");
     CHECK(gpu.set_mode(128, 64, 60, intel_gpu::OutputConnector::EDP_INTERNAL), "GPU: KMS eDP @ 60Hz");
+    CHECK(gpu.mode_verified(), "GPU: modeset verificado por leitura dos registradores (PIPEACONF/DSPACNTR/DSPASURF)");
+    CHECK(!gpu.set_mode(1920, 1080, 60, intel_gpu::OutputConnector::EDP_INTERNAL),
+          "GPU: modo maior que o framebuffer recusado (R-3)");
+    CHECK(!gpu.mode_verified(),
+          "P2-2: modo recusado por R-3 zera mode_verified_ (nao fica 'verificado' de um modo antigo)");
+    CHECK(gpu.set_mode(128, 64, 60, intel_gpu::OutputConnector::EDP_INTERNAL), "GPU: modo 128x64 restaurado");
     CHECK(gpu.set_hw_cursor(0xE0100000u, true), "GPU: cursor de hardware 64x64 ARGB ativado");
     gpu.move_hw_cursor(32, 16);
     gpu.blt_fill(0, 0, 16, 16, 0x00112233u);
     gpu.blt_copy(0, 0, 32, 0, 16, 16);
-    CHECK(fb[32] == 0x00112233u && gpu.blt_ops() == 2u, "GPU: aceleracao 2D BLT fill + copy");
+    CHECK(fb[32] == 0x00112233u && gpu.blt_ops() == 2u, "GPU: 2D por driver (CPU) fill + copy");
+    // blt_upload (RAM -> framebuffer, caminho do present) e pixels do cursor.
+    static uint32_t up[128 * 64]{};
+    for (uint32_t i = 0; i < 128u * 64u; ++i) up[i] = 0x00445566u;
+    gpu.blt_upload(up, 128, 0, 0, 128, 64);
+    CHECK(fb[0] == 0x00445566u && gpu.upload_ops() == 1u && gpu.blt_ops() == 2u,
+          "GPU: blt_upload copia RAM->fb e conta separado de blt_ops_");
+    static uint32_t curpx[64 * 64]{};
+    static uint32_t curbuf[64 * 64]{};
+    for (uint32_t i = 0; i < 64u * 64u; ++i) curpx[i] = 0xFF010203u;
+    CHECK(gpu.upload_hw_cursor(curpx, curbuf) && gpu.cursor_uploaded() && curbuf[0] == 0xFF010203u,
+          "GPU: upload_hw_cursor preenche o buffer fisico do cursor");
+    // Singleton de producao: o boot e o Shell leem hd5500(), nao uma instancia local.
+    intel_gpu::hd5500().shutdown();
+    CHECK(intel_gpu::hd5500().init(0x8086u, 0x1616u, gmmio, fb, 0xE0000000u, sizeof(fb)) &&
+              intel_gpu::hd5500().set_mode(128, 64, 60, intel_gpu::OutputConnector::EDP_INTERNAL) &&
+              intel_gpu::hd5500().ready() && intel_gpu::hd5500().mode_verified(),
+          "GPU: singleton hd5500() inicializa e faz modeset verificado");
+    intel_gpu::hd5500().shutdown();
+    CHECK(!intel_gpu::hd5500().ready(), "GPU: singleton desligado de volta (nao polui os outros testes)");
 
     // 5. Ethernet Realtek RTL8168
     rtl8168::RealtekNic eth;
@@ -323,13 +403,45 @@ static void test_drivers_and_ui() {
     // 7. Bluetooth AR3012 + PAN/BNEP + Flyout Bluetooth
     bt_stack::Ar3012BluetoothStack bt;
     const uint8_t fw[32] = {0x01, 0x02, 0x03, 0x04};
-    CHECK(bt.init_with_firmware(0x0CF3u, 0xE005u, fw, sizeof(fw)), "BT: Atheros AR3012 firmware carregado");
+    uint8_t fw_sha[32];
+    bt_sha256_fn(fw, sizeof(fw), fw_sha);
+    // [WIFI-BT 2026-12-08] C1 P1-6: init_with_firmware (sem verificacao) foi removido; so o caminho verificado.
+    CHECK(bt.init_with_firmware_verified_blob(0x0CF3u, 0xE005u, fw, sizeof(fw), fw_sha, bt_sha256_fn), "BT: Atheros AR3012 firmware carregado (SHA-256 verificado)");
     const uint8_t phone_mac[6] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
     bt.add_discovered(phone_mac, "Galaxy S24", bt_stack::DeviceClass::PHONE, -52, true);
 
     ui_v4::BluetoothFlyout bfly;
     bfly.bind(&bt, &pstore);
-    CHECK(bfly.pair_device(phone_mac, 400u) && bfly.paired_count() == 1u, "UI: pareamento Bluetooth 1-clique");
+    // [WIFI-BT 2026-12-08] C1 P0-3: pareamento 1-clique sem SSP foi removido; sem sink HCI o pareamento recusa em vez de marcar pareado.
+    CHECK(!bfly.pair_device(phone_mac, 400u) && bfly.paired_count() == 0u, "UI: pareamento sem SSP recusa (sem sink HCI)");
+    // Fluxo SSP completo com sink simulado (mesmo padrao de tests/wifi_bt_bt_tests.hpp::test_stack_ssp).
+    BtFakeCmdSink bt_fake{};
+    btprof::CmdSink bt_sink = bt_fake.sink();
+    bt.bind_ssp_sink(&bt_sink);
+    persist::SilentPersistStore bt_store{};
+    bt_store.mount_rw();
+    bt.bind_saved_store(&bt_store);
+    static const uint8_t bt_wrap[32] = {
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+        0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F};
+    CHECK(bt.bind_bt_wrap_key(bt_wrap), "BT: wrap key do cofre ligada");
+    bt.bind_bt_entropy(bt_test_entropy, nullptr);
+    CHECK(bt.pair_via_ssp(phone_mac), "BT: pair_via_ssp inicia");
+    uint8_t bt_evt[32] = {};
+    bt_evt[0] = 0x03; bt_evt[1] = 11; bt_evt[2] = 0x00; bt_evt[3] = 0x42; bt_evt[4] = 0x00;
+    memcpy(bt_evt + 5, phone_mac, 6); bt_evt[11] = 0x01; bt_evt[12] = 0x00;
+    CHECK(bt.feed_ssp_event(bt_evt, 13, 1001), "BT: SSP Connection Complete");
+    uint8_t bt_ucr[12] = {0x33, 10, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x40, 0xE2, 0x01, 0x00};
+    CHECK(bt.feed_ssp_event(bt_ucr, 12, 1002), "BT: SSP User Confirmation Request");
+    CHECK(bt.confirm_ssp(true, 1003), "BT: SSP confirmacao numerica aceita");
+    uint8_t bt_spc[9] = {0x36, 7, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+    CHECK(bt.feed_ssp_event(bt_spc, 9, 1004), "BT: SSP Simple Pairing Complete");
+    uint8_t bt_lkn[25] = {0x18, 23, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+                          0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                          0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x05};
+    CHECK(bt.feed_ssp_event(bt_lkn, 25, 1005), "BT: SSP Link Key Notification 0x05");
+    CHECK(bt.is_paired(phone_mac) && bfly.paired_count() == 1u, "UI: pareamento SSP completo, 1 pareado");
+    CHECK(bt.pairing_persisted(), "BT: link key salva cifrada no cofre");
     CHECK(bfly.toggle_pan_internet(phone_mac) && bfly.pan_active(), "UI: Internet via Bluetooth PAN/BNEP ativada");
     CHECK(bt.pan_send_ethernet_bnep(pkt, sizeof(pkt)), "BT: transmissao de pacote Ethernet sobre BNEP");
 

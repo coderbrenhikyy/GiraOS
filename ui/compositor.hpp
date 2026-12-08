@@ -1,6 +1,7 @@
 #pragma once
 #include "../include/boot_info.hpp"
 #include "../kernel/mm.hpp"
+#include "../arch/intel_hd5500.hpp"  // [GPU-HD5500] driver nativo (present/cursor por hardware)
 #include "theme.hpp"
 #include "pixel_ops.hpp"
 #include "display_fx.hpp"
@@ -108,6 +109,12 @@ public:
         r &= 3;
         if (r == rot_) return true;
         if (!can_rotate()) return false;
+        // [GPU-HD5500] O cursor de hardware usa coordenadas fisicas: com a
+        // tela girada ele ficaria no lugar errado. Volta ao cursor de
+        // software (desenhado no backbuffer e girado junto) enquanto girado.
+        // O buffer do cursor e MANTIDO (disable nao o perde); ao voltar a
+        // rotacao 0 o cursor HW e reabilitado com o mesmo buffer (G-04).
+        if (hw_cursor_active()) disable_hw_cursor();
         if (r && fb_.base_addr == 0 && !physbuf_) {
             physbuf_ = static_cast<uint32_t*>(mm_->alloc(static_cast<size_t>(phys_.width) * phys_.height * 4, 64, false));
             if (!physbuf_) return false;
@@ -124,6 +131,7 @@ public:
         cur_saved_ = false;
         reset_clip();
         invalidate_shadow();
+        if (r == 0 && gpu_attached_ && cursor_buf_ != nullptr) enable_hw_cursor(); // reabilita sem realocar
         return true;
     }
     uint32_t* backbuffer() { return back_; }
@@ -144,6 +152,17 @@ public:
         Rect r = Rect{x, y, w, h}.intersect(clip_);
         if (r.empty()) return;
         uint32_t px = pack(c);
+        // [GPU-HD5500] Sem backbuffer o alvo E a VRAM: o preenchimento opaco
+        // vai pelo driver (blt_fill — loop da CPU no framebuffer, NAO o motor
+        // BLT; ver intel_hd5500.hpp). Com backbuffer, o fill fica na RAM e so
+        // o present() leva a tela — blt_fill aqui escreveria no lugar errado.
+        // G-08: exige o driver pronto — se ele for desligado depois do attach,
+        // o fill volta ao caminho de CPU.
+        if (c.a == 255 && !back_ && gpu_attached_ && gpu_ && gpu_->ready()) {
+            gpu_->blt_fill(static_cast<uint32_t>(r.x), static_cast<uint32_t>(r.y),
+                           static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), px);
+            return;
+        }
         for (int32_t py = r.y; py < r.bottom(); ++py) {
             uint32_t* row = target_ + static_cast<size_t>(py) * stride_ + r.x;
             if (c.a == 255) pix::fill(row, px, static_cast<size_t>(r.w));
@@ -690,8 +709,35 @@ public:
     const uint32_t* wallpaper_pixels() const { return wall_; }
 
     // ---------- cursor com save-under ----------
-    void set_cursor_kind(CursorKind k) { cur_kind_ = k; }
+    // [GPU-HD5500] Quando o cursor por hardware esta ativo, draw_cursor() NAO
+    // toca no backbuffer: move o cursor de hardware e pronto. O esconder do
+    // cursor (Goose) vira hide_cursor() -> CURCNTR desabilitado. Sem driver, o
+    // caminho de software (save-under) continua exatamente como antes.
+    // G-05: tipo invalido (>= COUNT, ex. cast de inteiro hostil) cai para
+    // ARROW em vez de indexar cursors_[] fora dos limites. draw_cursor() e
+    // enable_hw_cursor_with_buffer() indexam por cur_kind_ sem checar.
+    void set_cursor_kind(CursorKind k) {
+        // CursorKind e uint8_t: negativo e impossivel; so >= COUNT e invalido.
+        cur_kind_ = (static_cast<unsigned>(k) >= static_cast<unsigned>(CursorKind::COUNT))
+                        ? CursorKind::ARROW : k;
+    }
     void draw_cursor(int32_t mx, int32_t my) {
+        if (hw_cursor_active()) {
+            if (hw_cursor_kind_ != cur_kind_ || !hw_cursor_visible_) {
+                const CursorImg& ci = cursors_[static_cast<int>(cur_kind_)];
+                // G-15: desliga o cursor ANTES de reescrever os 16 KiB do buffer
+                // fisico — senao o display engine escaneia metade do cursor antigo
+                // e metade do novo por um quadro. Reabilita logo depois.
+                if (hw_cursor_visible_) gpu_->set_hw_cursor(cursor_phys_, false);
+                if (!gpu_->upload_hw_cursor(ci.px, cursor_buf_)) return;
+                if (!gpu_->set_hw_cursor(cursor_phys_, true)) return;
+                hw_cursor_kind_ = cur_kind_;
+                hw_cursor_visible_ = true;
+            }
+            gpu_->move_hw_cursor(mx - cursors_[static_cast<int>(cur_kind_)].hx,
+                                 my - cursors_[static_cast<int>(cur_kind_)].hy);
+            return;
+        }
         if (!back_) return;
         const CursorImg& ci = cursors_[static_cast<int>(cur_kind_)];
         int32_t ox = mx - ci.hx, oy = my - ci.hy;
@@ -709,6 +755,7 @@ public:
             }
     }
     void restore_under_cursor() {
+        if (hw_cursor_active()) return; // cursor de hardware: nada salvo no backbuffer
         if (!back_ || !cur_saved_) return;
         for (int32_t y = 0; y < cur_h_; ++y)
             for (int32_t x = 0; x < cur_w_; ++x) {
@@ -719,10 +766,107 @@ public:
     }
     int32_t cursor_extent() const { return CUR_MAX; }
 
+    // ---------- driver nativo Intel HD 5500 (frente GPU-HD5500) ----------
+    // Liga o compositor ao BroadwellGpu ja inicializado pelo boot. So ativa
+    // quando o framebuffer do driver E o do compositor (mesma base, mesmas
+    // dimensoes, mesmo stride): qualquer divergencia mantem o caminho
+    // GOP/SIMD de sempre. Devolve false sem tocar em nada quando inativo.
+    bool attach_gpu_driver(intel_gpu::BroadwellGpu* gpu) {
+        gpu_ = nullptr;
+        gpu_attached_ = false;
+        if (!gpu || !gpu->ready() || !gpu->mode_verified()) return false;
+        if (gpu->fb_phys() != static_cast<uint32_t>(fb_.base_addr & 0xFFFFFFFFULL)) return false;
+        if (fb_.base_addr > 0xFFFFFFFFULL) return false;
+        if (gpu->mode().width != fb_.width || gpu->mode().height != fb_.height) return false;
+        // Comparacao em 64 bits (pixels_per_scanline * 4 em 32 bits estouraria
+        // com valor hostil) e o framebuffer tem que caber no modo do driver.
+        if (static_cast<uint64_t>(fb_.pixels_per_scanline) * 4u != gpu->mode().stride_bytes) return false;
+        if (static_cast<uint64_t>(fb_.size_bytes) < static_cast<uint64_t>(gpu->mode().height) * gpu->mode().stride_bytes) return false;
+        gpu_ = gpu;
+        gpu_attached_ = true;
+        return true;
+    }
+    bool gpu_attached() const { return gpu_attached_; }
+    uint64_t present_via_driver_rows() const { return driver_upload_rows_; }
+
+    // Aloca o buffer fisico 64x64 ARGB do cursor de hardware (16 KiB alinhado
+    // a 4 KiB) no heap — que no GiraOS e identidade fisica (virtual == fisico;
+    // ver arch/x86_64/kernel_x86.cpp, build_page_tables: o kernel mapeia por
+    // identidade ate g_map_top) — envia os pixels do cursor atual e habilita o
+    // CURCNTR. Se a alocacao ficar acima de 4 GiB (CURBASE e 32 bits), o
+    // buffer e DEVOLVIDO ao heap (mark/release_to — G-04/P2-4) e o cursor de
+    // hardware fica desligado com o de software ativo (sem erro). Chamar de
+    // novo com o buffer ja alocado REUTILIZA o buffer (sem nova alocacao).
+    bool enable_hw_cursor() {
+        if (!gpu_attached_ || !mm_) return false;
+        if (cursor_buf_ != nullptr) {
+            // Buffer ja existe (ex.: volta da rotacao): reabilita sem alocar.
+            const CursorImg& ci = cursors_[static_cast<int>(cur_kind_)];
+            if (!gpu_->upload_hw_cursor(ci.px, cursor_buf_)) return false;
+            if (!gpu_->set_hw_cursor(cursor_phys_, true)) return false;
+            hw_cursor_on_ = true;
+            hw_cursor_kind_ = cur_kind_;
+            hw_cursor_visible_ = true;
+            return true;
+        }
+        const size_t m = mm_->mark();
+        uint32_t* buf = static_cast<uint32_t*>(mm_->alloc(64u * 64u * 4u, 4096, false));
+        if (!buf) return false;
+        const uint64_t phys = reinterpret_cast<uint64_t>(buf);
+        if (phys > 0xFFFFFFFFULL) { mm_->release_to(m); return false; } // CURBASE_A e 32 bits
+        return enable_hw_cursor_with_buffer(buf, static_cast<uint32_t>(phys));
+    }
+    // Variante testavel: `buf` e o buffer gravavel e `phys` o endereco
+    // programado no CURBASE. Em producao buf == phys (identidade); em host
+    // divergem (malloc acima de 4 GiB) e o teste passa um phys ficticio.
+    // Recusa sobrescrever um buffer ja alocado (G-04: sem vazar o anterior).
+    bool enable_hw_cursor_with_buffer(uint32_t* buf, uint32_t phys) {
+        if (!gpu_attached_ || !buf) return false;
+        if (cursor_buf_ != nullptr && cursor_buf_ != buf) return false;
+        const CursorImg& ci = cursors_[static_cast<int>(cur_kind_)];
+        if (!gpu_->upload_hw_cursor(ci.px, buf)) return false;
+        if (!gpu_->set_hw_cursor(phys, true)) return false;
+        cursor_buf_ = buf;
+        cursor_phys_ = phys;
+        hw_cursor_on_ = true;
+        hw_cursor_kind_ = cur_kind_;
+        hw_cursor_visible_ = true;
+        return true;
+    }
+    // Ativo = anexado + buffer alocado + habilitado no hardware + driver pronto.
+    // (G-08: se o driver for desligado depois do attach, o cursor HW cai para
+    // o de software junto com o present.)
+    bool hw_cursor_active() const { return gpu_attached_ && gpu_ && gpu_->ready() && cursor_buf_ != nullptr && hw_cursor_on_; }
+    bool hw_cursor_visible() const { return hw_cursor_active() && hw_cursor_visible_; }
+    // Esconde o cursor de hardware (Goose some quando o mouse para). No
+    // caminho de software e no-op: la o cursor so existe no backbuffer.
+    // G-07: so marca como escondido quando o CURCNTR le de volta 0 — se a
+    // escrita for ignorada, o cursor continua visivel e o estado diz isso.
+    void hide_cursor() {
+        if (!hw_cursor_active() || !hw_cursor_visible_) return;
+        if (gpu_->set_hw_cursor(cursor_phys_, false)) hw_cursor_visible_ = false;
+    }
+    // Desliga o cursor HW mas MANTEM o buffer alocado (G-04): a rotacao chama
+    // isto e o retorno a rotacao 0 reabilita com o MESMO buffer, sem nova
+    // alocacao no heap bump (que nao tem free). cursor_phys_ tambem e mantido
+    // (nao fica obsoleto). So zera o estado "ligado/visivel".
+    void disable_hw_cursor() {
+        if (hw_cursor_active()) gpu_->set_hw_cursor(cursor_phys_, false);
+        hw_cursor_on_ = false;
+        hw_cursor_visible_ = false;
+    }
+
     // ---------- apresentacao ----------
     // Copia para a VRAM somente o intervalo alterado de cada linha em [y0, y1).
+    // P2-5: o caminho de apresentacao usa blt_upload (RAM->fb) quando o driver
+    // esta ligado — NAO blt_copy (fb->fb), que nao tem chamador em producao.
+    // FX/zoom (present_fx) NAO desviam do driver: o quadro processado vai para
+    // post_ e o upload para a tela passa pelo mesmo present_raw (blt_upload).
+    // Quem desvia do driver e a ROTACAO: present_rotated escreve pixel a pixel
+    // direto na VRAM (o cursor HW tambem desliga ao girar — ver set_rotation).
     void present(int32_t y0 = 0, int32_t y1 = 0x7FFFFFFF) {
         present_rows_ = 0;
+        driver_upload_rows_ = 0;
         if (!back_) return;
         if (fx_full_) { y0 = 0; y1 = 0x7FFFFFFF; fx_full_ = false; }
         if (fx_.color_active() || zoom_.active()) { present_fx(y0, y1); return; }
@@ -814,12 +958,29 @@ public:
         for (int32_t y = y0; y < y1; ++y) {
             uint32_t* src = back_ + static_cast<size_t>(y) * w;
             uint32_t* dst = vram + static_cast<size_t>(y) * fb_.pixels_per_scanline;
-            if (!shadow_) { pix::vram_copy(dst, src, w, swap); ++present_rows_; continue; }
+            if (!shadow_) {
+                // [GPU-HD5500] Com o driver ligado e sem troca R/B (modo nativo
+                // e BGRX), o trecho vai pelo driver (blt_upload — CPU, contado
+                // em upload_ops_). Com troca R/B ou sem driver, vram_copy.
+                // G-08: o attach e REVALIDADO a cada present (gpu_->ready()):
+                // se o driver for desligado depois do attach, o present cai
+                // para vram_copy em vez de contar linhas sem escrever um pixel.
+                if (gpu_attached_ && gpu_ && gpu_->ready() && !swap) {
+                    gpu_->blt_upload(src, w, 0, static_cast<uint32_t>(y), w, 1);
+                    ++driver_upload_rows_;
+                } else pix::vram_copy(dst, src, w, swap);
+                ++present_rows_; continue;
+            }
             uint32_t* shd = shadow_ + static_cast<size_t>(y) * w;
             size_t first = pix::first_diff(src, shd, w);
             if (first >= w) continue;
             size_t last = pix::last_diff(src, shd, first, w);
-            pix::vram_copy(dst + first, src + first, last - first, swap);
+            if (gpu_attached_ && gpu_ && gpu_->ready() && !swap) {
+                gpu_->blt_upload(src + first, w, static_cast<uint32_t>(first),
+                                 static_cast<uint32_t>(y),
+                                 static_cast<uint32_t>(last - first), 1);
+                ++driver_upload_rows_;
+            } else pix::vram_copy(dst + first, src + first, last - first, swap);
             memcpy(shd + first, src + first, (last - first) * 4);
             ++present_rows_;
         }
@@ -1150,7 +1311,16 @@ private:
     Rect      clip_{0, 0, 0, 0};
     uint32_t  present_rows_ = 0;
     uint32_t  present_blits_ = 0;
+    uint64_t  driver_upload_rows_ = 0; // linhas levadas a tela pelo driver (blt_upload)
     BltFn     blt_ = nullptr;
+    // [GPU-HD5500] Driver nativo ligado (nullptr = caminho GOP/SIMD de sempre).
+    intel_gpu::BroadwellGpu* gpu_ = nullptr;
+    bool      gpu_attached_ = false;
+    uint32_t* cursor_buf_ = nullptr;   // buffer fisico 64x64 ARGB do cursor HW
+    uint32_t  cursor_phys_ = 0;        // endereco programado no CURBASE_A
+    bool      hw_cursor_on_ = false;   // CURCNTR habilitado no momento (G-04: o buffer sobrevive ao disable)
+    bool      hw_cursor_visible_ = false;
+    CursorKind hw_cursor_kind_ = CursorKind::ARROW;
     bool      cur_saved_ = false;
     int32_t   cur_x_ = 0, cur_y_ = 0, cur_w_ = 0, cur_h_ = 0;
     CursorKind cur_kind_ = CursorKind::ARROW;

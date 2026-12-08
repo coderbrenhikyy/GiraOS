@@ -30,6 +30,14 @@
 #include "../kernel/perf_overload.hpp"
 #include "../kernel/perf_profiler.hpp"
 #include "../ui/perf_panel.hpp"
+// [GPU-HD5500] intel_hd5500_boot.hpp declara `namespace intel_gpu` e DEVE ser
+// incluido aqui, em escopo global, ANTES do `namespace {` (linha 69) — mesmo
+// motivo dos headers de desempenho acima. Se fosse incluido primeiro dentro
+// do namespace anonimo (via gpu_hd5500_linked_tests.hpp), `intel_gpu` viraria
+// um namespace novo e vazio la dentro (intel_hd5500.hpp ja foi consumido pelo
+// #pragma once no nivel superior) e nada compilaria. O include dentro do
+// header de testes vira no-op pelo #pragma once.
+#include "../arch/intel_hd5500_boot.hpp"
 
 extern "C" {
 void* malloc(size_t);
@@ -2938,6 +2946,7 @@ int showcase(Sim& s) {
 #include "v20_tests.hpp"
 #include "cache_tests.hpp"
 #include "cpu_gpu_tests.hpp"
+#include "gpu_hd5500_linked_tests.hpp"
 #include "drivers_tests.hpp"
 #include "goose_tests.hpp"
 #include "video_tests.hpp"
@@ -3019,6 +3028,7 @@ int main(int argc, char** argv) {
         if (want("v113")) test_v113_unit();
         if (want("cache")) test_cache();
         if (want("cpu_gpu")) test_cpu_gpu();
+        if (want("gpu_hd5500")) test_gpu_hd5500_linked();
         if (want("drivers")) test_drivers(host_sha256_fn);
         if (want("goose")) test_goose();
         if (want("video")) test_video();

@@ -57,13 +57,29 @@ struct alignas(16) TxDesc {
 };
 static_assert(sizeof(TxDesc) == 16);
 
-inline void dma_sync(const void* p, size_t n) { hal::dma_invalidate(p, n); } // [T-09] unificado
+// [cache-l1l2l3, Passo 6 / Bug 2 / GAP-10] Coerencia DMA com DIRECAO
+// explicita — o antigo dma_sync() era so dma_invalidate() e era usado
+// nos dois sentidos, o que esta ERRADO no TX: depois de a CPU escrever
+// o buffer, o dispositivo precisa LER dado novo, e invalidate descarta
+// a linha suja em vez de escreve-la (bug latente no ARM64; inofensivo no
+// x86, que e cache-coerente). Regra:
+//   dma_sync_to_device():   dma_clean()     — CPU escreveu, dispositivo le;
+//   dma_sync_from_device(): dma_invalidate() — dispositivo escreveu, CPU le.
+// Descritores seguem a mesma regra: antes de LER o status/DD que o
+// dispositivo escreveu -> from_device; depois de ESCREVER o descritor
+// que o dispositivo vai ler -> to_device.
+inline void dma_sync_to_device(const void* p, size_t n) { hal::dma_clean(p, n); }
+inline void dma_sync_from_device(const void* p, size_t n) { hal::dma_invalidate(p, n); }
 
 struct Rings {
     alignas(128) RxDesc rx[NDESC]{};
     alignas(128) TxDesc tx[NDESC]{};
-    alignas(64) uint8_t rxbuf[NDESC][BUF_SIZE]{};
-    alignas(64) uint8_t txbuf[NDESC][BUF_SIZE]{};
+    // [cache-l1l2l3, Passo 4, S-09] Buffers DMA alinhados a 128 B (isola linhas de ate 128 B):
+    // um buffer nunca divide a linha com o vizinho, mesmo em CPU com
+    // linha de 128 B — sem isso, o dma_clean/invalidate de um buffer
+    // tocaria a linha do buffer ao lado.
+    alignas(128) uint8_t rxbuf[NDESC][BUF_SIZE]{};
+    alignas(128) uint8_t txbuf[NDESC][BUF_SIZE]{};
 };
 
 class Driver : public net::Nic {
@@ -103,11 +119,11 @@ public:
         if (!ready_ || !frame || len < 14 || len > FRAME_MAX) return false;
         uint32_t cur = tx_tail_;
         TxDesc& d = m_->tx[cur];
-        dma_sync(&d, sizeof(d));
+        dma_sync_from_device(&d, sizeof(d));
         if (!(d.status & 0x01u)) { ++stats_.tx_full; return false; } // DD ainda nao concluido
         uint8_t* buf = m_->txbuf[cur];
         memcpy(buf, frame, len);
-        dma_sync(buf, len);
+        dma_sync_to_device(buf, len);
         d.addr   = reinterpret_cast<uintptr_t>(buf);
         d.length = static_cast<uint16_t>(len);
         d.cso    = 0;
@@ -115,7 +131,7 @@ public:
         d.status = 0;
         d.css    = 0;
         d.special = 0;
-        dma_sync(&d, sizeof(d));
+        dma_sync_to_device(&d, sizeof(d));
         tx_tail_ = (cur + 1) % NDESC;
         w32(REG_TDT, tx_tail_);
         ++stats_.tx;
@@ -127,7 +143,7 @@ public:
         for (size_t guard = 0; guard < NDESC; ++guard) {
             uint32_t cur = rx_cur_;
             RxDesc& d = m_->rx[cur];
-            dma_sync(&d, sizeof(d));
+            dma_sync_from_device(&d, sizeof(d));
             if (!(d.status & 0x01u)) return 0; // DD = 0: nada recebido
             uint16_t len = d.length;
             uint8_t err = d.errors;
@@ -135,14 +151,14 @@ public:
             size_t got = 0;
             bool ok = (st & 0x02u) != 0 && err == 0 && len >= 14 && len <= FRAME_MAX && len <= cap;
             if (ok) {
-                dma_sync(m_->rxbuf[cur], len);
+                dma_sync_from_device(m_->rxbuf[cur], len);
                 memcpy(out, m_->rxbuf[cur], len);
                 got = len;
             }
             d.status = 0;
             d.errors = 0;
             d.length = 0;
-            dma_sync(&d, sizeof(d));
+            dma_sync_to_device(&d, sizeof(d));
             w32(REG_RDT, cur);
             rx_cur_ = (cur + 1) % NDESC;
             if (ok) { ++stats_.rx; return got; }
@@ -231,7 +247,7 @@ private:
         // Anel RX
         memset(m_->rx, 0, sizeof(m_->rx));
         for (size_t i = 0; i < NDESC; ++i) m_->rx[i].addr = reinterpret_cast<uintptr_t>(m_->rxbuf[i]);
-        dma_sync(m_->rx, sizeof(m_->rx));
+        dma_sync_to_device(m_->rx, sizeof(m_->rx));
         uint64_t rdb = reinterpret_cast<uintptr_t>(m_->rx);
         w32(REG_RDBAL, static_cast<uint32_t>(rdb));
         w32(REG_RDBAH, static_cast<uint32_t>(rdb >> 32));
@@ -246,7 +262,7 @@ private:
             m_->tx[i].addr = reinterpret_cast<uintptr_t>(m_->txbuf[i]);
             m_->tx[i].status = 0x01u;
         }
-        dma_sync(m_->tx, sizeof(m_->tx));
+        dma_sync_to_device(m_->tx, sizeof(m_->tx));
         uint64_t tdb = reinterpret_cast<uintptr_t>(m_->tx);
         w32(REG_TDBAL, static_cast<uint32_t>(tdb));
         w32(REG_TDBAH, static_cast<uint32_t>(tdb >> 32));

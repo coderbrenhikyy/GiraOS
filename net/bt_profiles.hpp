@@ -19,6 +19,31 @@
 //     o numero — por isso nao ha criptografia aqui. Modelo suportado:
 //     comparacao numerica; entrada de passkey (teclado) NAO existe
 //     nesta versao (responde negativa) e esta documentada.
+//
+//     Garantias de seguranca (correcoes C1/C2 2026-12-08, frente
+//     Wi-Fi/Bluetooth — ver CRITICA-SEGURANCA.md / CRITICA-HONESTIDADE.md):
+//     - eventos de pareamento (Link Key Notification, Simple Pairing
+//       Complete, User Confirmation Request, IO Capability, Auth
+//       Complete, Encryption Change) so valem com conexao ativa com
+//       aquele peer (estado != IDLE, handle != 0, peer conferido);
+//       evento fora de contexto e ignorado, nao fabrica pareamento.
+//     - link keys sem MITM (tipo 0x04, Just Works) e de debug (0x03)
+//       sao RECUSADAS: nao viram bond nem entram na tabela. A protecao
+//       MITM de cada pareamento e registrada (tipo 0x05 = autenticada)
+//       e exibida pela UI.
+//     - ao completar o pareamento (Simple Pairing Complete com status
+//       0) o gerente PEDE criptografia sozinho (Auth Requested ->
+//       Set Connection Encryption); perfil nenhum deve ser usado
+//       enquanto `encrypted()` for falso (A2DP/HFP tem gate opt-in).
+//     - a tabela de link keys NAO sobrescreve em silencio quando
+//       cheia: o 9o pareamento e recusado (erro "tabela cheia").
+//     - a confirmacao numerica tem prazo de 30 s, amarrado ao
+//       (peer, numerico) exibido: `confirm_pairing(accept, now_ms)`.
+//       Sem relogio ligado, o prazo nao e exigivel (documentado).
+//     - `forget()`/`forget_all()` apagam com `secure_zero`.
+//     - a chave guardada e exposta a UI por `key_for()` para o
+//       salvamento cifrado (btsaved) apos o pareamento; o gerente
+//       nunca persiste nada sozinho.
 //   * `A2dpSink` — A2DP Sink (AVDTP sobre L2CAP PSM 0x19): conexao
 //     L2CAP + configuracao, Discover, GetCapabilities (parse das
 //     capacidades SBC do source), SetConfiguration (escolhe 44,1 kHz,
@@ -132,12 +157,22 @@ inline const char* ssp_state_name(SspState s) {
 // Chave de enlace guardada (em memoria; nunca persistida aqui — a
 // persistencia e decisao do coordenador, com o formato de
 // `/disco/config/`).
+// Tipos de link key (Core Spec Vol 2 Part H §3.2): 0x00 combinacao,
+// 0x01 unidade local, 0x02 unidade remota, 0x03 debug, 0x04 combinacao
+// NAO autenticada (Just Works, sem MITM), 0x05 combinacao autenticada
+// (com MITM), 0x06 combinacao alterada. So 0x05 prova protecao MITM;
+// 0x03/0x04 sao recusadas pelo gerente (nunca entram na tabela).
 struct LinkKey {
     uint8_t addr[6] = {};
     uint8_t key[16] = {};
     uint8_t type = 0;  // 0x00 combinacao, 0x04 debug, etc. (Core Spec)
     bool valid = false;
 };
+
+// Tipos de link key recusados como bond: sem MITM ou de debug.
+inline bool link_key_type_refused(uint8_t type) { return type == 0x03 || type == 0x04; }
+// Tipo que prova protecao MITM (combinacao autenticada).
+inline bool link_key_type_mitm(uint8_t type) { return type == 0x05; }
 
 class SspManager {
 public:
@@ -160,16 +195,76 @@ public:
         return n;
     }
     bool has_key(const uint8_t addr[6]) const { return find_key(addr) >= 0; }
+    // [WIFI-BT 2026-12-08] Expoe a link key guardada para a UI salvar
+    // cifrada (btsaved) apos o pareamento (C2 P1-2). A chave so existe
+    // na RAM; o chamador deve zera-la com secure_zero apos o uso.
+    bool key_for(const uint8_t addr[6], uint8_t out[16]) const {
+        int i = find_key(addr);
+        if (i < 0 || !out) return false;
+        memcpy(out, keys_[i].key, 16);
+        return true;
+    }
+    uint8_t key_type_for(const uint8_t addr[6]) const {
+        int i = find_key(addr);
+        return i < 0 ? 0 : keys_[i].type;
+    }
+    // Protecao MITM do pareamento com `addr` (true so quando a chave
+    // guardada e do tipo 0x05, combinacao autenticada).
+    bool key_mitm_protected(const uint8_t addr[6]) const {
+        return link_key_type_mitm(key_type_for(addr));
+    }
+    // Protecao MITM do peer corrente (apos a Link Key Notification).
+    bool mitm_protected() const { return has_peer_ && key_mitm_protected(peer_); }
+    // O peer anunciou NoInputNoOutput (0x03): comparacao numerica nao
+    // acontece e o pareamento seria Just Works (sem MITM) — a UI deve
+    // avisar, e a chave 0x04 resultante e recusada de qualquer forma.
+    bool peer_announced_no_io() const { return peer_io_cap_ == 0x03; }
+    // Relogio do gerente (o bombeador de eventos chama a cada tick):
+    // sem ele, o prazo da confirmacao nao e exigivel (documentado).
+    void set_clock(uint32_t now_ms) { now_ms_ = now_ms; clock_set_ = true; }
+    bool clock_set() const { return clock_set_; }
+    uint32_t confirm_deadline_ms() const { return confirm_deadline_ms_; }
+    bool confirm_expired() const {
+        return state_ == SspState::WAIT_USER_CONFIRM && clock_set_ &&
+               confirm_deadline_ms_ != 0 && now_ms_ > confirm_deadline_ms_;
+    }
+    // A confirmacao pendente e deste (peer, numerico)?
+    bool confirm_pending_for(const uint8_t addr[6], uint32_t numeric) const {
+        return state_ == SspState::WAIT_USER_CONFIRM && has_peer_ && addr &&
+               memcmp(peer_, addr, 6) == 0 && numeric_ == numeric;
+    }
+    // Reinicia a SESSAO (desligar/esquecer): volta ao ocioso e limpa
+    // handle/criptografia/numero/prazo. As chaves guardadas NAO sao
+    // apagadas — isso e `forget()`/`forget_all()`.
+    void reset() {
+        state_ = SspState::IDLE;
+        handle_ = 0;
+        encrypted_ = false;
+        has_peer_ = false;
+        auth_requested_ = false;
+        peer_io_cap_ = 0;
+        numeric_ = 0;
+        confirm_deadline_ms_ = 0;
+        error_[0] = 0;
+    }
     void forget_all() {
         for (int i = 0; i < MAX_KEYS; ++i) {
-            for (int k = 0; k < 16; ++k) keys_[i].key[k] = 0;
+            secure_zero(keys_[i].key, sizeof(keys_[i].key));
             keys_[i].valid = false;
         }
+    }
+    // [WIFI-BT 2026-12-08] Restaura uma link key salva (net/bt_saved.hpp)
+    // na tabela em memoria, para o auto-reconnect responder ao Link Key
+    // Request sem novo pareamento. A chave chega ja desselada, da RAM.
+    // Devolve false quando a tabela esta cheia (nunca sobrescreve).
+    bool restore_key(const uint8_t addr[6], const uint8_t key[16], uint8_t type) {
+        if (!addr || !key) return false;
+        return store_key(addr, key, type);
     }
     bool forget(const uint8_t addr[6]) {
         int i = find_key(addr);
         if (i < 0) return false;
-        for (int k = 0; k < 16; ++k) keys_[i].key[k] = 0;
+        secure_zero(keys_[i].key, sizeof(keys_[i].key));
         keys_[i].valid = false;
         return true;
     }
@@ -184,6 +279,14 @@ public:
         switch (evt) {
             case HCI_EVT_CONN_REQUEST: {
                 if (plen < 10) return false;
+                // [WIFI-BT 2026-12-08] C1 P1-3: com um pareamento em
+                // curso (inclusive CONNECTING, conexao cruzada), o
+                // pedido e IGNORADO — aceitar criaria uma segunda
+                // tentativa para o mesmo peer, e falhar derrubaria o
+                // pareamento em curso por causa de um peer alheio.
+                if (state_ == SspState::WAIT_CONN_COMPLETE ||
+                    state_ == SspState::CONNECTED || state_ == SspState::WAIT_USER_CONFIRM)
+                    return false;
                 memcpy(peer_, p, 6);
                 has_peer_ = true;
                 peer_cod_ = p[6] | (static_cast<uint32_t>(p[7]) << 8) | (static_cast<uint32_t>(p[8]) << 16);
@@ -199,6 +302,12 @@ public:
             case HCI_EVT_CONN_COMPLETE: {
                 if (plen < 11) return false;
                 if (p[0] != 0) return fail("Connection Complete com erro");
+                // [WIFI-BT 2026-12-08] C1 P1-3: um Complete sem tentativa
+                // em curso (IDLE) e espurio — nao cria conexao do nada.
+                if (state_ == SspState::IDLE) return false;
+                // Complete de outro peer: ignorado (nao derruba o
+                // pareamento em curso por causa de um peer alheio).
+                if (has_peer_ && memcmp(peer_, p + 3, 6) != 0) return false;
                 handle_ = static_cast<uint16_t>(p[1] | (p[2] << 8));
                 memcpy(peer_, p + 3, 6);
                 has_peer_ = true;
@@ -220,12 +329,17 @@ public:
             }
             case HCI_EVT_LINK_KEY_NOTIFICATION: {
                 if (plen < 23) return false;
-                store_key(p, p + 6, p[22]);
+                if (!pairing_event_allowed(p)) return false;  // sem conexao ativa: ignora
+                uint8_t type = p[22];
+                if (link_key_type_refused(type))
+                    return fail("link key sem MITM (Just Works/debug) recusada");
+                if (!store_key(p, p + 6, type)) return fail("tabela de link keys cheia (8)");
                 bonded_ = true;
                 return true;
             }
             case HCI_EVT_IO_CAP_REQUEST: {
                 if (plen < 6) return false;
+                if (!pairing_event_allowed(p)) return false;  // sem conexao ativa: ignora
                 uint8_t params[9];
                 memcpy(params, p, 6);
                 params[6] = SSP_IO_CAP_DISPLAY_YES_NO;
@@ -236,14 +350,31 @@ public:
             }
             case HCI_EVT_IO_CAP_RESPONSE: {
                 if (plen < 9) return false;
+                if (!pairing_event_allowed(p)) return false;  // sem conexao ativa: ignora
                 peer_io_cap_ = p[6];
                 return true;
             }
             case HCI_EVT_USER_CONFIRM_REQUEST: {
                 if (plen < 10) return false;
-                numeric_ = static_cast<uint32_t>(p[6]) | (static_cast<uint32_t>(p[7]) << 8) |
-                           (static_cast<uint32_t>(p[8]) << 16) | (static_cast<uint32_t>(p[9]) << 24);
-                if (numeric_ > 999999) return fail("valor numerico SSP fora do intervalo");
+                if (!pairing_event_allowed(p)) return false;  // sem conexao ativa: ignora
+                // Peer que anunciou NoInputNoOutput nao faz comparacao
+                // numerica: um User Confirmation dele e inconsistente.
+                if (peer_announced_no_io()) return false;
+                uint32_t num = static_cast<uint32_t>(p[6]) | (static_cast<uint32_t>(p[7]) << 8) |
+                               (static_cast<uint32_t>(p[8]) << 16) | (static_cast<uint32_t>(p[9]) << 24);
+                if (num > 999999) return fail("valor numerico SSP fora do intervalo");
+                if (state_ == SspState::WAIT_USER_CONFIRM) {
+                    // Retransmissao do mesmo peer: atualiza o prazo; um
+                    // segundo peer nao pode roubar a janela (o numero
+                    // exibido continua sendo o da tentativa corrente) e
+                    // nem derrubar o pareamento em curso: o evento e
+                    // IGNORADO, nao falha (C1 P1-3).
+                    if (memcmp(peer_, p, 6) != 0) return false;
+                }
+                numeric_ = num;
+                // Prazo de 30 s para a confirmacao (C1 P2-10). Sem
+                // relogio ligado, o prazo fica 0 = nao exigivel.
+                confirm_deadline_ms_ = clock_set_ ? now_ms_ + 30000u : 0;
                 state_ = SspState::WAIT_USER_CONFIRM;
                 return true;
             }
@@ -251,31 +382,72 @@ public:
                 // Entrada de passkey nao existe nesta versao: negativa.
                 // (O modelo suportado e a comparacao numerica.)
                 if (plen < 6) return false;
+                if (!pairing_event_allowed(p)) return false;  // sem conexao ativa: ignora
                 if (!send_cmd(HCI_OP_USER_PASSKEY_NEG_REPLY, p, 6)) return fail("falha ao negar passkey");
                 return true;
             }
             case HCI_EVT_SIMPLE_PAIRING_COMPLETE: {
                 if (plen < 7) return false;
                 if (p[0] != 0) return fail("Simple Pairing Complete com erro");
+                if (!pairing_event_allowed(p + 1)) return false;  // peer em p+1..p+6
                 state_ = SspState::PAIRED;
+                // [WIFI-BT 2026-12-08] Criptografia OBRIGATORIA apos
+                // PAIRED (C1 P0-5): o SSP em si nao criptografa, e o
+                // request_encryption() nao tinha chamador em producao —
+                // o enlace ficava "pareado" sem criptografia. O gerente
+                // pede sozinho; sem sink, o pareamento falha em vez de
+                // ficar em claro.
+                if (!request_encryption()) return false;
                 return true;
             }
             case HCI_EVT_AUTH_COMPLETE: {
                 if (plen < 3) return false;
+                // [WIFI-BT 2026-12-08] Primeiro o handle: uma
+                // autenticacao que falhou para OUTRO handle (ou sem
+                // conexao) nao pode derrubar o pareamento em curso.
+                // So a falha do NOSSO handle mata a tentativa.
+                uint16_t h = static_cast<uint16_t>(p[1] | (p[2] << 8));
+                if (state_ == SspState::IDLE || state_ == SspState::FAILED || handle_ == 0 ||
+                    h != handle_)
+                    return false;  // sem conexao ativa / outro handle: ignora
                 if (p[0] != 0) return fail("autenticacao falhou");
+                // [WIFI-BT 2026-12-08] Quando o host pediu criptografia
+                // (request_encryption), o Auth Complete com status 0 e o
+                // gatilho do Set Connection Encryption — sem isto o enlace
+                // ficava autenticado mas sem criptografia.
+                if (auth_requested_ && !encrypted_) {
+                    uint8_t params[3] = {p[1], p[2], 0x01};
+                    if (!send_cmd(HCI_OP_SET_CONN_ENCRYPTION, params, 3))
+                        return fail("falha ao ligar criptografia");
+                }
                 return true;
             }
             case HCI_EVT_ENCRYPTION_CHANGE: {
                 if (plen < 4) return false;
-                encrypted_ = (p[2] != 0);
+                // [WIFI-BT 2026-12-08] C1 P2-3: params sao [status]
+                // [handle 2][encryption_enabled] — a versao anterior lia
+                // p[2] (byte alto do handle), entao encrypted() quase
+                // nunca ficava true. Uma troca que FALHOU (status != 0)
+                // ou de outro handle NAO pode marcar o enlace como
+                // criptografado.
+                uint16_t h = static_cast<uint16_t>(p[1] | (p[2] << 8));
+                if (handle_ == 0 || h != handle_) return false;  // outro handle: ignora
+                if (p[0] != 0) {
+                    encrypted_ = false;
+                    return false;
+                }
+                encrypted_ = (p[3] != 0);
                 return true;
             }
             case HCI_EVT_DISCONN_COMPLETE: {
                 if (plen < 4) return false;
+                uint16_t h = static_cast<uint16_t>(p[1] | (p[2] << 8));
+                if (handle_ != 0 && h != handle_) return true;  // desconexao de outro handle: ignora
                 state_ = SspState::IDLE;
                 handle_ = 0;
                 encrypted_ = false;
                 has_peer_ = false;
+                confirm_deadline_ms_ = 0;
                 return true;
             }
             default: return true;  // evento alheio ao SSP: ignora
@@ -283,20 +455,29 @@ public:
     }
 
     // Confirmacao EXPLICITA do usuario (Central/Shell mostram o numero
-    // de `numeric_value()` e chamam isto). So vale em WAIT_USER_CONFIRM.
-    bool confirm_pairing(bool accept) {
-        if (state_ != SspState::WAIT_USER_CONFIRM) return fail("nenhuma confirmacao pendente");
-        uint16_t op = accept ? HCI_OP_USER_CONFIRM_REPLY : HCI_OP_USER_CONFIRM_NEG_REPLY;
-        if (!send_cmd(op, peer_, 6)) return fail("falha ao confirmar pareamento");
-        if (!accept) state_ = SspState::FAILED;
-        return true;
-    }
+    // de `numeric_value()` e chamam isto). So vale em WAIT_USER_CONFIRM,
+    // para o (peer, numerico) da tentativa corrente e dentro do prazo
+    // de 30 s (quando ha relogio ligado — ver set_clock). A variante
+    // com `now_ms` e a que a UI usa; sem ela, vale o ultimo relogio
+    // ligado (ou nenhum prazo, quando nunca houve relogio).
+    bool confirm_pairing(bool accept) { return confirm_pairing(accept, 0, false); }
+    bool confirm_pairing(bool accept, uint32_t now_ms) { return confirm_pairing(accept, now_ms, true); }
 
     // Inicia pareamento como iniciador (o GiraOS pagina o peer).
     // O controlador responde com Connection Complete; o resto do fluxo
-    // chega via `feed_event()`.
+    // chega via `feed_event()`. Recusa quando ja ha pareamento em
+    // curso ou o pareamento esta desligado.
     bool start_pairing(const uint8_t addr[6]) {
-        if (!addr) return fail("endereco invalido");
+        if (!addr) return false;
+        // [WIFI-BT 2026-12-08] Recusas NAO matam o pareamento em curso:
+        // fail() poria FAILED, e um segundo clique (ou o peer errado)
+        // derrubaria a tentativa que ja estava andando. So a falha do
+        // envio, com sink ligado, mata a tentativa.
+        if (!pairing_allowed_) return false;
+        if (state_ == SspState::WAIT_CONN_COMPLETE || state_ == SspState::CONNECTED ||
+            state_ == SspState::WAIT_USER_CONFIRM)
+            return false;
+        if (!sink_ || !sink_->send) return false;  // sem sink HCI, nem tenta
         uint8_t params[13];
         memcpy(params, addr, 6);
         params[6] = 0x18; params[7] = 0xCC;  // packet type: todos os tipos
@@ -312,7 +493,8 @@ public:
     }
 
     bool disconnect() {
-        if (state_ == SspState::IDLE || handle_ == 0) return fail("sem conexao ativa");
+        // Sem conexao ativa, recusar sem por FAILED (nao ha tentativa).
+        if (state_ == SspState::IDLE || handle_ == 0) return false;
         uint8_t params[3];
         params[0] = static_cast<uint8_t>(handle_ & 0xFFu);
         params[1] = static_cast<uint8_t>(handle_ >> 8);
@@ -321,25 +503,71 @@ public:
         return true;
     }
 
+    // [WIFI-BT 2026-12-08] Pede autenticacao + criptografia do enlace
+    // (Auth Requested -> Auth Complete -> Set Connection Encryption).
+    // O SSP em si nao criptografa: sem esta chamada o enlace pareado
+    // fica sem criptografia ate alguem pedir. So vale com conexao ativa.
+    bool request_encryption() {
+        // Sem conexao ativa, recusar sem por FAILED (nao ha tentativa).
+        if (state_ == SspState::IDLE || handle_ == 0) return false;
+        auth_requested_ = true;
+        uint8_t params[2];
+        params[0] = static_cast<uint8_t>(handle_ & 0xFFu);
+        params[1] = static_cast<uint8_t>(handle_ >> 8);
+        if (!send_cmd(HCI_OP_AUTH_REQUESTED, params, 2)) return fail("falha ao pedir autenticacao");
+        return true;
+    }
+    bool encryption_requested() const { return auth_requested_; }
+
     uint8_t peer_io_cap() const { return peer_io_cap_; }
     uint32_t peer_cod() const { return peer_cod_; }
 
 private:
+    // Evento de pareamento so vale com conexao ativa com aquele peer.
+    bool pairing_event_allowed(const uint8_t peer[6]) const {
+        return peer && state_ != SspState::IDLE && state_ != SspState::FAILED &&
+               handle_ != 0 && has_peer_ && memcmp(peer_, peer, 6) == 0;
+    }
+    // Confirmacao com relogio opcional (a variante publica sem relogio
+    // nao arma o prazo; a com relogio arma).
+    bool confirm_pairing(bool accept, uint32_t now_ms, bool has_clock) {
+        if (has_clock) set_clock(now_ms);
+        // [WIFI-BT 2026-12-08] Sem nada em curso (IDLE/FAILED), a
+        // confirmacao espuria e um erro registrado — o Shell mostra
+        // last_error() ("nenhuma confirmacao pendente"). Com um
+        // pareamento em curso mas fora da janela de confirmacao, a
+        // recusa NAO mata a tentativa (fail() poria FAILED e um toque
+        // espurio derrubaria o pareamento).
+        if (state_ != SspState::WAIT_USER_CONFIRM) {
+            if (state_ == SspState::IDLE || state_ == SspState::FAILED)
+                return fail("nenhuma confirmacao pendente");
+            return false;
+        }
+        if (confirm_expired()) return fail("confirmacao expirada (30 s)");
+        uint16_t op = accept ? HCI_OP_USER_CONFIRM_REPLY : HCI_OP_USER_CONFIRM_NEG_REPLY;
+        if (!send_cmd(op, peer_, 6)) return fail("falha ao confirmar pareamento");
+        if (!accept) state_ = SspState::FAILED;
+        confirm_deadline_ms_ = 0;
+        return true;
+    }
     int find_key(const uint8_t addr[6]) const {
         for (int i = 0; i < MAX_KEYS; ++i)
             if (keys_[i].valid && memcmp(keys_[i].addr, addr, 6) == 0) return i;
         return -1;
     }
-    void store_key(const uint8_t addr[6], const uint8_t key[16], uint8_t type) {
+    // Devolve false quando a tabela esta cheia: o 9o pareamento e
+    // recusado (C1 P2-1) — nunca sobrescrita silenciosa do indice 0.
+    bool store_key(const uint8_t addr[6], const uint8_t key[16], uint8_t type) {
         int i = find_key(addr);
         if (i < 0) {
             for (int k = 0; k < MAX_KEYS; ++k) if (!keys_[k].valid) { i = k; break; }
-            if (i < 0) i = 0;  // tabela cheia: sobrescreve a mais antiga (indice 0)
+            if (i < 0) return false;  // tabela cheia: recusar, nao sobrescrever
         }
         memcpy(keys_[i].addr, addr, 6);
         memcpy(keys_[i].key, key, 16);
         keys_[i].type = type;
         keys_[i].valid = true;
+        return true;
     }
     bool send_cmd(uint16_t op, const uint8_t* params, uint8_t plen) {
         if (!sink_ || !sink_->send) return false;
@@ -358,11 +586,18 @@ private:
     SspState state_ = SspState::IDLE;
     bool pairing_allowed_ = true;
     bool bonded_ = false, encrypted_ = false, has_peer_ = false;
+    bool auth_requested_ = false;
     uint8_t peer_[6] = {};
     uint32_t peer_cod_ = 0;
     uint8_t peer_io_cap_ = 0;
     uint32_t numeric_ = 0;
     uint16_t handle_ = 0;
+    // Relogio da confirmacao (C1 P2-10): `now_ms_` e o ultimo instante
+    // visto; `confirm_deadline_ms_` e o fim da janela de 30 s armada
+    // pelo User Confirmation Request (0 = sem prazo exigivel).
+    uint32_t now_ms_ = 0;
+    bool clock_set_ = false;
+    uint32_t confirm_deadline_ms_ = 0;
     LinkKey keys_[MAX_KEYS]{};
     char error_[96] = "";
 };
@@ -552,11 +787,35 @@ public:
     uint8_t acp_seid() const { return acp_seid_; }
     uint16_t scid() const { return scid_; }
     uint16_t dcid() const { return dcid_; }
+    // true quando o peer enviou Config Request e foi respondido.
+    bool peer_config_ok() const { return peer_cfg_ok_; }
+
+    // Gate de criptografia (C1 P0-5): quando armado, o sink so inicia
+    // com o enlace criptografado. O coordenador (btui) arma o gate e
+    // espelha `ssp->encrypted()` aqui; sem coordenador, o gate fica
+    // desligado (uso standalone/teste) — nunca ligado em silencio.
+    void require_encryption(bool on) { require_encrypted_ = on; }
+    void set_link_encrypted(bool on) { link_encrypted_ = on; }
+    bool link_encrypted() const { return link_encrypted_; }
+    // Reinicia a MAQUINA (desligar/esquecer): volta ao ocioso e limpa
+    // o comando pendente e a sequencia de midia. Contadores mantidos.
+    void reset() {
+        state_ = A2dpState::IDLE;
+        peer_cfg_ok_ = false;
+        has_pending_ = false;
+        pending_label_ = 0;
+        pending_signal_ = 0;
+        have_seq_ = false;
+        have_ssrc_ = false;
+    }
 
     // Inicia: L2CAP Connect Request (PSM AVDTP) no canal de sinalizacao.
     bool start() {
+        if (require_encrypted_ && !link_encrypted_)
+            return fail("enlace sem criptografia: A2DP recusado");
         if (state_ != A2dpState::IDLE && state_ != A2dpState::FAILED) return fail("A2DP ja iniciado");
         state_ = A2dpState::L2CAP_CONNECTING;
+        peer_cfg_ok_ = false;
         ident_ = 1;
         scid_ = 0x0040;
         uint8_t params[4] = {0x19, 0x00, 0x40, 0x00};  // PSM 0x0019, SCID 0x0040
@@ -581,6 +840,18 @@ public:
         if (state_ != A2dpState::STREAMING) return false;
         if (!payload || len < 12) { ++frames_bad_; return false; }
         if ((payload[0] >> 6) != 2) { ++frames_bad_; return false; }  // versao RTP != 2
+        // [WIFI-BT 2026-12-08] C2 P2-5: payload type RTP do AVDTP/SBC e
+        // 96 (0x60, marker 0). Outro PT nao e midia SBC deste sink.
+        if ((payload[1] & 0x7F) != 96) { ++frames_bad_; return false; }
+        // SSRC (bytes 8..11): fixo por stream; trocar no meio do fluxo
+        // e pacote de outra fonte — rejeitado e contado.
+        uint32_t ssrc = (static_cast<uint32_t>(payload[8]) << 24) |
+                        (static_cast<uint32_t>(payload[9]) << 16) |
+                        (static_cast<uint32_t>(payload[10]) << 8) |
+                        static_cast<uint32_t>(payload[11]);
+        if (have_ssrc_ && ssrc != ssrc_) { ++frames_bad_; return false; }
+        ssrc_ = ssrc;
+        have_ssrc_ = true;
         uint16_t seq = static_cast<uint16_t>((payload[2] << 8) | payload[3]);
         if (have_seq_ && seq != static_cast<uint16_t>(last_seq_ + 1)) ++packets_lost_;
         last_seq_ = seq;
@@ -625,6 +896,8 @@ private:
         return sink_->send(sink_->ctx, dcid_, data, static_cast<uint16_t>(n));
     }
     // Comando AVDTP de sinal unico: [label|single|command][signal][seid<<2][params...]
+    // [WIFI-BT 2026-12-08] C1 P2-5: registra o (label, signal) do ultimo
+    // comando — a resposta so vale quando casa com ele.
     bool send_avdtp_cmd(uint8_t signal, uint8_t seid, const uint8_t* params, size_t plen) {
         uint8_t buf[16];
         if (3 + plen > sizeof(buf)) return fail("comando AVDTP grande demais");
@@ -633,11 +906,15 @@ private:
         buf[1] = signal;
         buf[2] = static_cast<uint8_t>(seid << 2);
         if (plen && params) memcpy(buf + 3, params, plen);
+        pending_label_ = label_;
+        pending_signal_ = signal;
+        has_pending_ = true;
         return send_avdtp(buf, 3 + plen);
     }
     bool feed_signaling(const uint8_t* p, size_t len) {
         if (len < 4) return false;
         uint8_t code = p[0];
+        uint8_t ident = p[1];
         uint16_t plen = static_cast<uint16_t>(p[2] | (p[3] << 8));
         if (static_cast<size_t>(4 + plen) > len) return false;
         const uint8_t* q = p + 4;
@@ -653,6 +930,21 @@ private:
             state_ = A2dpState::L2CAP_CONFIGURING;
             return send_signaling(sig, n);
         }
+        // [WIFI-BT 2026-12-08] Config Request do peer: a versao anterior
+        // ignorava (o peer conforme a especificacao sempre envia um, e
+        // sem a resposta o canal nunca completa a configuracao do lado
+        // dele). Responde sucesso ecoando o DCID do pedido. Vale em
+        // qualquer estado apos o canal existir; nao muda o fluxo quando
+        // o peer so responde (caso coberto pelos testes da v2.2).
+        if (code == 0x04 && state_ != A2dpState::IDLE && state_ != A2dpState::FAILED &&
+            state_ != A2dpState::L2CAP_CONNECTING) {
+            if (plen < 4) return false;
+            uint8_t params[6] = {q[0], q[1], 0x00, 0x00, 0x00, 0x00};  // DCID, flags 0, result 0
+            uint8_t sig[10];
+            size_t n = build_sig(0x05, ident, params, 6, sig, sizeof(sig));
+            peer_cfg_ok_ = true;
+            return send_signaling(sig, n);
+        }
         if (code == 0x05 && state_ == A2dpState::L2CAP_CONFIGURING) {  // Config Response
             if (plen < 6) return false;
             uint16_t result = static_cast<uint16_t>(q[4] | (q[5] << 8));
@@ -662,11 +954,26 @@ private:
             label_ = static_cast<uint8_t>((label_ + 1) & 0x0F);
             buf[0] = static_cast<uint8_t>((label_ << 4) | AVDTP_MSG_COMMAND);
             buf[1] = AVDTP_DISCOVER;
+            pending_label_ = label_;
+            pending_signal_ = AVDTP_DISCOVER;
+            has_pending_ = true;
             state_ = A2dpState::DISCOVERING;
             return send_avdtp(buf, 2);
         }
+        // [WIFI-BT 2026-12-08] Disconnect Request do peer: responde e
+        // volta ao ocioso (antes so a resposta era tratada).
+        if (code == 0x06 && state_ != A2dpState::IDLE && state_ != A2dpState::FAILED) {
+            if (plen < 4) return false;
+            uint8_t params[4] = {q[0], q[1], q[2], q[3]};  // DCID + SCID ecoados
+            uint8_t sig[8];
+            size_t n = build_sig(0x07, ident, params, 4, sig, sizeof(sig));
+            state_ = A2dpState::IDLE;
+            peer_cfg_ok_ = false;
+            return send_signaling(sig, n);
+        }
         if (code == 0x07) {  // Disconnect Response: volta ao ocioso
             state_ = A2dpState::IDLE;
+            peer_cfg_ok_ = false;
             return true;
         }
         return false;
@@ -675,6 +982,13 @@ private:
         if (len < 2) return false;
         uint8_t msg_type = static_cast<uint8_t>(p[0] & 0x03);
         uint8_t signal = p[1];
+        // [WIFI-BT 2026-12-08] C1 P2-5: a resposta so vale quando o
+        // (label, signal) casa com o ultimo comando enviado. Um Accept
+        // repetido/forjado (ex.: START antigo) e ignorado, sem mudar o
+        // estado; um Reject fora de contexto tambem nao falha o sink.
+        uint8_t label = static_cast<uint8_t>(p[0] >> 4);
+        if (!has_pending_ || label != pending_label_ || signal != pending_signal_) return false;
+        has_pending_ = false;
         if (msg_type == AVDTP_MSG_REJECT) return fail("AVDTP rejeitou o comando");
         if (msg_type != AVDTP_MSG_ACCEPT) return false;
         switch (signal) {
@@ -691,13 +1005,8 @@ private:
                     if (media == 0 && tsep == 1 && seid != 0) { acp_seid_ = seid; break; }
                 }
                 if (!acp_seid_) return fail("nenhum SEP sink de audio no source");
-                uint8_t buf[3];
-                label_ = static_cast<uint8_t>((label_ + 1) & 0x0F);
-                buf[0] = static_cast<uint8_t>((label_ << 4) | AVDTP_MSG_COMMAND);
-                buf[1] = AVDTP_GET_CAPS;
-                buf[2] = static_cast<uint8_t>(acp_seid_ << 2);
                 state_ = A2dpState::GETTING_CAPS;
-                return send_avdtp(buf, 3);
+                return send_avdtp_cmd(AVDTP_GET_CAPS, acp_seid_, nullptr, 0);
             }
             case AVDTP_GET_CAPS: {
                 if (state_ != A2dpState::GETTING_CAPS || len < 3) return false;
@@ -720,19 +1029,15 @@ private:
                 uint8_t info[4];
                 if (!choose_sbc_config(peer_caps_, config_, info)) return fail("sem configuracao SBC comum");
                 // SetConfiguration: [acp_seid<<2][int_seid<<2][Media Transport][Media Codec + info]
-                uint8_t buf[14];
-                label_ = static_cast<uint8_t>((label_ + 1) & 0x0F);
-                buf[0] = static_cast<uint8_t>((label_ << 4) | AVDTP_MSG_COMMAND);
-                buf[1] = AVDTP_SET_CONFIG;
-                buf[2] = static_cast<uint8_t>(acp_seid_ << 2);
-                buf[3] = static_cast<uint8_t>(1 << 2);  // INT SEID 1 (nosso SEP sink)
-                buf[4] = 0x01; buf[5] = 0x00;           // Media Transport, vazio
-                buf[6] = 0x07; buf[7] = 0x06;           // Media Codec, 6 bytes
-                buf[8] = 0x00;                          // media type audio
-                buf[9] = 0x00;                          // codec SBC
-                memcpy(buf + 10, info, 4);
+                uint8_t params[11];
+                params[0] = static_cast<uint8_t>(1 << 2);  // INT SEID 1 (nosso SEP sink)
+                params[1] = 0x01; params[2] = 0x00;         // Media Transport, vazio
+                params[3] = 0x07; params[4] = 0x06;         // Media Codec, 6 bytes
+                params[5] = 0x00;                          // media type audio
+                params[6] = 0x00;                          // codec SBC
+                memcpy(params + 7, info, 4);
                 state_ = A2dpState::CONFIGURING;
-                return send_avdtp(buf, 14);
+                return send_avdtp_cmd(AVDTP_SET_CONFIG, acp_seid_, params, 11);
             }
             case AVDTP_SET_CONFIG: {
                 if (state_ != A2dpState::CONFIGURING) return false;
@@ -751,10 +1056,12 @@ private:
                 return true;
             }
             case AVDTP_SUSPEND: {
+                if (state_ != A2dpState::STREAMING) return false;
                 state_ = A2dpState::SUSPENDED;
                 return true;
             }
             case AVDTP_CLOSE: {
+                if (state_ == A2dpState::IDLE) return false;
                 state_ = A2dpState::IDLE;
                 return true;
             }
@@ -764,7 +1071,14 @@ private:
 
     AclSink* sink_ = nullptr;
     A2dpState state_ = A2dpState::IDLE;
+    bool peer_cfg_ok_ = false;
     uint8_t ident_ = 0, label_ = 0;
+    // Ultimo comando AVDTP enviado (C1 P2-5): a resposta so vale
+    // quando (label, signal) casa com ele.
+    uint8_t pending_label_ = 0, pending_signal_ = 0;
+    bool has_pending_ = false;
+    // Gate de criptografia (C1 P0-5): armado pelo coordenador.
+    bool require_encrypted_ = false, link_encrypted_ = false;
     uint16_t scid_ = 0, dcid_ = 0;
     uint8_t acp_seid_ = 0;
     SbcCaps peer_caps_{}, config_{};
@@ -772,6 +1086,9 @@ private:
     uint64_t media_bytes_ = 0;
     uint16_t last_seq_ = 0;
     bool have_seq_ = false;
+    // SSRC da stream de midia (C2 P2-5): fixo por stream.
+    uint32_t ssrc_ = 0;
+    bool have_ssrc_ = false;
     char error_[96] = "";
 };
 
@@ -829,10 +1146,33 @@ public:
     uint32_t rings() const { return rings_; }
     const char* clip_number() const { return clip_; }
 
+    // Gate de criptografia (C1 P0-5): igual ao do A2DP — quando armado,
+    // a SLC so abre com o enlace criptografado. O coordenador (btui)
+    // arma o gate e espelha `ssp->encrypted()` aqui.
+    void require_encryption(bool on) { require_encrypted_ = on; }
+    void set_link_encrypted(bool on) { link_encrypted_ = on; }
+    bool link_encrypted() const { return link_encrypted_; }
+    // Reinicia a MAQUINA (desligar/esquecer): SLC e chamada voltam ao
+    // ocioso e as respostas intermediarias pendentes sao descartadas.
+    // Indicadores e ganhos sao mantidos (ultimo estado conhecido).
+    void reset() {
+        slc_ = HfpSlc::IDLE;
+        call_ = HfpCall::IDLE;
+        brsf_seen_ = false;
+        cind_test_seen_ = false;
+        cind_read_seen_ = false;
+        line_len_ = 0;
+    }
+
     // Abre a SLC (a RFCOMM ja deve estar conectada pelo chamador).
     bool start_slc() {
+        if (require_encrypted_ && !link_encrypted_)
+            return fail("enlace sem criptografia: HFP recusado");
         if (slc_ != HfpSlc::IDLE) return fail("SLC ja iniciada");
         slc_ = HfpSlc::WAIT_BRSF;
+        brsf_seen_ = false;
+        cind_test_seen_ = false;
+        cind_read_seen_ = false;
         char line[32] = "AT+BRSF=";
         char num[8] = "";
         kstd::u64_to_str(HF_FEATURES, num);
@@ -848,8 +1188,14 @@ public:
             if (c == '\r' || c == '\n') {
                 if (line_len_ > 0) {
                     line_[line_len_] = 0;
-                    if (!feed_line(line_)) return false;
+                    // [WIFI-BT 2026-12-08] A linha e consumida mesmo
+                    // quando falha: sem este reset, a linha que falhou
+                    // ficava no buffer e envenenava todos os feeds
+                    // seguintes (ex.: "OK" sem +BRSF colava na proxima
+                    // linha e o +BRSF nunca era registrado).
+                    const bool ok_line = feed_line(line_);
                     line_len_ = 0;
+                    if (!ok_line) return false;
                 }
             } else if (line_len_ + 1 < sizeof(line_)) {
                 line_[line_len_++] = c;
@@ -931,15 +1277,24 @@ private:
     }
     bool feed_line(const char* line) {
         if (kstd::starts_with(line, "+BRSF:")) {
-            // Resposta intermediaria: so registra. O proximo comando
-            // (AT+CIND=?) vai no OK — comandos AT sao sequenciais.
+            // Resposta intermediaria: so vale em WAIT_BRSF e so
+            // registra. O proximo comando (AT+CIND=?) vai no OK — e o
+            // OK so avanca quando o +BRSF chegou (C1 P2-4).
+            if (slc_ != HfpSlc::WAIT_BRSF) return true;
             uint32_t v = 0;
             if (!parse_uint_after_colon(line, v)) return fail("+BRSF malformado");
             ag_features_ = static_cast<uint16_t>(v);
+            brsf_seen_ = true;
             return true;
         }
         if (kstd::starts_with(line, "+CIND:")) {
-            if (slc_ == HfpSlc::WAIT_CIND_READ && !kstd::contains(line, "(")) {
+            if (kstd::contains(line, "(")) {
+                // Forma de teste (+CIND=?): so vale em WAIT_CIND_TEST.
+                if (slc_ == HfpSlc::WAIT_CIND_TEST) cind_test_seen_ = true;
+                return true;
+            }
+            // Forma de leitura (+CIND?): so vale em WAIT_CIND_READ.
+            if (slc_ == HfpSlc::WAIT_CIND_READ) {
                 // Valores na ordem: service, call, callsetup, signal,
                 // roam, battchg, callheld.
                 uint32_t v[7] = {};
@@ -955,11 +1310,19 @@ private:
                     v[n++] = x;
                 }
                 if (n >= 6) {
+                    // [WIFI-BT 2026-12-08] C1 P2-4: intervalos HFP
+                    // §5.4 (service 0-1, call 0-1, callsetup 0-3,
+                    // signal 0-5, roam 0-1, battchg 0-5, callheld 0-2).
+                    // Valor fora do intervalo e AG com bug ou forjado.
+                    static const uint32_t kMax[7] = {1, 1, 3, 5, 1, 5, 2};
+                    for (int k = 0; k < n; ++k)
+                        if (v[k] > kMax[k]) return fail("indicador +CIND fora do intervalo");
                     ind_service_ = static_cast<int>(v[0]);
                     ind_call_ = static_cast<int>(v[1]);
                     ind_callsetup_ = static_cast<int>(v[2]);
                     ind_signal_ = static_cast<int>(v[3]);
                     ind_battchg_ = static_cast<int>(v[5]);
+                    cind_read_seen_ = true;
                 }
             }
             return true;
@@ -978,6 +1341,12 @@ private:
                 vals[n++] = x;
             }
             if (n == 2) {
+                // [WIFI-BT 2026-12-08] C1 P2-4: indicador 1-7 e valor
+                // dentro do intervalo do indicador; fora disso, o
+                // +CIEV e ignorado como forjado/com bug (falha o feed).
+                static const uint32_t kMax[8] = {0, 1, 1, 3, 5, 1, 5, 2};
+                if (vals[0] < 1 || vals[0] > 7) return true;  // indicador desconhecido: ignora
+                if (vals[1] > kMax[vals[0]]) return fail("indicador +CIEV fora do intervalo");
                 switch (vals[0]) {
                     case 1: ind_service_ = static_cast<int>(vals[1]); break;
                     case 2: ind_call_ = static_cast<int>(vals[1]); call_ = vals[1] ? HfpCall::ACTIVE : HfpCall::IDLE; break;
@@ -1010,11 +1379,19 @@ private:
             return true;
         }
         if (kstd::streq(line, "OK")) {
-            // Avanco da SLC: cada OK libera o proximo comando.
+            // Avanco da SLC: cada OK so libera o proximo comando quando
+            // a resposta intermediaria correspondente ja chegou (C1
+            // P2-4). Um AG que manda so OKs nao ganha SLC "pronta".
             switch (slc_) {
-                case HfpSlc::WAIT_BRSF: slc_ = HfpSlc::WAIT_CIND_TEST; return send_at("AT+CIND=?");
-                case HfpSlc::WAIT_CIND_TEST: slc_ = HfpSlc::WAIT_CIND_READ; return send_at("AT+CIND?");
-                case HfpSlc::WAIT_CIND_READ: slc_ = HfpSlc::WAIT_CMER; return send_at("AT+CMER=3,0,0,1");
+                case HfpSlc::WAIT_BRSF:
+                    if (!brsf_seen_) return fail("OK sem +BRSF");
+                    slc_ = HfpSlc::WAIT_CIND_TEST; return send_at("AT+CIND=?");
+                case HfpSlc::WAIT_CIND_TEST:
+                    if (!cind_test_seen_) return fail("OK sem +CIND=?");
+                    slc_ = HfpSlc::WAIT_CIND_READ; return send_at("AT+CIND?");
+                case HfpSlc::WAIT_CIND_READ:
+                    if (!cind_read_seen_) return fail("OK sem +CIND?");
+                    slc_ = HfpSlc::WAIT_CMER; return send_at("AT+CMER=3,0,0,1");
                 case HfpSlc::WAIT_CMER: slc_ = HfpSlc::READY; note("SLC pronta"); break;
                 default: break;
             }
@@ -1027,6 +1404,11 @@ private:
     HfpSink* sink_ = nullptr;
     HfpSlc slc_ = HfpSlc::IDLE;
     HfpCall call_ = HfpCall::IDLE;
+    // Respostas intermediarias ja recebidas no passo corrente da SLC
+    // (C1 P2-4): o OK so avanca quando a correspondente chegou.
+    bool brsf_seen_ = false, cind_test_seen_ = false, cind_read_seen_ = false;
+    // Gate de criptografia (C1 P0-5): armado pelo coordenador.
+    bool require_encrypted_ = false, link_encrypted_ = false;
     uint16_t ag_features_ = 0;
     int speaker_gain_ = 0, mic_gain_ = 0;
     int ind_service_ = 0, ind_call_ = 0, ind_callsetup_ = 0, ind_signal_ = 0, ind_battchg_ = 0;

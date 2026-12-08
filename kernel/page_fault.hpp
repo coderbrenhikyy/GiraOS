@@ -27,6 +27,7 @@ enum class FaultReason : uint8_t {
     KERNEL_ADDR_FROM_USER = 4,
     RESERVED_BIT          = 5,
     GUARD_PAGE            = 6,
+    TIMEOUT               = 7, // P-RING3-1: watchdog do lancador (10 s sem EXIT)
 };
 
 // Acao decidida pelo tratador de page fault.

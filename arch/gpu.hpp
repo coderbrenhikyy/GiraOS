@@ -11,6 +11,10 @@
 //     dedicada detectada, MAS SEM driver 3D nativo nesta versao.
 //     has_accel() == false e o compositor cai para 2D por GOP (framebuffer
 //     linear + SIMD na CPU). Nao se afirma aceleracao que nao existe.
+//     EXCECAO (frente GPU-HD5500): Broadwell 8086:1616/161E/1612/1626 COM o
+//     driver nativo ligado pelo boot (modeset verificado) vira INTEL_2D e
+//     has_accel() == true — so para 2D (modeset + cursor HW; blit por CPU
+//     no framebuffer nativo; sem 3D, sem motor BLT).
 //   * Bochs/QEMU VGA (1234:1111) e VMware SVGA (15AD:0405): VGA de maquina
 //     virtual, tambem sem driver nativo — 2D por GOP.
 //   * Sem GPU PCI e com framebuffer GOP: GOP_FALLBACK (2D por GOP).
@@ -67,7 +71,11 @@ enum class Accel : uint8_t {
     NONE = 0,   // sem video conhecido
     CPU_ONLY,   // GPU detectada, mas sem framebuffer GOP: so buffer sombra em RAM
     VIRTIO_2D,  // comandos 2D virtio-gpu
-    GOP_2D      // framebuffer linear GOP + SIMD na CPU
+    GOP_2D,     // framebuffer linear GOP + SIMD na CPU
+    // Frente GPU-HD5500: HD 5500 com driver nativo ligado (modeset + cursor por
+    // hardware; blit por CPU no framebuffer nativo — NAO e o motor BLT da GPU,
+    // e NAO ha 3D). So existe quando o boot ligou o BroadwellGpu com sucesso.
+    INTEL_2D
 };
 
 struct GpuInfo {
@@ -107,8 +115,39 @@ inline const char* accel_name(Accel a) {
         case Accel::VIRTIO_2D: return "2D via virtio-gpu";
         case Accel::GOP_2D: return "2D via GOP (CPU/SIMD)";
         case Accel::CPU_ONLY: return "somente CPU (sem framebuffer)";
+        case Accel::INTEL_2D: return "2D via driver Intel (modeset + cursor HW; blit por CPU no framebuffer nativo)";
         default: return "nenhuma";
     }
+}
+
+// Dispositivos Broadwell com driver nativo (arch/intel_hd5500.hpp). So estes
+// podem virar INTEL_2D — um Intel generico (ex.: 0x1234) continua em GOP_2D.
+inline bool is_broadwell_gpu(uint16_t vendor, uint16_t device) {
+    if (vendor != 0x8086) return false;
+    return device == 0x1616 || device == 0x161E || device == 0x1612 || device == 0x1626;
+}
+
+// Flag de que o boot ligou o BroadwellGpu com sucesso (modeset verificado).
+// Quem a liga e intel_gpu::bring_up_native_gpu(); quem a limpa e o fallback
+// GOP. Separada de GpuInfo porque o driver e ligado DEPOIS de detect().
+inline bool& intel_driver_ready_flag() {
+    static bool g = false;
+    return g;
+}
+inline void set_intel_driver_ready(bool on) { intel_driver_ready_flag() = on; }
+inline bool intel_driver_ready() { return intel_driver_ready_flag(); }
+
+// True quando a GPU detectada e uma Broadwell com o driver ligado.
+// Invariante multi-GPU (G-09): o bring-up so liga o driver quando a Broadwell
+// e a GPU PRIMARIA (primeira entrada da enumeracao por prioridade). Com
+// virtio-gpu + Broadwell, a primaria e a virtio, o bring-up recusa e esta
+// funcao continua false — "driver ligado" nunca diverge de accel_mode().
+// Sem essa regra, o bring-up ligaria o driver e accel_mode() continuaria
+// dizendo VIRTIO_2D (o 5558 nao tem virtio-gpu; a regra e para maquinas com
+// duas GPUs).
+inline bool intel_2d_active() {
+    const GpuInfo& g = info();
+    return g.kind == Kind::INTEL && is_broadwell_gpu(g.vendor, g.device) && intel_driver_ready();
 }
 
 // Prioridade: menor numero vence (ver cabecalho).
@@ -165,10 +204,12 @@ inline void fill_name(GpuInfo& g) {
 }
 
 // Modo de aceleracao a partir do estado detectado. Regra honesta:
-// virtio-gpu -> VIRTIO_2D; qualquer outra GPU sem driver nativo e sem GOP
-// -> CPU_ONLY; com GOP -> GOP_2D; nada detectado -> NONE.
+// virtio-gpu -> VIRTIO_2D; Broadwell com driver ligado -> INTEL_2D (2D por
+// driver, sem 3D); qualquer outra GPU sem driver nativo e sem GOP -> CPU_ONLY;
+// com GOP -> GOP_2D; nada detectado -> NONE.
 inline Accel accel_mode() {
     const GpuInfo& g = info();
+    if (intel_2d_active()) return Accel::INTEL_2D;
     switch (g.kind) {
         case Kind::VIRTIO_GPU: return Accel::VIRTIO_2D;
         case Kind::NONE: return Accel::NONE;
@@ -177,9 +218,9 @@ inline Accel accel_mode() {
     }
 }
 
-// True so para virtio-gpu (unico com aceleracao 2D declarada neste modulo).
-// Intel/AMD/NVIDIA sem driver 3D nativo devolvem false — o compositor usa GOP.
-inline bool has_accel() { return info().accelerated; }
+// True para virtio-gpu e para Broadwell com o driver nativo ligado (2D).
+// Intel/AMD/NVIDIA sem driver ligado devolvem false — o compositor usa GOP.
+inline bool has_accel() { return info().accelerated || intel_2d_active(); }
 
 // Varre o PCI (ate max_bus barramentos) e preenche info() com a PRIMEIRA
 // GPU por prioridade. access == nullptr (hospedeiro sem PCI bare-metal)
@@ -264,7 +305,9 @@ inline void format_gpu(char* out, size_t cap) {
         kstd::strcat_safe(out, "desconhecida", cap);
     }
     if (g.kind == Kind::INTEL || g.kind == Kind::AMD || g.kind == Kind::NVIDIA)
-        kstd::strcat_safe(out, " (sem driver 3D nativo nesta versao — 2D por GOP)", cap);
+        kstd::strcat_safe(out, intel_2d_active()
+            ? " (2D por driver Intel: modeset + cursor HW; blit por CPU no framebuffer nativo; sem 3D)"
+            : " (sem driver 3D nativo nesta versao — 2D por GOP)", cap);
     if (g.kind == Kind::NONE)
         kstd::strcat_safe(out, " (sem GPU PCI e sem framebuffer GOP)", cap);
 }
@@ -283,6 +326,11 @@ inline bool family_name(uint16_t vendor, uint16_t device, char* out, size_t cap)
     out[0] = 0;
     struct Fam { uint16_t vendor, device; const char* name; };
     static constexpr Fam TABLE[] = {
+        // Intel (8086) — Broadwell GT2 com driver nativo (frente GPU-HD5500)
+        {0x8086, 0x1616, "HD Graphics 5500 (Broadwell GT2, driver nativo)"},
+        {0x8086, 0x161E, "HD Graphics 5300 (Broadwell GT2, driver nativo)"},
+        {0x8086, 0x1612, "HD Graphics 5600 (Broadwell GT2, driver nativo)"},
+        {0x8086, 0x1626, "HD Graphics 6000 (Broadwell GT2, driver nativo)"},
         // Intel (8086) — Gen9 / Gen11 / Gen12 / Xe / Arc
         {0x8086, 0x1912, "HD Graphics 530 (Skylake, Gen9)"},
         {0x8086, 0x5912, "HD Graphics 630 (Kaby Lake, Gen9.5)"},
@@ -331,6 +379,7 @@ struct GpuEntry {
     uint64_t largest_mem_bar = 0; // maior BAR de memoria medido (janela, NAO e VRAM)
     uint64_t vram_bytes = 0;     // 0 = desconhecida — nunca inventar
     bool accelerated = false;    // true so para virtio-gpu
+    bool intel_2d = false;       // true para Broadwell com driver nativo ligado
     char name[64] = "nenhuma GPU detectada";
     char family[64] = "";
 };
@@ -364,9 +413,10 @@ inline void fill_entry_name(GpuEntry& e) {
 }
 
 // Modo de aceleracao a partir de UMA entrada. Regra honesta:
-// virtio-gpu -> VIRTIO_2D; qualquer outra GPU sem driver nativo e sem GOP
-// -> CPU_ONLY; com GOP -> GOP_2D; nada -> NONE.
+// virtio-gpu -> VIRTIO_2D; Broadwell com driver ligado -> INTEL_2D;
+// qualquer outra GPU sem driver nativo e sem GOP -> CPU_ONLY; com GOP -> GOP_2D; nada -> NONE.
 inline Accel accel_for(const GpuEntry& e, bool has_gop_fb) {
+    if (e.intel_2d) return Accel::INTEL_2D;
     switch (e.kind) {
         case Kind::VIRTIO_GPU: return Accel::VIRTIO_2D;
         case Kind::NONE: return Accel::NONE;
@@ -375,7 +425,7 @@ inline Accel accel_for(const GpuEntry& e, bool has_gop_fb) {
     }
 }
 
-inline bool has_accel(const GpuEntry& e) { return e.accelerated; }
+inline bool has_accel(const GpuEntry& e) { return e.accelerated || e.intel_2d; }
 
 // ------------------------------------------------------------------ enumeracao
 constexpr int MAX_GPUS = 8;
@@ -428,6 +478,7 @@ inline int enumerate(pci::ConfigAccess* access, GpuEntry* out, int cap,
                         }
                         e.vram_bytes = 0; // desconhecida — nunca inventar
                         e.accelerated = (k == Kind::VIRTIO_GPU);
+                        e.intel_2d = (k == Kind::INTEL && is_broadwell_gpu(d.vendor, d.device) && intel_driver_ready());
                         fill_entry_name(e);
                         ++n;
                     }
@@ -481,7 +532,9 @@ inline void format_entry(const GpuEntry& e, bool has_gop_fb, char* out, size_t c
         kstd::strcat_safe(out, " MiB (janela, nao e VRAM)", cap);
     }
     kstd::strcat_safe(out, "; VRAM: desconhecida", cap);
-    if (e.kind == Kind::INTEL || e.kind == Kind::AMD || e.kind == Kind::NVIDIA)
+    if (e.intel_2d)
+        kstd::strcat_safe(out, " (2D por driver Intel: modeset + cursor HW; blit por CPU; sem 3D)", cap);
+    else if (e.kind == Kind::INTEL || e.kind == Kind::AMD || e.kind == Kind::NVIDIA)
         kstd::strcat_safe(out, " (sem driver 3D nativo nesta versao — 2D por GOP)", cap);
 }
 

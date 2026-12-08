@@ -1,17 +1,20 @@
 #pragma once
 // [INTEGRACAO-M1 2026-12-06] Arquivo fundido/entregue em work/integrate-m1/ (ver DECISOES.md). Base: src-v2.1/ + modulo correspondente em work/modules/. Nao editar a origem aqui.
-// GiraOS Elite v4.1 — Deteccao automatica de chipsets Wi-Fi (PCI/USB).
+// GiraOS Elite v4.4 — Deteccao automatica de chipsets Wi-Fi (PCI/USB).
 //
 // NAO duplica a base de chips: reusa `wdb::CHIPS` / `wdb::lookup` /
 // `wdb::classify_pci` / `wdb::classify_usb` de arch/wireless_db.hpp e acrescenta
 // reconhecimento explicito do alvo Dell Inspiron 15 5558 (Qualcomm QCA9565,
-// PCI 168C:0036) com estado honesto NO_RADIO enquanto o Wi-Fi WPA2 completo nao
-// esta ativo nesta versao.
+// PCI 168C:0036).
 //
-// O que este header NAO faz (declarado como NAO TESTADO em hardware fisico):
-//   * nao existe pilha de radio 802.11/WPA2 completa ativa aqui; sem ela,
-//     nenhum chip real transmite. O usuario deve ser orientado a usar cabo
-//     Ethernet (Realtek 8136) ou celular via USB Tethering.
+// Estado (2026-12-08, frente Wi-Fi/Bluetooth): o radio 802.11/WPA2 do
+// QCA9565 ESTA implementado em net/wifi_qca95xx_pcie.hpp (varredura,
+// associacao, handshake WPA2-PSK, CCMP, DHCP) — por isso o QCA9565
+// nasce READY aqui. Quando o driver nao esta ligado, check_radio()
+// rebaixa READY para NO_RADIO (ver testes em drivers_extra_tests.hpp).
+// O datapath DMA PCIe (aneis TX/RX) segue pendente de documentacao —
+// ver o cabecalho de wifi_qca95xx_pcie.hpp. Nada testado em hardware
+// fisico ou QEMU.
 
 #include "../include/types.hpp"
 #include "../arch/wireless_db.hpp"
@@ -95,13 +98,15 @@ inline void from_chip(Device& out, bool usb, uint16_t vid, uint16_t pid,
         out.combo = (chip->kind == wdb::Kind::WIFI_BT_COMBO);
     } else if (!usb && vid == PCI_VID_QUALCOMM_QCA && pid == PCI_DID_QCA9565) {
         // Qualcomm QCA9565 (Dell Inspiron 15 5558, PCI 168C:0036):
-        // detectada explicitamente e reportada com estado honesto NO_RADIO.
+        // detectada explicitamente. O driver de radio existe em
+        // net/wifi_qca95xx_pcie.hpp, por isso nasce READY; quando o
+        // driver nao esta ligado, check_radio() rebaixa para NO_RADIO.
         kstd::strcpy_safe(out.name, "Qualcomm QCA9565 802.11b/g/n", sizeof(out.name));
         kstd::strcpy_safe(out.driver, "giraos-qca95xx", sizeof(out.driver));
         kstd::strcpy_safe(out.standard, "802.11b/g/n 2,4 GHz, 1x1", sizeof(out.standard));
         out.needs_firmware = false;
         out.combo = true; // Combo Wi-Fi + Bluetooth AR3012
-        out.state = State::NO_RADIO;
+        out.state = State::READY;
         out.fw_reason = fwverify::Reason::OK;
     } else {
         // Generico por classe: o hardware existe, mas nao ha chip conhecido nem

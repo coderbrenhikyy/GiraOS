@@ -1,5 +1,6 @@
 #pragma once
 // Renderizacao do desktop GiraOS Elite 1.0 (incluido por desktop.hpp).
+#include "../arch/intel_hd5500.hpp"  // [GPU-HD5500] linha "Video" le o modo do driver
 
 namespace dk {
 inline float ease_out(float t) { float u = 1 - t; return 1 - u * u * u; }
@@ -150,7 +151,7 @@ inline void DesktopEnvironment::render_lock(Compositor& g) {
     {
         Rect rw{ix - px(4), px(8), px(26), px(26)};
         if (ui_.hot(rw, Hit::STATUS_NET)) g.fill_round(rw, px(6), rgba(255, 255, 255, 36));
-        g.icon(ix, px(12), px(18), gfont::ICON_WIFI, rgba(255, 255, 255, (net::stack().up() || wifi_ath9k::qca9565().connected()) ? 235 : 115));
+        g.icon(ix, px(12), px(18), gfont::ICON_WIFI, rgba(255, 255, 255, wifi_menu_icon::compute_from_driver(wifi_qca95xx::qca9565()).alpha));
     }
     {
         char bat[24];
@@ -386,7 +387,7 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
     }
     status_icon(gfont::ICON_SEARCH, Hit::STATUS_SEARCH);
     status_icon(gfont::ICON_VOLUME, Hit::STATUS_VOL);
-    status_icon(gfont::ICON_WIFI, Hit::STATUS_NET, net::stack().up() || wifi_ath9k::qca9565().connected());
+    status_icon(gfont::ICON_WIFI, Hit::STATUS_NET, wifi_menu_icon::compute_from_driver(wifi_qca95xx::qca9565()).connected);
     status_icon(gfont::ICON_BLUETOOTH, Hit::STATUS_BT, bt_stack::stack().powered());
     // Indicador real de bateria / energia (clique abre Configurações > Energia e Bateria)
     {
@@ -417,6 +418,26 @@ inline void DesktopEnvironment::render_menubar(Compositor& g) {
                 g.text(pr.x + px(19), g.vcenter(pr, cf), bat, theme_.text2, cf);
             }
             rx = pr.x - px(2);
+        }
+    }
+    // v4.5 GiraLink L1: pilula de status do acesso remoto (clique = kill switch)
+    if (kernel_giralink_ready()) {
+        const giralink::AgentStatus& gl = kernel_giralink_status();
+        char pt[64];
+        giralink::pill_text(gl, now_ms_, pt, sizeof(pt));
+        Font cf2 = F(Type::caption);
+        int32_t tw = g.text_width(pt, cf2);
+        int32_t pw2 = px(8) + px(8) + tw + px(10);
+        Rect pr2 = {rx - pw2, px(3), pw2, MB() - px(6)};
+        if (pr2.x > x + px(8)) {
+            bool hv2 = ui_.hot(pr2, Hit::STATUS_GIRALINK);
+            if (hv2) g.fill_round(pr2, px(5), theme_.hover);
+            Color dot = (gl.state == giralink::LinkState::POLLING || gl.state == giralink::LinkState::PAIRED)
+                            ? theme_.green
+                            : (gl.state == giralink::LinkState::OFF ? theme_.text2 : theme_.orange);
+            g.fill_circle(static_cast<float>(pr2.x + px(8)), static_cast<float>(pr2.y + pr2.h / 2), static_cast<float>(px(3)), dot);
+            g.text(pr2.x + px(16), g.vcenter(pr2, cf2), pt, theme_.text2, cf2);
+            rx = pr2.x - px(2);
         }
     }
     if (settings_->show_fps) {
@@ -1008,6 +1029,19 @@ inline void DesktopEnvironment::render_tasks(Compositor& g, Rect b, bool focus) 
         kstd::cat_u64(kv[5].v, kheap().used() >> 20, 120); kstd::strcat_safe(kv[5].v, "/", 120); kstd::cat_u64(kv[5].v, kheap().capacity() >> 20, 120); kstd::strcat_safe(kv[5].v, " MiB em uso", 120);
         kv[6].k = "Vídeo"; kv[6].v[0] = 0; kstd::cat_u64(kv[6].v, info_->fb.width, 120); kstd::strcat_safe(kv[6].v, "×", 120); kstd::cat_u64(kv[6].v, info_->fb.height, 120);
         kstd::strcat_safe(kv[6].v, " · escala ", 120); kstd::cat_u64(kv[6].v, static_cast<uint64_t>(ui_pct_), 120); kstd::strcat_safe(kv[6].v, "%", 120);
+        // [GPU-HD5500] Com o driver ligado, a linha mostra o modo e o conector
+        // lidos do driver (nao so a resolucao do GOP).
+        if (intel_gpu::hd5500().ready()) {
+            const auto& m = intel_gpu::hd5500().mode();
+            kstd::strcat_safe(kv[6].v, " · HD 5500 nativo ", 120);
+            kstd::cat_u64(kv[6].v, m.width, 120); kstd::strcat_safe(kv[6].v, "×", 120);
+            kstd::cat_u64(kv[6].v, m.height, 120); kstd::strcat_safe(kv[6].v, "@", 120);
+            kstd::cat_u64(kv[6].v, m.refresh_hz, 120); kstd::strcat_safe(kv[6].v, "Hz ", 120);
+            kstd::strcat_safe(kv[6].v, m.connector == intel_gpu::OutputConnector::EDP_INTERNAL ? "eDP" : "HDMI", 120);
+            kstd::strcat_safe(kv[6].v, intel_gpu::hd5500().cursor().enabled ? " · cursor HW" : " · cursor SW", 120);
+        } else {
+            kstd::strcat_safe(kv[6].v, " · GOP (driver HD 5500 desligado)", 120);
+        }
         kv[7].k = "Firmware"; kstd::strcpy_safe(kv[7].v, info_->firmware_vendor, 120);
         kv[8].k = "Modo de boot"; kstd::strcpy_safe(kv[8].v, hal::boot_mode_name(), 120); kstd::strcat_safe(kv[8].v, " — ", 120); kstd::strcat_safe(kv[8].v, boot_mode_reason_str(info_->boot_mode_reason), 120);
         kv[9].k = "Entrada"; kstd::strcpy_safe(kv[9].v, hal::hw_bus_info(), 120);

@@ -207,6 +207,9 @@ inline void test_gpu() {
         CHECK(gpu::family_name(0x8086, 0x9A49, fam, sizeof(fam)) &&
                   kstd::streq(fam, "Iris Xe (Tiger Lake, Gen12)"),
               "familia Intel 9A49 = Iris Xe Gen12");
+        CHECK(gpu::family_name(0x8086, 0x1616, fam, sizeof(fam)) &&
+                  kstd::contains(fam, "HD Graphics 5500"),
+              "familia Intel 1616 = HD Graphics 5500 (Broadwell, driver nativo)");
         CHECK(gpu::family_name(0x10DE, 0x2484, fam, sizeof(fam)) &&
                   kstd::streq(fam, "GeForce RTX 3070 (Ampere)"),
               "familia NVIDIA 2484 = RTX 3070");

@@ -351,18 +351,37 @@ static void test_ssp() {
     CHECK(fake.last_len == 16, "Create Connection: 3 + 13 bytes");
     CHECK(s5.state() == btprof::SspState::WAIT_CONN_COMPLETE, "iniciador: WAIT_CONN_COMPLETE");
 
-    // Tabela de chaves: 8 cabem, a 9a sobrescreve sem crescer.
+    // Tabela de chaves: 8 cabem, a 9a recusa (sem sobrescrever).
+    // [WIFI-BT 2026-12-08] C1 P1-3/C1 P2-1: a Link Key Notification so
+    // vale com conexao ativa com aquele peer — cada chave deste teste
+    // chega numa conexao propria (request + complete + disconnect).
+    // Antes, as 9 LKNs vinham em IDLE e a 9a sobrescrevia o indice 0
+    // em silencio; agora a 9a e recusada e a 1a fica intacta.
     btprof::SspManager s6{};
     s6.bind(&sink);
     for (int i = 0; i < 9; ++i) {
         uint8_t a[6] = {0x00, 0x00, 0x00, 0x00, 0x00, static_cast<uint8_t>(i + 1)};
+        hci_event_conn_request(evt, a);
+        CHECK(s6.feed_event(evt, 12), "s6: Connection Request");
+        hci_event_conn_complete(evt, a, 0x0042);
+        CHECK(s6.feed_event(evt, 13), "s6: Connection Complete");
         uint8_t ev[25] = {0x18, 23};
         memcpy(ev + 2, a, 6);
         for (int k = 0; k < 16; ++k) ev[8 + k] = static_cast<uint8_t>(i);
         ev[24] = 0x00;
-        CHECK(s6.feed_event(ev, 25), "Link Key Notification guardada");
+        if (i < 8) {
+            CHECK(s6.feed_event(ev, 25), "Link Key Notification guardada");
+        } else {
+            CHECK(!s6.feed_event(ev, 25), "9a Link Key Notification recusada (tabela cheia)");
+        }
+        uint8_t dc[6] = {0x05, 4, 0x00, 0x42, 0x00, 0x13};
+        CHECK(s6.feed_event(dc, 6), "s6: Disconnection Complete");
     }
     CHECK(s6.key_count() == 8, "tabela de chaves limitada a 8");
+    const uint8_t first_addr[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t first_key[16] = {};
+    CHECK(s6.key_for(first_addr, first_key) && first_key[0] == 0x00 && first_key[15] == 0x00,
+          "1a chave intacta apos a 9a recusada");
     s6.forget_all();
     CHECK(s6.key_count() == 0, "forget_all zera a tabela");
 }
@@ -452,7 +471,11 @@ static void test_a2dp() {
     CHECK(a2dp.feed_l2cap(0x0040, disc_rsp, sizeof(disc_rsp)), "Discover Response aceito");
     CHECK(a2dp.acp_seid() == 2, "SEP sink de audio = SEID 2");
     CHECK(fake.last_payload[1] == 0x02 && fake.last_payload[2] == 0x08, "GetCapabilities para SEID 2");
-    uint8_t caps_rsp[13] = {0x12, 0x02, 0x01, 0x00, 0x07, 0x06, 0x00, 0x00, 0x33, 0x16, 0x02, 0x35, 0x00};
+    // [WIFI-BT 2026-12-08] C1 P2-5: a resposta AVDTP traz o rotulo do
+    // comando que a gerou (Discover=1, GetCaps=2, SetConfig=3, Open=4,
+    // Start=5, Suspend=6, Close=7). Antes, todas usavam 0x12 (rotulo
+    // 1) e o sink aceitava qualquer resposta sem conferir.
+    uint8_t caps_rsp[13] = {0x22, 0x02, 0x01, 0x00, 0x07, 0x06, 0x00, 0x00, 0x33, 0x16, 0x02, 0x35, 0x00};
     // (o byte extra final e ignorado: LOSC diz 6, o parse para ali)
     CHECK(a2dp.feed_l2cap(0x0040, caps_rsp, 12), "GetCapabilities Response aceito");
     CHECK(a2dp.peer_caps().rate_44100 && a2dp.peer_caps().bitpool_max == 53, "caps do peer guardadas");
@@ -461,14 +484,14 @@ static void test_a2dp() {
           fake.last_payload[12] == 53 && fake.last_payload[13] == 53,
           "SetConfiguration com SBC 44,1k joint bp 53");
     CHECK(a2dp.state() == btprof::A2dpState::CONFIGURING, "apos GetCaps: CONFIGURING");
-    uint8_t setcfg_rsp[2] = {0x12, 0x03};
+    uint8_t setcfg_rsp[2] = {0x32, 0x03};
     CHECK(a2dp.feed_l2cap(0x0040, setcfg_rsp, sizeof(setcfg_rsp)), "SetConfig Response aceito");
     CHECK(fake.last_payload[1] == 0x06, "Open enviado");
-    uint8_t open_rsp[2] = {0x12, 0x06};
+    uint8_t open_rsp[2] = {0x42, 0x06};
     CHECK(a2dp.feed_l2cap(0x0040, open_rsp, sizeof(open_rsp)), "Open Response aceito");
     CHECK(fake.last_payload[1] == 0x07, "Start enviado");
     CHECK(a2dp.state() == btprof::A2dpState::OPEN, "apos Open: OPEN");
-    uint8_t start_rsp[2] = {0x12, 0x07};
+    uint8_t start_rsp[2] = {0x52, 0x07};
     CHECK(a2dp.feed_l2cap(0x0040, start_rsp, sizeof(start_rsp)), "Start Response aceito");
     CHECK(a2dp.state() == btprof::A2dpState::STREAMING, "apos Start: STREAMING");
     CHECK(a2dp.sample_rate() == 44100, "taxa da stream = 44100 Hz");
@@ -500,11 +523,11 @@ static void test_a2dp() {
     // Suspend / Close.
     CHECK(a2dp.suspend(), "suspend envia Suspend");
     CHECK(fake.last_payload[1] == 0x09, "comando Suspend enviado");
-    uint8_t susp_rsp[2] = {0x12, 0x09};
+    uint8_t susp_rsp[2] = {0x62, 0x09};
     CHECK(a2dp.feed_l2cap(0x0040, susp_rsp, sizeof(susp_rsp)), "Suspend Response aceito");
     CHECK(a2dp.state() == btprof::A2dpState::SUSPENDED, "apos Suspend: SUSPENDED");
     CHECK(a2dp.close(), "close envia Close");
-    uint8_t close_rsp[2] = {0x12, 0x08};
+    uint8_t close_rsp[2] = {0x72, 0x08};
     CHECK(a2dp.feed_l2cap(0x0040, close_rsp, sizeof(close_rsp)), "Close Response aceito");
     CHECK(a2dp.state() == btprof::A2dpState::IDLE, "apos Close: IDLE");
 

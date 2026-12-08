@@ -1,6 +1,7 @@
 #pragma once
 #include "line_edit.hpp"
 #include "../kernel/crypto/pbkdf2.hpp"
+#include "../kernel/crypto/random.hpp"
 #include "app_base.hpp"
 #include "shell.hpp"
 #include "ide.hpp"
@@ -52,11 +53,84 @@
 #include "screen_rec.hpp"
 #include "geo.hpp"
 #include "diag_report.hpp"
+#include "../net/giralink/ui_bridge.hpp"  // v4.5 L1: pilula do GiraLink no Goose
 #include "design_tokens_v24.hpp"
 #include "oobe_v41.hpp"
 #include "boot_splash_v41.hpp"
 #include "system_sounds_v41.hpp"
 #include "notifications_v41.hpp"
+#include "../net/wifi_qca95xx_pcie.hpp"
+#include "../net/wifi_saved.hpp"  // cofre de redes salvas (membro wifi_vault_)
+#include "app_wifi.hpp"  // appwifi::signal_bars (limiares do icone = da lista)
+
+// [WIFI-BT 2026-12-08] Estado do icone de Wi-Fi da barra de menus,
+// calculado do estado REAL do driver QCA9565 (nunca inventado):
+//   - sem adaptador / radio desligado: icone apagado (alpha 115), sem barras;
+//   - radio ligado, sem conexao: alpha 180, sem barras (o sinal so existe
+//     para a rede conectada — mostrar barras de outra rede seria falso);
+//   - conectado: alpha 235 e barras 0..4 do RSSI da rede ativa.
+// As barras usam os mesmos limiares da lista de redes (ver
+// appwifi::signal_bars). O desenho esta em desktop_render.hpp: o
+// call site e `status_icon(gfont::ICON_WIFI, Hit::STATUS_NET, ...)` em
+// render_menubar() (terceiro argumento =
+// `wifi_menu_icon::compute_from_driver(wifi_qca95xx::qca9565()).connected`)
+// e a opacidade da tela de bloqueio e `.alpha`; o texto de ajuda vem
+// de `.hint`.
+namespace wifi_menu_icon {
+struct State {
+    uint8_t alpha = 115;  // opacidade do icone (115 apagado, 180 radio on, 235 conectado)
+    uint8_t bars = 0;     // 0..4, so faz sentido conectado
+    bool connected = false;
+    bool radio_on = false;
+    bool present = false;
+    char hint[48]{};      // texto de ajuda ("Wi-Fi: <ssid>", "Wi-Fi desligado", ...)
+};
+
+// Sobrecarga de valores puros (testavel no host sem o driver).
+inline State compute(bool present, bool radio_on, bool connected, int8_t rssi_dbm, const char* ssid) {
+    State s{};
+    s.present = present;
+    s.radio_on = radio_on;
+    s.connected = connected;
+    if (!present) {
+        kstd::strcpy_safe(s.hint, "Sem Wi-Fi", sizeof(s.hint));
+        return s;
+    }
+    if (!radio_on) {
+        kstd::strcpy_safe(s.hint, "Wi-Fi desligado", sizeof(s.hint));
+        return s;
+    }
+    if (!connected) {
+        s.alpha = 180;
+        kstd::strcpy_safe(s.hint, "Wi-Fi ligado — sem conexão", sizeof(s.hint));
+        return s;
+    }
+    s.alpha = 235;
+    s.bars = appwifi::signal_bars(rssi_dbm);
+    kstd::strcpy_safe(s.hint, "Wi-Fi: ", sizeof(s.hint));
+    if (ssid && ssid[0]) kstd::strcat_safe(s.hint, ssid, sizeof(s.hint));
+    else kstd::strcat_safe(s.hint, "conectado", sizeof(s.hint));
+    return s;
+}
+
+// Le o estado real do driver QCA9565 (singleton). O RSSI e o da rede
+// ativa na varredura; sem ela, -90 (0 barras) — nunca inventado.
+inline State compute_from_driver(const wifi_qca95xx::Qca95xxPcieDriver& d) {
+    const bool present = d.initialized() && d.hardware_detected();
+    const bool radio_on = present && d.radio_enabled();
+    const bool connected = radio_on && d.connected();
+    int8_t rssi = -90;
+    if (connected) {
+        for (size_t i = 0; i < d.scan_count(); ++i) {
+            if (kstd::streq(d.scan_list()[i].ssid, d.active_ssid())) {
+                rssi = d.scan_list()[i].rssi_dbm;
+                break;
+            }
+        }
+    }
+    return compute(present, radio_on, connected, rssi, d.active_ssid());
+}
+} // namespace wifi_menu_icon
 
 enum class SystemScreen : uint8_t { BOOT_SPLASH = 0, LOCK_SCREEN = 1, DESKTOP = 2 };
 enum class Overlay : uint8_t { NONE, HELP, STRESS, VIEWER, ARCHIVE };
@@ -177,6 +251,8 @@ public:
     uint64_t chg_tick_ms_ = 0;
     bool installer_auto_done_ = false;
     uint64_t pm_guard_ms_ = 0;
+    uint64_t pm_auto_retry_ms_ = 0;      // P2-10: reavaliacao periodica do auto-BD-PROCHOT
+    uint64_t pm_restore_watch_ms_ = 0;   // P1-4: instante da ultima restauracao (vigia confirmacao por nucleo)
     diag::WriteResult write_diag(const char* reason);
     int32_t usage_today() const;
     void save_usage();
@@ -458,6 +534,14 @@ private:
     char wifi_pass_buf_[65]{};
     char wifi_flyout_msg_[80]{};
     bool v4_wireless_bootstrapped_ = false;
+    // [WIFI-BT 2026-12-08] Cofre de redes salvas + app Wi-Fi (integracao):
+    // o cofre e destravado no login com a senha da conta (try_password)
+    // e ligado ao driver por bind_wifi_vault(); sem senha, fica
+    // bloqueado e o driver so guarda em RAM (fail-closed).
+    wifi_saved::WifiSavedStore wifi_vault_;
+    appwifi::WifiApp wifi_app_;
+    bool wifi_vault_bound_ = false;
+    void bind_wifi_vault();
     void ensure_v4_wireless_ready();
     void refresh_wifi_scan();
     void refresh_bt_scan();

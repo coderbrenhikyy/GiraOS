@@ -887,6 +887,138 @@ public:
         return dev_->flush();
     }
 
+    // v4.5 GiraLink L1: append real no fim do arquivo (auditoria append-only).
+    // Antes so existia write_file(), que reescreve o arquivo inteiro — um log
+    // que cresce viraria reescrita integral a cada linha (lento e nao atomico
+    // em queda de energia; analise L1 R7). Ordem segura contra queda:
+    //   1. dados novos + elos FAT no disco ANTES de a entrada apontar o
+    //      tamanho novo (flush);
+    //   2. entrada do diretorio com o tamanho novo;
+    //   3. flush. Queda no meio deixa no maximo o tamanho antigo (o conteudo
+    //      antigo sobrevive intacto; os bytes novos ficam inalcançaveis).
+    // Se o arquivo nao existe, e criado vazio e o append prossegue.
+    // Retorna false sem tocar o arquivo original em falta de espaco ou E/S.
+    bool append_file(const char* path, const void* data, size_t size) {
+        if (!mounted_ || !path || dev_->read_only) return false;
+        if (size == 0) return true;
+        if (static_cast<uint64_t>(size) > 0xFFFFFFFFull) return false;
+        uint32_t parent_c = 0;
+        char leaf[256]{};
+        if (!split_parent_leaf(path, parent_c, leaf, true) || !leaf[0]) return false;
+        DirEntryInfo existing{};
+        bool found = find_in_dir(parent_c, leaf, existing);
+        if (found && existing.is_dir) return false;
+        if (!found) {
+            if (!fat_name_valid(leaf)) return false;
+            if (!write_file(path, nullptr, 0)) return false;
+            if (!find_in_dir(parent_c, leaf, existing)) return false;
+            found = true;
+        }
+        const uint32_t cbytes = cluster_bytes();
+        const uint32_t old_size = existing.size;
+        if (static_cast<uint64_t>(old_size) + size > 0xFFFFFFFFull) return false;
+        // Segue a cadeia ate o ultimo cluster.
+        uint32_t last = 0;
+        if (existing.first_cluster >= 2) {
+            uint32_t c = existing.first_cluster, guard = 0;
+            while (is_valid_cluster(c) && guard++ <= total_clusters_) {
+                uint32_t nxt = get_fat(c);
+                if (!is_valid_cluster(nxt)) { last = c; break; }
+                c = nxt;
+            }
+            if (!last) return false;  // cadeia quebrada: nao toca nada
+        }
+        const uint8_t* src = static_cast<const uint8_t*>(data);
+        size_t rem = size;
+        uint32_t first_new = 0, prev_new = 0;  // cadeia nova (para liberar em erro)
+        // Escreve `n` bytes a partir do deslocamento `off` dentro do cluster `c`.
+        // Setor parcial: le-modifica-escreve; setor inteiro: escrita direta.
+        auto write_in_cluster = [&](uint32_t c, uint32_t off, const uint8_t* p, size_t n) -> bool {
+            uint64_t clba = cluster_lba(c);
+            if (!lba_in_volume(clba, spc_)) return false;
+            uint8_t sec[512]{};
+            size_t done = 0;
+            while (done < n) {
+                uint32_t pos = off + static_cast<uint32_t>(done);
+                uint32_t s = pos / 512u;
+                uint32_t bo = pos % 512u;
+                size_t take = 512u - bo;
+                if (take > n - done) take = n - done;
+                if (bo == 0 && take == 512) {
+                    if (!dev_->write(clba + s, 1, p + done)) return false;
+                } else {
+                    if (!dev_->read(clba + s, 1, sec)) return false;
+                    memcpy(sec + bo, p + done, take);
+                    if (!dev_->write(clba + s, 1, sec)) return false;
+                }
+                done += take;
+            }
+            return true;
+        };
+        // 1. Completa o ultimo cluster, se houver espaco livre nele.
+        if (last) {
+            uint32_t used = old_size % cbytes;  // 0 = cluster cheio
+            if (used != 0) {
+                uint32_t free_in = cbytes - used;
+                size_t take = rem < free_in ? rem : free_in;
+                if (!write_in_cluster(last, used, src, take)) return false;
+                src += take;
+                rem -= take;
+            }
+        }
+        // 2. Aloca clusters novos para o resto.
+        while (rem > 0) {
+            uint32_t c = alloc_cluster();
+            if (!c) {
+                if (first_new) free_chain(first_new);
+                return false;
+            }
+            if (!first_new) first_new = c;
+            if (prev_new) {
+                if (!set_fat(prev_new, c)) { free_chain(first_new); return false; }
+            } else if (last) {
+                if (!set_fat(last, c)) { free_chain(first_new); return false; }
+            }
+            prev_new = c;
+            size_t take = rem < cbytes ? rem : cbytes;
+            if (!write_in_cluster(c, 0, src, take)) { free_chain(first_new); return false; }
+            src += take;
+            rem -= take;
+        }
+        // Barreira 1: dados + elos no disco ANTES do tamanho novo.
+        if (!dev_->flush()) {
+            if (first_new) free_chain(first_new);
+            return false;
+        }
+        // 4. Atualiza a entrada: primeiro cluster (se era vazio) + tamanho.
+        {
+            uint64_t lba = 0;
+            uint32_t off = 0;
+            uint8_t sec[512]{};
+            if (!entry_loc(parent_c, existing.entry_idx, lba, off) || !dev_->read(lba, 1, sec)) {
+                if (first_new) free_chain(first_new);
+                return false;
+            }
+            uint8_t* ent = sec + off;
+            FatStamp now = fat_now();
+            ent[11] = static_cast<uint8_t>(ent[11] | 0x20u);
+            wr16(ent + 18, now.date);
+            wr16(ent + 20, static_cast<uint16_t>(((first_new && existing.first_cluster < 2 ? first_new : existing.first_cluster) >> 16) & 0xFFFF));
+            wr16(ent + 22, now.time);
+            wr16(ent + 24, now.date);
+            wr16(ent + 26, static_cast<uint16_t>((first_new && existing.first_cluster < 2 ? first_new : existing.first_cluster) & 0xFFFF));
+            wr32(ent + 28, static_cast<uint32_t>(old_size + size));
+            if (!dev_->write(lba, 1, sec)) {
+                if (first_new) free_chain(first_new);
+                return false;
+            }
+        }
+        // Barreira 2: entrada nova no disco antes de qualquer outra coisa.
+        if (!dev_->flush()) return false;
+        write_fsinfo();
+        return dev_->flush();
+    }
+
     // Remove arquivo. Ordem segura: entradas removidas e gravadas ANTES de liberar os
     // clusters (queda no meio deixa no maximo clusters perdidos, nunca cadeia cruzada).
     bool delete_file(const char* path) {

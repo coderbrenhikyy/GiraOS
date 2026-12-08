@@ -408,6 +408,9 @@ void parse_cfg(const char* txt, BootCfg& c) {
             c.verbose = *p == '1';
         } else if (kstd::streq(key, "dualboot")) {
             c.dualboot = *p == '1';
+        } else if (kstd::streq(key, "gira_link")) {
+            // v4.5 GiraLink L1: gira_link=off desliga o agente remoto.
+            if (kstd::starts_with(p, "off")) c.flags |= CFG_GIRALINK_OFF;
         } else if (kstd::streq(key, "tempo")) {
             c.menu_s = parse_u32(p);
             if (c.menu_s > 60) c.menu_s = 60;

@@ -20,6 +20,7 @@
 // essa ajudante. Se a falha vier do proprio codigo de f, ela se repete na
 // thread da interface e vira panico, que e o mesmo que aconteceria em serie.
 #include "kthread.hpp"
+#include "cache_sched.hpp"  // [cache-l1l2l3] grain_for_parallel() em for_range
 #include "../arch/hal.hpp"
 
 namespace par {
@@ -71,7 +72,14 @@ struct Pool {
     alignas(64) uint32_t id[MAX_HELPERS] = {};       // thread de cada ajudante (0 = nenhuma ou perdida)
     alignas(64) int32_t  cur[MAX_HELPERS] = {};      // fatia em andamento (-1 = nenhuma, -2 = reservando)
     alignas(64) uint32_t in_job[MAX_HELPERS] = {};   // 1 = pode estar lendo o Job publicado
-    alignas(64) uint64_t rows_by[MAX_HELPERS] = {};  // linhas feitas por ajudante (estatistica)
+    // [S-09] Um CacheAligned por ajudante (128 B cada): o array compacto
+    // anterior (alignas(64) no INICIO do array) deixava os contadores de
+    // ajudantes diferentes na mesma linha de cache — false sharing a cada
+    // chunk. Os arrays id/cur/in_job acima continuam com alignas(64) no
+    // inicio: mesmo padrao, mas sao lidos/escritos com atomicas e o custo
+    // de trocar todos para CacheAligned (.value em ~12 call-sites) nao
+    // foi pago nesta frente; fica como pendencia documentada em CORRECOES.md.
+    cache::CacheAligned<uint64_t> rows_by[MAX_HELPERS]{};  // linhas feitas por ajudante (estatistica)
     int      helpers = 0;
     bool     started = false;
     bool     force_serial = false;       // para medir (paralelo teste)
@@ -102,7 +110,7 @@ inline void helper_main(void* arg) {
         bool ran = false;
         if (j && g != seen) {
             seen = g;
-            P.rows_by[w] += static_cast<uint64_t>(run_chunks(*j, &P.cur[w]));
+            P.rows_by[w].value += static_cast<uint64_t>(run_chunks(*j, &P.cur[w]));
             ran = true;
         }
         __atomic_store_n(&P.in_job[w], 0u, __ATOMIC_SEQ_CST);
@@ -178,7 +186,14 @@ inline void for_range(int32_t n, RangeFn fn, void* ctx, int32_t min_rows = 16) {
     j.ctx = ctx;
     j.n = n;
     int32_t chunks = (alive + 1) * 6;                    // ~6 fatias por CPU: equilibra o fim
-    j.grain = (n + chunks - 1) / chunks;
+    // [cache-l1l2l3, Passo 3 / GAP-01] O grain passa por
+    // cache_sched::grain_for_parallel(): a mesma divisao de antes (teto de
+    // n/chunks), arredondada para multiplo de linhas de cache e limitada
+    // para o trabalho de um worker caber (em grande parte) na L2 dele.
+    // elem_bytes = 8 (uma linha de indice de 64 bits): o tamanho real do
+    // elemento e do chamador e desconhecido aqui; 8 B e o generico seguro
+    // (o arredondamento e por linha de cache, nao por elemento).
+    j.grain = cache_sched::grain_for_parallel(n, static_cast<uint32_t>(chunks), 8);
     if (j.grain < 1) j.grain = 1;
     __atomic_store_n(&P.job, &j, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&P.gen, 1u, __ATOMIC_SEQ_CST);

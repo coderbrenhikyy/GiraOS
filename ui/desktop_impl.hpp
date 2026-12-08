@@ -269,11 +269,14 @@ inline void DesktopEnvironment::tick(uint64_t now_ms) {
         if (windows_[WIN_CLIMA].open) clima_ativo_ = true;
         else if (clima_ativo_) clima_app_.tick(now_ms);
     }
-    // v2.6: "desempenho" — aplica a configuracao salva uma vez e roda o vigia termico 1x/s
-    if (!pm_boot_done_ && fs_) {
+    // v2.6: "desempenho" — aplica a configuracao salva uma vez e roda o vigia termico 1x/s.
+    // P2-10: o auto e reavaliado 1x/min enquanto inativo (carregador plugado apos o boot,
+    // EC lento): se as condicoes aparecerem depois, o auto dispara sem reboot.
+    if (fs_ && (!pm_boot_done_ || (now_ms >= pm_auto_retry_ms_ + 60000 && !intelpm::manager().active()))) {
         pm_boot_done_ = true;
+        pm_auto_retry_ms_ = now_ms;
         shelldrv::LineSink ser{nullptr, [](void*, const char* t, int) { hal::serial_write(t); hal::serial_write("\n"); }};
-        perfui::apply_saved(*fs_, ser);
+        perfui::apply_saved(*fs_, ser, info_);
     }
     // v3.0: "carga" — aplica a configuracao salva 15 s apos o boot (bateria/ACPI ja lidos) e vigia 4x/s
     if (!chg_boot_done_ && fs_ && now_ms >= 15000) {
@@ -294,7 +297,22 @@ inline void DesktopEnvironment::tick(uint64_t now_ms) {
         if (intelpm::manager().guard_tick()) {
             hal::serial_write("[desempenho] AVISO: vigia termico disparou; valores do firmware restaurados\n");
             toast("Desempenho: temperatura no limite — valores de fábrica restaurados", Tone::WARN);
+            pm_restore_watch_ms_ = now_ms;   // P1-4: vigia a confirmacao por nucleo
         }
+        // P1-5: cao-de-guarda — se o desktop estiver vivo mas a guarda parou de rodar, o
+        // watchdog restaura o firmware (o laco ocioso do kernel tambem o chama). Sem desktop
+        // e sem nucleo ocioso nao ha guarda por software garantida (ver intel_pm.hpp).
+        if (intelpm::manager().guard_watchdog()) {
+            hal::serial_write("[desempenho] AVISO: cao-de-guarda: guarda termica sem rodar ha > 2 s; valores do firmware restaurados\n");
+            toast("Desempenho: vigia térmico sem rodar — valores de fábrica restaurados", Tone::WARN);
+            pm_restore_watch_ms_ = now_ms;
+        }
+    }
+    // P1-4: 2 s apos uma restauracao, denuncia no serial os nucleos que nao confirmaram.
+    if (pm_restore_watch_ms_ && now_ms >= pm_restore_watch_ms_ + 2000) {
+        pm_restore_watch_ms_ = 0;
+        char rb[200]; intelpm::manager().restore_report(rb, sizeof rb);
+        hal::serial_write("[desempenho] restauracao: "); hal::serial_write(rb); hal::serial_write("\n");
     }
     // v2.6: relatorio de diagnostico automatico 60 s apos o boot (adiado com o Instalador aberto)
     if (!diag_auto_done_ && now_ms >= 60000 && !windows_[WIN_INSTALLER].open) {
@@ -363,6 +381,7 @@ inline void DesktopEnvironment::frame(Compositor& gfx) {
     bool show_cursor = mouse_seen_ && screen_ != SystemScreen::BOOT_SPLASH && !last_touch_ && settings_->touch_mode != 1;
     gfx.set_cursor_kind(cursor_kind_);
     if (show_cursor) gfx.draw_cursor(cursor_x_, cursor_y_);
+    else gfx.hide_cursor(); // [GPU-HD5500] cursor HW some de verdade; no SW e no-op
     if (zoom_q8_ > 256 || gfx.zoom_q8() > 256) gfx.set_zoom(zoom_q8_, cursor_x_, cursor_y_);
     if (full) {
         gfx.present();
@@ -1755,6 +1774,16 @@ inline void DesktopEnvironment::click(HitId h) {
             ensure_v4_wireless_ready();
             toggle_popup(Popup::BT_FLYOUT);
             return;
+        case Hit::STATUS_GIRALINK: {
+            // v4.5 GiraLink L1: toque na pilula alterna o acesso remoto.
+            // Ligado -> kill switch imediato: desliga, apaga a sessao e
+            // persiste /gira/link_off. Desligado -> religa (toque local na
+            // tela; nunca remotamente — o agente desligado nao escuta a rede).
+            const giralink::AgentStatus& gl = kernel_giralink_status();
+            if (gl.enabled) kernel_giralink_kill();
+            else kernel_giralink_enable();
+            return;
+        }
         case Hit::WIFI_TOGGLE: {
             ensure_v4_wireless_ready();
             auto& wf = wifi_ath9k::qca9565();
@@ -1788,8 +1817,14 @@ inline void DesktopEnvironment::click(HitId h) {
                     wf.disconnect();
                     kstd::strcpy_safe(wifi_flyout_msg_, "Desconectado.", sizeof(wifi_flyout_msg_));
                 } else if (n.security == wifi_ath9k::Security::OPEN) {
-                    wf.connect(n.ssid, "", true, static_cast<uint32_t>(now_ms_), &persist::store());
-                    kstd::strcpy_safe(wifi_flyout_msg_, "Conectado e salvo.", sizeof(wifi_flyout_msg_));
+                    // Rede aberta: nao ha senha para guardar e o driver
+                    // nao persiste o perfil no cofre (so em RAM, ate o
+                    // reboot). Dizer "salvo" seria falso — e o retorno
+                    // do connect() nem era checado antes.
+                    const bool ok = wf.connect(n.ssid, "", true, static_cast<uint32_t>(now_ms_), &persist::store());
+                    kstd::strcpy_safe(wifi_flyout_msg_, ok ? "Conectado (rede aberta — sem senha para guardar)."
+                                                           : "Nao foi possivel conectar.",
+                                      sizeof(wifi_flyout_msg_));
                 } else {
                     kstd::strcpy_safe(wifi_pass_ssid_, n.ssid, sizeof(wifi_pass_ssid_));
                     wifi_pass_buf_[0] = 0;
@@ -1805,7 +1840,11 @@ inline void DesktopEnvironment::click(HitId h) {
             if (h.arg >= 0 && static_cast<size_t>(h.arg) < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED) {
                 const auto& sp = wf.saved_list()[h.arg];
                 if (sp.used) {
-                    bool ok = wf.connect(sp.ssid, sp.passphrase, false, static_cast<uint32_t>(now_ms_), &persist::store());
+                    // Rede oculta salva: probe dirigido (connect() so
+                    // acha redes na varredura). Senha vazia = vive no
+                    // cofre; connect() revela sob demanda.
+                    bool ok = sp.hidden ? wf.connect_hidden(sp.ssid, sp.passphrase, false, static_cast<uint32_t>(now_ms_), &persist::store())
+                                        : wf.connect(sp.ssid, sp.passphrase, false, static_cast<uint32_t>(now_ms_), &persist::store());
                     kstd::strcpy_safe(wifi_flyout_msg_, ok ? "Conectado a rede salva." : "Rede fora de alcance.", sizeof(wifi_flyout_msg_));
                 }
             }
@@ -1840,7 +1879,14 @@ inline void DesktopEnvironment::click(HitId h) {
             ensure_v4_wireless_ready();
             auto& bt = bt_stack::stack();
             if (h.arg >= 0 && static_cast<size_t>(h.arg) < bt.max_devices() && bt.devices()[h.arg].used) {
-                bt.pair_one_click(bt.devices()[h.arg].bdaddr, static_cast<uint32_t>(now_ms_), &persist::store());
+                // [WIFI-BT 2026-12-08] Pareamento SSP (C1 P0-3): o clique
+                // inicia o Secure Simple Pairing com confirmacao numerica
+                // de 6 digitos; a conclusao (confirmacao + link key salva
+                // cifrada) passa por `feed_ssp_event()`/`confirm_ssp()`.
+                // O caminho de 1 clique sem SSP foi removido da pilha:
+                // sem sink HCI ligado, o pareamento recusa em vez de
+                // marcar pareado.
+                bt.pair_via_ssp(bt.devices()[h.arg].bdaddr);
             }
             return;
         }
@@ -2070,6 +2116,19 @@ inline void DesktopEnvironment::try_password() {
         return;
     }
     if (pbkdf2::verify(lock_pw_.buf, info_->cfg_pw)) {
+        // [WIFI-BT 2026-12-08] Destrava o cofre de redes salvas com a
+        // senha da conta ANTES de apagar o buffer: a senha em claro so
+        // existe aqui, neste instante. Falha (ex.: sem entropia) deixa
+        // o cofre bloqueado e o login prossegue — fail-closed. Depois
+        // do destrave, perfis em RAM migram para o cofre e a lista de
+        // salvas e reconstruida a partir dele (flyout apos o reboot).
+        bind_wifi_vault();
+        wifi_vault_.unlock_with_password(lock_pw_.buf);
+        if (wifi_vault_.unlocked()) {
+            auto& wf = wifi_qca95xx::qca9565();
+            wf.migrate_ram_profiles_to_vault();
+            wf.sync_saved_from_vault();
+        }
         lock_pw_.clear(); lock_fails_ = 0; lock_msg_[0] = 0;
         unlock();
         return;
@@ -2656,7 +2715,32 @@ inline void DesktopEnvironment::terminal_key(const InputEvent& ev) {
     if (shell_.handle_key(ev)) term_scroll_ = 0;
 }
 
+// [WIFI-BT 2026-12-08] Entropia do cofre: crypto::Rng do kernel (seed de
+// hardware no boot, kernel/main.cpp). fill_long_term_key recusa quando a
+// forca nao e HARDWARE — o cofre falha fechado, nunca com chave fraca.
+static bool wifi_vault_rng_fill(void* ctx, uint8_t* out, size_t n) {
+    auto* r = static_cast<crypto::Rng*>(ctx);
+    return r && r->fill_long_term_key(out, n);
+}
+
+// Liga o cofre de redes salvas ao driver e ao app Wi-Fi. Idempotente; o
+// destrave acontece no login (try_password), nunca aqui.
+inline void DesktopEnvironment::bind_wifi_vault() {
+    if (wifi_vault_bound_) return;
+    wifi_vault_bound_ = true;
+    wifi_vault_.bind(wifi_saved::backend_for(&persist::store()));
+    wifi_vault_.set_entropy(&wifi_vault_rng_fill, &crypto::rng());
+    wifi_qca95xx::qca9565().set_saved_store(&wifi_vault_);
+    wifi_app_.bind(&wifi_qca95xx::qca9565(), &wifi_vault_);
+}
+
 inline void DesktopEnvironment::ensure_v4_wireless_ready() {
+    bind_wifi_vault();
+    if (wifi_vault_.unlocked()) {
+        auto& wf = wifi_qca95xx::qca9565();
+        wf.migrate_ram_profiles_to_vault();
+        wf.sync_saved_from_vault();
+    }
     shell_v4::init_subsystems();
     if (v4_wireless_bootstrapped_) return;
     v4_wireless_bootstrapped_ = true;
@@ -2687,7 +2771,11 @@ inline void DesktopEnvironment::submit_wifi_pass() {
         wifi_pass_open_ = false;
         volatile char* wp = wifi_pass_buf_;
         for (size_t i = 0; i < sizeof(wifi_pass_buf_); ++i) wp[i] = 0;
-        kstd::strcpy_safe(wifi_flyout_msg_, "Conectado e rede salva.", sizeof(wifi_flyout_msg_));
+        // Honesto: o driver persiste o perfil no cofre cifrado quando
+        // ele esta destravado (login com a senha da conta); sem cofre,
+        // o perfil fica so em RAM ate o reboot. A mensagem reflete o
+        // estado do cofre no instante da conexao.
+        kstd::strcpy_safe(wifi_flyout_msg_, wifi_vault_.unlocked() ? "Conectado (rede salva cifrada)." : "Conectado (rede nao salva — cofre bloqueado).", sizeof(wifi_flyout_msg_));
     } else {
         kstd::strcpy_safe(wifi_flyout_msg_, "Nao foi possivel conectar (verifique a senha ou o radio).", sizeof(wifi_flyout_msg_));
     }

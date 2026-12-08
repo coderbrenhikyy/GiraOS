@@ -3,8 +3,11 @@
 //
 // Arquitetura em 2 camadas para contornar o bloqueio de carregador nao original da Dell:
 //   Camada 1 (Software no Kernel — este modulo + arch/ec_charge.hpp + arch/intel_pm.hpp):
-//     1) Desbloqueia BD PROCHOT (MSR 0x1FC bit 0) no boot para liberar a CPU de ~400-800 MHz,
-//        mantendo intacta a protecao termica interna TCC/TjMax do silicio Intel Broadwell.
+//     1) BD PROCHOT: o desbloqueio no boot e feito por arch/intel_pm.hpp via
+//        ui/shell_desempenho.hpp (automatico no Inspiron 5558 com EC limitando; ver
+//        docs/CARGA-INSPIRON-5558.md). O unlock_bd_prochot() DESTE modulo so roda se o
+//        controlador for iniciado explicitamente — e ele NAO e iniciado por nenhum codigo de
+//        producao (ver decisao B2 abaixo).
 //     2) Comunica-se diretamente com ACPI EC (0x62/0x66) e controlador SMBus Intel Broadwell
 //        (PCI 00:1f.3) para conversar com o CI carregador (BQ24735/BQ24737/ISL88731 @ 0x09)
 //        e com a Smart Battery (SBS @ 0x0B).
@@ -20,6 +23,14 @@
 //     chip DS2502 no pino central, o firmware AVR dell_id_45W.hex / dell_id_65W.hex emula o
 //     protocolo 1-Wire PS_ID da Dell para que o hardware enxergue um carregador original 45W/65W.
 
+// DECISAO B2 (2026-12-08, frente Desempenho+Carga): UM DONO SO da escrita de carga —
+// arch/ec_charge.hpp (ecchg::Manager), que ja e ligado ao boot e tem prova de corrente.
+// Este SafeChargeController NAO e iniciado por nenhum codigo de producao: ele serve como
+// (a) telemetria de bateria (read_telemetry: saude %, ciclos, tensao, corrente) e
+// (b) referencia dos estagios seguros. Se um dia for ligado como dono, ele ja tem prova de
+// corrente (aborta se a corrente nunca aparecer — ver tick()) e todas as escritas no EC
+// passam pelo rmw_byte() com lista de permissao (acpi_ec.hpp). Nunca ligar os dois juntos:
+// disputariam EC 0x07/0x3B e BQ 0x12/0x14 em cadencias diferentes (250 ms vs 1,5 s).
 #include <stdint.h>
 #include <stddef.h>
 #include "ec_charge.hpp"
@@ -41,6 +52,8 @@ inline constexpr uint8_t SBS_FULL_CAPACITY     = 0x10; // mAh
 inline constexpr uint8_t SBS_CHARGING_CURRENT  = 0x14; // mA desejado pela bateria
 inline constexpr uint8_t SBS_CHARGING_VOLTAGE  = 0x15; // mV desejado pela bateria
 inline constexpr uint8_t SBS_BATTERY_STATUS    = 0x16;
+inline constexpr uint8_t SBS_CYCLE_COUNT       = 0x17; // Smart Battery Data Spec v1.1 §5.1.22
+inline constexpr uint8_t SBS_DESIGN_CAPACITY   = 0x18; // Smart Battery Data Spec v1.1 §5.1.23
 inline constexpr uint8_t SBS_DESIGN_VOLTAGE    = 0x19; // mV nominal (3S ~11100, 4S ~14800)
 // Alarmes criticos SBS_BATTERY_STATUS (0x16): OVER_CHARGED (0x8000), TERMINATE_CHARGE (0x4000), OVER_TEMP (0x1000)
 inline constexpr uint16_t SBS_ALARM_MASK       = 0xD000u;
@@ -69,8 +82,9 @@ inline constexpr bool     kEnableIsl88731           = false;
 inline constexpr uint32_t ISL88731_HW_TIMEOUT_MS    = 175000u;
 
 // Codificacao ChargeVoltage do BQ24735/BQ24737/ISL88731: LSB = 16 mV em bits [14:4]
+// P1-8: teto de 17400 mV (maximo 4S seguro), nao 19200 mV.
 inline uint16_t encode_charge_voltage_mv(uint32_t mv) {
-    if (mv > 19200u) mv = 19200u;
+    if (mv > 17400u) mv = 17400u;
     return static_cast<uint16_t>((mv / 16u) << 4) & 0x7FF0u;
 }
 inline uint32_t decode_charge_voltage_mv(uint16_t reg) {
@@ -119,6 +133,10 @@ struct BatteryTelemetry {
     uint16_t req_charge_ma = 0;      // ChargingCurrent (0x14) requisitado pela Smart Battery
     uint16_t battery_status = 0;     // [GIRA-25] BatteryStatus (0x16)
     uint16_t design_voltage_mv = 0;  // [GIRA-25] DesignVoltage (0x19) para distinguir 3S vs 4S
+    uint16_t cycle_count = 0;        // CycleCount (0x17); valido so se cycle_known
+    bool     cycle_known = false;
+    uint16_t design_mah = 0;         // DesignCapacity (0x18); 0 = bateria nao informou
+    int      health_pct = -1;        // FullChargeCapacity / DesignCapacity * 100; -1 = nao calculavel
     bool     sbs_alarm = false;      // [GIRA-25] true se (battery_status & SBS_ALARM_MASK) != 0
     int32_t  power_mw = 0;           // Potencia instantanea em mW
     uint32_t eta_minutes = 0;        // Tempo estimado para carga completa ou descarga
@@ -138,6 +156,9 @@ struct SafeChargeConfig {
     uint32_t max_voltage_mv   = 17400;    // Teto seguro 4S Li-Ion (ajustavel para 3S = 13050 mV)
     uint32_t max_dv_step_mv   = 600;      // Variacao brusca de tensao por ciclo -> corte
     uint32_t watchdog_ms      = 1500;     // Watchdog periodico 1-2 s (padrao 1.5 s)
+    uint32_t prove_ms         = 20000;    // Prova de corrente (B2): aborta se a corrente de carga
+                                           // nunca chegar a min_charge_ma neste prazo apos start()
+    int32_t  min_charge_ma    = 150;      // abaixo disso nao conta como "carregando" (igual ao ecchg)
     bool     unlock_bd_prochot = true;    // Limpar MSR 0x1FC bit 0 no boot
     bool     allow_charge_voltage_write = false;
     bool     allow_isl88731_host_test = false; // [R3-B3] uso exclusivo em teste unitario de host // So escreve 0x15 se explicitamente autorizado e validado via SBS 0x15
@@ -152,37 +173,34 @@ public:
                       int (*cpu_temp_fn)() = nullptr) {
         smbus_ops_ = smbus_ops;
         ec_ports_ = ec_ports;
-        msr_ops_ = msr_ops;
+        msr_ops_ = msr_ops;   // legado: nao usado para escrever MSR (ver P2-13, delegado abaixo)
         ac_present_fn_ = ac_present_fn;
         cpu_temp_fn_ = cpu_temp_fn;
     }
+    // P2-13: o desbloqueio/restauracao de BD PROCHOT passa pelo intelpm::Manager (dono unico
+    // do MSR 0x1FC), nunca por escrita direta via msr_ops_. Sem delegado, unlock recusa.
+    void set_pm_manager(intelpm::Manager* pm) { pm_ = pm; }
 
     // Passo 1 do boot: desbloqueia BD PROCHOT (MSR 0x1FC bit 0) mantendo protecao interna TCC ativa.
-    bool unlock_bd_prochot() {
+    // Delega ao intelpm::Manager (P2-13); a guarda termica dele vale aqui (recusa sem
+    // temperatura legivel ou perto de TjMax). Sem delegado, recusa sem tocar em MSR.
+    bool unlock_bd_prochot(char* msg = nullptr, size_t cap = 0) {
         bd_prochot_unlocked_ = false;
-        if (!msr_ops_.rd || !msr_ops_.wr) return false;
-        // Guarda termica obrigatoria antes de alterar MSR 0x1FC
-        if (cpu_temp_fn_) {
-            const int32_t tc = cpu_temp_fn_();
-            if (tc >= 85) { set_fault("BD PROCHOT mantido: temperatura CPU >= 85C"); return false; }
+        if (!pm_) {
+            if (msg && cap) { const char* s = "sem intelpm::Manager delegado: BD PROCHOT nao tocado"; size_t i = 0; for (; s[i] && i + 1 < cap; ++i) msg[i] = s[i]; msg[i] = 0; }
+            return false;
         }
-        uint64_t val = 0;
-        if (!msr_ops_.rd(intelpm::MSR_POWER_CTL, val)) return false;
-        saved_msr_power_ctl_ = val;
-        has_saved_msr_ = true;
-        if ((val & 1ULL) == 0ULL) {
-            bd_prochot_unlocked_ = true;
-            return true;
-        }
-        const uint64_t next = val & ~1ULL;
-        if (!msr_ops_.wr(intelpm::MSR_POWER_CTL, next)) return false;
-        uint64_t check = 0;
-        if (!msr_ops_.rd(intelpm::MSR_POWER_CTL, check) || (check & 1ULL) != 0ULL) return false;
+        if (!pm_->set_bd_prochot(false, msg, cap)) return false;
+        has_saved_msr_ = true;   // o Manager guarda os valores do firmware; o restore passa por ele
+        saved_msr_power_ctl_ = pm_->fw_power_ctl();
         bd_prochot_unlocked_ = true;
         return true;
     }
 
     bool init(const SafeChargeConfig& cfg) {
+        // P2-12: init() recusa com o controlador ativo — um `carga verificar` no meio da
+        // sessao nao pode zerar a maquina de estados (o diagnostico usa instancia separada).
+        if (active_) { set_fault("init recusado: controlador ativo"); return false; }
         cfg_ = cfg;
         active_ = false;
         stage_ = ChargeStage::IDLE;
@@ -192,9 +210,14 @@ public:
         stable_ticks_ = 0;
         applied_ma_ = 0;
         applied_mv_ = 0;
+        prove_hits_ = 0;
+        bq14_divergences_ = 0;
+        restore_partial_ = false;
 
         if (cfg_.unlock_bd_prochot) {
-            unlock_bd_prochot();
+            char m[128] = "";
+            (void)unlock_bd_prochot(m, sizeof m);
+            fault_reason_[0] = 0;   // init como leitor nao falha por unlock recusado; ver bd_prochot_unlocked()
         }
         if (!smbus_.init(smbus_ops_)) {
             set_fault("SMBus Intel 00:1f.3 indisponivel");
@@ -213,12 +236,19 @@ public:
         if (!smbus_.ok) return t;
 
         uint16_t raw_temp = 0, raw_v = 0, raw_i = 0, raw_soc = 0, raw_rem = 0, raw_full = 0;
+        uint16_t raw_cyc = 0, raw_design = 0;
         const bool ok_v = smbus_.read_word(SMART_BATTERY_ADDR, SBS_VOLTAGE, raw_v);
         const bool ok_i = smbus_.read_word(SMART_BATTERY_ADDR, SBS_CURRENT, raw_i);
         const bool ok_s = smbus_.read_word(SMART_BATTERY_ADDR, SBS_REL_SOC, raw_soc);
         const bool ok_t = smbus_.read_word(SMART_BATTERY_ADDR, SBS_TEMPERATURE, raw_temp);
         smbus_.read_word(SMART_BATTERY_ADDR, SBS_REM_CAPACITY, raw_rem);
         smbus_.read_word(SMART_BATTERY_ADDR, SBS_FULL_CAPACITY, raw_full);
+        // Diagnostico de saude (B1): leitura de melhor esforco — se a bateria nao responder a
+        // 0x17/0x18, cycle_known fica falso / design_mah fica 0 e health_pct fica -1 (nunca inventar).
+        // H-05: 0xFFFF e a sentinela SBS de "nao implementado" — nao e 65535 ciclos nem 65535 mAh.
+        t.cycle_known = smbus_.read_word(SMART_BATTERY_ADDR, SBS_CYCLE_COUNT, raw_cyc) && raw_cyc != 0xFFFFu;
+        if (t.cycle_known) t.cycle_count = raw_cyc;
+        if (smbus_.read_word(SMART_BATTERY_ADDR, SBS_DESIGN_CAPACITY, raw_design) && raw_design != 0xFFFFu) t.design_mah = raw_design;
         smbus_.read_word(SMART_BATTERY_ADDR, SBS_CHARGING_VOLTAGE, t.req_charge_mv);
         smbus_.read_word(SMART_BATTERY_ADDR, SBS_CHARGING_CURRENT, t.req_charge_ma);
         smbus_.read_word(SMART_BATTERY_ADDR, SBS_BATTERY_STATUS, t.battery_status);
@@ -233,6 +263,10 @@ public:
         t.remaining_mah = raw_rem;
         t.full_mah = raw_full;
         t.temp_decic = decikelvin_to_decicelsius(raw_temp);
+        if (t.design_mah > 0 && t.full_mah > 0) {
+            int h = static_cast<int>((static_cast<uint32_t>(t.full_mah) * 100u) / t.design_mah);
+            t.health_pct = h > 100 ? 100 : h;
+        }
         t.power_mw = static_cast<int32_t>((static_cast<int64_t>(t.voltage_mv) * static_cast<int64_t>(t.current_ma)) / 1000LL);
 
         if (t.current_ma > 30 && t.full_mah > t.remaining_mah) {
@@ -241,6 +275,7 @@ public:
         } else if (t.current_ma < -30 && t.remaining_mah > 0) {
             t.eta_minutes = (static_cast<uint32_t>(t.remaining_mah) * 60u) / static_cast<uint32_t>(-t.current_ma);
         }
+        last_tel_ = t;   // cache para Configuracoes (que mostra o ultimo diagnostico lido)
         return t;
     }
 
@@ -287,6 +322,9 @@ public:
         last_voltage_mv_ = tel.voltage_mv;
         stable_ticks_ = 0;
         last_watchdog_ms_ = 0;
+        start_ms_ = now_ms;
+        no_current_since_ms_ = 0;
+        prove_hits_ = 0;
         return tick(now_ms);
     }
 
@@ -343,8 +381,28 @@ public:
             stage_ = ChargeStage::FULL;
             last_tel_.stage = stage_;
             restore_original();
+            restore_bd_prochot();   // P1-10: igual a stop() e emergency_cutoff()
             active_ = false;
             return true;
+        }
+
+        // 2b) Prova de corrente (B2 — igual ao ecchg): se o EC cortar ACFET/BATFET ou
+        // reescrever o SMBus, a corrente nunca aparece e regravacoes infinitas nao adiantam.
+        // Aborta e restaura os originais em vez de lutar para sempre contra o EC.
+        // P2-8 (debounce): so 3 amostras CONSECUTIVAS >= minimo zeram o relogio — um pulso
+        // isolado nao conta como "carregando". H-08: em carga sustentada, um unico pulso
+        // ainda zera o relogio de perda; "nunca" aqui significa "nenhum pulso >= 150 mA em
+        // 20 s corridos" (e, em HOLD no ecchg, nenhum pulso em 60 s).
+        if (tel.current_ma >= cfg_.min_charge_ma) {
+            if (prove_hits_ < 1000) ++prove_hits_;
+            if (prove_hits_ >= 3) no_current_since_ms_ = 0;
+        } else {
+            prove_hits_ = 0;
+            if (!no_current_since_ms_) no_current_since_ms_ = now_ms ? now_ms : 1;
+            else if (now_ms - no_current_since_ms_ >= cfg_.prove_ms) {
+                emergency_cutoff("corrente de carga nunca apareceu: EC venceu, valores originais restaurados");
+                return false;
+            }
         }
 
         // 3) Selecao do estagio e corrente alvo (Safe Trickle-to-Nominal)
@@ -396,13 +454,25 @@ public:
     uint32_t applied_ma() const { return applied_ma_; }
     uint32_t applied_mv() const { return applied_mv_; }
     uint32_t watchdog_writes() const { return watchdog_writes_; }
+    uint32_t bq14_divergences() const { return bq14_divergences_; }   // H-07: vezes que o EC reescreveu 0x14 por cima
+    bool restore_partial() const { return restore_partial_; }          // P2-2: restauracao com read-back divergente
     const char* fault_reason() const { return fault_reason_; }
     const BatteryTelemetry& last_telemetry() const { return last_tel_; }
+    // P1-1: o BQ 0x09 so responde alimentado pelo adaptador — usado como fonte viva de
+    // ac_present pelo hook SBS do ecchg. Hipotese a confirmar no 5558 real: se o BQ
+    // responder alimentado pela bateria, o sinal e falso-positivo e o corte por perda de
+    // corrente (60 s) continua como backstop.
+    bool charger_responsive() {
+        if (!smbus_.ok) return false;
+        uint16_t mfg = 0;
+        return smbus_.read_word(CHARGER_ADDR, CHG_REG_MFG_ID, mfg);
+    }
 
 private:
     ecchg::Ops smbus_ops_{};
     acpiec::Ports ec_ports_{};
     intelpm::Ops msr_ops_{};
+    intelpm::Manager* pm_ = nullptr;   // P2-13: delegado dono do MSR 0x1FC (set_pm_manager)
     ecchg::SmBus smbus_{};
     SafeChargeConfig cfg_{};
     bool (*ac_present_fn_)() = nullptr;
@@ -425,6 +495,11 @@ private:
     uint32_t last_voltage_mv_ = 0;
     uint32_t stable_ticks_ = 0;
     uint32_t last_watchdog_ms_ = 0;
+    uint32_t start_ms_ = 0;
+    uint32_t no_current_since_ms_ = 0;
+    uint32_t prove_hits_ = 0;          // P2-8: amostras consecutivas >= min_charge_ma
+    uint32_t bq14_divergences_ = 0;    // H-07: reescritas do EC em 0x14 detectadas
+    bool restore_partial_ = false;     // P2-2: restauracao com read-back divergente
     uint32_t applied_ma_ = 0;
     uint32_t applied_mv_ = 0;
     uint32_t watchdog_writes_ = 0;
@@ -451,16 +526,17 @@ private:
             set_fault("Charger IC desconhecido: escrita bloqueada por seguranca");
             return false;
         }
-        // 1) Backup obrigatorio antes de liberar EC (0x07 / 0x3B)
+        // 1) Backup obrigatorio antes de liberar EC (0x07 / 0x3B) — SEMPRE via rmw_byte()
+        // com lista de permissao (acpi_ec.hpp); nunca write_byte() direto.
         if (ec_ports_.cmd && ec_ports_.data && acpiec::ops().inb && acpiec::ops().outb) {
             uint8_t v07 = 0, v3b = 0;
             if (acpiec::read_byte(ec_ports_, 0x07, v07) && ((v07 & 0xE0u) == 0xE0u)) {
                 if (!has_ec07_orig_) { orig_ec07_ = v07; has_ec07_orig_ = true; }
-                acpiec::write_byte(ec_ports_, 0x07, static_cast<uint8_t>((v07 & ~0xE0u) | 0x20u));
+                if (!acpiec::rmw_byte(ec_ports_, 0x07, 0xE0, 0x20)) return false;
             }
             if (acpiec::read_byte(ec_ports_, 0x3B, v3b) && (v3b & 0x01u)) {
                 if (!has_ec3b_orig_) { orig_ec3b_ = v3b; has_ec3b_orig_ = true; }
-                acpiec::write_byte(ec_ports_, 0x3B, static_cast<uint8_t>(v3b & ~0x01u));
+                if (!acpiec::rmw_byte(ec_ports_, 0x3B, 0x01, 0x00)) return false;
             }
         }
 
@@ -484,18 +560,35 @@ private:
             }
         }
 
-        // 3) Grava ChargeVoltage (0x15) SOMENTE quando autorizado e validado pela Smart Battery (0x0B:0x15)
+        // 3) Grava ChargeVoltage (0x15) SOMENTE quando autorizado e validado pela Smart Battery (0x0B:0x15).
+        // P1-8: validar contra o maximo efetivo do pack detectado (effective_max_voltage_mv),
+        // nao contra janelas fixas — um SBS pedindo 16500 mV num pack 3S NAO escreve 0x15.
+        // A escrita tem read-back: divergencia aborta (o valor aplicado nunca e afirmado sem ler).
         if (cfg_.allow_charge_voltage_write && tel.req_charge_mv > 0) {
-            const bool valid_3s = (tel.req_charge_mv >= 12000u && tel.req_charge_mv <= 13050u);
-            const bool valid_4s = (tel.req_charge_mv >= 16000u && tel.req_charge_mv <= cfg_.max_voltage_mv);
-            if (valid_3s || valid_4s) {
-                const uint16_t vreg = encode_charge_voltage_mv(tel.req_charge_mv);
-                if (!smbus_.write_word(CHARGER_ADDR, CHG_REG_VOLTAGE, vreg)) return false;
-                applied_mv_ = decode_charge_voltage_mv(vreg);
+            const uint32_t eff_max_mv = effective_max_voltage_mv(tel);
+            if (tel.req_charge_mv > eff_max_mv) {
+                set_fault("ChargeVoltage requisitado pelo SBS acima do maximo do pack (3S/4S); 0x15 nao escrito");
+                return false;
             }
+            const uint16_t vreg = encode_charge_voltage_mv(tel.req_charge_mv);
+            if (!smbus_.write_word(CHARGER_ADDR, CHG_REG_VOLTAGE, vreg)) return false;
+            uint16_t rbv = 0;
+            if (!smbus_.read_word(CHARGER_ADDR, CHG_REG_VOLTAGE, rbv) || rbv != vreg) {
+                set_fault("read-back de ChargeVoltage (0x15) divergiu; escrita abortada");
+                return false;
+            }
+            applied_mv_ = decode_charge_voltage_mv(rbv);
         }
 
-        // 4) Grava ChargeCurrent (0x14) com teto seguro
+        // 4) Grava ChargeCurrent (0x14) com teto seguro.
+        // H-07: deteccao de reescrita do EC em 0x14 — le antes de escrever e conta quando o
+        // valor difere do ultimo aplicado (o EC reescreveu por cima). O aborto continua sendo
+        // por falta de corrente (prova de 20 s); o contador prova que a reescrita foi vista.
+        {
+            uint16_t cur14 = 0;
+            if (applied_ma_ > 0 && smbus_.read_word(CHARGER_ADDR, CHG_REG_CURRENT, cur14) &&
+                ecchg::decode_ma(cur14) != applied_ma_) ++bq14_divergences_;
+        }
         const uint16_t creg = ecchg::encode_ma(target_ma);
         if (!smbus_.write_word(CHARGER_ADDR, CHG_REG_CURRENT, creg)) return false;
         uint16_t verify_c = 0;
@@ -507,22 +600,38 @@ private:
         return true;
     }
 
-    void restore_original() {
+    // P2-2: restauracao com read-back de 0x14/0x12 (e 0x15 quando aplicavel), como a do EC
+    // ja era pelo rmw_byte. Devolve false (e marca restore_partial_) se algum valor nao
+    // voltou — uma escrita perdida na restauracao nao passa silenciosa.
+    bool restore_original() {
+        bool ok = true;
+        // Restaura SO os bits da lista de permissao (rmw), nunca o byte inteiro: o EC pode ter
+        // mudado outros bits desde o backup.
         if (has_ec07_orig_ && ec_ports_.cmd && ec_ports_.data) {
-            acpiec::write_byte(ec_ports_, 0x07, orig_ec07_);
+            ok &= acpiec::rmw_byte(ec_ports_, 0x07, 0xE0, static_cast<uint8_t>(orig_ec07_ & 0xE0u));
             has_ec07_orig_ = false;
         }
         if (has_ec3b_orig_ && ec_ports_.cmd && ec_ports_.data) {
-            acpiec::write_byte(ec_ports_, 0x3B, orig_ec3b_);
+            ok &= acpiec::rmw_byte(ec_ports_, 0x3B, 0x01, static_cast<uint8_t>(orig_ec3b_ & 0x01u));
             has_ec3b_orig_ = false;
         }
-        if (!saved_orig_ || !smbus_.ok) return;
-        smbus_.write_word(CHARGER_ADDR, CHG_REG_CURRENT, orig_cur_);
+        if (!saved_orig_ || !smbus_.ok) { restore_partial_ = !ok; return ok; }
+        ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_CURRENT, orig_cur_);
+        uint16_t rb = 0;
+        ok &= smbus_.read_word(CHARGER_ADDR, CHG_REG_CURRENT, rb) && ((rb & 0x1FC0u) == (orig_cur_ & 0x1FC0u));
         if (cfg_.allow_charge_voltage_write) {
-            smbus_.write_word(CHARGER_ADDR, CHG_REG_VOLTAGE, orig_vol_);
+            ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_VOLTAGE, orig_vol_);
+            uint16_t rbv = 0;
+            ok &= smbus_.read_word(CHARGER_ADDR, CHG_REG_VOLTAGE, rbv) && rbv == orig_vol_;
         }
-        smbus_.write_word(CHARGER_ADDR, CHG_REG_OPTION, orig_opt_);
+        ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_OPTION, orig_opt_);
+        if (chip_ != ChargerChip::ISL88731) {   // ISL88731 nao possui 0x12 (sem read-back possivel)
+            uint16_t rbo = 0;
+            ok &= smbus_.read_word(CHARGER_ADDR, CHG_REG_OPTION, rbo) && rbo == orig_opt_;
+        }
         applied_ma_ = 0;
+        restore_partial_ = !ok;
+        return ok;
     }
 
     uint32_t effective_max_voltage_mv(const BatteryTelemetry& tel) const {
@@ -536,11 +645,11 @@ private:
     }
 
     void restore_bd_prochot() {
-        // [GIRA-25] Restaura MSR_POWER_CTL (BD PROCHOT) em corte de emergencia ou parada
-        if (has_saved_msr_ && msr_ops_.wr) {
-            if (msr_ops_.wr(intelpm::MSR_POWER_CTL, saved_msr_power_ctl_)) {
-                bd_prochot_unlocked_ = ((saved_msr_power_ctl_ & 1ULL) == 0ULL);
-            }
+        // P2-13: restauracao pelo intelpm::Manager (dono unico do MSR 0x1FC); sem delegado,
+        // nada e escrito diretamente. So restaura se este controlador desbloqueou.
+        if (pm_ && bd_prochot_unlocked_) {
+            char msg[128] = "";
+            if (pm_->set_bd_prochot(true, msg, sizeof msg)) bd_prochot_unlocked_ = false;
         }
     }
 
@@ -577,14 +686,11 @@ private:
         set_fault(reason);
         // [GIRA-23] Sempre inibe carga e zera corrente ANTES de restaurar EC
         force_charger_inhibit();
-        if (has_ec07_orig_ && ec_ports_.cmd && ec_ports_.data) {
-            acpiec::write_byte(ec_ports_, 0x07, orig_ec07_);
-            has_ec07_orig_ = false;
-        }
-        if (has_ec3b_orig_ && ec_ports_.cmd && ec_ports_.data) {
-            acpiec::write_byte(ec_ports_, 0x3B, orig_ec3b_);
-            has_ec3b_orig_ = false;
-        }
+        // P1-9: depois do inhibit de seguranca, restaura os registradores originais do BQ
+        // e do EC. Sem isso, um start() posterior re-salvaria os valores ja inibidos como
+        // "originais" e o carregador ficaria inibido ate intervencao externa (EC no proximo
+        // plug). A ordem importa: primeiro para a carga, depois volta ao estado do firmware.
+        restore_original();
         restore_bd_prochot();
         stage_ = ChargeStage::FAULT_CUTOFF;
         last_tel_.stage = stage_;
@@ -595,6 +701,15 @@ private:
 inline SafeChargeController& safe_charger() {
     static SafeChargeController c;
     return c;
+}
+
+// P2-12: instancia somente-leitura da telemetria SBS, SEPARADA do singleton de controle
+// (safe_charger()). O diagnostico (`carga verificar`/`carga diagnostico`) e o hook SBS
+// vivo do ecchg usam esta instancia; ela nunca ativa o controlador (init com
+// unlock_bd_prochot=false) e nunca zera a maquina de estados de um controlador ativo.
+inline SafeChargeController& sbs_reader() {
+    static SafeChargeController r;
+    return r;
 }
 
 } // namespace dell_power

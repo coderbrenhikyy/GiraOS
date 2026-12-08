@@ -5,7 +5,12 @@
 // GiraAudio — infraestrutura comum dos decodificadores (100% C++20 do zero).
 // Sem virtuais puros nem destrutor virtual: nenhum suporte de runtime C++ e
 // necessario no binario UEFI. Objetos vivem no KHeap (placement new).
+// A guarda evita redefinicao com kernel/gif.hpp, que precisa do mesmo
+// operador em TUs que nao incluem este header (e nunca <new>: freestanding).
+#ifndef GIRA_PLACEMENT_NEW_DEFINED
+#define GIRA_PLACEMENT_NEW_DEFINED
 inline void* operator new(size_t, void* p) noexcept { return p; }
+#endif
 
 namespace audio {
 

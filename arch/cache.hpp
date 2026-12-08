@@ -91,7 +91,11 @@ enum class Source : uint8_t {
 
 constexpr uint32_t MAX_LEVELS = 4;          // L1d, L1i, L2, L3
 constexpr uint32_t CACHE_LINE_DEFAULT = 64;  // segurança quando nada foi detectado
-constexpr uint32_t CACHE_LINE_MAX = 128;     // maior linha usual em x86_64/ARM64
+// [S-09] Maior linha suportada: 256 B (ex.: A64FX). A versao anterior
+// descartava linhas de 256 B e caia para 64 B, e todo o resto do kernel
+// passava a usar o valor errado. 256 B continua sendo o teto: linhas
+// maiores que isso sao rejeitadas como dado corrompido.
+constexpr uint32_t CACHE_LINE_MAX = 256;     // maior linha suportada (A64FX: 256 B)
 
 struct CacheLevel {
     Type     type = Type::NONE;
@@ -164,8 +168,8 @@ inline bool parse_leaf4(uint32_t a, uint32_t b, uint32_t c, uint32_t d, CacheLev
     const uint64_t ways = ((b >> 22) & 0x3FFu) + 1;
     const uint64_t sets = static_cast<uint64_t>(c) + 1;
     const uint64_t size = ways * partitions * line * sets;
-    // Linha implausível (menor que 32 B, maior que 128 B ou não potência
-    // de 2) é dado corrompido/zerado, não um nível real: rejeita.
+    // Linha implausível (menor que 32 B, maior que CACHE_LINE_MAX ou não
+    // potência de 2) é dado corrompido/zerado, não um nível real: rejeita.
     if (line < 32 || line > CACHE_LINE_MAX || !is_power_of_two(static_cast<uint32_t>(line))) return false;
     if (size == 0 || size > 0xFFFFFFFFull) return false;
     out.type = static_cast<Type>(type);
@@ -655,14 +659,16 @@ inline uint32_t my_l3_group(uint32_t apic_id) {
 #define CACHE_ALIGNED alignas(64)
 
 // Uma instância por linha de cache: dois CacheAligned<T> seguidos nunca
-// dividem a mesma linha de 64 B (o tamanho da struct é arredondado para
+// dividem a mesma linha de 128 B (o tamanho da struct é arredondado para
 // múltiplo do alinhamento), então contadores por CPU — como Pool::rows_by
 // em parallel.hpp ou as estatísticas por CPU de kthread — não sofrem
-// false sharing. Se a linha detectada for 128 B, prefira alinhar a
-// cache_line_size() em tempo de execução (cache_aligned_ptr) ou
-// alignas(128); alignas(64) continua correto, só não isola linhas de 128 B.
+// false sharing em linhas de ate 128 B. [S-09] A versao anterior era
+// alignas(64) e o proprio comentario admitia que nao isolava linhas de
+// 128 B, enquanto o teste afirmava "sem false sharing" a partir de
+// sizeof(slot) == 64. Linhas de 256 B (ex.: A64FX) NAO sao isoladas por
+// este tipo: para elas use cache_aligned_ptr() em tempo de execucao.
 template <typename T>
-struct alignas(64) CacheAligned {
+struct alignas(128) CacheAligned {
     T value{};
 };
 
@@ -716,6 +722,50 @@ inline void prefetch_write(const void* p) {
     if (p) __builtin_prefetch(p, 1, 3);
 #else
     (void)p;
+#endif
+}
+
+// ------------------------------------------------------------------ icache
+// Sincroniza a cache de instrucao com o que a CPU escreveu em [p, p+n):
+// depois de copiar/gerar codigo, a CPU nao pode executar linhas velhas
+// da icache. x86_64: icache coerente com a D-cache por arquitetura, mas
+// o `clflush` por linha + `mfence` torna a coerencia EXPLICITA (e e a
+// unica operacao de manutencao disponivel em ring 0 sem `wbinvd`, que
+// descarregaria TODAS as caches). ARM64: `dc cvau` (limpa D ate o PoU)
+// + `ic ialluis` + barreiras, a sequencia do ARM ARM. Sem efeito fora
+// dessas arquiteturas (barreira de compilador). Nunca falha: endereco
+// invalido em `clflush`/`dc` nao gera excecao, so e ignorado.
+// Uso: apos copiar o trampolim dos APs (kernel_x86.cpp) e apos qualquer
+// escrita de codigo que venha a ser executada. Nao ha JIT nem carregador
+// de ELF executavel em producao hoje; o primitivo existe para o trampolim
+// e para o futuro, com teste no host (tests/cache_tests.hpp).
+// [H-07] icache_sync_count(): cada chamada REAL incrementa o contador
+// (inclusive o no-op de endereco nulo/vazio, que retorna antes). O
+// teste usa o contador para detectar regressao para stub vazio: um
+// icache_sync() que nao fizesse nada nao incrementaria nada. O contador
+// prova INVOCACAO no caminho real, nao o efeito do flush no hardware:
+// no host x86 o flush e arquiteturalmente desnecessario e o efeito so
+// seria observavel em ARM64 nao-coerente ou QEMU (ver o teste).
+inline uint64_t& icache_sync_count() {
+    static uint64_t n = 0;
+    return n;
+}
+inline void icache_sync(const void* p, size_t n) {
+    ++icache_sync_count();
+    if (!p || n == 0) return;
+    const size_t line = cache_line_size();
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p) & ~(line - 1);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+#if defined(__x86_64__)
+    for (uintptr_t a = a0; a < e; a += line)
+        asm volatile("clflush (%0)" :: "r"(a) : "memory");
+    asm volatile("mfence" ::: "memory");
+#elif defined(__aarch64__)
+    for (uintptr_t a = a0; a < e; a += line)
+        asm volatile("dc cvau, %0" :: "r"(a) : "memory");
+    asm volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
 #endif
 }
 

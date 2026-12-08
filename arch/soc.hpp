@@ -94,6 +94,14 @@ struct Tune {
     uint32_t prefetch = 256;               // distancia de pre-busca em memcpy grandes
     uint32_t rep_min = 512;                // tamanho minimo para rep movsb
     CoreClass core = CoreClass::UNKNOWN;
+    // [cache-l1l2l3] Linha de base derivada da cache detectada (cache_tune::
+    // apply_to_tune). Quando cache_tuned, prefetch/rep_min correntes sao
+    // DELTAS sobre esta base (ver power::Manager::set_profile): o perfil
+    // de energia nunca mais apaga a sintonia da cache com constantes cruas
+    // (GAP-03). Sem deteccao, cache_tuned=false e valem os legados.
+    uint32_t cache_prefetch = 0;           // prefetch derivado da linha de cache
+    uint32_t cache_rep_min = 0;            // rep_min derivado de FSRM/L2
+    bool     cache_tuned = false;          // true quando a base acima foi preenchida
 };
 inline Tune& tune() { static constinit Tune t{}; return t; }
 

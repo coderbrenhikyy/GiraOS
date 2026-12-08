@@ -40,9 +40,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "  -drive format=raw,file=\"\$ESP_IMG_X86\" \\"
     echo "  -serial \"file:$SERIAL_X86\" -monitor none"
     echo "DRY-RUN [x86_64]: verificaria no log serial ($SERIAL_X86):"
+    echo "  - estagios: SERIAL_OK (log existe e nao vazio) / BANNER_OK (banner + Nucleo:) / MARCADOR_OK / EXIT_OK / FATAL_OK"
     echo "  - marcador obrigatorio: 'GiraOS Ring3 OK'"
-    echo "  - codigo de saida 0 do primeiro processo de usuario (ex.: exit=0 / exit_code=0 / SYS_EXIT(0))"
-    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]' (exceto a linha benigna 'MSR inexistente (#GP recuperado)')"
+    echo "  - codigo de saida 0 do primeiro processo de usuario (linha exata ancorada: '[GiraOS] primeiro processo saiu: exit=0')"
+    echo "  - ausencia de falhas fatais: '#GP', '#PF', 'PANIC', '[FAIL]' (exceto a linha benigna 'AVISO: MSR inexistente (#GP recuperado)')"
+    echo "  - na falha: ESTAGIO=<arch>:<estagio> + tail -n 50 do serial no log do job"
     echo ""
     echo "[ARM64 QEMU/AAVMF]"
     echo "montar ESP FAT real com tools/make_iso.py montar_esp (sem vvfat do QEMU)"
@@ -51,9 +53,11 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     echo "  -drive format=raw,file=\"\$ESP_IMG_ARM64\" \\"
     echo "  -serial \"file:$SERIAL_ARM64\" -monitor none"
     echo "DRY-RUN [ARM64]: verificaria no log serial ($SERIAL_ARM64):"
+    echo "  - estagios: SERIAL_OK / BANNER_OK / MARCADOR_OK / EXIT_OK / FATAL_OK (mesmos do x86_64)"
     echo "  - marcador obrigatorio: 'GiraOS EL0 OK'"
-    echo "  - codigo de saida 0 do primeiro processo de usuario (ex.: exit=0 / exit_code=0 / SYS_EXIT(0))"
-    echo "  - ausencia de falhas fatais: 'PANIC', '[FAIL]'"
+    echo "  - codigo de saida 0 do primeiro processo de usuario (linha exata ancorada: '[GiraOS] primeiro processo saiu: exit=0')"
+    echo "  - ausencia de falhas fatais: 'PANIC', '[FAIL]', 'Falha isolada', 'Data Abort', 'SError', 'BRK'"
+    echo "  - na falha: ESTAGIO=<arch>:<estagio> + tail -n 50 do serial no log do job"
     echo ""
     echo "DRY-RUN OK (nenhum dispositivo real acessado; execucao real permanece PENDENTE HARDWARE/QEMU)"
     exit 0
@@ -120,44 +124,102 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
 
   FAIL=0
 
-  echo "=== Verificacao de marcadores x86_64 em $SERIAL_X86 ==="
-  if grep -q "GiraOS Ring3 OK" "$SERIAL_X86" 2>/dev/null; then
-    echo "[PASS] x86_64 marcador: GiraOS Ring3 OK"
-  else
-    echo "[FAIL] x86_64 marcador ausente: GiraOS Ring3 OK"
-    FAIL=1
-  fi
-  if grep -Eq 'exit(_code)?[=:]?[[:space:]]*0([^0-9]|$)|SYS_EXIT\(0\)' "$SERIAL_X86" 2>/dev/null; then
-    echo "[PASS] x86_64 primeiro processo de usuario retornou exit 0"
-  else
-    echo "[FAIL] x86_64 codigo de saida 0 do processo de usuario nao confirmado"
-    FAIL=1
-  fi
-  # A linha "[desempenho] AVISO: MSR inexistente (#GP recuperado) xN"
-  # (arch/x86_64/kernel_x86.cpp:1148) e um aviso benigno do boot — #GP
-  # recuperado em RDMSR/WRMSR seguro — e NAO e falha fatal. Filtra-la antes
-  # do grep, senao o smoke reprova um boot saudavel.
-  if grep -v 'MSR inexistente (#GP recuperado)' "$SERIAL_X86" 2>/dev/null | grep -Eq '#GP|#PF|PANIC|\[FAIL\]'; then
-    echo "[FAIL] x86_64 falha fatal detectada no log serial (#GP/#PF/PANIC/[FAIL])"
-    FAIL=1
-  fi
+  # --- verificacao por estagios (P-RING3-1 Passo 5) ---
+  # ESTAGIO=<arch>:<estagio> separa a causa da falha sem baixar o artefato:
+  #   SERIAL_VAZIA  = QEMU/firmware falhou antes do kernel (log ausente/vazio)
+  #   BANNER_FALTA  = kernel nao chegou ao threads_start (sem banner/Nucleo:)
+  #   MARCADOR_FALTA = P-RING3-1 (sem lancador / sem espelho serial)
+  #   EXIT_FALTA    = processo imprimiu mas nao terminou com exit 0
+  #   FATAL         = panico/falta no log serial
+  #   OK            = todos os estagios passaram
+  # Na falha, tail -n 50 do serial e impresso no log do job.
+  verificar_serial() {
+    local arch="$1" serial="$2" marcador="$3" modo="$4"
+    local estagio="OK"
+    echo "=== Verificacao de marcadores $arch em $serial ==="
+    if [ ! -s "$serial" ]; then
+      echo "[FAIL] $arch SERIAL_VAZIA: log serial ausente ou vazio"
+      if [ -f "$serial" ]; then
+        echo "[qemu_ring3_smoke] $arch serial existe mas tem 0 bytes"
+      else
+        echo "[qemu_ring3_smoke] $arch serial nao existe: QEMU/OVMF falhou antes do kernel"
+      fi
+      echo "ESTAGIO=$arch:SERIAL_VAZIA"
+      FAIL=1
+      return 0
+    fi
+    echo "[PASS] $arch SERIAL_OK (log com $(wc -c < "$serial") bytes)"
+    if grep -q "Arquitetura:" "$serial" && grep -q "Nucleo:" "$serial"; then
+      echo "[PASS] $arch BANNER_OK (banner + Nucleo: presentes)"
+    else
+      echo "[FAIL] $arch BANNER_FALTA: banner ou Nucleo: ausentes (kernel nao chegou ao threads_start)"
+      if [ "$estagio" = "OK" ]; then estagio="BANNER_FALTA"; else estagio="$estagio+BANNER_FALTA"; fi
+      FAIL=1
+    fi
+    if grep -q "$marcador" "$serial"; then
+      # [P2-7 seg] O marcador tem que aparecer EXATAMENTE uma vez: duas
+      # ou mais ocorrencias denunciam o loop de SVC do P0-2 (o processo
+      # imprimindo o marcador sem nunca chegar ao EXIT).
+      if [ "$(grep -c "$marcador" "$serial")" = "1" ]; then
+        echo "[PASS] $arch MARCADOR_OK ($marcador, 1 ocorrencia)"
+      else
+        echo "[FAIL] $arch MARCADOR_FALTA: $marcador aparece $(grep -c "$marcador" "$serial") vezes (esperado: 1 — loop de SVC?)"
+        if [ "$estagio" = "OK" ]; then estagio="MARCADOR_REPETIDO"; else estagio="$estagio+MARCADOR_REPETIDO"; fi
+        FAIL=1
+      fi
+    else
+      echo "[FAIL] $arch MARCADOR_FALTA: $marcador ausente"
+      if [ "$estagio" = "OK" ]; then estagio="MARCADOR_FALTA"; else estagio="$estagio+MARCADOR_FALTA"; fi
+      FAIL=1
+    fi
+    # [P2-7 seg] Regex ancorado na linha exata do lancador: o regex antigo
+    # casava "exit=0x10" (o `x` satisfazia `([^0-9]|$)`) e "exit_code: 0".
+    # So a linha "[GiraOS] primeiro processo saiu: exit=0" prova exit 0.
+    if grep -Eq '^\[GiraOS\] primeiro processo saiu: exit=0$' "$serial"; then
+      echo "[PASS] $arch EXIT_OK (primeiro processo retornou exit 0)"
+    else
+      echo "[FAIL] $arch EXIT_FALTA: codigo de saida 0 nao confirmado"
+      if [ "$estagio" = "OK" ]; then estagio="EXIT_FALTA"; else estagio="$estagio+EXIT_FALTA"; fi
+      FAIL=1
+    fi
+    # A linha "[desempenho] AVISO: MSR inexistente (#GP recuperado) xN"
+    # (arch/x86_64/kernel_x86.cpp) e um aviso benigno do boot — #GP
+    # recuperado em RDMSR/WRMSR seguro — e NAO e falha fatal. Filtra-la
+    # antes do grep, senao o smoke reprova um boot saudavel. O filtro e
+    # ancorado na frase completa com "AVISO:" (P2-7 seg): o filtro antigo,
+    # por substring, removeria qualquer linha que a embutisse.
+    if [ "$modo" = "x86" ]; then
+      if grep -v 'AVISO: MSR inexistente (#GP recuperado)' "$serial" | grep -Eq '#GP|#PF|PANIC|\[FAIL\]'; then
+        echo "[FAIL] $arch FATAL: falha fatal no log serial (#GP/#PF/PANIC/[FAIL])"
+        if [ "$estagio" = "OK" ]; then estagio="FATAL"; else estagio="$estagio+FATAL"; fi
+        FAIL=1
+      else
+        echo "[PASS] $arch FATAL_OK (sem #GP/#PF/PANIC/[FAIL])"
+      fi
+    else
+      # [P2-7 seg] O FATAL do ARM64 tambem ve falta isolada / Data Abort /
+      # BRK / SError: antes so PANIC/[FAIL] eram vistos e uma linha
+      # "Falha isolada: thread 'Ring3Primeiro'..." passava como FATAL_OK.
+      if grep -Eq 'PANIC|\[FAIL\]|Falha isolada|Data Abort|SError|BRK' "$serial"; then
+        echo "[FAIL] $arch FATAL: falha fatal no log serial (PANIC/[FAIL]/Falha isolada/Data Abort/BRK/SError)"
+        if [ "$estagio" = "OK" ]; then estagio="FATAL"; else estagio="$estagio+FATAL"; fi
+        FAIL=1
+      else
+        echo "[PASS] $arch FATAL_OK (sem PANIC/[FAIL]/Falha isolada/Data Abort/BRK/SError)"
+      fi
+    fi
+    echo "ESTAGIO=$arch:$estagio"
+  }
 
-  echo "=== Verificacao de marcadores ARM64 em $SERIAL_ARM64 ==="
-  if grep -q "GiraOS EL0 OK" "$SERIAL_ARM64" 2>/dev/null; then
-    echo "[PASS] ARM64 marcador: GiraOS EL0 OK"
-  else
-    echo "[FAIL] ARM64 marcador ausente: GiraOS EL0 OK"
-    FAIL=1
-  fi
-  if grep -Eq 'exit(_code)?[=:]?[[:space:]]*0([^0-9]|$)|SYS_EXIT\(0\)' "$SERIAL_ARM64" 2>/dev/null; then
-    echo "[PASS] ARM64 primeiro processo de usuario retornou exit 0"
-  else
-    echo "[FAIL] ARM64 codigo de saida 0 do processo de usuario nao confirmado"
-    FAIL=1
-  fi
-  if grep -Eq 'PANIC|\[FAIL\]' "$SERIAL_ARM64" 2>/dev/null; then
-    echo "[FAIL] ARM64 falha fatal detectada no log serial (PANIC/[FAIL])"
-    FAIL=1
+  verificar_serial "x86_64" "$SERIAL_X86" "GiraOS Ring3 OK" "x86"
+  verificar_serial "ARM64" "$SERIAL_ARM64" "GiraOS EL0 OK" "arm64"
+
+  if [ "$FAIL" != 0 ]; then
+    echo "=== Diagnostico: tail -n 50 dos seriais ==="
+    echo "--- x86_64 ($SERIAL_X86) ---"
+    tail -n 50 "$SERIAL_X86" 2>/dev/null || echo "(log ausente)"
+    echo "--- ARM64 ($SERIAL_ARM64) ---"
+    tail -n 50 "$SERIAL_ARM64" 2>/dev/null || echo "(log ausente)"
   fi
 
   exit "$FAIL"

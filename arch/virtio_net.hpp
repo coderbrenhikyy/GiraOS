@@ -20,16 +20,35 @@ constexpr size_t   BUF = 2048;               // >= HDR + 1514
 constexpr size_t   FRAME_MAX = 1514;
 
 // Limpeza de cache para DMA (ARM64 nao garante coerencia em todo hardware).
-inline void dma_sync(const void* p, size_t n) { hal::dma_invalidate(p, n); } // [T-09] unificado
+// [cache-l1l2l3, Passo 6 / Bug 2 / GAP-10] Mesma correcao que em e1000.hpp:
+// dma_sync() unico era invalidate-only e era usado no TX. Dois helpers com
+// direcao explicita: to_device = dma_clean (CPU escreveu, dispositivo le),
+// from_device = dma_invalidate (dispositivo escreveu, CPU le).
+inline void dma_sync_to_device(const void* p, size_t n) { hal::dma_clean(p, n); }
+inline void dma_sync_from_device(const void* p, size_t n) { hal::dma_invalidate(p, n); }
 
 // Memoria de DMA da placa (filas + buffers, ~270 KiB). Fica fora do objeto
 // polimorfico para cair na .bss: dentro dele (vtable != 0) iria inteira para
 // a .data e engordaria a imagem EFI com zeros.
+//
+// [S-05/H-01] Sincronizacao da FILA (desc/avail/used), nao so do buffer:
+// o padrao e o de virtio_rng.hpp (dma_clean no descritor e na fila,
+// dma_invalidate no used antes de ler). Em ARM64 nao-coerente, sem isto
+// o dispositivo le descritor/avail velho e a CPU le used velho. No x86
+// o DMA e coerente e os syncs sao so fences (+ contadores em hal::dma_stats).
+inline void dma_sync_queue_to_device(const virtio::Queue& q) { hal::dma_clean(&q, sizeof(q)); }
+inline void dma_sync_used_from_device(const virtio::Queue& q) {
+    hal::dma_invalidate(&q.used_idx, sizeof(q.used_idx));
+    hal::dma_invalidate(&q.used_ring, sizeof(q.used_ring));
+}
 struct Rings {
     virtio::Queue rx{};
     virtio::Queue tx{};
-    alignas(64) uint8_t rxbuf[virtio::QSIZE][BUF]{};
-    alignas(64) uint8_t txbuf[virtio::QSIZE][BUF]{};
+    // [cache-l1l2l3, Passo 4, S-09] Buffers DMA alinhados a 128 B (isola linhas de ate 128 B),
+    // pelo mesmo motivo que em e1000::Rings: sem false sharing entre
+    // buffers vizinhos em CPU com linha de 128 B.
+    alignas(128) uint8_t rxbuf[virtio::QSIZE][BUF]{};
+    alignas(128) uint8_t txbuf[virtio::QSIZE][BUF]{};
 };
 
 class Driver : public net::Nic {
@@ -70,12 +89,16 @@ public:
         uint8_t* b = m_->txbuf[id];
         memset(b, 0, HDR);
         memcpy(b + HDR, frame, len);
-        dma_sync(b, HDR + len);
+        dma_sync_to_device(b, HDR + len);
         m_->tx.desc[id] = {reinterpret_cast<uintptr_t>(b), static_cast<uint32_t>(HDR + len), 0, 0};
         uint16_t ai = m_->tx.avail_idx;
         m_->tx.avail_ring[ai % qn_[TXQ]] = id;
         virtio::mb();
         m_->tx.avail_idx = static_cast<uint16_t>(ai + 1);
+        // [S-05] O descritor, o avail_ring e o avail_idx escritos acima
+        // tem de chegar ao dispositivo ANTES do kick: clean da fila
+        // inteira (o mb() ordena, nao limpa a cache).
+        dma_sync_queue_to_device(m_->tx);
         virtio::mb();
         kick(TXQ);
         ++stats_.tx;
@@ -85,6 +108,9 @@ public:
     size_t recv(uint8_t* out, size_t cap) override {
         if (!ready_) return 0;
         for (uint32_t guard = 0; guard < virtio::QSIZE; ++guard) {
+            // [S-05] used_idx/used_ring sao escritos pelo dispositivo:
+            // invalidar antes de ler, senao a CPU pode ver valores velhos.
+            dma_sync_used_from_device(m_->rx);
             uint16_t used = *reinterpret_cast<volatile uint16_t*>(&m_->rx.used_idx);
             if (used == rx_last_) return 0;
             virtio::mb();
@@ -92,7 +118,7 @@ public:
             ++rx_last_;
             if (u.id >= qn_[RXQ]) { ++stats_.bad; continue; }    // indice invalido: nao repostar
             uint8_t* b = m_->rxbuf[u.id];
-            dma_sync(b, BUF);
+            dma_sync_from_device(b, BUF);
             size_t len = 0;
             bool ok = u.len > HDR && u.len <= BUF;
             if (ok) {
@@ -153,16 +179,24 @@ private:
     }
 
     void post_rx(uint16_t id) {
-        dma_sync(m_->rxbuf[id], BUF);
+        // Buffer devolvido ao dispositivo: clean empurra linhas sujas
+        // antigas para a memoria, para elas nao sobrescreverem os dados
+        // que o dispositivo vai escrever depois.
+        dma_sync_to_device(m_->rxbuf[id], BUF);
         m_->rx.desc[id] = {reinterpret_cast<uintptr_t>(m_->rxbuf[id]), static_cast<uint32_t>(BUF), virtio::DESC_WRITE, 0};
         uint16_t ai = m_->rx.avail_idx;
         m_->rx.avail_ring[ai % qn_[RXQ]] = id;
         virtio::mb();
         m_->rx.avail_idx = static_cast<uint16_t>(ai + 1);
+        // [S-05] Idem ao send(): descritor/avail tem de chegar ao
+        // dispositivo antes do proximo kick(RXQ) do chamador.
+        dma_sync_queue_to_device(m_->rx);
     }
 
     void reclaim_tx() {
         for (uint32_t guard = 0; guard < virtio::QSIZE; ++guard) {
+            // [S-05] used e escrito pelo dispositivo: invalidar antes de ler.
+            dma_sync_used_from_device(m_->tx);
             uint16_t used = *reinterpret_cast<volatile uint16_t*>(&m_->tx.used_idx);
             if (used == tx_last_) return;
             virtio::mb();
@@ -177,6 +211,10 @@ private:
 
     void kick(uint16_t q) {
         virtio::mb();
+        // [S-05] used_flags e escrito pelo dispositivo: invalidar antes
+        // de ler, senao o NO_NOTIFY pode ser lido velho.
+        const virtio::Queue& qq = q == RXQ ? m_->rx : m_->tx;
+        hal::dma_invalidate(&qq.used_flags, sizeof(qq.used_flags));
         volatile uint16_t* flags = q == RXQ ? &m_->rx.used_flags : &m_->tx.used_flags;
         if (!(*flags & 1)) dev_.notify(q);                           // VIRTQ_USED_F_NO_NOTIFY
     }

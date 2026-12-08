@@ -19,6 +19,8 @@ enum class Hit : uint8_t {
     CLIP_ITEM, CLIP_PIN, CLIP_CLEAR, STATUS_REC,
     // v4.0: Flyouts reais de Wi-Fi e Bluetooth na barra
     STATUS_BT,
+    // v4.5 GiraLink L1: pilula de status + kill switch do acesso remoto
+    STATUS_GIRALINK,
     WIFI_TOGGLE, WIFI_REFRESH, WIFI_NET_CLICK, WIFI_SAVED_CONNECT, WIFI_SAVED_FORGET, WIFI_PASS_OK, WIFI_PASS_CANCEL,
     BT_TOGGLE, BT_REFRESH, BT_PAIR_CLICK, BT_PAN_TOGGLE,
     // v4.1: campo dedicado de senha/PIN na tela de bloqueio

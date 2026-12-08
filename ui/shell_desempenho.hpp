@@ -31,7 +31,7 @@ inline void cfg_serialize(const intelpm::Config& c, kbuf& b) {
     char l[64];
     auto kv = [&](const char* k, int64_t v) { kstd::strcpy_safe(l, k, sizeof l); kstd::strcat_safe(l, "=", sizeof l); kstd::cat_i64(l, v, sizeof l); kstd::strcat_safe(l, "\n", sizeof l); b.append(l, kstd::strlen(l)); };
     const char* h = "GIRAOS-DESEMPENHO 1\n"; b.append(h, kstd::strlen(h));
-    kv("ativo", c.enabled); kv("bd_prochot_off", c.bd_prochot_off); kv("modulacao_off", c.clock_mod_off);
+    kv("ativo", c.enabled); kv("auto", c.auto_boot); kv("bd_prochot_off", c.bd_prochot_off); kv("modulacao_off", c.clock_mod_off);
     kv("turbo", c.turbo_on); kv("pl1_dw", static_cast<int64_t>(c.pl1_w * 10 + 0.5)); kv("pl2_dw", static_cast<int64_t>(c.pl2_w * 10 + 0.5));
     kv("margem_c", c.guard_margin_c); kv("carregador_w", c.adapter_w);
 }
@@ -51,6 +51,7 @@ inline bool cfg_parse(const char* s, size_t n, intelpm::Config& c) {
             while (*v >= '0' && *v <= '9') { x = x * 10 + (*v - '0'); if (x > 100000) break; ++v; }
             if (neg) x = -x;
             if (kstd::streq(line, "ativo")) o.enabled = x != 0;
+            else if (kstd::streq(line, "auto")) o.auto_boot = x != 0;
             else if (kstd::streq(line, "bd_prochot_off")) o.bd_prochot_off = x != 0;
             else if (kstd::streq(line, "modulacao_off")) o.clock_mod_off = x != 0;
             else if (kstd::streq(line, "turbo")) o.turbo_on = x != 0;
@@ -81,6 +82,11 @@ inline bool cfg_save(OmniFS& fs, const intelpm::Config& c, const BootInfo* info)
     return ok;
 }
 
+// P2-11 (definidas abaixo, declaradas aqui porque status() as usa): inibicao do automatico
+// em memoria para a sessao, quando o cfg_save falha.
+inline bool& session_inhibit();
+inline bool& session_inhibit_unsaved();
+
 // ---------- estado ----------
 inline void status(const LineSink& out) {
     intelpm::Manager& m = intelpm::manager();
@@ -93,7 +99,7 @@ inline void status(const LineSink& out) {
     kstd::strcpy_safe(l, "CPU Intel ", sizeof l); kstd::strcat_safe(l, m.cpu().gen, sizeof l);
     kstd::strcat_safe(l, " (modelo 0x", sizeof l); cat_hex(l, m.cpu().model, 2, sizeof l); kstd::strcat_safe(l, "), TjMax ", sizeof l);
     kstd::cat_i64(l, s.tjmax, sizeof l); kstd::strcat_safe(l, " C", sizeof l); out.out(l);
-    kstd::strcpy_safe(l, "Temperatura: nucleo ", sizeof l); kstd::cat_i64(l, s.temp_c, sizeof l);
+    kstd::strcpy_safe(l, "Temperatura: nucleo 0 ", sizeof l); kstd::cat_i64(l, s.temp_c, sizeof l);
     kstd::strcat_safe(l, " C, pacote ", sizeof l); kstd::cat_i64(l, s.pkg_temp_c, sizeof l); kstd::strcat_safe(l, " C", sizeof l);
     out.out(l, s.temp_c >= s.tjmax - 10 ? 2 : 0);
     kstd::strcpy_safe(l, "Frequencia: razao atual ", sizeof l); kstd::cat_u64(l, s.ratio_now, sizeof l);
@@ -101,12 +107,16 @@ inline void status(const LineSink& out) {
     kstd::cat_u64(l, s.ratio_base * 100ull, sizeof l); kstd::strcat_safe(l, " MHz, minima ", sizeof l); kstd::cat_u64(l, s.ratio_min * 100ull, sizeof l);
     kstd::strcat_safe(l, " MHz", sizeof l);
     if (s.freq_eff_mhz > 0) { kstd::strcat_safe(l, ", efetiva ", sizeof l); kstd::cat_u64(l, static_cast<uint64_t>(s.freq_eff_mhz), sizeof l); kstd::strcat_safe(l, " MHz", sizeof l); }
+    if (s.c0_pct >= 0) { kstd::strcat_safe(l, ", C0% ", sizeof l); kstd::cat_u64(l, static_cast<uint64_t>(s.c0_pct + 0.5), sizeof l); }
+    kstd::strcat_safe(l, " (FID ", sizeof l); kstd::cat_u64(l, s.ratio_now, sizeof l); kstd::strcat_safe(l, ")", sizeof l);
     const bool stuck = s.ratio_base && s.ratio_now && s.ratio_now <= s.ratio_min + 1 && s.prochot_now;
     out.out(l, stuck ? 2 : 0);
     kstd::strcpy_safe(l, "BD PROCHOT: ", sizeof l); kstd::strcat_safe(l, s.bd_prochot ? "LIGADO (a CPU obedece o sinal externo do EC)" : "desligado (sinal externo ignorado)", sizeof l);
     kstd::strcat_safe(l, "; PROCHOT agora: ", sizeof l); kstd::strcat_safe(l, s.prochot_now ? "ATIVO" : "inativo", sizeof l);
     out.out(l, s.bd_prochot && s.prochot_now ? 2 : 1);
     kstd::strcpy_safe(l, "Modulacao de clock: ", sizeof l); kstd::strcat_safe(l, s.clock_mod ? "LIGADA" : "desligada", sizeof l);
+    if (s.clock_mod) { kstd::strcat_safe(l, " (Mod ", sizeof l); kstd::cat_i64(l, s.clock_mod_pct, sizeof l); kstd::strcat_safe(l, "%)", sizeof l); }
+    else kstd::strcat_safe(l, " (Mod 100%)", sizeof l);
     kstd::strcat_safe(l, "; turbo: ", sizeof l); kstd::strcat_safe(l, s.turbo_disabled ? "BLOQUEADO" : "liberado", sizeof l); out.out(l, s.clock_mod || s.turbo_disabled ? 2 : 0);
     if (s.rapl.ok) {
         kstd::strcpy_safe(l, "RAPL: TDP ", sizeof l); cat_w(l, s.rapl.tdp_w, sizeof l); kstd::strcat_safe(l, " W, PL1 ", sizeof l); cat_w(l, s.rapl.pl1_w, sizeof l);
@@ -130,6 +140,16 @@ inline void status(const LineSink& out) {
     kstd::strcat_safe(l, m.active() ? "ATIVO, vigia termico ligado (restaura em TjMax-" : "inativo (valores do firmware)", sizeof l);
     if (m.active()) { kstd::cat_i64(l, m.config().guard_margin_c, sizeof l); kstd::strcat_safe(l, " C)", sizeof l); }
     out.out(l, m.active() ? 1 : 0);
+    // P1-5: contador de "ultima guarda" visivel. Sem desktop nao ha guarda por software
+    // garantida (o cao-de-guarda roda no laco ocioso do kernel; sem nucleo ocioso, so o TCC).
+    if (m.active()) {
+        const int64_t age = m.last_guard_age_ms();
+        kstd::strcpy_safe(l, "Ultima guarda termica: ", sizeof l);
+        if (age >= 0) { kstd::strcat_safe(l, "ha ", sizeof l); kstd::cat_i64(l, age, sizeof l); kstd::strcat_safe(l, " ms (cao-de-guarda restaura se > 2 s sem guarda)", sizeof l); }
+        else kstd::strcat_safe(l, "ainda nao rodada nesta sessao", sizeof l);
+        out.out(l, age > 2000 ? 2 : 0);
+    }
+    if (session_inhibit_unsaved()) out.out("AVISO: o automatico foi desligado nesta sessao, mas a inibicao NAO foi salva em /disco/config/desempenho.cfg (vale so ate o desligamento).", 2);
     if (m.last_event()[0]) { kstd::strcpy_safe(l, "Ultimo evento: ", sizeof l); kstd::strcat_safe(l, m.last_event(), sizeof l); out.out(l, m.guard_tripped() ? 2 : 0); }
     if (stuck && !m.active())
         out.out("Diagnostico: CPU presa na frequencia minima por PROCHOT externo — tipico de carregador Dell nao identificado. Use: desempenho ligar", 2);
@@ -137,12 +157,12 @@ inline void status(const LineSink& out) {
 
 inline void help(const LineSink& out) {
     out.out("desempenho                     estado (frequencia, temperatura, PROCHOT, PL1/PL2, motivos)");
-    out.out("desempenho ligar               desliga BD PROCHOT e modulacao, libera turbo; vigia termico ativo");
-    out.out("desempenho desligar|restaurar  volta exatamente aos valores do firmware");
+    out.out("desempenho ligar               desliga BD PROCHOT e modulacao, libera turbo; vigia termico ativo; passa a aplicar em todo boot");
+    out.out("desempenho desligar|restaurar  volta exatamente aos valores do firmware e inibe o automatico ate `desempenho boot on`");
     out.out("desempenho prochot on|off      so o BD PROCHOT");
     out.out("desempenho pl1 <W> | pl2 <W>   limites de potencia (0 = firmware); limitados pela fisica");
     out.out("desempenho carregador <W>      potencia real do carregador (protege PL2: W x 0,85 - 10)");
-    out.out("desempenho boot on|off         aplicar automaticamente ao iniciar (salvo em /disco/config)");
+    out.out("desempenho boot on|off         aplicar automaticamente ao iniciar (salvo em /disco/config); `boot off` tambem inibe o automatico do 5558");
     out.out("desempenho margem <C>          margem do vigia termico (2..30, padrao 5)");
     out.out("Nao faz a bateria carregar: isso e decidido pelo EC da Dell (ver tools/dell_adaptador_id).", 2);
 }
@@ -154,13 +174,56 @@ inline int parse_int(const char* s, int def) {
     return any && !*s ? v : def;
 }
 
+// Decisao pura do automatico (A1, testavel): o auto so dispara no Inspiron 5558, quando o
+// diagnostico diz que o EC esta limitando a CPU, e nunca quando o usuario inibiu (auto=0).
+inline bool auto_wanted(bool has_cfg, bool cfg_enabled, bool auto_boot, bool is_5558, bool suspected) {
+    if (has_cfg && cfg_enabled) return false;   // caminho do cfg salvo, nao do auto
+    if (has_cfg && !auto_boot) return false;    // `desempenho boot off` inibe o automatico
+    return is_5558 && suspected;
+}
+
+// P2-9: porta de identidade ancorada — fabricante Dell (SMBIOS tipo 1) + produto exato
+// "Inspiron 5558". Uma substring solta "5558" nao basta.
+inline bool is_inspiron_5558(const BootInfo* info) {
+    if (!info) return false;
+    return kstd::contains(info->smbios_maker, "Dell") && kstd::contains(info->smbios_product, "Inspiron 5558");
+}
+
+// P2-11: inibicao do automatico em memoria para a sessao. Se o cfg_save falhar (volume
+// so-leitura), o opt-out do usuario continua valendo ate o desligamento, e o status avisa.
+inline bool& session_inhibit() { static bool v = false; return v; }
+inline bool& session_inhibit_unsaved() { static bool v = false; return v; }
+
 // Aplica a configuracao salva (chamado uma vez no boot). Devolve true se aplicou.
-inline bool apply_saved(OmniFS& fs, const LineSink& out) {
+// A1 — sem cfg, ou com ativo=0 e auto permitido, no Inspiron 5558 com ec_throttle_suspected:
+// aplica EM MEMORIA (sem gravar cfg — deteccao nao vira persistencia silenciosa) e registra
+// no serial. `desempenho boot off` (auto=0) inibe o automatico; `desempenho desligar` tambem.
+inline bool apply_saved(OmniFS& fs, const LineSink& out, const BootInfo* info = nullptr) {
+    if (session_inhibit()) return false;   // P2-11: inibicao em memoria vale mesmo sem cfg
     intelpm::Config c{};
-    if (!cfg_load(fs, c) || !c.enabled) return false;
+    const bool has_cfg = cfg_load(fs, c);
+    if (has_cfg && c.enabled) {
+        char msg[200] = "";
+        const bool ok = intelpm::manager().configure(c, msg, sizeof msg);
+        char l[240]; kstd::strcpy_safe(l, "[desempenho] boot: ", sizeof l); kstd::strcat_safe(l, msg, sizeof l);
+        out.out(l, ok ? 1 : 3);
+        return ok;
+    }
+    const bool is_5558 = is_inspiron_5558(info);
+    const bool suspected = intelpm::manager().cpu().supported &&
+                           intelpm::manager().diagnose_bd_prochot().ec_throttle_suspected;
+    if (!auto_wanted(has_cfg, has_cfg && c.enabled, c.auto_boot, is_5558, suspected)) return false;
+    intelpm::Config a{};
+    a.enabled = true; a.bd_prochot_off = true; a.clock_mod_off = true; a.turbo_on = true;
+    a.guard_margin_c = has_cfg ? c.guard_margin_c : 5;
+    a.adapter_w = has_cfg ? c.adapter_w : 0;
     char msg[200] = "";
-    const bool ok = intelpm::manager().configure(c, msg, sizeof msg);
-    char l[240]; kstd::strcpy_safe(l, "[desempenho] boot: ", sizeof l); kstd::strcat_safe(l, msg, sizeof l);
+    const bool ok = intelpm::manager().configure(a, msg, sizeof msg);
+    char l[240]; kstd::strcpy_safe(l, "[desempenho] auto: EC limitando a CPU no ", sizeof l);
+    if (info) { kstd::strcat_safe(l, info->smbios_maker, sizeof l); kstd::strcat_safe(l, " ", sizeof l); kstd::strcat_safe(l, info->smbios_product, sizeof l); }
+    kstd::strcat_safe(l, "; ", sizeof l);
+    kstd::strcat_safe(l, msg, sizeof l);
+    kstd::strcat_safe(l, " (em memoria; `desempenho boot off` inibe, `desempenho desligar` restaura)", sizeof l);
     out.out(l, ok ? 1 : 3);
     return ok;
 }
@@ -174,7 +237,8 @@ inline void cmd(int argc, char** argv, OmniFS* fs, const BootInfo* info, const L
     const char* sub = argv[1];
     const char* arg = argc >= 3 ? argv[2] : "";
     bool apply = false, restore = false;
-    if (shelldrv::arg_is(sub, "ligar") || shelldrv::arg_is(sub, "on")) { c.bd_prochot_off = true; c.clock_mod_off = true; c.turbo_on = true; apply = true; }
+    // A2 — `desempenho ligar` passa a implicar boot: quem liga quer o desbloqueio em todo boot.
+    if (shelldrv::arg_is(sub, "ligar") || shelldrv::arg_is(sub, "on")) { c.bd_prochot_off = true; c.clock_mod_off = true; c.turbo_on = true; c.enabled = true; c.auto_boot = true; apply = true; }
     else if (shelldrv::arg_is(sub, "desligar") || shelldrv::arg_is(sub, "restaurar") || shelldrv::arg_is(sub, "off")) { restore = true; }
     else if (shelldrv::arg_is(sub, "prochot")) {
         if (shelldrv::arg_is(arg, "off")) { c.bd_prochot_off = true; apply = true; }
@@ -194,8 +258,8 @@ inline void cmd(int argc, char** argv, OmniFS* fs, const BootInfo* info, const L
         if (g < 2 || g > 30) { out.out("uso: desempenho margem <2..30>", 2); return; }
         c.guard_margin_c = g; apply = m.active();
     } else if (shelldrv::arg_is(sub, "boot")) {
-        if (shelldrv::arg_is(arg, "on")) c.enabled = true;
-        else if (shelldrv::arg_is(arg, "off")) c.enabled = false;
+        if (shelldrv::arg_is(arg, "on")) { c.enabled = true; c.auto_boot = true; }
+        else if (shelldrv::arg_is(arg, "off")) { c.enabled = false; c.auto_boot = false; }
         else { out.out("uso: desempenho boot on|off", 2); return; }
     } else { help(out); return; }
 
@@ -211,10 +275,18 @@ inline void cmd(int argc, char** argv, OmniFS* fs, const BootInfo* info, const L
         if (c.adapter_w == 0) out.out("Dica: informe a potencia do carregador (desempenho carregador 65) para limitar o PL2 com seguranca.", 0);
     }
     if (fs) {
-        if (restore) c.enabled = false;
+        // `desligar`/`restaurar` e uma decisao explicita do usuario: inibe tambem o automatico
+        // ate um `desempenho boot on` (senao o auto desfaria o restore no proximo boot).
+        // P2-11: a inibicao vale em memoria mesmo que o cfg_save falhe.
+        if (restore) { c.enabled = false; c.auto_boot = false; session_inhibit() = true; }
+        else if (shelldrv::arg_is(sub, "boot")) session_inhibit() = !c.auto_boot;
+        else if (shelldrv::arg_is(sub, "ligar") || shelldrv::arg_is(sub, "on")) session_inhibit() = false;
         const bool saved = cfg_save(*fs, c, info);
+        if (!saved) session_inhibit_unsaved() = true;
         out.out(saved ? (c.enabled ? "Configuracao salva; sera aplicada em todo boot." : "Configuracao salva (nao aplica no boot; use: desempenho boot on).")
-                      : "AVISO: nao foi possivel salvar /disco/config/desempenho.cfg", saved ? 0 : 2);
+                      : "AVISO: nao foi possivel salvar /disco/config/desempenho.cfg (a inibicao do automatico vale so nesta sessao)", saved ? 0 : 2);
+    } else if (restore || (shelldrv::arg_is(sub, "boot") && shelldrv::arg_is(arg, "off"))) {
+        session_inhibit() = true; session_inhibit_unsaved() = true;   // sem fs nao ha onde persistir
     }
 }
 

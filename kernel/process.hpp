@@ -525,6 +525,64 @@ public:
         return find_by_pid_locked(pid);
     }
 
+    // [P-RING3-1, correcao P2-5] Dados de lancamento sob o lock da tabela —
+    // substitui o get() test-only no caminho de producao do lancador.
+    // Devolve entry/stack/guard/raiz do espaco do processo, sem expor o
+    // ponteiro do slot (que o lancador nao deve dereferenciar sem lock).
+    struct LaunchInfo {
+        uint32_t  pid = 0;
+        uint16_t  asid = 0;
+        vmm::Arch arch = vmm::Arch::X86_64;
+        uint64_t  user_entry = 0;
+        uint64_t  user_stack_top = 0;
+        uint64_t  user_stack_guard = 0;
+        uint64_t  root_phys = 0;
+    };
+
+    bool get_launch_info(uint32_t pid, LaunchInfo& out) const noexcept {
+        gira::IrqSpinGuard guard(lock_);
+        const Process* p = find_by_pid_locked(pid);
+        if (p == nullptr) {
+            return false;
+        }
+        out.pid              = p->pid;
+        out.asid             = p->asid;
+        out.arch             = p->arch;
+        out.user_entry       = p->user_entry;
+        out.user_stack_top   = p->user_stack_top;
+        out.user_stack_guard = p->user_stack_guard;
+        out.root_phys        = p->vmm.root_phys();
+        return true;
+    }
+
+    // [P-RING3-1, correcao P1-3/P2-4] Marca o processo como morto por falta
+    // (watchdog, sysret invalido) sem precisar fabricar um FaultContext.
+    // Nao toca em processo ja EXITED/KILLED. Devolve false se nao havia
+    // processo ou se ele ja estava terminado.
+    bool mark_killed(uint32_t pid, pf::FaultReason reason) noexcept {
+        gira::IrqSpinGuard guard(lock_);
+        Process* p = find_by_pid_locked(pid);
+        if (p == nullptr || p->state == State::EXITED || p->state == State::KILLED) {
+            return false;
+        }
+        p->state       = State::KILLED;
+        p->kill_reason = reason;
+        return true;
+    }
+
+    // [P-RING3-1, correcao P0-1] Enumera as folhas do espaco do processo
+    // (va, paddr, perms, pte bruto) para o espelho na raiz do kernel.
+    // Devolve o numero de folhas visitadas (0 se o pid nao existe).
+    template <typename Fn>
+    size_t for_each_process_page(uint32_t pid, Fn&& fn) const noexcept {
+        gira::IrqSpinGuard guard(lock_);
+        const Process* p = find_by_pid_locked(pid);
+        if (p == nullptr) {
+            return 0u;
+        }
+        return p->vmm.for_each_leaf(fn);
+    }
+
     size_t active_count() const noexcept {
         gira::IrqSpinGuard guard(lock_);
         size_t count = 0u;

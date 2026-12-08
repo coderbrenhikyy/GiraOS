@@ -101,6 +101,35 @@ inline constexpr bool is_safe_sysret_rip(uint64_t rip) noexcept {
     return user_access::is_canonical_user_addr(rip);
 }
 
+// RFLAGS minimo seguro para o usuario: bit 1 (sempre 1) + IF. Definido
+// antes de sanitize_sysret_rflags (usado por ela e por sanitize_user_rflags).
+// RFLAGS minimo seguro para o usuario: bit 1 (sempre 1) + IF. Definido
+// antes de sanitize_sysret_rflags (usado por ela e por sanitize_user_rflags).
+inline constexpr uint64_t USER_RFLAGS_SAFE = 0x202ULL;
+
+// Sanitiza o RFLAGS que o SYSRET vai carregar de R11 (P2-1 seg): o
+// processo pode setar TF via POPF em Ring 3 e voltar do sysretq com
+// TF=1 -> #DB imediata (auto-DoS). Zera TF/RF/VM/AC/NT/IOPL/VIF/VIP e os
+// reservados altos; forca IF=1 e o bit 1. Os flags de condicao (CF/PF/AF/
+// ZF/SF/OF/DF) passam intactos — sao estado legitimo do usuario.
+inline constexpr uint64_t sanitize_sysret_rflags(uint64_t rflags) noexcept {
+    constexpr uint64_t FORBIDDEN = (1ULL << 8)    // TF
+                                 | (3ULL << 12)   // IOPL
+                                 | (1ULL << 14)   // NT
+                                 | (1ULL << 16)   // RF
+                                 | (1ULL << 17)   // VM
+                                 | (1ULL << 18)   // AC
+                                 | (1ULL << 19)   // VIF
+                                 | (1ULL << 20)   // VIP
+                                 | (~0ULL << 22); // reservados altos
+    return (rflags & ~FORBIDDEN) | USER_RFLAGS_SAFE;
+}
+
+static_assert((sanitize_sysret_rflags(~0ULL) & ((1ULL << 8) | (1ULL << 17) | (1ULL << 18))) == 0ULL,
+              "sysret nao devolve TF/VM/AC ao usuario");
+static_assert((sanitize_sysret_rflags(0ULL) & USER_RFLAGS_SAFE) == USER_RFLAGS_SAFE,
+              "sysret sempre volta com IF=1 e bit 1");
+
 // ------------------------------------------------------------------ 3. IretFrame e RFLAGS seguros
 struct IretFrame {
     uint64_t rip;
@@ -111,9 +140,6 @@ struct IretFrame {
 };
 
 static_assert(sizeof(IretFrame) == 40u, "layout de pilha iretq 64-bit");
-
-// IF=1 (bit 9), bit 1 reservado=1, IOPL=0, NT=0, TF=0.
-inline constexpr uint64_t USER_RFLAGS_SAFE = 0x202ULL;
 
 // Sanitiza RFLAGS de usuario: forca IF=1 e bit1=1; zera TF, IOPL, NT, RF, VM, VIF, VIP e bits reservados.
 inline constexpr uint64_t sanitize_user_rflags(uint64_t rflags) noexcept {
@@ -196,12 +222,37 @@ inline void setup_syscall_msrs(uint64_t lstar_handler) noexcept {
     const uint64_t rsp    = frame.rsp;
     const uint64_t ss     = frame.ss;
 
-    // Interrupcoes desligadas antes de swapgs para evitar IRQ em Ring 0 com GS de usuario.
+    // [P0-1 seg, desenho B'] `cr3_phys` e o CR3 DO KERNEL (raiz unica com
+    // as paginas do usuario espelhadas, U/S=1 — ver kernel/ring3_launch.hpp).
+    // O CR3 carregado e o do kernel (o lancador ja roda nele): a carga e
+    // semanticamente um no-op e serve como flush de TLB para as paginas
+    // espelhadas. Na versao anterior o `mov cr3` vinha antes dos `pushq`
+    // e carregava o CR3 do usuario — que nao tinha nenhum mapeamento do
+    // kernel — e o primeiro push ja dava #PF -> #DF -> triple fault. Aqui
+    // nao existe janela sem pilha: interrupcoes desligadas antes, CR3 do
+    // kernel valido o tempo todo, quadro construido nele.
+    // [P2-8 seg] Os XMM sao zerados: o processo herda o estado FP do
+    // lancador se nao forem limpos (vazamento kernel -> usuario).
+    // Dois blocos asm separados (volatile = ordem garantida): o primeiro
+    // carrega o CR3 e constroi o quadro, consumindo os operandos de
+    // entrada; o segundo zera os registradores e faz o iretq. Separar e
+    // necessario porque o segundo bloco zera TODOS os GPRs/XMM — se fosse
+    // um bloco so, o compilador poderia guardar um operando de entrada num
+    // registrador que o proprio bloco zera antes de usar.
+    // O CR3 e carregado AQUI, antes dos pushes: o CR3 carregado e o DO
+    // KERNEL (desenho B' — o lancador passa o CR3 do kernel como `root`),
+    // logo as pushes acontecem com um CR3 que contem o kernel e nao ha a
+    // janela do P0-1 (que era carregar o CR3 DO USUARIO antes dos pushes).
+    // Carregar aqui tambem resolve a alocacao do segundo bloco: ele nao
+    // tem mais operandos de entrada, entao o GCC nao precisa de um
+    // registrador livre para %[cr3] enquanto todos os GPRs sao clobbers
+    // ("'asm' operand has impossible constraints" se houver input "r").
     asm volatile(
         "cli\n\t"
-        "testq %[cr3], %[cr3]\n\t"
+        "movq %[cr3], %%rax\n\t"
+        "testq %%rax, %%rax\n\t"
         "jz 1f\n\t"
-        "movq %[cr3], %%cr3\n\t"
+        "movq %%rax, %%cr3\n\t"
         "1:\n\t"
         "movq %[ss], %%rax\n\t"
         "movw %%ax, %%ds\n\t"
@@ -211,6 +262,25 @@ inline void setup_syscall_msrs(uint64_t lstar_handler) noexcept {
         "pushq %[rflags]\n\t"
         "pushq %[cs]\n\t"
         "pushq %[rip]\n\t"
+        :
+        : [cr3]    "r"(cr3_phys),
+          [ss]     "r"(ss),
+          [rsp]    "r"(rsp),
+          [rflags] "r"(rflags),
+          [cs]     "r"(cs),
+          [rip]    "r"(rip)
+        : "rax", "memory"
+    );
+    // Segundo bloco: zera os registradores e faz o iretq. Sem operandos
+    // de entrada (o CR3 ja foi carregado no primeiro bloco).
+    // [CORRECAO] "rbp" NAO esta na lista de clobbers: o GCC/Clang proibe
+    // declarar o frame pointer como clobber ("bp cannot be used in 'asm'")
+    // e a compilacao bare-metal real de kernel/main.cpp falhava por isso
+    // (o -fsyntax-only do lint NAO pega o erro; so o -c real pega). O
+    // `xorl %%ebp, %%ebp` no texto continua (como no Passo 5) e e seguro:
+    // o bloco nao retorna (iretq + __builtin_unreachable), entao nada
+    // apos ele observa o rbp.
+    asm volatile(
         "xorl %%eax, %%eax\n\t"
         "xorl %%ebx, %%ebx\n\t"
         "xorl %%ecx, %%ecx\n\t"
@@ -226,16 +296,31 @@ inline void setup_syscall_msrs(uint64_t lstar_handler) noexcept {
         "xorq %%r13, %%r13\n\t"
         "xorq %%r14, %%r14\n\t"
         "xorq %%r15, %%r15\n\t"
+        "xorps %%xmm0, %%xmm0\n\t"
+        "xorps %%xmm1, %%xmm1\n\t"
+        "xorps %%xmm2, %%xmm2\n\t"
+        "xorps %%xmm3, %%xmm3\n\t"
+        "xorps %%xmm4, %%xmm4\n\t"
+        "xorps %%xmm5, %%xmm5\n\t"
+        "xorps %%xmm6, %%xmm6\n\t"
+        "xorps %%xmm7, %%xmm7\n\t"
+        "xorps %%xmm8, %%xmm8\n\t"
+        "xorps %%xmm9, %%xmm9\n\t"
+        "xorps %%xmm10, %%xmm10\n\t"
+        "xorps %%xmm11, %%xmm11\n\t"
+        "xorps %%xmm12, %%xmm12\n\t"
+        "xorps %%xmm13, %%xmm13\n\t"
+        "xorps %%xmm14, %%xmm14\n\t"
+        "xorps %%xmm15, %%xmm15\n\t"
         "swapgs\n\t"
         "iretq\n\t"
         :
-        : [cr3]    "r"(cr3_phys),
-          [ss]     "r"(ss),
-          [rsp]    "r"(rsp),
-          [rflags] "r"(rflags),
-          [cs]     "r"(cs),
-          [rip]    "r"(rip)
-        : "rax", "memory"
+        :
+        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+          "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+          "memory"
     );
     __builtin_unreachable();
 }
@@ -371,6 +456,77 @@ inline size_t build_minimal_x86_elf64(uint8_t* out_buf, size_t out_cap) noexcept
 
     return MINIMAL_ELF_TOTAL_SIZE;
 }
+
+// ------------------------------------------------------------------ Espelho Ring 3: slots da PTE anterior (P1-1 seg)
+// O espelho (gira_ring3_mirror_page, kernel_x86.cpp) sobrescreve a entrada
+// do leaf na raiz do kernel. Numa VA identidade, essa entrada ERA o
+// mapeamento identidade original — e o desespelho antigo a zerava
+// (*leaf = 0ULL), destruindo-o. Cada pagina espelhada guarda aqui a PTE
+// anterior, e o desespelho a restaura em vez de zerar.
+//   - save(va, pte): guarda a PTE anterior da VA; se a VA ja tem slot,
+//     mantem o PRIMEIRO valor guardado (um segundo espelho da mesma VA nao
+//     pode sobrescrever o original); sem slot livre, falha fechada (false)
+//     e o espelho nao acontece.
+//   - restore(va, &pte): devolve a PTE guardada e libera o slot; sem slot
+//     (a VA nunca foi espelhada por nos), falha (false) e NAO toca em nada
+//     — o chamador nao deve zerar o leaf nesse caso.
+// Logica pura, sem asm nem estado global: o gate host a prova direto
+// (check 17). Capacidade: o processo minimo espelha 6 paginas (2 ELF +
+// 4 pilha); 16 da folga e falha fechada se um processo futuro precisar de
+// mais (o lancador falha visivelmente, boot segue). Chamada so pela thread
+// lancadora (espelho no launch, desespelho na volta/MIRROR_FAILED): sem lock.
+struct Ring3MirrorSlot {
+    uint64_t va = 0;
+    uint64_t saved_pte = 0;
+    bool used = false;
+};
+
+inline constexpr size_t kRing3MirrorSlots = 16;
+
+struct Ring3MirrorSlots {
+    Ring3MirrorSlot slots[kRing3MirrorSlots]{};
+
+    bool save(uint64_t va, uint64_t pte) noexcept {
+        for (size_t i = 0; i < kRing3MirrorSlots; ++i) {
+            if (slots[i].used && slots[i].va == va) {
+                return true;  // ja guardada: mantem o original.
+            }
+        }
+        for (size_t i = 0; i < kRing3MirrorSlots; ++i) {
+            if (!slots[i].used) {
+                slots[i].va = va;
+                slots[i].saved_pte = pte;
+                slots[i].used = true;
+                return true;
+            }
+        }
+        return false;  // sem slot livre: falha fechada.
+    }
+
+    bool restore(uint64_t va, uint64_t* out_pte) noexcept {
+        if (out_pte == nullptr) {
+            return false;
+        }
+        for (size_t i = 0; i < kRing3MirrorSlots; ++i) {
+            if (slots[i].used && slots[i].va == va) {
+                *out_pte = slots[i].saved_pte;
+                slots[i] = Ring3MirrorSlot{};
+                return true;
+            }
+        }
+        return false;  // sem slot: a VA nunca foi espelhada por nos.
+    }
+
+    size_t used_count() const noexcept {
+        size_t n = 0;
+        for (size_t i = 0; i < kRing3MirrorSlots; ++i) {
+            if (slots[i].used) {
+                ++n;
+            }
+        }
+        return n;
+    }
+};
 
 } // namespace ring3_x86
 

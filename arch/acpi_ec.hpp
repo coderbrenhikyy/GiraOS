@@ -14,9 +14,10 @@
 // Gerando o relatorio com e sem o carregador ligado, a diferenca entre os dois dumps mostra
 // quais bytes do EC representam "adaptador presente", "adaptador identificado" e "carga".
 //
-// v3.0: `write_byte`/`rmw_byte` existem SOMENTE para arch/ec_charge.hpp, que so as chama
-// para offsets de uma LISTA DE PERMISSAO, com mascara, leitura de conferencia e reversao.
-// Nenhum outro modulo deve escrever no EC. Tensao de carga nunca e tocada (ver ec_charge.hpp).
+// v3.0: `write_byte` existe SOMENTE para `rmw_byte` (abaixo), que so a chama para offsets de
+// uma LISTA DE PERMISSAO, com mascara, leitura de conferencia e reversao. Nenhum outro modulo
+// deve escrever no EC — nem direto, nem via write_byte. Tensao de carga nunca e tocada
+// (ver ec_charge.hpp).
 #include <stdint.h>
 #include <stddef.h>
 
@@ -194,6 +195,34 @@ inline bool write_byte(const Ports& p, uint8_t addr, uint8_t val, uint32_t spins
     if (!wait_ibf_clear()) return false;
     o.outb(p.data, val);
     return wait_ibf_clear();
+}
+
+// Leitura-mascara-escrita no EC com LISTA DE PERMISSAO (unico caminho de escrita no EC):
+// so 0x07 mascara 0xE0 (habilitacao de carga) e 0x3B mascara 0x01. Qualquer outro endereco ou
+// mascara e recusado sem escrever. Todo escritor de carga (ec_charge, dell_safe_charge) DEVE
+// passar por aqui — nunca chamar write_byte() direto. A escrita e conferida por releitura.
+//
+// P2-4 (limite documentado, inerente ao protocolo ACPI): o rmw_byte NAO e atomico contra o
+// proprio firmware do EC. O ec_lock() serializa apenas os nossos nucleos; entre o nosso
+// read_byte e o write_byte, o firmware do EC pode mudar bits FORA da mascara no mesmo byte
+// (0x07 tem 5 bits de semantica desconhecida fora de 0xE0) e o nosso write_byte (byte inteiro)
+// os reverte. Janela pequena, risco residual inerente ao protocolo — sem solucao por software
+// (o EC nao oferece escrita por bit). O que fazemos: apos escrever, relemos e conferimos os
+// bits da mascara (falha se divergirem) e contamos divergencias FORA da mascara em
+// rmw_outside_mask_divergences() para o diagnostico denunciar o fenomeno no hardware real.
+inline int& rmw_divergence_count() { static int n = 0; return n; }
+inline int rmw_outside_mask_divergences() { return rmw_divergence_count(); }
+inline bool rmw_byte(const Ports& p, uint8_t addr, uint8_t mask, uint8_t val) {
+    if (!((addr == 0x07 && mask == 0xE0) || (addr == 0x3B && mask == 0x01))) return false;
+    uint8_t cur = 0;
+    if (!read_byte(p, addr, cur)) return false;
+    const uint8_t next = static_cast<uint8_t>((cur & ~mask) | (val & mask));
+    if (next == cur) return true;
+    if (!write_byte(p, addr, next)) return false;
+    uint8_t back = 0;
+    if (!read_byte(p, addr, back)) return false;
+    if ((back & static_cast<uint8_t>(~mask)) != (cur & static_cast<uint8_t>(~mask))) ++rmw_divergence_count();
+    return (back & mask) == (val & mask);
 }
 
 struct Dump { bool ok = false; int read_ok = 0; uint8_t ram[256]{}; uint8_t status = 0xFF; };

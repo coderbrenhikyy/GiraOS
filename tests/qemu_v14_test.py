@@ -128,7 +128,11 @@ def run_x64_e1000_and_drivers():
         # ~385 s. Com 300 o harness matava a run antes do roteiro terminar.
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
         print(r.stdout[-1200:])
-        log = open(os.path.join(out, "x86_64_serial.log"), errors="replace").read().replace("\r", "")
+        # [P-RING3-1 Passo 5] Guarda de existencia do log (mesmo padrao do
+        # v15/v17): se o QEMU morrer antes de criar o log, o teste reporta
+        # FALHA limpa em vez de morrer com FileNotFoundError.
+        log_path = os.path.join(out, "x86_64_serial.log")
+        log = _gira_read(log_path, errors="replace").replace("\r", "") if os.path.exists(log_path) else ""
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -27,6 +27,7 @@
 #include "../net/wifi_detect.hpp"
 #include "../net/bt_detect.hpp"
 #include "../net/wifi_bt_combo.hpp"
+#include "app_wifi.hpp"
 
 namespace connectui {
 
@@ -106,6 +107,28 @@ inline TabModel wifi_tab(const wifidet::Device& d, int networks_found, int conne
         t.add("Aviso", "firmware OK, sem driver de radio 802.11", 2);
     if (networks_found >= 0) t.add_u64("Redes encontradas", static_cast<uint64_t>(networks_found), "", 0);
     t.add("Conexao", connected ? "conectado (WPA2)" : "nao conectado", connected ? 1 : 0, "C_WIFI_SCAN");
+    return t;
+}
+
+// ---- Aba Wi-Fi com lista de redes (frente Wi-Fi/Bluetooth, 2026-12-08)
+// Reaproveita wifi_tab() para as linhas do dispositivo e acrescenta uma
+// linha por rede disponivel (SSID, sinal, cadeado, conectada marcada),
+// a partir do modelo real appwifi::WifiApp — nunca lista inventada.
+// Sem radio ou sem redes, a linha diz o motivo honesto (ver
+// WifiApp::empty_message()). O TabModel tem 16 linhas: com as ~6 do
+// dispositivo, cabem ate 10 redes; o restante fica para o flyout.
+inline TabModel wifi_tab_with_networks(const wifidet::Device& d, const appwifi::WifiApp& app) {
+    TabModel t = wifi_tab(d, -1, app.connected() ? 1 : 0);
+    if (app.empty_state() != appwifi::EmptyState::OK) {
+        t.add("Redes", app.empty_message(), 2);
+        return t;
+    }
+    for (size_t i = 0; i < app.row_count(); ++i) {
+        const appwifi::NetRow& r = app.rows()[i];
+        char detail[128]{};
+        appwifi::row_detail(r, detail, sizeof(detail));
+        t.add(r.ssid, detail, r.connected ? 1 : (r.security == wifi_qca95xx::Security::OPEN ? 2 : 0));
+    }
     return t;
 }
 

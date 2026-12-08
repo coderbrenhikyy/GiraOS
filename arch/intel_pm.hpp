@@ -30,7 +30,10 @@
 // Seguranca: so liga em CPU Intel familia 6 de modelo conhecido (incluindo Broadwell-U 0x3D / i3-5005U),
 // fora de hipervisor (sob hipervisor RDMSR/WRMSR podem gerar #GP); toda escrita e relida e conferida;
 // a guarda termica restaura os valores originais do firmware se T >= TjMax - margem; PL1/PL2 sao
-// limitados a faixas fisicas e nunca escritos com a trava (bit 63) ligada.
+// limitados a faixas fisicas e nunca escritos com a trava (bit 63) ligada. A guarda roda 1x/s no
+// desktop e tem cao-de-guarda (guard_watchdog, > 2 s sem guarda restaura) acionado tambem pelo
+// laco ocioso do kernel; sem desktop e sem nucleo ocioso nao ha guarda por software garantida —
+// nesse caso so o TCC interno do silicio protege. Temperatura ilegivel nunca conta como segura.
 #include <stdint.h>
 #include <stddef.h>
 
@@ -157,6 +160,8 @@ struct Status {
     int    tjmax = 100, temp_c = -1, pkg_temp_c = -1;
     uint32_t ratio_now = 0, ratio_base = 0, ratio_min = 0;
     double freq_eff_mhz = 0;            // APERF/MPERF
+    double c0_pct = -1;                 // % de tempo em C0 (dMPERF / (dt * freq. base)); -1 = sem 2a leitura ainda
+    int    clock_mod_pct = 100;         // ciclo util da modulacao de clock (100 = desligada)
     double pkg_power_w = -1;
     Reasons reasons{};
     Rapl   rapl{};
@@ -165,6 +170,8 @@ struct Status {
 // Configuracao desejada (persistida em /disco/config/desempenho.cfg).
 struct Config {
     bool   enabled = false;           // aplicar no boot
+    bool   auto_boot = true;          // auto no Inspiron 5558 quando o EC limita a CPU (A1);
+                                       // `desempenho boot off` grava auto=0 e inibe o automatico
     bool   bd_prochot_off = true;
     bool   clock_mod_off = true;
     bool   turbo_on = true;
@@ -173,11 +180,17 @@ struct Config {
     int    adapter_w = 0;             // potencia do carregador (0 = desconhecida)
 };
 
-// Limites fisicos defensaveis: PL1 <= TDP+50% (ou 25 W se TDP desconhecido) e PL2 <= potencia do
+// Limites fisicos defensaveis: PL1 <= TDP+50% e PL2 <= potencia do
 // carregador * 0,85 - 10 W (tela, SSD, perdas). Garante que um carregador fraco nao seja sobrecarregado.
-inline void clamp_limits(Config& c, double tdp_w) {
-    const double pl1_max = tdp_w > 0 ? tdp_w * 1.5 : 25.0;
-    double pl2_max = tdp_w > 0 ? tdp_w * 2.5 : 40.0;
+// P2-7: sem TDP legivel (tdp_w == 0), o teto cai para o modelo conhecido (Broadwell-U -> 15 W);
+// para modelo desconhecido sem TDP, PL manual e recusado (pl1/pl2 zerados = firmware) em vez de
+// usar os 25/40 W genericos antigos, que davam PL2 de 40 W = 2,67x o TDP de 15 W do 5558.
+inline void clamp_limits(Config& c, double tdp_w, uint32_t model = 0) {
+    double eff_tdp = tdp_w;
+    if (eff_tdp <= 0 && model == MODEL_BROADWELL_U) eff_tdp = 15.0;
+    if (eff_tdp <= 0) { c.pl1_w = 0; c.pl2_w = 0; return; }   // TDP desconhecido e modelo desconhecido: sem PL manual
+    const double pl1_max = eff_tdp * 1.5;
+    double pl2_max = eff_tdp * 2.5;
     if (c.adapter_w > 0) { double a = c.adapter_w * 0.85 - 10.0; if (a < 5) a = 5; if (a < pl2_max) pl2_max = a; }
     if (c.pl1_w > pl1_max) c.pl1_w = pl1_max;
     if (c.pl1_w < 0) c.pl1_w = 0;
@@ -205,9 +218,11 @@ public:
         uint64_t pc = 0;
         if (!ops_.rd(MSR_POWER_CTL, pc)) return no("MSR_POWER_CTL ilegivel");
         fw_power_ctl_ = pc;
-        ops_.rd(MSR_PKG_LIMIT, fw_pkg_limit_);
-        ops_.rd(MSR_CLOCK_MOD, fw_clock_mod_);
-        ops_.rd(MSR_MISC_ENABLE, fw_misc_);
+        // P2-6: as leituras do snapshot do firmware sao validadas — um RDMSR falho deixaria
+        // os campos em 0 e um restore_firmware() posterior escreveria 0 em IA32_MISC_ENABLE
+        // (bit 3 = controle termico automatico, o TCC) e em CLOCK_MODULATION.
+        if (!ops_.rd(MSR_PKG_LIMIT, fw_pkg_limit_) || !ops_.rd(MSR_CLOCK_MOD, fw_clock_mod_) ||
+            !ops_.rd(MSR_MISC_ENABLE, fw_misc_)) return no("MSR do firmware ilegivel (PKG_LIMIT/CLOCK_MOD/MISC_ENABLE)");
         want_power_ctl_ = fw_power_ctl_;
         want_clock_mod_ = fw_clock_mod_;
         want_misc_ = fw_misc_;
@@ -235,8 +250,11 @@ public:
         if ((ts >> 31) & 1ULL) {
             d.temp_c = tjmax_ - static_cast<int>((ts >> 16) & 0x7Fu);
         }
-        // PROCHOT ativo com temperatura abaixo do limite termico interno indica sinal externo do EC
-        const bool therm_safe = (d.temp_c < 0) || (d.temp_c < tjmax_ - cfg_.guard_margin_c);
+        // PROCHOT ativo com temperatura abaixo do limite termico interno indica sinal externo do EC.
+        // P1-3: temperatura desconhecida (temp_c < 0, bit 31 de THERM_STATUS limpo ou leitura
+        // falhada) conta como INSEGURA (fail-closed): sem leitura valida nao se conclui que esta
+        // seguro, e o auto-BD-PROCHOT nao dispara.
+        const bool therm_safe = (d.temp_c >= 0) && (d.temp_c < tjmax_ - cfg_.guard_margin_c);
         d.ec_throttle_suspected = d.bd_prochot_enabled && d.prochot_active_now && therm_safe;
         return d;
     }
@@ -249,7 +267,12 @@ public:
         }
         if (!enable) {
             const BdProchotDiag d = diagnose_bd_prochot();
-            if (d.valid && d.temp_c >= 0 && d.temp_c >= tjmax_ - cfg_.guard_margin_c) {
+            // P1-3: sem diagnostico valido ou sem temperatura legivel, recusar (fail-closed).
+            if (!d.valid || d.temp_c < 0) {
+                copy(msg, "recusado: temperatura ilegivel (THERM_STATUS sem leitura valida); BD PROCHOT mantido", cap);
+                return false;
+            }
+            if (d.temp_c >= tjmax_ - cfg_.guard_margin_c) {
                 copy(msg, "recusado pela guarda termica: temperatura proxima de TjMax", cap);
                 return false;
             }
@@ -272,7 +295,7 @@ public:
         }
         want_power_ctl_ = target;
         cfg_.bd_prochot_off = !enable;
-        if (!enable) active_ = true;
+        if (!enable) { active_ = true; last_guard_us_ = ops_.now_us ? ops_.now_us() : 0; }
         __atomic_add_fetch(&gen_, 1, __ATOMIC_RELEASE);
         copy(msg, enable ? "BD PROCHOT religado (padrao de firmware)" : "BD PROCHOT desligado e conferido", cap);
         return true;
@@ -290,7 +313,17 @@ public:
             if ((v >> 31) & 1ULL) s.temp_c = tjmax_ - static_cast<int>((v >> 16) & 0x7Fu);
         }
         if (ops_.rd(MSR_PKG_THERM, v) && ((v >> 31) & 1ULL)) s.pkg_temp_c = tjmax_ - static_cast<int>((v >> 16) & 0x7Fu);
-        if (ops_.rd(MSR_CLOCK_MOD, v)) s.clock_mod = (v >> 4) & 1;
+        if (ops_.rd(MSR_CLOCK_MOD, v)) {
+            s.clock_mod = (v >> 4) & 1;
+            // IA32_CLOCK_MODULATION bits 3:1 = ciclo util (SDM vol. 3A, tabela 13-1 "On-Demand
+            // Clock Modulation Duty Cycle"): o campo e CRESCENTE, v x 12,5%: 000 reservado,
+            // 001=12,5%, 010=25%, 011=37,5%, 100=50%, 101=62,5%, 110=75%, 111=87,5%.
+            // (H-01: a tabela antiga estava invertida e exibia 25% para 0x1A, que e 62,5%.)
+            // Limite documentado: o bit 0 (extensao de 6,25%, CPUID.06H:EAX[5]) nao e lido
+            // aqui; com a extensao ativa o valor real pode divergir em ate 6,25 pontos.
+            static const int kDuty[8] = {0, 12, 25, 37, 50, 62, 75, 87};
+            s.clock_mod_pct = s.clock_mod ? kDuty[(v >> 1) & 7] : 100;
+        }
         if (ops_.rd(MSR_MISC_ENABLE, v)) s.turbo_disabled = (v >> 38) & 1;
         if (ops_.rd(MSR_PERF_STATUS, v)) s.ratio_now = static_cast<uint32_t>((v >> 8) & 0xFF);
         if (ops_.rd(MSR_PLATFORM_INFO, v)) { s.ratio_base = static_cast<uint32_t>((v >> 8) & 0xFF); s.ratio_min = static_cast<uint32_t>((v >> 40) & 0xFF); }
@@ -304,7 +337,20 @@ public:
         if (t && last_t_ && t > last_t_) {
             const double dt = static_cast<double>(t - last_t_) / 1e6;
             if (he && s.rapl.ok) s.pkg_power_w = power_from_energy(static_cast<uint32_t>(last_e_), static_cast<uint32_t>(e), s.rapl.energy_unit_j, dt);
-            if (ha && m > last_m_ && s.ratio_base) s.freq_eff_mhz = 100.0 * s.ratio_base * static_cast<double>(a - last_a_) / static_cast<double>(m - last_m_);
+            if (ha && s.ratio_base) {
+                if (m > last_m_) {
+                    s.freq_eff_mhz = 100.0 * s.ratio_base * static_cast<double>(a - last_a_) / static_cast<double>(m - last_m_);
+                    // C0%: MPERF avanca na frequencia base enquanto o nucleo esta em C0, logo
+                    // dMPERF / (dt * freq. base) = fracao do tempo acordado (0..100%).
+                    double c0 = 100.0 * static_cast<double>(m - last_m_) / (dt * static_cast<double>(s.ratio_base) * 100.0e6);
+                    s.c0_pct = c0 < 0 ? 0 : (c0 > 100 ? 100 : c0);
+                } else {
+                    // H-06: MPERF nao avancou no intervalo (nucleo dormiu o intervalo inteiro):
+                    // C0% vai a 0 em vez de manter o valor do intervalo anterior (obsoleto).
+                    s.c0_pct = 0;
+                    s.freq_eff_mhz = 0;
+                }
+            }
         }
         last_t_ = t; last_e_ = e; last_a_ = a; last_m_ = m;
         s.ok = true;
@@ -317,7 +363,13 @@ public:
     bool configure(Config c, char* msg, size_t cap) {
         if (!cpu_.supported) { copy(msg, cpu_.why, cap); return false; }
         Status s = read();
-        clamp_limits(c, s.rapl.tdp_w);
+        // P1-2: a mesma recusa termica de set_bd_prochot() no caminho que todo mundo usa
+        // (`desempenho ligar`, `prochot off`, auto do boot). P1-3: temperatura ilegivel recusa.
+        if (c.bd_prochot_off) {
+            if (s.temp_c < 0) { copy(msg, "recusado: temperatura ilegivel (THERM_STATUS sem leitura valida); BD PROCHOT mantido", cap); return false; }
+            if (s.temp_c >= tjmax_ - c.guard_margin_c) { copy(msg, "recusado pela guarda termica: temperatura proxima de TjMax", cap); return false; }
+        }
+        clamp_limits(c, s.rapl.tdp_w, cpu_.model);
         cfg_ = c;
         want_power_ctl_ = c.bd_prochot_off ? (fw_power_ctl_ & ~MSR_POWER_CTL_BD_PROCHOT) : fw_power_ctl_;
         want_clock_mod_ = c.clock_mod_off ? (fw_clock_mod_ & ~(1ull << 4)) : fw_clock_mod_;
@@ -328,13 +380,20 @@ public:
             else want_pkg_limit_ = encode_limits(fw_pkg_limit_, s.rapl.power_unit_w, c.pl1_w, c.pl2_w);
         }
         active_ = true; guard_tripped_ = false;
+        last_guard_us_ = ops_.now_us ? ops_.now_us() : 0;   // P1-5: o relogio da guarda comeca aqui
         __atomic_add_fetch(&gen_, 1, __ATOMIC_RELEASE);
-        apply_local();
-        // confere no nucleo atual (escrita relida)
+        const bool applied = apply_local();
+        // P2-5: confere por releitura TODOS os MSRs escritos no nucleo atual (nao so o
+        // POWER_CTL) e propaga a falha; apply_local() ja registra qual nucleo falhou.
         uint64_t v = 0;
-        bool ok = ops_.rd(MSR_POWER_CTL, v) && ((v & MSR_POWER_CTL_BD_PROCHOT) == (want_power_ctl_ & MSR_POWER_CTL_BD_PROCHOT));
+        bool ok = applied;
+        ok = ok && ops_.rd(MSR_POWER_CTL, v) && ((v & MSR_POWER_CTL_BD_PROCHOT) == (want_power_ctl_ & MSR_POWER_CTL_BD_PROCHOT));
+        ok = ok && ops_.rd(MSR_CLOCK_MOD, v) && v == want_clock_mod_;
+        ok = ok && ops_.rd(MSR_MISC_ENABLE, v) && v == want_misc_;
+        if (want_pkg_limit_) ok = ok && ops_.rd(MSR_PKG_LIMIT, v) && v == want_pkg_limit_;
+        if (!ok) { active_ = false; }
         if (msg && cap) {
-            append(msg, ok ? "aplicado: " : "FALHOU a conferencia do MSR_POWER_CTL: ", cap);
+            append(msg, ok ? "aplicado: " : "FALHOU a conferencia dos MSRs: ", cap);
             append(msg, c.bd_prochot_off ? "BD PROCHOT desligado" : "BD PROCHOT do firmware", cap);
             append(msg, c.clock_mod_off ? ", modulacao de clock desligada" : "", cap);
             append(msg, c.turbo_on ? ", turbo liberado" : "", cap);
@@ -343,32 +402,94 @@ public:
     }
 
     // Volta exatamente aos valores lidos do firmware no boot.
+    // P1-4: a restauracao so e sincrona no nucleo corrente; os demais aplicam no laco
+    // ocioso (apply_local). restore_since_us_ + applied_mask() permitem verificar por
+    // nucleo e denunciar no serial quem nao confirmou (ver restore_report()); atraso
+    // maximo documentado: um nucleo sob carga de 100% pode nao passar pelo laco ocioso
+    // e manter os MSRs modificados ate ficar ocioso — sem prazo garantido por software;
+    // a ultima linha nesse caso continua sendo o TCC interno do silicio.
     void restore_firmware(const char* why) {
         if (!cpu_.supported) return;
         active_ = false;
         want_power_ctl_ = fw_power_ctl_; want_clock_mod_ = fw_clock_mod_; want_misc_ = fw_misc_;
         want_pkg_limit_ = fw_pkg_limit_ >> 63 ? 0 : fw_pkg_limit_;
         copy(last_event_, why ? why : "restaurado", sizeof(last_event_));
+        restore_pending_ = true;
+        restore_since_us_ = ops_.now_us ? ops_.now_us() : 0;
         __atomic_add_fetch(&gen_, 1, __ATOMIC_RELEASE);
         apply_local();
     }
 
     // Chamado em cada nucleo (laco ocioso): aplica se a geracao mudou. Custo: 1 leitura atomica.
-    void apply_local(uint32_t* local_gen = nullptr) {
+    // P2-5: cada MSR escrito e conferido por releitura; falha de escrita ou de conferencia
+    // retorna false e fica registrada por nucleo (apply_state_/apply_fail_msr_). P1-4: o
+    // nucleo que aplica com sucesso entra em applied_mask() para a geracao corrente.
+    bool apply_local(uint32_t* local_gen = nullptr, uint32_t core_id = 0) {
         uint32_t* lg = local_gen ? local_gen : &bsp_gen_;
         const uint32_t g = __atomic_load_n(&gen_, __ATOMIC_ACQUIRE);
-        if (*lg == g || !cpu_.supported) return;
+        if (*lg == g || !cpu_.supported) return true;
         *lg = g;
-        ops_.wr(MSR_POWER_CTL, want_power_ctl_);
-        ops_.wr(MSR_CLOCK_MOD, want_clock_mod_);
-        ops_.wr(MSR_MISC_ENABLE, want_misc_);
-        if (want_pkg_limit_) ops_.wr(MSR_PKG_LIMIT, want_pkg_limit_);
+        bool ok = true;
+        if (!ops_.wr(MSR_POWER_CTL, want_power_ctl_)) ok = false;
+        if (!ops_.wr(MSR_CLOCK_MOD, want_clock_mod_)) ok = false;
+        if (!ops_.wr(MSR_MISC_ENABLE, want_misc_)) ok = false;
+        if (want_pkg_limit_ && !ops_.wr(MSR_PKG_LIMIT, want_pkg_limit_)) ok = false;
+        uint64_t v = 0;
+        if (!ops_.rd(MSR_POWER_CTL, v) || v != want_power_ctl_) { ok = false; apply_fail_msr_ = MSR_POWER_CTL; }
+        else if (!ops_.rd(MSR_CLOCK_MOD, v) || v != want_clock_mod_) { ok = false; apply_fail_msr_ = MSR_CLOCK_MOD; }
+        else if (!ops_.rd(MSR_MISC_ENABLE, v) || v != want_misc_) { ok = false; apply_fail_msr_ = MSR_MISC_ENABLE; }
+        else if (want_pkg_limit_ && (!ops_.rd(MSR_PKG_LIMIT, v) || v != want_pkg_limit_)) { ok = false; apply_fail_msr_ = MSR_PKG_LIMIT; }
+        if (core_id < 64) {
+            apply_state_[core_id] = ok ? 1 : 2;
+            if (ok) {
+                if (apply_mask_gen_ != g) { apply_mask_gen_ = g; apply_mask_ok_ = 0; }
+                apply_mask_ok_ |= (1ULL << core_id);
+            } else if (apply_mask_gen_ == g) {
+                apply_mask_ok_ &= ~(1ULL << core_id);
+            }
+            last_apply_core_ = core_id;
+        }
+        return ok;
+    }
+
+    // P1-4: verificacao por nucleo da restauracao do firmware.
+    uint64_t applied_mask() const { return apply_mask_ok_; }
+    uint32_t applied_gen() const { return apply_mask_gen_; }
+    uint32_t apply_fail_msr() const { return apply_fail_msr_; }
+    uint32_t last_apply_core() const { return last_apply_core_; }
+    // true quando os n primeiros nucleos ja aplicaram a geracao corrente (a da restauracao).
+    bool restore_confirmed(uint32_t n_cores) const {
+        if (!restore_pending_ || n_cores == 0 || n_cores > 64) return false;
+        if (apply_mask_gen_ != gen_) return false;
+        const uint64_t all = n_cores == 64 ? ~0ULL : ((1ULL << n_cores) - 1ULL);
+        return (apply_mask_ok_ & all) == all;
+    }
+    // true quando a restauracao esta pendente ha mais de 2 s sem confirmacao de todos os nucleos.
+    bool restore_overdue(uint32_t n_cores, uint64_t now_us) const {
+        if (!restore_pending_ || restore_confirmed(n_cores)) return false;
+        if (!restore_since_us_ || now_us < restore_since_us_) return false;
+        return now_us - restore_since_us_ > 2000000ULL;
+    }
+    // Relatorio curto para o log serial: geracao, mascara de nucleos confirmados e nucleos
+    // com falha de conferencia (0 = sem dado, 1 = ok, 2 = falha). Sem contagem total de
+    // nucleos conhecida, nucleos fora da mascara sao "sem confirmacao", nao "falhos".
+    void restore_report(char* buf, size_t cap) const {
+        if (!buf || !cap) return;
+        buf[0] = 0;
+        auto cat = [&](const char* s) { size_t l = 0; while (l < cap && buf[l]) ++l; copy(buf + l, s, cap - l); };
+        auto cat_u = [&](uint64_t x) { char t[24]; int n = 0; if (!x) t[n++] = '0'; else { char r[24]; int m = 0; while (x) { r[m++] = static_cast<char>('0' + x % 10); x /= 10; } while (m) t[n++] = r[--m]; } t[n] = 0; cat(t); };
+        auto cat_h = [&](uint64_t x) { char t[20] = "0x"; int n = 2; const char* H = "0123456789ABCDEF"; if (!x) t[n++] = '0'; else { char r[20]; int m = 0; while (x) { r[m++] = H[x & 0xF]; x >>= 4; } while (m) t[n++] = r[--m]; } t[n] = 0; cat(t); };
+        cat("restauracao gen "); cat_u(gen_); cat(", nucleos confirmados mascara "); cat_h(apply_mask_ok_);
+        bool any_fail = false;
+        for (int i = 0; i < 64; ++i) if (apply_state_[i] == 2) { if (!any_fail) { cat(" (falha de conferencia no nucleo "); any_fail = true; } else cat(", "); cat_u(static_cast<uint64_t>(i)); }
+        if (any_fail) { cat(" MSR 0x"); cat_h(apply_fail_msr_); cat(")"); }
     }
 
     // Guarda termica (1x por segundo): se T >= TjMax - margem, devolve o controle ao firmware.
     // Retorna true quando disparou nesta chamada.
     bool guard_tick() {
         if (!active_ || !cpu_.supported) return false;
+        last_guard_us_ = ops_.now_us ? ops_.now_us() : 0;
         Status s = read();
         const int t = s.pkg_temp_c >= 0 ? s.pkg_temp_c : s.temp_c;
         if (t >= 0 && t >= tjmax_ - cfg_.guard_margin_c) {
@@ -377,6 +498,31 @@ public:
             return true;
         }
         return false;
+    }
+
+    // P1-5: cao-de-guarda da guarda termica. Se o controle esta ativo e ninguem chamou
+    // guard_tick() ha mais de 2 s (desktop travado ou sem desktop), restaura o firmware e
+    // retorna true. Chamado pelo laco ocioso do kernel (independente da thread do desktop)
+    // e pelo tick do desktop. Limite honesto: se TODOS os nucleos estiverem ocupados a 100%
+    // sem passar pelo laco ocioso, nenhum software roda o cao-de-guarda — nesse caso so o
+    // TCC interno do silicio protege; sem desktop nao ha guarda por software garantida.
+    bool guard_watchdog() {
+        if (!active_ || !cpu_.supported || !ops_.now_us) return false;
+        const uint64_t now = ops_.now_us();
+        if (!last_guard_us_ || now < last_guard_us_) return false;
+        if (now - last_guard_us_ > 2000000ULL) {
+            guard_tripped_ = true;
+            restore_firmware("cao-de-guarda: guarda termica sem rodar ha > 2 s; valores do firmware restaurados");
+            return true;
+        }
+        return false;
+    }
+    // Idade da ultima guarda (ms) para o `desempenho status`; -1 = nunca rodada / sem relogio.
+    int64_t last_guard_age_ms() const {
+        if (!last_guard_us_ || !ops_.now_us) return -1;
+        const uint64_t now = ops_.now_us();
+        if (now < last_guard_us_) return -1;
+        return static_cast<int64_t>((now - last_guard_us_) / 1000ULL);
     }
 
     bool active() const { return active_; }
@@ -397,9 +543,15 @@ private:
     uint64_t fw_power_ctl_ = 0, fw_pkg_limit_ = 0, fw_clock_mod_ = 0, fw_misc_ = 0;
     uint64_t want_power_ctl_ = 0, want_pkg_limit_ = 0, want_clock_mod_ = 0, want_misc_ = 0;
     uint64_t last_t_ = 0, last_e_ = 0, last_a_ = 0, last_m_ = 0;
+    uint64_t last_guard_us_ = 0;                       // P1-5: instante da ultima guarda termica
     int tjmax_ = 100;
     bool active_ = false, guard_tripped_ = false;
+    bool restore_pending_ = false;                     // P1-4: restauracao aguardando confirmacao
+    uint64_t restore_since_us_ = 0;
     uint32_t gen_ = 0, bsp_gen_ = 0;
+    uint8_t apply_state_[64]{};                       // P1-4/P2-5: 0 sem dado, 1 ok, 2 falha, por nucleo
+    uint64_t apply_mask_ok_ = 0;                       // nucleos que aplicaram a geracao corrente
+    uint32_t apply_mask_gen_ = 0, apply_fail_msr_ = 0, last_apply_core_ = 0;
     char last_event_[96] = "";
 };
 

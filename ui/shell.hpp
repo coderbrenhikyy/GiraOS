@@ -373,6 +373,7 @@ private:
         else if (is(c, "reiniciar", "reboot")) { con_->line("Reiniciando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::REBOOT; }
         else if (is(c, "desligar", "shutdown")) { con_->line("Desligando via UEFI ResetSystem...", Tone::WARN); action_ = ShellAction::SHUTDOWN; }
         else if (is(c, "v4", "inspiron")) { char _v4b[256]{}; shell_v4::status_summary(_v4b, sizeof(_v4b)); con_->line(_v4b, Tone::ACCENT); }
+        else if (is(c, "gpu")) cmd_gpu();
         else if (is(c, "sobre", "about")) cmd_about();
         else if (is(c, "rede", "net")) cmd_net(argc > 1 ? argv[1] : nullptr);
         else if (is(c, "ping")) cmd_ping(argc, argv);
@@ -644,7 +645,7 @@ private:
         con_->line("Visual   : tema [ciano|ambar|verde|violeta|rosa] fps [on|off] limpar", Tone::NORMAL);
         con_->line("Testes   : bench [all|mem|heap|crypto|vfs|gfx]  stress  falha <tipo>  paralelo  drivers  tela  perf [minimo|medio|maximo]", Tone::NORMAL);
         con_->line("Discos   : disco (GPT/SSD/persistencia)   nvme [ler <lba> [n] | montar]   sha256 <arquivo>", Tone::NORMAL);
-        con_->line("Hardware : hw (CPU/PCI/Dell 5558)   v4 / inspiron   log [erros|avisos|N]   diagnostico", Tone::NORMAL);
+        con_->line("Hardware : hw (CPU/PCI/Dell 5558)   v4 / inspiron   gpu (driver de video HD 5500)   log [erros|avisos|N]   diagnostico", Tone::NORMAL);
         con_->line("Config   : salvar (grava fuso/teclado/tema/energia na NVRAM UEFI)", Tone::NORMAL);
         con_->line("Apps     : abrir <arq> executar <arq|pasta> python node sh <arq> inspecionar tipo extrair <arq> [dest] montar <img>", Tone::NORMAL);
         con_->line("GiraForge: gira analisar|run|build [pasta]   apps (lista /apps)   ide [pasta]   md <arq>", Tone::NORMAL);
@@ -1975,6 +1976,17 @@ private:
             con_->line(line, bi.regions[i].usable ? Tone::OK : Tone::NORMAL);
         }
         if (bi.region_count > shown) con_->line("... (lista truncada)", Tone::DIM);
+    }
+
+    // [GPU-HD5500] Diagnostico real do driver de video (dispositivo, modo,
+    // conector, aceleracao, cursor, brilho) — lido do driver, nao de texto fixo.
+    void cmd_gpu() {
+        char gb[512]{};
+        shell_v4::gpu_status(gb, sizeof(gb));
+        con_->line(gb, Tone::ACCENT);
+        char rb[256]{};
+        gpu::format_gpu(rb, sizeof(rb));
+        kv("GPU (PCI)", rb);
     }
 
     void cmd_sys() {

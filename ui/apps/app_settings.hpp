@@ -15,7 +15,9 @@
 #include "../../kernel/driver_mgr.hpp"
 #include "../../arch/power.hpp"
 #include "../../arch/intel_pm.hpp"
+#include "../../arch/dell_safe_charge.hpp"
 #include "../../arch/inspiron5558_backlight_hotkeys.hpp"
+#include "../../arch/intel_hd5500.hpp"  // [GPU-HD5500] linha de video do driver
 
 class SettingsApp final : public App {
 public:
@@ -1168,6 +1170,58 @@ private:
                 else prochot_txt = "Desativado (sem limitação externa)";
             }
             kv(ui, "BD PROCHOT (Dell 5558 / Intel)", prochot_txt);
+            // Painel estilo ThrottleStop (C2): tudo lido de intelpm::Status — unica fonte de
+            // verdade. Temperatura por nucleo: so o nucleo 0 e lido (o BSP); por nucleo exigiria
+            // leitura em cada CPU e nao existe hoje — nao inventar os demais nucleos.
+            if (pmst.ok) {
+                auto cat_w1 = [&](double w) {   // "4.5" (1 casa decimal, sem printf)
+                    const int64_t t = static_cast<int64_t>(w * 10.0 + 0.5);
+                    kstd::cat_u64(v, static_cast<uint64_t>(t / 10), sizeof(v));
+                    kstd::strcat_safe(v, ".", sizeof(v)); kstd::cat_u64(v, static_cast<uint64_t>(t % 10), sizeof(v));
+                };
+                v[0] = 0; kstd::strcat_safe(v, "FID ", sizeof(v)); kstd::cat_u64(v, pmst.ratio_now, sizeof(v));
+                kstd::strcat_safe(v, " (", sizeof(v)); kstd::cat_u64(v, pmst.ratio_now * 100ull, sizeof(v));
+                kstd::strcat_safe(v, " MHz), base ", sizeof(v)); kstd::cat_u64(v, pmst.ratio_base * 100ull, sizeof(v));
+                kstd::strcat_safe(v, " MHz, minima ", sizeof(v)); kstd::cat_u64(v, pmst.ratio_min * 100ull, sizeof(v));
+                kstd::strcat_safe(v, " MHz", sizeof(v));
+                if (pmst.freq_eff_mhz > 0) { kstd::strcat_safe(v, ", efetiva ", sizeof(v)); kstd::cat_u64(v, static_cast<uint64_t>(pmst.freq_eff_mhz), sizeof(v)); kstd::strcat_safe(v, " MHz", sizeof(v)); }
+                kv(ui, "CPU — FID / multiplicador", v);
+                v[0] = 0;
+                if (pmst.c0_pct >= 0) { kstd::cat_u64(v, static_cast<uint64_t>(pmst.c0_pct + 0.5), sizeof(v)); kstd::strcat_safe(v, "%", sizeof(v)); }
+                else kstd::strcat_safe(v, "— (aguarde a 2ª leitura)", sizeof(v));
+                kv(ui, "C0% (tempo acordado)", v);
+                v[0] = 0; kstd::strcat_safe(v, pmst.clock_mod ? "LIGADA" : "desligada", sizeof(v));
+                kstd::strcat_safe(v, " (Mod ", sizeof(v)); kstd::cat_i64(v, pmst.clock_mod_pct, sizeof(v)); kstd::strcat_safe(v, "%)", sizeof(v));
+                kv(ui, "Modulação de clock", v);
+                v[0] = 0; kstd::strcat_safe(v, "núcleo 0 ", sizeof(v));
+                if (pmst.temp_c >= 0) { kstd::cat_i64(v, pmst.temp_c, sizeof(v)); kstd::strcat_safe(v, " °C", sizeof(v)); } else kstd::strcat_safe(v, "—", sizeof(v));
+                kstd::strcat_safe(v, ", pacote ", sizeof(v));
+                if (pmst.pkg_temp_c >= 0) { kstd::cat_i64(v, pmst.pkg_temp_c, sizeof(v)); kstd::strcat_safe(v, " °C", sizeof(v)); } else kstd::strcat_safe(v, "—", sizeof(v));
+                kstd::strcat_safe(v, " (TjMax ", sizeof(v)); kstd::cat_i64(v, pmst.tjmax, sizeof(v)); kstd::strcat_safe(v, " °C)", sizeof(v));
+                kv(ui, "Temperatura", v);
+                v[0] = 0;
+                if (pmst.pkg_power_w >= 0) { cat_w1(pmst.pkg_power_w); kstd::strcat_safe(v, " W", sizeof(v)); } else kstd::strcat_safe(v, "—", sizeof(v));
+                kv(ui, "PKG Power", v);
+                v[0] = 0;
+                if (pmst.rapl.ok) {
+                    kstd::strcat_safe(v, "PL1 ", sizeof(v)); cat_w1(pmst.rapl.pl1_w); kstd::strcat_safe(v, " W, PL2 ", sizeof(v)); cat_w1(pmst.rapl.pl2_w); kstd::strcat_safe(v, " W", sizeof(v));
+                    if (pmst.rapl.locked) kstd::strcat_safe(v, " (travado pelo BIOS)", sizeof(v));
+                } else kstd::strcat_safe(v, "—", sizeof(v));
+                kv(ui, "Limites PL1 / PL2", v);
+                v[0] = 0; kstd::strcat_safe(v, pmst.prochot_now ? "ATIVO agora" : "inativo", sizeof(v));
+                if (pmst.prochot_log) kstd::strcat_safe(v, " (já ocorreu desde o boot)", sizeof(v));
+                kv(ui, "PROCHOT", v);
+                v[0] = 0;
+                const intelpm::Reasons& rr = pmst.reasons;
+                if (rr.prochot) kstd::strcat_safe(v, "PROCHOT ", sizeof(v));
+                if (rr.thermal) kstd::strcat_safe(v, "térmico ", sizeof(v));
+                if (rr.pl1) kstd::strcat_safe(v, "PL1 ", sizeof(v));
+                if (rr.pl2) kstd::strcat_safe(v, "PL2 ", sizeof(v));
+                if (rr.vr) kstd::strcat_safe(v, "regulador(VR) ", sizeof(v));
+                if (rr.edp) kstd::strcat_safe(v, "EDP ", sizeof(v));
+                if (!(rr.prochot || rr.thermal || rr.pl1 || rr.pl2 || rr.vr || rr.edp)) kstd::strcat_safe(v, "nenhum", sizeof(v));
+                kv(ui, "Motivos de limitação", v);
+            }
             v[0] = 0; kstd::cat_u64(v, ps.target_hz, sizeof(v)); kstd::strcat_safe(v, " Hz", sizeof(v));
             kv(ui, "Taxa do compositor", v);
             v[0] = 0; kstd::strcat_safe(v, "Pré-busca ", sizeof(v)); kstd::cat_u64(v, soc::tune().prefetch, sizeof(v));
@@ -1186,6 +1240,30 @@ private:
                 if (ps.design_volt_mv) {
                     v[0] = 0; kstd::cat_u64(v, ps.design_volt_mv, sizeof(v)); kstd::strcat_safe(v, " mV", sizeof(v));
                     kv(ui, "Tensão nominal", v);
+                }
+                // Diagnóstico da bateria (B1): ultimo `carga verificar` / `carga diagnostico`
+                // lido do SBS; sem leitura ainda, nao inventar — pedir o comando no Shell.
+                // H-09: os numeros sao do ULTIMO diagnostico lido (sem timestamp na telemetria);
+                // se a bateria for trocada ou o diagnostico for antigo, rode `carga verificar`.
+                const dell_power::BatteryTelemetry bt = dell_power::sbs_reader().last_telemetry();
+                if (bt.valid) {
+                    kv(ui, "Diagnóstico da bateria", "último diagnóstico lido (rode `carga verificar` no Shell para atualizar)");
+                    v[0] = 0;
+                    if (bt.health_pct >= 0) { kstd::cat_i64(v, bt.health_pct, sizeof(v)); kstd::strcat_safe(v, "% (Full ", sizeof(v)); kstd::cat_u64(v, bt.full_mah, sizeof(v)); kstd::strcat_safe(v, " / Design ", sizeof(v)); kstd::cat_u64(v, bt.design_mah, sizeof(v)); kstd::strcat_safe(v, " mAh)", sizeof(v)); }
+                    else kstd::strcat_safe(v, "não calculável (Design 0x18 não informado)", sizeof(v));
+                    kv(ui, "Saúde da bateria", v);
+                    v[0] = 0;
+                    if (bt.cycle_known) kstd::cat_u64(v, bt.cycle_count, sizeof(v)); else kstd::strcat_safe(v, "não informado", sizeof(v));
+                    kv(ui, "Ciclos da bateria", v);
+                    v[0] = 0; kstd::cat_u64(v, bt.voltage_mv, sizeof(v)); kstd::strcat_safe(v, " mV", sizeof(v));
+                    kv(ui, "Tensão instantânea", v);
+                    v[0] = 0;
+                    if (bt.current_ma < 0) { kstd::strcat_safe(v, "-", sizeof(v)); kstd::cat_u64(v, static_cast<uint64_t>(-bt.current_ma), sizeof(v)); }
+                    else kstd::cat_u64(v, static_cast<uint64_t>(bt.current_ma), sizeof(v));
+                    kstd::strcat_safe(v, " mA", sizeof(v));
+                    kv(ui, "Corrente instantânea", v);
+                } else {
+                    kv(ui, "Diagnóstico da bateria", "execute `carga verificar` no Shell");
                 }
             }
             v[0] = 0;
@@ -1212,6 +1290,24 @@ private:
         } else {
             Rect r = row(ui, "Brilho da tela", "Controle indisponível sem driver de painel compatível", gfont::ICON_SUN);
             ui.g->text_right(r.right() - ui.px(18), ui.g->vcenter(r, ui.font(Type::body_med)), "Indisponível", ui.t->text3, ui.font(Type::body_med));
+        }
+        // [GPU-HD5500] Video: dispositivo, modo, conector e aceleracao lidos do driver.
+        {
+            char vtxt[160] = "";
+            const auto& hg = intel_gpu::hd5500();
+            if (hg.ready()) {
+                const auto& m = hg.mode();
+                kstd::strcpy_safe(vtxt, "HD Graphics 5500 — ", sizeof(vtxt));
+                kstd::cat_u64(vtxt, m.width, sizeof(vtxt)); kstd::strcat_safe(vtxt, "×", sizeof(vtxt));
+                kstd::cat_u64(vtxt, m.height, sizeof(vtxt)); kstd::strcat_safe(vtxt, "@", sizeof(vtxt));
+                kstd::cat_u64(vtxt, m.refresh_hz, sizeof(vtxt)); kstd::strcat_safe(vtxt, "Hz ", sizeof(vtxt));
+                kstd::strcat_safe(vtxt, m.connector == intel_gpu::OutputConnector::EDP_INTERNAL ? "eDP" : "HDMI", sizeof(vtxt));
+                kstd::strcat_safe(vtxt, hg.cursor().enabled ? " · cursor HW" : " · cursor SW", sizeof(vtxt));
+                kstd::strcat_safe(vtxt, " · 2D por driver (blit por CPU; sem 3D)", sizeof(vtxt));
+            } else {
+                kstd::strcpy_safe(vtxt, "Framebuffer GOP — driver HD 5500 desligado (cursor por software)", sizeof(vtxt));
+            }
+            row(ui, "Vídeo (HD 5500)", vtxt, gfont::ICON_SNAP);
         }
         toggle_row(ui, "Luz noturna", "Reduz luz azul para maior conforto visual à noite", gfont::ICON_MOON, s.night_light > 0, 124);
         if (s.night_light > 0) {

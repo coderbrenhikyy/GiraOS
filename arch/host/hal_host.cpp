@@ -46,6 +46,10 @@ bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uin
     g_blt_px += static_cast<uint64_t>(w) * h;
     return true;
 }
+// [GPU-HD5500] Host: sem PCI/MMIO real — o bring-up nativo nao roda no
+// simulador (os testes de host exercitam intel_gpu::bring_up_native_gpu()
+// diretamente, com PCI/MMIO falsos). O GOP do host fica como esta.
+bool gpu_try_native(BootInfo*) { return false; }
 } // namespace hal
 
 void host_push(const InputEvent& e) { while (!g_q.push(e)) {} }

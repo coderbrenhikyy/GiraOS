@@ -23,6 +23,10 @@
 #include "../../kernel/kthread.hpp"
 #include "../../kernel/cache_tune.hpp"  // [INTEGRACAO v2.2] cache::detect() no boot
 #include "../gpu.hpp"  // [INTEGRACAO v2.2] gpu::detect()/enumerate() no boot
+#include "../intel_hd5500.hpp"       // [GPU-HD5500] BroadwellGpu (driver nativo HD 5500)
+#include "../intel_hd5500_boot.hpp"  // [GPU-HD5500] bring-up nativo com fallback GOP
+#include "../inspiron5558_backlight_hotkeys.hpp"  // [GPU-HD5500] backlight PWM (mesma base MMIO)
+#include "../pci_access.hpp"         // [GPU-HD5500] pci::system_access()
 
 namespace {
 constexpr uint16_t COM1 = 0x3F8;
@@ -409,6 +413,39 @@ bool input_thread_start() {
 
 bool fb_blt(const uint32_t* buf, uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return g_fw_mode && fw::blt(buf, stride_px, x, y, w, h);
+}
+
+// [GPU-HD5500] Espera ocupada por TSC para a prova de clock do pipe (F-02):
+// o contador de quadros so muda a cada vblank (~16,7 ms a 60 Hz). O bring-up
+// le o contador, espera em passos de 5 ms e aceita na primeira mudanca.
+static void gpu_wait_ms(uint32_t ms) {
+    const uint64_t tps = g_tsc_freq;
+    if (tps == 0) return;
+    const uint64_t start = rdtsc_ordered();
+    const uint64_t ticks = (tps * static_cast<uint64_t>(ms)) / 1000;
+    while (rdtsc_ordered() - start < ticks) asm volatile("pause");
+}
+
+// [GPU-HD5500] Bring-up nativo da HD 5500. So no modo nativo (no modo firmware
+// o PCI/MMIO sao do UEFI e o GOP fica como esta). O contexto MMIO e estatico:
+// o singleton hd5500() guarda o ponteiro para ele enquanto o driver existir.
+// Em qualquer falha, bi->fb fica intacto (GOP) e o motivo vai para a serial.
+bool gpu_try_native(BootInfo* bi) {
+    if (!bi || g_fw_mode) return false;
+    pci::ConfigAccess* pa = pci::system_access(*bi);
+    if (!pa) return false;
+    static intel_gpu::Bar0MmioCtx s_gpu_mmio{};
+    intel_gpu::NativeGpuBringup r = intel_gpu::bring_up_native_gpu(
+        *pa, bi->fb, &s_gpu_mmio, &intel_gpu::make_bar0_mmio,
+        intel_gpu::hd5500(), inspiron_panel::panel(), &gpu_wait_ms);
+    serial_write("[GiraOS] GPU HD 5500 nativa: ");
+    serial_write(intel_gpu::native_gpu_result_str(r.result));
+    serial_write("\n");
+    if (r.result != intel_gpu::NativeGpuResult::OK) return false;
+    bi->fb = r.native_fb;
+    if (r.backlight_ready) serial_write("[GiraOS] Backlight PWM HD 5500: ativo (mesma base MMIO)\n");
+    else serial_write("[GiraOS] Backlight PWM HD 5500: indisponivel (video nativo segue sem controle de brilho)\n");
+    return true;
 }
 
 void serial_write(const char* str) {
