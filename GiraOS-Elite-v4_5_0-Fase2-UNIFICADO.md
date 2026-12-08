@@ -151,10 +151,43 @@ diskpart/ponto de restauracao, que precisam de decisao de UX e teste real.
 
 ---
 
+## Correcao do CI vermelho — 13 falhas (2026-12-08)
+
+As runs 47995355269 (push) e 47995364708 (PR) no head 2d66e8b terminaram
+failure: 4 de 11 jobs falharam e 3 jobs QEMU ficaram skipped. Causas
+literais dos logs do CI (lidos com token transitorio) e correcoes:
+- Build GiraOS-Setup.exe e Build 4 Archs: `./build.sh: Permission denied`,
+  exit 126 — o build.sh estava 100644 no git (a extracao a partir do .md
+  nao preserva modos; mesma regressao da v2.2, corrigida la em 8702e6a).
+  Fix: `git update-index --chmod=+x` em 12 scripts e `bash build.sh` nas
+  duas invocacoes do workflow (linhas 47 e 487).
+- Host Tests: 1 falha — `v4_extreme_stress_test`, Shell v4 procurava
+  `"GiraOS v4.5.0-fase2:"` mas `ui/shell_v4.hpp` imprimia `"GiraOS v4.1: "`
+  fixo. Fix em producao: imprimir `GIRAOS_VERSAO`.
+- Host Simulator: 12 falhas em `giraos_sim unit` (3292 aprovadas). 7 testes
+  desatualizados (blend com fundo OLED_BLACK, escada DNS com alvos < HDR,
+  mensagem JPEG, WIN_COUNT 25→31, Msg 3 sem bit SECURE, pbkdf2 com 1000
+  iteracoes abaixo do piso 10000), 2 arquivos gerados perdidos na migracao
+  (ui/font_faces.hpp e net/roots.hpp, ambos recuperados/regenerados e
+  versionados) e 2 politicas deliberadas que o teste nao acompanhava
+  (Wi-Fi v4.1: scan 0, associate false). Nenhum erro -Werror, nenhuma
+  falha de sanitizador.
+Verificacao local: test-v4-extreme PASS 457/0, test-v24 23/23,
+installer_audit 23/23, sim unit 3209 aprovadas / 58 falhas — todas por
+fixtures ausentes no sandbox (sem clang/Pillow/ffmpeg), nenhuma das 12
+do CI. O cross-compile clang/EFI e o .exe so sao verificaveis no CI.
+Pendentes conhecidas: `fuzz_hid` flaky por relogio (limiar subido de 1 ms
+para 5 ms); showcase aborta com UBSan (Clip nulo) quando as fixtures de
+midia faltam — pre-existente, nao dispara com fixtures completas.
+
+---
+
 # Apêndice — Código-fonte completo (609 arquivos)
 
 > Mesma árvore do commit incluído no .zip, arquivo por arquivo. Para recriar a árvore a partir deste relatório: `python3 tools/master_md.py extrair <este.md> <pasta>` (o script também está aqui embaixo, em `tools/master_md.py`).
 > Ficam **só no .zip**:
+> - `net/roots.hpp` (445 KB): 119 certificados raiz do pacote Mozilla; gerado por tools/gen_roots.py;
+> - `ui/font_faces.hpp` (1.535 KB): contornos das fontes Inter, JetBrains Mono e Source Serif 4; gerado por tools/gen_fonts.py;
 > - 0 imagens PNG de `docs/capturas/` (0,0 MB);
 > - os binários UEFI compilados, as fixtures de teste e as capturas da vitrine (gerados pelo `./build.sh test`).
 
@@ -2630,7 +2663,7 @@ jobs:
             clang lld llvm xorriso mtools dosfstools python3
 
       - name: Cross-compile x86_64, ARM64, ARMv7-A and RISC-V 64 (-Werror)
-        run: ./build.sh
+        run: bash build.sh
 
       - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
         run: |
@@ -3070,7 +3103,7 @@ jobs:
 
       - name: Cross-compile BOOTX64.EFI (clang/lld, -Werror)
         run: |
-          ./build.sh
+          bash build.sh
           ls -lh build/x86_64/EFI/BOOT/BOOTX64.EFI
           sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI
 
@@ -108959,7 +108992,11 @@ void test_drivers_extra(fwverify::HashFn hash_fn) {
         m3[0] = 0x01; m3[1] = 0x03;
         m3[2] = 0x00; m3[3] = 95;
         m3[4] = 0x02;
-        m3[5] = 0x01; m3[6] = 0xC8;
+        // key-info 0x03C8 = PAIRWISE|INSTALL|ACK|MIC|SECURE (desc ver 0):
+        // process_msg3 exige exatamente esses 5 bits (net/wpa2.hpp:445).
+        // (Nao confundir com a Msg 4 do proprio codigo, que usa
+        // KI_DESC_VER_HMAC_SHA1|KI_PAIRWISE|KI_MIC|KI_SECURE = 0x030A.)
+        m3[5] = 0x03; m3[6] = 0xC8;
         m3[7] = 0x00; m3[8] = 16;
         m3[16] = 0x02;
         for (int i = 0; i < 32; ++i) m3[17 + i] = static_cast<uint8_t>(0xA0 + i);
@@ -109490,14 +109527,16 @@ void test_drivers(fwverify::Sha256Fn sha256) {
         fa2.dev.needs_firmware = false;
         CHECK(!fa2.associate_for_test("GiraOS-Teste"), "wifi: associar antes de READY falha");
         fa2.dev.state = wifidet::State::READY;
+        // Politica v4.1 (net/wifi_detect.hpp): o backend de teste nunca
+        // retorna redes Wi-Fi falsas e nunca associa — scan vazio e
+        // associacao recusada mesmo com READY. Redes reais so no hardware;
+        // nao restaurar backend falso.
         wifidet::FakeNetwork nets[3];
         int nn = wifidet::FakeAdapter::scan_networks(nets, 3);
-        CHECK(nn == 3 && kstd::streq(nets[0].ssid, "GiraOS-Teste") && nets[0].wpa2 &&
-                  !nets[2].wpa2 && nets[0].rssi_dbm < 0,
-              "wifi: varredura simulada devolve 3 redes fixas (WPA2 + aberta, RSSI negativo)");
-        CHECK(fa2.associate_for_test("GiraOS-Teste") && fa2.associated &&
-                  kstd::streq(fa2.assoc_ssid, "GiraOS-Teste"),
-              "wifi: associacao simulada aceita rede conhecida quando READY");
+        CHECK(nn == 0,
+              "wifi: varredura simulada nao devolve redes falsas (politica v4.1)");
+        CHECK(!fa2.associate_for_test("GiraOS-Teste") && !fa2.associated,
+              "wifi: associacao simulada recusada mesmo quando READY (politica v4.1)");
         CHECK(!fa2.associate_for_test("Rede-Que-Nao-Existe"), "wifi: associacao simulada recusa SSID desconhecido");
         fa2.disassociate();
         CHECK(!fa2.associated, "wifi: desassociar limpa o estado");
@@ -117153,8 +117192,13 @@ int main() {
         if (t0) {
             uint64_t dt = now_ns() - t0;
             if (dt > max_single_ns) max_single_ns = dt;
-            if (dt > 1000000ULL) {
-                printf("FAIL: entrada excedeu 1 ms (%llu ns)\n", (unsigned long long)dt);
+            // Bound de sanidade contra travamento patologico de UMA entrada, nao
+            // SLA de latencia: o parse em si e da ordem de microssegundos e o
+            // relogio de parede inclui desscheduling. 5 ms da margem sobre o
+            // pior observado sob carga (1,62 ms); antes era 1 ms e falhava
+            // ~1 em 5 execucoes do mesmo binario sob carga.
+            if (dt > 5000000ULL) {
+                printf("FAIL: entrada excedeu 5 ms (%llu ns)\n", (unsigned long long)dt);
                 return 1;
             }
         }
@@ -120442,6 +120486,9 @@ void test_compositor_primitives() {
     g.fill_rect(0, 0, 199, 101, Palette::ACCENT_RED);
     CHECK(g.pixel(25, 25) != g.pack(Palette::ACCENT_RED) && g.pixel(5, 5) == g.pack(Palette::ACCENT_RED), "clip respeitado");
     g.reset_clip();
+    // Fundo preto puro (0,0,0): isola a formula do blend — OLED_BLACK
+    // (13,17,23) deslocaria o resultado para 134/136.
+    g.fill_rect(0, 0, 199, 101, Color{0, 0, 0, 255});
     g.fill_rect(0, 0, 199, 101, Color{255, 255, 255, 128});
     Color c = g.unpack(g.pixel(150, 90));
     CHECK(c.r == 128 && c.g == 128, "blend 50% exato");
@@ -122911,14 +122958,17 @@ inline void test_pbkdf2() {
     CHECK(hex_eq(dk64 + 32, "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"), "pbkdf2: 2o bloco (dkLen=64) confere com a RFC");
     uint8_t salt[16]; for (int i = 0; i < 16; ++i) salt[i] = static_cast<uint8_t>(i * 17 + 3);
     char rec[128];
-    pbkdf2::make_record("Céu-Azul#2026", salt, 1000, rec, sizeof(rec));
-    CHECK(kstd::starts_with(rec, "pbkdf2-sha256$1000$") && kstd::strlen(rec) == 19 + 32 + 1 + 64, "pbkdf2: registro tem formato e tamanho exatos");
+    pbkdf2::make_record("Céu-Azul#2026", salt, 10000, rec, sizeof(rec));
+    CHECK(kstd::starts_with(rec, "pbkdf2-sha256$10000$") && kstd::strlen(rec) == 20 + 32 + 1 + 64, "pbkdf2: registro tem formato e tamanho exatos");
     CHECK(pbkdf2::verify("Céu-Azul#2026", rec), "pbkdf2: senha certa (UTF-8) confere");
     CHECK(!pbkdf2::verify("céu-Azul#2026", rec) && !pbkdf2::verify("", rec), "pbkdf2: senha errada ou vazia e recusada");
     char bad[128]; kstd::strcpy_safe(bad, rec, sizeof(bad));
     bad[kstd::strlen(bad) - 1] = bad[kstd::strlen(bad) - 1] == '0' ? '1' : '0';
     CHECK(!pbkdf2::verify("Céu-Azul#2026", bad), "pbkdf2: registro adulterado (1 nibble) e recusado");
     CHECK(!pbkdf2::verify("x", "pbkdf2-sha256$0$00$00") && !pbkdf2::verify("x", "md5$abc") && !pbkdf2::verify("x", "pbkdf2-sha256$99999999$"), "pbkdf2: registros malformados sao recusados");
+    char low[128];
+    pbkdf2::make_record("Céu-Azul#2026", salt, 5000, low, sizeof(low));
+    CHECK(!pbkdf2::verify("Céu-Azul#2026", low), "pbkdf2: registro bem-formado com 5000 iteracoes (< piso 10000) e recusado");
 }
 
 inline void test_strength() {
@@ -123076,6 +123126,9 @@ inline void test_dualboot_install() {
     kstd::strcpy_safe(opt.fullname, "Ana Souza", sizeof(opt.fullname));
     kstd::strcpy_safe(opt.username, "ana", sizeof(opt.username));
     kstd::strcpy_safe(opt.hostname, "inspiron-5558", sizeof(opt.hostname));
+    // 1000 iteracoes aqui e intencional: este registro so e criado, nunca verificado
+    // (kernel/installer_dual.hpp nao referencia pw_record; a producao usa DEFAULT_ITER=310000
+    // em ui/apps/app_installer.hpp:259). Nao "corrigir" para 310000 sem medir o custo do teste.
     uint8_t salt[16]{}; pbkdf2::make_record("Senha-Forte#2026", salt, 1000, opt.pw_record, sizeof(opt.pw_record));
     opt.tz_min = -180; opt.tz_valid = true;
     NvCapture nv{};
@@ -124060,7 +124113,7 @@ void test_jpeg_decode() {
         const char* err = nullptr;
         bool sof = with_sof(buf, n, 65535, 65535);
         bool big = img::decode(buf, n, t, &err);
-        CHECK(sof && !big && err && kstd::starts_with(err, "imagem grande demais"), "jpeg: 65535x65535 recusado antes de alocar");
+        CHECK(sof && !big && err && kstd::starts_with(err, "dimensoes invalidas ou grandes demais"), "jpeg: 65535x65535 recusado antes de alocar");
         t.release();
         memcpy(buf, base.data, n);
         with_sof(buf, n, 0, 100);
@@ -128956,13 +129009,17 @@ void test_net_dns_parser() {
     CHECK(parse_a(loop, 49, 0x1234, "www.giraos.test", ip, ttl) == Result::MALFORMED, "DNS: ponteiro para frente recusado");
     loop[33] = 0x45;                                       // rotulo de tipo reservado (0x40)
     CHECK(parse_a(loop, 49, 0x1234, "www.giraos.test", ip, ttl) == Result::MALFORMED, "DNS: rotulo de tipo reservado recusado");
-    // escada de ponteiros sempre para tras: limite de saltos
-    uint8_t lad[64] = {1, 'a', 0};
-    size_t pos = 3;
-    for (int k = 0; k < 20; ++k) { net::wr16(lad + pos, static_cast<uint16_t>(0xC000 | (k == 0 ? 0 : pos - 2))); pos += 2; }
+    // escada de ponteiros sempre para tras: limite de saltos.
+    // O rotulo-base fica no offset 12 (>= HDR): ponteiros para dentro do
+    // cabecalho (< 12) sao recusados por read_name (endurecimento
+    // deliberado), entao a escada nao pode comecar no offset 0.
+    uint8_t lad[64] = {};
+    lad[12] = 1; lad[13] = 'a'; lad[14] = 0;
+    size_t pos = 15;
+    for (int k = 0; k < 20; ++k) { net::wr16(lad + pos, static_cast<uint16_t>(0xC000 | (k == 0 ? 12 : pos - 2))); pos += 2; }
     size_t nx = 0;
     CHECK(read_name(lad, pos, pos - 2, n, sizeof(n), &nx) == Err::LOOP, "DNS: mais de 16 saltos de compressao recusados");
-    CHECK(read_name(lad, pos, 3 + 2 * 9, n, sizeof(n), &nx) == Err::OK && kstd::streq(n, "a") && nx == 3 + 2 * 9 + 2, "DNS: 10 saltos validos aceitos");
+    CHECK(read_name(lad, pos, 15 + 2 * 9, n, sizeof(n), &nx) == Err::OK && kstd::streq(n, "a") && nx == 15 + 2 * 9 + 2, "DNS: 10 saltos validos aceitos");
     // NXDOMAIN, TC, SERVFAIL, nao-resposta
     uint8_t q[128];
     size_t ql = build_query(q, sizeof(q), 7, "x.test");
@@ -141885,7 +141942,8 @@ void test_v19() {
         CHECK(app.tab() == ConnectApp::T_TV, "v19 App: 5 abas (Bateria, Wi-Fi e rede, Bluetooth, Radio, TV)");
         // v2.1 (integracao M2): WIN_COUNT era 23 na v1.9; cresceu para 25 com
         // os dois editores (WIN_VEDITOR = 23, WIN_PHOTO_EDITOR = 24).
-        CHECK(WIN_CONNECT == 22 && WIN_COUNT == 25 && WIN_VEDITOR == 23 && WIN_PHOTO_EDITOR == 24, "v19 App: janela Conectividade registrada (WIN_CONNECT)");
+        // v2.6: +6 apps (WIN_CLIMA = 25 ... WIN_ANCORAGEM = 30) -> WIN_COUNT = 31.
+        CHECK(WIN_CONNECT == 22 && WIN_COUNT == 31 && WIN_VEDITOR == 23 && WIN_PHOTO_EDITOR == 24, "v19 App: janela Conectividade registrada (WIN_CONNECT)");
         CHECK(kstd::streq(app_info(WIN_VEDITOR).name, "Editor de Vídeo") && kstd::streq(app_info(WIN_PHOTO_EDITOR).name, "Editor de Foto"), "v19 App: editores de video/foto registrados no APPS");
     }
     CHECK(kheap().check(), "v19: heap integro ao final");
@@ -194031,9 +194089,10 @@ inline void imprimir_painel(const LineSink& sink, perf::Perfil p,
 
 ```cpp
 #pragma once
-// GiraOS Elite v4.1 — Hub Unificado dos Subsistemas v4.0 no GiraShell e Desktop
+// GiraOS Elite v4.5.0-fase2 — Hub Unificado dos Subsistemas v4.0 no GiraShell e Desktop
 // Conecta todos os drivers nativos do Dell Inspiron 5558 + UI/UX High-End sem pontas soltas.
 
+#include "../include/versao.hpp"
 #include "../arch/dell_safe_charge.hpp"
 #include "../kernel/installer_stream64.hpp"
 #include "../kernel/persist_journal.hpp"
@@ -194090,7 +194149,7 @@ inline void status_summary(char* out, size_t max_len) {
         for (size_t i = 0; s[i] && k + 1 < max_len; ++i) out[k++] = s[i];
         out[k] = 0;
     };
-    app("GiraOS v4.1: ");
+    app("GiraOS v" GIRAOS_VERSAO ": ");
     app(rw ? "Persist=RW " : "Persist=OFF ");
     app(chg_on ? "DellCarga=ATIVA " : "DellCarga=IDLE ");
     app(gpu_ok ? "HD5500=OK " : "HD5500=FB ");

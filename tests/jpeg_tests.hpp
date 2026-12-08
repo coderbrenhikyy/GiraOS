@@ -92,7 +92,7 @@ void test_jpeg_decode() {
         const char* err = nullptr;
         bool sof = with_sof(buf, n, 65535, 65535);
         bool big = img::decode(buf, n, t, &err);
-        CHECK(sof && !big && err && kstd::starts_with(err, "imagem grande demais"), "jpeg: 65535x65535 recusado antes de alocar");
+        CHECK(sof && !big && err && kstd::starts_with(err, "dimensoes invalidas ou grandes demais"), "jpeg: 65535x65535 recusado antes de alocar");
         t.release();
         memcpy(buf, base.data, n);
         with_sof(buf, n, 0, 100);

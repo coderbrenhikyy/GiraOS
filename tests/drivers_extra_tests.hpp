@@ -321,7 +321,11 @@ void test_drivers_extra(fwverify::HashFn hash_fn) {
         m3[0] = 0x01; m3[1] = 0x03;
         m3[2] = 0x00; m3[3] = 95;
         m3[4] = 0x02;
-        m3[5] = 0x01; m3[6] = 0xC8;
+        // key-info 0x03C8 = PAIRWISE|INSTALL|ACK|MIC|SECURE (desc ver 0):
+        // process_msg3 exige exatamente esses 5 bits (net/wpa2.hpp:445).
+        // (Nao confundir com a Msg 4 do proprio codigo, que usa
+        // KI_DESC_VER_HMAC_SHA1|KI_PAIRWISE|KI_MIC|KI_SECURE = 0x030A.)
+        m3[5] = 0x03; m3[6] = 0xC8;
         m3[7] = 0x00; m3[8] = 16;
         m3[16] = 0x02;
         for (int i = 0; i < 32; ++i) m3[17 + i] = static_cast<uint8_t>(0xA0 + i);

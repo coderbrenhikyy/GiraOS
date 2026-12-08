@@ -228,14 +228,16 @@ void test_drivers(fwverify::Sha256Fn sha256) {
         fa2.dev.needs_firmware = false;
         CHECK(!fa2.associate_for_test("GiraOS-Teste"), "wifi: associar antes de READY falha");
         fa2.dev.state = wifidet::State::READY;
+        // Politica v4.1 (net/wifi_detect.hpp): o backend de teste nunca
+        // retorna redes Wi-Fi falsas e nunca associa — scan vazio e
+        // associacao recusada mesmo com READY. Redes reais so no hardware;
+        // nao restaurar backend falso.
         wifidet::FakeNetwork nets[3];
         int nn = wifidet::FakeAdapter::scan_networks(nets, 3);
-        CHECK(nn == 3 && kstd::streq(nets[0].ssid, "GiraOS-Teste") && nets[0].wpa2 &&
-                  !nets[2].wpa2 && nets[0].rssi_dbm < 0,
-              "wifi: varredura simulada devolve 3 redes fixas (WPA2 + aberta, RSSI negativo)");
-        CHECK(fa2.associate_for_test("GiraOS-Teste") && fa2.associated &&
-                  kstd::streq(fa2.assoc_ssid, "GiraOS-Teste"),
-              "wifi: associacao simulada aceita rede conhecida quando READY");
+        CHECK(nn == 0,
+              "wifi: varredura simulada nao devolve redes falsas (politica v4.1)");
+        CHECK(!fa2.associate_for_test("GiraOS-Teste") && !fa2.associated,
+              "wifi: associacao simulada recusada mesmo quando READY (politica v4.1)");
         CHECK(!fa2.associate_for_test("Rede-Que-Nao-Existe"), "wifi: associacao simulada recusa SSID desconhecido");
         fa2.disassociate();
         CHECK(!fa2.associated, "wifi: desassociar limpa o estado");

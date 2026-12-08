@@ -1,7 +1,8 @@
 #pragma once
-// GiraOS Elite v4.1 — Hub Unificado dos Subsistemas v4.0 no GiraShell e Desktop
+// GiraOS Elite v4.5.0-fase2 — Hub Unificado dos Subsistemas v4.0 no GiraShell e Desktop
 // Conecta todos os drivers nativos do Dell Inspiron 5558 + UI/UX High-End sem pontas soltas.
 
+#include "../include/versao.hpp"
 #include "../arch/dell_safe_charge.hpp"
 #include "../kernel/installer_stream64.hpp"
 #include "../kernel/persist_journal.hpp"
@@ -58,7 +59,7 @@ inline void status_summary(char* out, size_t max_len) {
         for (size_t i = 0; s[i] && k + 1 < max_len; ++i) out[k++] = s[i];
         out[k] = 0;
     };
-    app("GiraOS v4.1: ");
+    app("GiraOS v" GIRAOS_VERSAO ": ");
     app(rw ? "Persist=RW " : "Persist=OFF ");
     app(chg_on ? "DellCarga=ATIVA " : "DellCarga=IDLE ");
     app(gpu_ok ? "HD5500=OK " : "HD5500=FB ");

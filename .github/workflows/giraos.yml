@@ -44,7 +44,7 @@ jobs:
             clang lld llvm xorriso mtools dosfstools python3
 
       - name: Cross-compile x86_64, ARM64, ARMv7-A and RISC-V 64 (-Werror)
-        run: ./build.sh
+        run: bash build.sh
 
       - name: Build UEFI hybrid ISOs and Raspberry Pi SD image
         run: |
@@ -484,7 +484,7 @@ jobs:
 
       - name: Cross-compile BOOTX64.EFI (clang/lld, -Werror)
         run: |
-          ./build.sh
+          bash build.sh
           ls -lh build/x86_64/EFI/BOOT/BOOTX64.EFI
           sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI
 

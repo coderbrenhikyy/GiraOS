@@ -25,14 +25,17 @@ inline void test_pbkdf2() {
     CHECK(hex_eq(dk64 + 32, "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"), "pbkdf2: 2o bloco (dkLen=64) confere com a RFC");
     uint8_t salt[16]; for (int i = 0; i < 16; ++i) salt[i] = static_cast<uint8_t>(i * 17 + 3);
     char rec[128];
-    pbkdf2::make_record("Céu-Azul#2026", salt, 1000, rec, sizeof(rec));
-    CHECK(kstd::starts_with(rec, "pbkdf2-sha256$1000$") && kstd::strlen(rec) == 19 + 32 + 1 + 64, "pbkdf2: registro tem formato e tamanho exatos");
+    pbkdf2::make_record("Céu-Azul#2026", salt, 10000, rec, sizeof(rec));
+    CHECK(kstd::starts_with(rec, "pbkdf2-sha256$10000$") && kstd::strlen(rec) == 20 + 32 + 1 + 64, "pbkdf2: registro tem formato e tamanho exatos");
     CHECK(pbkdf2::verify("Céu-Azul#2026", rec), "pbkdf2: senha certa (UTF-8) confere");
     CHECK(!pbkdf2::verify("céu-Azul#2026", rec) && !pbkdf2::verify("", rec), "pbkdf2: senha errada ou vazia e recusada");
     char bad[128]; kstd::strcpy_safe(bad, rec, sizeof(bad));
     bad[kstd::strlen(bad) - 1] = bad[kstd::strlen(bad) - 1] == '0' ? '1' : '0';
     CHECK(!pbkdf2::verify("Céu-Azul#2026", bad), "pbkdf2: registro adulterado (1 nibble) e recusado");
     CHECK(!pbkdf2::verify("x", "pbkdf2-sha256$0$00$00") && !pbkdf2::verify("x", "md5$abc") && !pbkdf2::verify("x", "pbkdf2-sha256$99999999$"), "pbkdf2: registros malformados sao recusados");
+    char low[128];
+    pbkdf2::make_record("Céu-Azul#2026", salt, 5000, low, sizeof(low));
+    CHECK(!pbkdf2::verify("Céu-Azul#2026", low), "pbkdf2: registro bem-formado com 5000 iteracoes (< piso 10000) e recusado");
 }
 
 inline void test_strength() {
@@ -190,6 +193,9 @@ inline void test_dualboot_install() {
     kstd::strcpy_safe(opt.fullname, "Ana Souza", sizeof(opt.fullname));
     kstd::strcpy_safe(opt.username, "ana", sizeof(opt.username));
     kstd::strcpy_safe(opt.hostname, "inspiron-5558", sizeof(opt.hostname));
+    // 1000 iteracoes aqui e intencional: este registro so e criado, nunca verificado
+    // (kernel/installer_dual.hpp nao referencia pw_record; a producao usa DEFAULT_ITER=310000
+    // em ui/apps/app_installer.hpp:259). Nao "corrigir" para 310000 sem medir o custo do teste.
     uint8_t salt[16]{}; pbkdf2::make_record("Senha-Forte#2026", salt, 1000, opt.pw_record, sizeof(opt.pw_record));
     opt.tz_min = -180; opt.tz_valid = true;
     NvCapture nv{};

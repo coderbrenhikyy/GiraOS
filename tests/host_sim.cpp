@@ -828,6 +828,9 @@ void test_compositor_primitives() {
     g.fill_rect(0, 0, 199, 101, Palette::ACCENT_RED);
     CHECK(g.pixel(25, 25) != g.pack(Palette::ACCENT_RED) && g.pixel(5, 5) == g.pack(Palette::ACCENT_RED), "clip respeitado");
     g.reset_clip();
+    // Fundo preto puro (0,0,0): isola a formula do blend — OLED_BLACK
+    // (13,17,23) deslocaria o resultado para 134/136.
+    g.fill_rect(0, 0, 199, 101, Color{0, 0, 0, 255});
     g.fill_rect(0, 0, 199, 101, Color{255, 255, 255, 128});
     Color c = g.unpack(g.pixel(150, 90));
     CHECK(c.r == 128 && c.g == 128, "blend 50% exato");
