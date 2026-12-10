@@ -47,7 +47,10 @@ struct SlotPool {
 
     int used_count() const noexcept {
         uint64_t m = __atomic_load_n(&used_mask, __ATOMIC_ACQUIRE);
-        return __builtin_popcountll(m);
+        m = m - ((m >> 1) & 0x5555555555555555ULL);
+        m = (m & 0x3333333333333333ULL) + ((m >> 2) & 0x3333333333333333ULL);
+        m = (m + (m >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        return static_cast<int>((m * 0x0101010101010101ULL) >> 56);
     }
 
     int free_count() const noexcept {

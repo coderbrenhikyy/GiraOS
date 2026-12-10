@@ -196,6 +196,29 @@ public:
 
     // Conecta: associa + 4-Way Handshake (rede WPA2) ou so associa (aberta).
     // A senha e usada apenas para derivar a PMK e nao e retida.
+    // IE RSN que vai na Msg 2 do 4-Way (o mesmo do assoc req). len 0 = sem IE.
+    void set_rsn(const uint8_t* ie, size_t len) {
+        if (!ie || len == 0 || len > sizeof(rsn_ie_)) { rsn_len_ = 0; return; }
+        memcpy(rsn_ie_, ie, len);
+        rsn_len_ = len;
+    }
+    // WPA3-SAE: o PMK vem do SAE (nao da senha). Exige select() feito e a
+    // identidade do radio definida. Associa e faz o 4-Way com AKM SAE.
+    bool connect_sae(const uint8_t pmk[32]) {
+        if (selected_ < 0 || selected_ >= n_networks_) return fail("nenhuma rede selecionada");
+        if (!backend_ || !backend_->associate || !backend_->send_eapol || !backend_->recv_eapol)
+            return fail("backend de radio incompleto");
+        if (!has_identity_) return fail("identidade do radio nao definida");
+        const Network& n = networks_[selected_];
+        memcpy(pmk_, pmk, 32);
+        has_pmk_ = true;
+        handshake_.init(pmk_, sta_mac_, n.bssid, snonce_, true);
+        state_ = AssocState::ASSOCIATING;
+        if (!backend_->associate(backend_->ctx, n.bssid, n.channel))
+            return fail("AP recusou a associacao");
+        state_ = AssocState::HANDSHAKE;
+        return pump_handshake();
+    }
     bool connect(const char* password) {
         if (selected_ < 0 || selected_ >= n_networks_) return fail("nenhuma rede selecionada");
         if (!backend_ || !backend_->associate || !backend_->send_eapol || !backend_->recv_eapol)
@@ -242,7 +265,7 @@ public:
                 ++eapol_junk_;
                 return true;
             }
-            ok = handshake_.process_msg1(buf, len, nullptr, 0, out, sizeof(out), out_len);
+            ok = handshake_.process_msg1(buf, len, rsn_len_ ? rsn_ie_ : nullptr, rsn_len_, out, sizeof(out), out_len);
             if (!ok) { ++eapol_junk_; return true; } // M1 nao tem MIC: falha estrutural
             // Guarda a M1 que fundou este handshake (para recuperar de uma
             // M3 com MIC invalido sem abortar).
@@ -343,7 +366,7 @@ private:
         handshake_.init(pmk_, sta_mac_, networks_[selected_].bssid, snonce_);
         uint8_t out[512];
         size_t out_len = 0;
-        if (!handshake_.process_msg1(m1_, m1_len_, nullptr, 0, out, sizeof(out), out_len)) return false;
+        if (!handshake_.process_msg1(m1_, m1_len_, rsn_len_ ? rsn_ie_ : nullptr, rsn_len_, out, sizeof(out), out_len)) return false;
         return handshake_.state() == wpa2::HandshakeState::WAIT_M3;
     }
 
@@ -369,6 +392,8 @@ private:
     wpa2::FourWayHandshake handshake_{};
     uint8_t pmk_[32] = {};
     bool has_pmk_ = false;
+    uint8_t rsn_ie_[24] = {};   // IE RSN da Msg 2 (vazio = sem IE)
+    size_t  rsn_len_ = 0;
     uint8_t sta_mac_[6] = {};
     uint8_t snonce_[32] = {};
     bool has_identity_ = false;

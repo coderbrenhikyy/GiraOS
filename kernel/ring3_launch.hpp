@@ -27,8 +27,10 @@
 //     recusa a raiz de firmware (g_pml4 == 0) e VAs dentro da imagem do
 //     kernel; a guarda de pilha NUNCA e espelhada. ARM64 nao precisa
 //     disso (TTBR1 do kernel e independente do TTBR0 do usuario).
-//   P0-2 seg — ELR do SVC: dispatch_el0_svc avanca tf.elr_el1 += 4 e
-//     on_el0_svc0 avanca f->elr += 4 (so EC 0x15, via on_sync).
+//   P0-2 seg — [N2-ELR, corrigido] ELR do SVC: NENHUM avanco. No AArch64 o
+//     ELR_EL1 de um SVC ja e a instrucao SEGUINTE (ARM ARM D1.10.1,
+//     "preferred return address"); o antigo += 4 pulava o `mov x8, #1`
+//     do payload e o EXIT virava um segundo WRITE (provado no QEMU).
 //   P1-1 seg — restore salva/restaura CR3 + RFLAGS (x86) e DAIF/TTBR0/
 //     SP_EL0 (ARM64); a thread lancadora volta com interrupcoes ligadas.
 //   P1-3 seg — falta de usuario tem caminho de volta: note_first_process_
@@ -63,10 +65,22 @@
 // arquiteturas precisam dele para ligar a falta de usuario a ProcessTable.
 pf::FaultResult kernel_dispatch_page_fault(const pf::FaultContext& ctx);
 
+// [N2-ABI] O tratador LSTAR (arch/x86_64/kernel_x86.cpp) e escrito na ABI
+// SysV (args rdi/rsi/rdx/rcx, retorno RAX:RDX). O BOOTX64.EFI e compilado
+// para x86_64-unknown-windows, cuja ABI padrao e a Microsoft x64; sem este
+// atributo o dispatcher leria lixo de rcx/rdx/r8/r9 e devolveria o struct
+// por ponteiro oculto. No host (Linux) a ABI ja e SysV: o atributo e
+// redundante mas inofensivo. Em outras arquiteturas nao se aplica.
+#if defined(__x86_64__)
+#define GIRA_SYSV_ABI __attribute__((sysv_abi))
+#else
+#define GIRA_SYSV_ABI
+#endif
+
 namespace ring3 {
 
 // Caminho de volta (definido abaixo, na secao de contexto salvo).
-extern "C" [[noreturn]] void gira_ring3_restore_launcher() noexcept;
+extern "C" [[noreturn]] GIRA_SYSV_ABI void gira_ring3_restore_launcher() noexcept;
 
 
 // ---------------------------------------------------------------------------
@@ -187,7 +201,7 @@ inline void serial_mirror_write_cb(void* /*ctx*/, uint32_t /*pid*/, uint32_t /*f
     char tmp[65];
     size_t off = 0;
     size_t chunk_len = 0;
-    auto flush = [&]() {
+    auto flush = [&, sink]() {
         if (chunk_len == 0u) {
             return;
         }
@@ -325,17 +339,21 @@ inline int64_t dispatch_syscall(uint32_t pid, uint32_t nr, uint64_t a0, uint64_t
 // Resultado do despacho para o tratador em assembly: ret em rax, exited
 // em rdx (SysV: struct de dois eightbytes -> RAX:RDX). O tratador LSTAR
 // testa rdx e desvia para o caminho de volta sem sysret.
+// [N2-ABI] POD sem inicializadores de membro: tipo compativel com C
+// (clang -Werror=return-type-c-linkage) e devolvido em RAX:RDX pela ABI
+// SysV, que o tratador asm exige (GIRA_SYSV_ABI, abaixo).
 struct SyscallDispatchResult {
-    int64_t ret = GIRA_EINVAL;
-    int64_t exited = 0;
+    int64_t ret;
+    int64_t exited;
 };
 
 // Ponto de entrada C do tratador LSTAR (arch/x86_64/kernel_x86.cpp:
 // gira_syscall_entry). Recebe (nr, a0, a1, a2) = (rax, rdi, rsi, rdx) do
 // payload e despacha para o processo corrente (g_first_pid).
-extern "C" inline SyscallDispatchResult gira_syscall_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
-                                                              uint64_t a2) noexcept {
-    SyscallDispatchResult out{};
+extern "C" GIRA_SYSV_ABI inline SyscallDispatchResult gira_syscall_dispatch(uint64_t nr, uint64_t a0,
+                                                                            uint64_t a1,
+                                                                            uint64_t a2) noexcept {
+    SyscallDispatchResult out{GIRA_EINVAL, 0};
     bool exited = false;
     out.ret = dispatch_syscall(g_first_pid, static_cast<uint32_t>(nr), a0, a1, a2, &exited);
     out.exited = exited ? 1 : 0;
@@ -367,17 +385,17 @@ inline bool route_el0_svc_to_table(uint64_t esr, uint64_t spsr, uint32_t current
 // Roteamento SVC ARM64: extrai (x8, x0, x1, x2) do trap frame, despacha
 // para a ProcessTable e grava o retorno em x0. Usado por on_el0_svc0
 // (producao) e pelo gate (com um frame fabricado).
-// [P0-2 seg] O ERET volta para o ELR — que aponta para o proprio `svc`.
-// O tratador TEM que avancar: tf.elr_el1 += 4 (uma instrucao AArch64).
-// Sem isso o WRITE entra em loop infinito e o EXIT nunca e alcancado.
-// So EC 0x15 (SVC64) avanca: esta funcao so e chamada para SVC, e
-// on_el0_svc0 avanca o quadro real (f->elr) pelo mesmo motivo.
+// [N2-ELR] O ERET volta para o ELR_EL1, que no SVC64 (EC 0x15) JA aponta
+// para a instrucao seguinte ao `svc` (ARM ARM: preferred return address
+// de uma Supervisor Call). O antigo `tf.elr_el1 += 4` (P0-2 seg) pulava a
+// instrucao apos o svc: no QEMU o `mov x8, #1` (EXIT) era saltado, o
+// segundo svc virava WRITE e o EL0 caia no `brk`/instrucao indefinida.
+// Diferente do x86, onde o RCX do `syscall` tambem ja e a proxima RIP.
 inline int64_t dispatch_el0_svc(uint32_t pid, el0_arm64::El0TrapFrame& tf, bool* out_exited) noexcept {
     const el0_arm64::SyscallArgs args = el0_arm64::extract_svc_args(tf);
     const int64_t ret = dispatch_syscall(pid, args.nr, args.a0, args.a1, args.a2, out_exited);
     el0_arm64::set_svc_return(tf, ret);
-    tf.elr_el1 += 4u;
-    return ret;
+    return ret;  // [N2-ELR] ELR intocado: ja e a instrucao seguinte.
 }
 
 // [P0-1 hon] A decisao de roteamento que a producao REALMENTE toma:
@@ -408,7 +426,7 @@ inline bool note_first_process_fault(uint32_t pid, const pf::FaultContext& ctx) 
 // o processo tentou voltar para um endereco que o SYSRET nao pode
 // entregar. Marca KILLED (PROTECTION) e restaura o lancador; nunca
 // executa sysretq com RCX invalido (que daria #GP em Ring 0).
-extern "C" [[noreturn]] inline void gira_ring3_kill_bad_sysret() noexcept {
+extern "C" [[noreturn]] GIRA_SYSV_ABI inline void gira_ring3_kill_bad_sysret() noexcept {
     if (g_table != nullptr && g_first_pid != 0u) {
         static_cast<void>(g_table->mark_killed(g_first_pid, pf::FaultReason::PROTECTION));
     }
@@ -498,10 +516,18 @@ struct LauncherContext {
 inline LauncherContext g_launcher_ctx{};
 inline bool g_launcher_ctx_saved = false;
 
+#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+// [N2-CTX] Implementacao real em asm (arch/x86_64/kernel_x86.cpp).
+extern "C" GIRA_SYSV_ABI __attribute__((returns_twice)) int gira_ring3_ctx_save(LauncherContext* ctx);
+extern "C" [[noreturn]] GIRA_SYSV_ABI void gira_ring3_ctx_restore(const LauncherContext* ctx);
+// [N2-RSP0] Liga/desliga a pilha kernel dedicada ao Ring 3 (TSS.rsp0).
+extern "C" void gira_ring3_use_user_kstack(bool on);
+#endif
+
 // Salva o contexto do lancador. Retorna 0 na primeira passagem e 1 quando
 // restaurado pelo tratador de EXIT. NUNCA inline (o [rsp] do prologo nao e
 // o endereco de retorno do chamador — ver o probe do relatorio).
-__attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
+__attribute__((noinline, returns_twice)) inline int save_launcher_context(LauncherContext* ctx,
                                                            uint64_t caller_rsp) noexcept {
     if (ctx == nullptr) {
         return 0;
@@ -550,7 +576,12 @@ __attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
     (void)ctx;
 #endif
     g_launcher_ctx_saved = true;
-    return 0;
+    // [N2-IPA] Retorno opaco: o restore volta aqui com 1 em rax/x0, mas o
+    // g++ -O2 via a constante 0 e propagava (clone .isra) para o chamador,
+    // que eliminava o ramo `resumed != 0` — o gate ficava em laco infinito.
+    int first_pass = 0;
+    asm volatile("" : "+r"(first_pass) : : "memory");
+    return first_pass;
 }
 
 // Restaura o contexto salvo por save_launcher_context. [[noreturn]]: o
@@ -560,20 +591,7 @@ __attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
 [[noreturn]] inline void restore_launcher_context(const LauncherContext* ctx) noexcept {
 #if defined(__x86_64__)
 #if defined(GIRAOS_BARE_METAL)
-    asm volatile(
-        "movq 0(%0), %%rbx\n\t" "movq 8(%0), %%rbp\n\t"
-        "movq 16(%0), %%r12\n\t" "movq 24(%0), %%r13\n\t"
-        "movq 32(%0), %%r14\n\t" "movq 40(%0), %%r15\n\t"
-        "movq 56(%0), %%r11\n\t"
-        // [P1-1 seg] Recarrega o CR3 do kernel ANTES de trocar de pilha:
-        // o salto para o lancador busca instrucao num VA do kernel, que
-        // so existe no CR3 do kernel. Depois restaura RFLAGS (IF) e a
-        // pilha, e salta com eax=1 (valor de retorno do save).
-        "movq 64(%0), %%rax\n\t" "movq %%rax, %%cr3\n\t"
-        "movq 72(%0), %%r10\n\t" "pushq %%r10\n\t" "popfq\n\t"
-        "movq 48(%0), %%rsp\n\t"
-        "movl $1, %%eax\n\t" "jmp *%%r11\n\t"
-        : : "r"(ctx) : "memory");
+    gira_ring3_ctx_restore(ctx);
 #else
     // Host: sem acesso a CR3 (privilegiado). O resto do mecanismo e o
     // mesmo; o restore de CR3 so o CI/QEMU prova.
@@ -585,9 +603,12 @@ __attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
         "movq 72(%0), %%r10\n\t" "pushq %%r10\n\t" "popfq\n\t"
         "movq 48(%0), %%rsp\n\t"
         "movl $1, %%eax\n\t" "jmp *%%r11\n\t"
-        : : "r"(ctx) : "memory");
+        // [N2-CTX] ctx fixo em rdi: o asm escreve r10/r11/rax, e com "r" o
+        // compilador podia escolher um deles para o ponteiro.
+        : : "D"(ctx) : "memory");
 #endif
 #elif defined(__aarch64__)
+    register const LauncherContext* ctx_x0 asm("x0") = ctx;
     asm volatile(
         "ldp x19, x20, [%0, #0]\n\t"  "ldp x21, x22, [%0, #16]\n\t"
         "ldp x23, x24, [%0, #32]\n\t" "ldp x25, x26, [%0, #48]\n\t"
@@ -602,7 +623,9 @@ __attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
         "ldr x13, [%0, #120]\n\t" "msr sp_el0, x13\n\t"
         "tlbi vmalle1is\n\t" "dsb ish\n\t" "isb\n\t"
         "mov sp, x10\n\t" "mov x0, #1\n\t" "br x9\n\t"
-        : : "r"(ctx) : "memory");
+        // [N2-CTX] ctx fixo em x0: o asm escreve x9..x13 antes do ultimo
+        // uso do ponteiro; com "r" o compilador podia escolher um deles.
+        : : "r"(ctx_x0) : "memory");
 #else
     (void)ctx;
     __builtin_trap();
@@ -614,7 +637,7 @@ __attribute__((noinline)) inline int save_launcher_context(LauncherContext* ctx,
 // (asm) e pelo roteamento SVC ARM64. Pre-condicao: save feito pelo
 // lancador; sem contexto salvo, falha alto (ud2 -> #UD -> panico do
 // nucleo) em vez de saltar para o endereco 0.
-extern "C" [[noreturn]] inline void gira_ring3_restore_launcher() noexcept {
+extern "C" [[noreturn]] GIRA_SYSV_ABI inline void gira_ring3_restore_launcher() noexcept {
 #if defined(__x86_64__)
     if (!g_launcher_ctx_saved || g_launcher_ctx.rip == 0u) {
         __builtin_trap();
@@ -693,7 +716,7 @@ inline int64_t unmirror_process_pages(uint32_t pid, UnmapFn&& unmap_fn) noexcept
 // GIRAOS_BARE_METAL): prontidao da raiz do kernel, seu CR3, e o
 // espelho/desespelho de UMA pagina na g_pml4. No host nao existem —
 // launch_first_process so as chama sob GIRAOS_BARE_METAL.
-#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+#if defined(GIRAOS_BARE_METAL) && (defined(__x86_64__) || defined(__aarch64__))
 extern "C" bool gira_ring3_kernel_root_ready();
 extern "C" uint64_t gira_ring3_kernel_cr3();
 extern "C" bool gira_ring3_mirror_page(uint64_t va, uint64_t paddr, uint32_t perms);
@@ -746,6 +769,7 @@ inline void enter_x86_production(void* /*ctx*/, uint32_t /*pid*/, uint64_t root,
     if (!ring3_x86::build_iret_frame(entry, stack_top, frame)) {
         return;  // nunca acontece: o lancador ja validou o quadro.
     }
+    gira_ring3_use_user_kstack(true);           // [N2-RSP0] TSS.rsp0 dedicado
     ring3_x86::enter_ring3_iretq(root, frame);  // [[noreturn]]
 }
 #elif defined(__aarch64__)
@@ -908,7 +932,9 @@ inline LaunchOutcome launch_first_process(vmm::Arch arch, const LaunchHooks& hoo
             return out;
         }
     } else {
-        // ARM64: TTBR0 com ASID (o kernel usa TTBR1; nao ha espelho).
+        // ARM64: o TTBR0 do processo valida o quadro; em bare metal a
+        // entrada usa o TTBR0 do kernel com espelho ([N2-EL0], abaixo),
+        // porque o kernel roda em identidade no TTBR0 (nao ha TTBR1).
         root = el0_arm64::encode_ttbr0(info.root_phys, info.asid);
         if (!validate_launch_frame(arch, info.user_entry, info.user_stack_top, root)) {
             static_cast<void>(g_table->destroy_process(pid));
@@ -918,7 +944,7 @@ inline LaunchOutcome launch_first_process(vmm::Arch arch, const LaunchHooks& hoo
         }
     }
     set_first_pid(pid);
-#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+#if defined(GIRAOS_BARE_METAL) && (defined(__x86_64__) || defined(__aarch64__))
     // [P0-1 seg] Sem paginacao propria nao ha espelho seguro (as tabelas
     // do firmware nao sao nossas): falha visivel, boot segue.
     if (!gira_ring3_kernel_root_ready()) {
@@ -968,8 +994,17 @@ inline void launcher_thread_entry(void* /*arg*/) noexcept {
 #else
     const uint64_t caller_rsp = 0;
 #endif
+#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+    (void)caller_rsp;
+    g_launcher_ctx_saved = true;
+    const int resumed = gira_ring3_ctx_save(&g_launcher_ctx);
+#else
     const int resumed = save_launcher_context(&g_launcher_ctx, caller_rsp);
+#endif
     if (resumed != 0) {
+#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+        gira_ring3_use_user_kstack(false);
+#endif
         // Voltamos do tratador de EXIT (restore_launcher_context) ou do
         // caminho de volta por falta (P1-3). A linha de termino sai aqui
         // (EXITED ou KILLED — report_first_process_exit le o snapshot).
@@ -978,29 +1013,40 @@ inline void launcher_thread_entry(void* /*arg*/) noexcept {
         g_launcher_ctx_saved = false;
         report_first_process_exit();
         g_launcher_ctx = LauncherContext{};
-#if defined(GIRAOS_BARE_METAL) && defined(__x86_64__)
+#if defined(GIRAOS_BARE_METAL) && (defined(__x86_64__) || defined(__aarch64__))
         // Desfaz o espelho (melhor esforco; o boot segue de qualquer forma).
         if (g_first_pid != 0u) {
             static_cast<void>(unmirror_process_pages(g_first_pid, [](uint64_t va) {
                 return gira_ring3_unmirror_page(va);
             }));
+            // [PROC-P0-1] Libera frames + slot DEPOIS do desespelho; o pid nao
+            // e mais usado apos isto (first_pid zerado).
+            const bool freed = (g_table != nullptr) && g_table->destroy_process(g_first_pid);
+            set_first_pid(0u);
+            g_launch_started = false;
+            if (g_serial_sink != nullptr) {
+                g_serial_sink(freed ? "[GiraOS] primeiro processo: liberado (frames+slot)\n"
+                                    : "[GiraOS] primeiro processo: FALHA ao liberar\n");
+            }
         }
 #endif
         return;
     }
+#if defined(__x86_64__) || defined(__aarch64__)
 #if defined(__x86_64__)
     const vmm::Arch arch = vmm::Arch::X86_64;
-#elif defined(__aarch64__)
-    const vmm::Arch arch = vmm::Arch::ARM64;
 #else
-    report_launch_failure("arquitetura sem suporte");
-    return;
+    const vmm::Arch arch = vmm::Arch::ARM64;
 #endif
     const LaunchHooks hooks = production_hooks();
     const LaunchOutcome out = launch_first_process(arch, hooks);
     if (out.entered) {
         report_first_process_exit();
     }
+#else
+    report_launch_failure("arquitetura sem suporte");
+    return;
+#endif
     // Se out.fail != NONE, o motivo ja foi para a serial e o boot segue.
 }
 

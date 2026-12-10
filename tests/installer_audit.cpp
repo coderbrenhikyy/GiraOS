@@ -693,6 +693,6 @@ int main(int argc, char** argv) {
     }
 
     printf("\nRESUMO: %d defeitos reproduzidos, %d comportamentos corretos\n", g_fail, g_pass);
-    return 0;
+    return g_fail > 0 ? 1 : 0;   // v4.8.2 (TQ-P0-01): o gate precisa reprovar quando um defeito e reproduzido
 }
 

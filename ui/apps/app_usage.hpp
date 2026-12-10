@@ -157,7 +157,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         ui.card(r, ui.px(8));
         g.text(r.x + ui.px(16), r.y + ui.px(9), label, t.text, ui.font(Type::body_med), r.w - ui.px(90));
         if (sub) g.text(r.x + ui.px(16), r.y + ui.px(29), sub, t.text3, ui.font(Type::caption), r.w - ui.px(90));
-        ui.toggle({r.right() - ui.px(60), r.y + (r.h - ui.px(24)) / 2, ui.px(44), ui.px(24)}, on, Hit::APP, app_ctrl(WIN_USAGE, ctrl));
+        ui.toggle({r.right() - ui.px(60), r.y + (r.h - ui.px(24)) / 2, ui.px(44), ui.px(24)}, on, Hit::APP, app_ctrl(WIN_USAGE, ctrl), label);
         y += ui.px(58);
     };
     auto row_slider = [&](const char* label, const char* value, int32_t v1000, int32_t ctrl, int idx) {
@@ -166,7 +166,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
         g.text(r.x + ui.px(16), r.y + ui.px(8), label, t.text, ui.font(Type::body_med));
         g.text_right(r.right() - ui.px(16), r.y + ui.px(8), value, t.accent, ui.font(Type::body_med));
         sr_[idx] = {r.x + ui.px(16), r.y + ui.px(30), r.w - ui.px(32), ui.px(20)};
-        ui.slider(sr_[idx], kstd::clamp_i32(v1000, 0, 1000), Hit::APP, app_ctrl(WIN_USAGE, ctrl));
+        ui.next_label = label; ui.slider(sr_[idx], kstd::clamp_i32(v1000, 0, 1000), Hit::APP, app_ctrl(WIN_USAGE, ctrl));
         y += ui.px(62);
     };
     if (tab_ == T_TODAY) {
@@ -262,7 +262,7 @@ inline void UsageApp::render(Ui& ui, Rect b, bool focused) {
             Rect r = {x + (i % 2) * (cw + ui.px(8)), y + (i / 2) * ui.px(44), cw, ui.px(38)};
             ui.card(r, ui.px(8));
             g.text(r.x + ui.px(12), g.vcenter(r, ui.font(Type::caption)), opts[i].label, t.text, ui.font(Type::caption), r.w - ui.px(70));
-            ui.toggle({r.right() - ui.px(54), r.y + (r.h - ui.px(22)) / 2, ui.px(42), ui.px(22)}, opts[i].on, Hit::APP, app_ctrl(WIN_USAGE, opts[i].ctrl));
+            ui.toggle({r.right() - ui.px(54), r.y + (r.h - ui.px(22)) / 2, ui.px(42), ui.px(22)}, opts[i].on, Hit::APP, app_ctrl(WIN_USAGE, opts[i].ctrl), opts[i].label);
         }
         y += ui.px(44) * 3 + ui.px(4);
         static constexpr const char* SP[3] = {"devagar", "normal", "rápido"};

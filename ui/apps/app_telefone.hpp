@@ -45,6 +45,7 @@ public:
         }
         redraw();
     }
+    void wheel(int32_t d) override { scroll_ = kstd::max_i32(0, scroll_ - d * 40); redraw(); }
 
     void render(Ui& ui, Rect b, bool) override {
         Compositor& g = *ui.g; const Theme& t = *ui.t;
@@ -132,7 +133,14 @@ private:
         Compositor& g = *ui.g; const Theme& t = *ui.t;
         const kvec<telefonia::Lig>& L = ce.ligs();
         if (!L.size) { g.text_center({r.x, r.y + ui.px(60), r.w, ui.px(20)}, "Nenhuma chamada ainda.", t.text3, ui.font(Type::body)); return; }
-        int32_t pad = ui.px(14), y = r.y;
+        int32_t pad = ui.px(14);
+        // clamp antes de desenhar: o quadro mostrado sempre bate com scroll_
+        int32_t n = kstd::min_i32(static_cast<int32_t>(L.size), 40);
+        int32_t content_h = n * (ui.px(46) + ui.px(4)) - ui.px(4);
+        scroll_ = kstd::clamp_i32(scroll_, 0, kstd::max_i32(0, content_h - r.h));
+        Rect saved = g.clip();
+        g.set_clip(r.intersect(saved));
+        int32_t y = r.y - scroll_;
         for (size_t i = 0; i < L.size && i < 40 && y < r.bottom(); ++i) {
             const telefonia::Lig& l = L[L.size - 1 - i];
             Rect row{r.x + pad, y, r.w - 2 * pad, ui.px(46)};
@@ -151,6 +159,7 @@ private:
             g.text_right(row.right() - ui.px(12), row.y + ui.px(15), hm, t.text3, ui.font(Type::caption));
             y += row.h + ui.px(4);
         }
+        g.set_clip(saved);
     }
     void chamada(Ui& ui, Rect b, telefonia::Central& ce) {
         Compositor& g = *ui.g; const Theme& t = *ui.t;
@@ -183,6 +192,7 @@ private:
 
     LineEdit<32> num_{};
     int tab_ = 0, nsug_ = 0;
+    int32_t scroll_ = 0;
     uint32_t sug_[6]{};
     uint64_t now_ = 0;
     const char* aviso_ = "";

@@ -122,7 +122,15 @@ static void io_out8(uint16_t p, uint8_t v) {
         sm_sts = 0x02u; // INTR (ok)
     }
 }
-static bool msr_rd(uint32_t m, uint64_t& v) { if (m == intelpm::MSR_POWER_CTL) { v = msr_power_ctl; return true; } return false; }
+static bool msr_rd(uint32_t m, uint64_t& v) {
+    if (m == intelpm::MSR_POWER_CTL) { v = msr_power_ctl; return true; }
+    if (m == intelpm::MSR_PKG_LIMIT) { v = 0; return true; }
+    if (m == intelpm::MSR_CLOCK_MOD) { v = 0; return true; }
+    if (m == intelpm::MSR_MISC_ENABLE) { v = (1ULL << 16); return true; }
+    if (m == intelpm::MSR_TEMP_TARGET) { v = 100ULL << 16; return true; }
+    if (m == intelpm::MSR_THERM_STATUS) { v = (1ULL << 31) | (static_cast<uint64_t>(100 - cpu_temp) << 16); return true; }
+    return false;
+}
 static bool msr_wr(uint32_t m, uint64_t v) { if (m == intelpm::MSR_POWER_CTL) { msr_power_ctl = v; return true; } return false; }
 static bool ac_fn() { return ac_present; }
 static int  cpu_fn() { return cpu_temp; }
@@ -160,8 +168,12 @@ static void test_gira23_24_25_dell_safe_charge() {
     // GIRA-23b + GIRA-24 + GIRA-25 (BD PROCHOT): com orig_opt_=0x0000 e temp=46.0C,
     // emergency_cutoff() DEVE forcar CURRENT=0, INHIBIT=1 e restaurar BD PROCHOT!
     mock_dell::reset();
+    intelpm::Manager pm3;
+    pm3.set_ops(msr);
+    pm3.probe(true, false, true, 6, 0x3D, 4);
     SafeChargeController c3;
     c3.set_backends(sm, ecp, msr, mock_dell::ac_fn, mock_dell::cpu_fn);
+    c3.set_pm_manager(&pm3);
     check(c3.init(cfg), "GIRA-23/24/25: init ok");
     check((mock_dell::msr_power_ctl & 1ULL) == 0ULL, "GIRA-25: BD PROCHOT desbloqueado no init");
     check(c3.start(100), "GIRA-24: start ok com WDTMR_ADJ=44s");

@@ -1109,27 +1109,44 @@ inline void DesktopEnvironment::render_terminal(Compositor& g, Rect b, bool focu
 
 // ================================================================ notificacoes
 inline void DesktopEnvironment::render_notes_toasts(Compositor& g) {
+    // v4.5: a mensagem quebra em ate 3 linhas e o cartao cresce para caber (antes: 1 linha
+    // cortada com "..." — "Win/F10: Iniciar · Ctrl+Espaço: busca · F1…" em 1280x720 e 640x480).
+    // Com "Animações" desligado (movimento reduzido) o aviso aparece ja na posicao final.
     int32_t w = kstd::min_i32(px(350), sw() - px(24));
     int32_t y = MB() + px(10);
+    toast_fit_ = ToastFit{};
+    Font tf = F(Type::body_bold), mf = F(Type::body);
+    int32_t lh = g.line_height(mf);
     for (int i = 0; i < MAX_NOTES; ++i) {
         const Note& n = notes_[i];
         if (!n.until) continue;
-        int32_t h = px(66);
-        float t = static_cast<float>(now_ms_ - n.t0) / 220.0f;
-        if (t > 1) t = 1;
+        int32_t is = px(36);
+        int32_t avail = w - (px(14) + is + px(12)) - px(12);
+        int32_t lines = kstd::clamp_i32(g.wrap_count(avail, n.msg, mf), 1, 3);
+        int32_t need = px(34) + lines * lh + px(10);
+        int32_t h = kstd::max_i32(px(66), need);
+        float t = motion_t(n.t0, 220);
         int32_t slide = static_cast<int32_t>((1 - dk::ease_out(t)) * px(60));
         Rect r = {sw() - w - px(12) + slide, y, w, h};
         g.shadow(r, px(14), px(20), 90, px(6));
         if (settings_->transparency) g.acrylic(r, px(14), theme_.menu_tint); else g.fill_round(r, px(14), theme_.card);
         g.stroke_round(r, px(14), theme_.border);
+        ui_.next_label = n.title;
         ui_.hot(r, Hit::NOTIF, i);
-        int32_t is = px(36);
         if (n.app >= 0 && n.app < WIN_COUNT) { const AppInfo& ai = app_info(n.app); ui_.app_icon({r.x + px(14), r.y + (h - is) / 2, is, is}, ai.icon, ai.top, ai.bottom, false); }
         else { Rect ir = {r.x + px(14), r.y + (h - is) / 2, is, is}; g.fill_round(ir, px(8), theme_.dark ? rgba(60, 60, 70) : rgba(230, 230, 236)); pinwheel(g, ir.x + is * 0.5f, ir.y + is * 0.5f, is * 0.8f, 0); }
         Color tc = n.tone == Tone::ERR ? theme_.red : (n.tone == Tone::WARN ? theme_.orange : (n.tone == Tone::OK ? theme_.green : theme_.text));
         int32_t tx = r.x + px(14) + is + px(12);
-        g.text(tx, r.y + px(13), n.title, n.tone == Tone::NORMAL ? theme_.text : tc, F(Type::body_bold), r.right() - tx - px(12));
-        g.text(tx, r.y + px(34), n.msg, theme_.text2, F(Type::body), r.right() - tx - px(12));
+        g.text(tx, r.y + px(13), n.title, n.tone == Tone::NORMAL ? theme_.text : tc, tf, r.right() - tx - px(12));
+        Rect mr = {tx, r.y + px(34), r.right() - tx - px(12), lines * lh};
+        int32_t total = g.text_wrapped(mr, n.msg, theme_.text2, mf, 0, lh);
+        if (i == 0 || !toast_fit_.valid) {
+            toast_fit_.valid = true;
+            toast_fit_.r = r; toast_fit_.lines = total; toast_fit_.need_h = need;
+            toast_fit_.title_w = g.text_width(n.title, tf); toast_fit_.title_avail = r.right() - tx - px(12);
+            toast_fit_.fits = total <= lines && mr.bottom() <= r.bottom() && toast_fit_.title_w <= toast_fit_.title_avail &&
+                              (slide != 0 || (r.x >= 0 && r.right() <= sw()));
+        }
         y += h + px(8);
     }
 }
@@ -1200,7 +1217,7 @@ inline void DesktopEnvironment::render_search_results(Compositor& g, Rect area, 
 }
 
 inline void DesktopEnvironment::render_start(Compositor& g) {
-    float t = dk::ease_out(kstd::min_i32(static_cast<int32_t>(now_ms_ - popup_t0_), static_cast<int32_t>(ANIM_MS)) / static_cast<float>(ANIM_MS));
+    float t = dk::ease_out(motion_t(popup_t0_, ANIM_MS));
     int32_t w = kstd::min_i32(px(640), sw() - px(24));
     int32_t h = kstd::min_i32(px(660), sh() - MB() - DOCK_H() - px(40));
     Rect r = {(sw() - w) / 2, sh() - DOCK_H() - px(20) - h + static_cast<int32_t>((1 - t) * px(40)), w, h};
@@ -1224,7 +1241,7 @@ inline void DesktopEnvironment::render_start(Compositor& g) {
         int32_t cols = kstd::max_i32(3, kstd::min_i32(6, body.w / px(96)));
         int32_t cw = body.w / cols, ch = px(88);
         static constexpr uint8_t PIN[] = {WIN_EXPLORER, WIN_BROWSER, WIN_TERMINAL, WIN_IDE, WIN_SETTINGS, WIN_NOTES, WIN_CALC, WIN_CALENDAR,
-                                          WIN_CLIMA, WIN_TELEFONE, WIN_MENSAGENS, WIN_CONTATOS, WIN_LANTERNA, WIN_ANCORAGEM,
+                                          WIN_CLIMA, WIN_TELEFONE, WIN_MENSAGENS, WIN_CONTATOS, WIN_LANTERNA, WIN_ANCORAGEM, WIN_CLAUDE,
                                           WIN_PAINT, WIN_IMAGES, WIN_LUME, WIN_PHOTO_EDITOR, WIN_VEDITOR, WIN_REVELA, WIN_FORMA, WIN_CAMERA, WIN_STUDIO, WIN_PLATFORM, WIN_USAGE, WIN_CONNECT, WIN_INSTALLER, WIN_PLAYER, WIN_TASKS, WIN_GAME, WIN_ABOUT};
         static_assert(sizeof(PIN) == WIN_COUNT, "Iniciar deve listar todos os apps");
         int32_t gy = body.y + px(34);
@@ -1307,7 +1324,7 @@ inline void DesktopEnvironment::render_spotlight(Compositor& g) {
 
 // Painel flutuante da aba de pesquisa da pilula inferior (v1.4).
 inline void DesktopEnvironment::render_dock_search(Compositor& g) {
-    float t = dk::ease_out(kstd::min_i32(static_cast<int32_t>(now_ms_ - popup_t0_), static_cast<int32_t>(ANIM_MS)) / static_cast<float>(ANIM_MS));
+    float t = dk::ease_out(motion_t(popup_t0_, ANIM_MS));
     int32_t w = kstd::min_i32(px(620), sw() - px(24));
     int32_t h = kstd::min_i32(px(500), sh() - MB() - DOCK_H() - px(36));
     Rect r = {(sw() - w) / 2, sh() - DOCK_H() - px(22) - h + static_cast<int32_t>((1 - t) * px(32)), w, h};
@@ -1860,6 +1877,7 @@ inline Rect DesktopEnvironment::overlay_panel(Compositor& g, int32_t w, int32_t 
 }
 
 inline void DesktopEnvironment::render_overlay(Compositor& g) {
+    if (overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE) { render_net_page(g); return; }
     Font bf = F(Type::body), cf = F(Type::caption);
     if (overlay_ == Overlay::HELP) {
         Rect r = overlay_panel(g, kstd::min_i32(px(860), sw() - px(20)), kstd::min_i32(px(640), sh() - px(20)), "Atalhos do GiraOS Elite", gfont::ICON_KEYBOARD);
@@ -1994,12 +2012,20 @@ inline void DesktopEnvironment::render_overlay(Compositor& g) {
 
 
 
+// v4.6: rodape dos flyouts de Wi-Fi/Bluetooth: abre a tela dedicada em tela cheia (mesmo alvo
+// usado por Ajustes > Rede e pela Central de Conectividade).
+inline void flyout_open_full_btn(Ui& ui, Rect r, int32_t pad, int32_t which) {
+    Rect b = {r.x + pad, r.bottom() - ui.px(44), r.w - 2 * pad, ui.px(32)};
+    ui.button(b, which == 1 ? "Abrir Bluetooth em tela cheia" : "Abrir Wi-Fi em tela cheia",
+              Hit::PAGE_OPEN, which, Ui::Btn::SECONDARY, gfont::ICON_FULLSCREEN);
+}
+
 inline void DesktopEnvironment::render_wifi_flyout(Compositor& g) {
     ensure_v4_wireless_ready();
     auto& wf = wifi_ath9k::qca9565();
     const int32_t w = kstd::min_i32(px(340), sw() - px(16));
     const int32_t pad = px(14);
-    int32_t h = px(440);
+    int32_t h = px(560);
     if (h > sh() - MB() - px(16)) h = sh() - MB() - px(16);
     Rect r = {sw() - w - px(10), MB() + px(6), w, h};
 
@@ -2015,13 +2041,15 @@ inline void DesktopEnvironment::render_wifi_flyout(Compositor& g) {
     // Cabecalho: titulo Wi-Fi + botao Atualizar + botao Ligar/Desligar
     g.text(r.x + pad, y + px(4), "Wi-Fi", theme_.text, ft);
     Rect btn_tog = {r.right() - pad - px(74), y, px(74), px(28)};
-    bool ht = ui_.hot(btn_tog, Hit::WIFI_TOGGLE);
     const bool wifi_hw_ready = wf.initialized();
     const bool wifi_on = wifi_hw_ready && wf.radio_enabled();
+    ui_.next_label = "Wi-Fi"; ui_.next_role = wifi_on ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
+    bool ht = ui_.hot(btn_tog, Hit::WIFI_TOGGLE);
     g.fill_round(btn_tog, px(14), wifi_on ? theme_.accent : (ht ? theme_.card_hover : theme_.hover));
     g.text_center(btn_tog, !wifi_hw_ready ? "Indisp." : (wifi_on ? "Ligado" : "Deslig."), wifi_on ? theme_.on_accent : theme_.text2, fc);
 
     Rect btn_ref = {btn_tog.x - px(88), y, px(80), px(28)};
+    ui_.next_label = "Procurar redes"; ui_.next_role = ROLE_BUTTON;
     bool hr = ui_.hot(btn_ref, Hit::WIFI_REFRESH);
     g.fill_round(btn_ref, px(8), hr ? theme_.card_hover : theme_.hover);
     g.icon(btn_ref.x + px(6), btn_ref.y + px(6), px(15), gfont::ICON_REFRESH, wifi_hw_ready ? theme_.text : theme_.text3);
@@ -2029,8 +2057,10 @@ inline void DesktopEnvironment::render_wifi_flyout(Compositor& g) {
     y += px(38);
 
     if (wifi_flyout_msg_[0]) {
-        g.text(r.x + pad, y, wifi_flyout_msg_, theme_.accent, fc, w - 2 * pad);
-        y += px(18);
+        int32_t ml = kstd::clamp_i32(g.wrap_count(w - 2 * pad, wifi_flyout_msg_, fc), 1, 2);
+        int32_t lh = g.line_height(fc);
+        g.text_wrapped({r.x + pad, y, w - 2 * pad, ml * lh}, wifi_flyout_msg_, theme_.accent, fc, 0, lh);
+        y += ml * lh + px(4);
     }
 
     if (!wifi_hw_ready) {
@@ -2055,89 +2085,161 @@ inline void DesktopEnvironment::render_wifi_flyout(Compositor& g) {
         g.text(card.x + px(12), card.y + px(106), eth_s, net::stack().up() ? theme_.green : theme_.text2, fc, card.w - px(24));
         const char* usb_s = usb_tether::driver().connected() ? "Celular via USB: conectado" : "Celular via USB: desconectado";
         g.text(card.x + px(12), card.y + px(126), usb_s, usb_tether::driver().connected() ? theme_.green : theme_.text2, fc, card.w - px(24));
+        flyout_open_full_btn(ui_, r, pad, 0);
         return;
     }
 
     if (!wf.radio_enabled()) {
-        g.text(r.x + pad, y + px(16), "Wi-Fi desligado. Clique em 'Deslig.' para ativar.", theme_.text2, fb, w - 2 * pad);
+        g.text(r.x + pad, y + px(16), "Wi-Fi desligado. Use o botão acima para ativar.", theme_.text2, fb, w - 2 * pad);
+        flyout_open_full_btn(ui_, r, pad, 0);
         return;
     }
+    const int32_t lh = g.line_height(fc);
+    auto sec_text = [](const wifi_ath9k::NetworkInfo& n) -> const char* {
+        if (n.security == wifi_ath9k::Security::OPEN) return "Aberta (sem senha)";
+        if (n.security == wifi_ath9k::Security::WPA3_SAE) return "WPA3 · SAE";
+        if (n.wpa && !n.rsn) return "Protegida · WPA (antiga)";
+        return "Protegida · WPA2-Pessoal";
+    };
+    auto bars_at = [&](int32_t x, int32_t yb, int8_t rssi, bool on) {
+        const uint8_t bars = ui_v4::WifiFlyout::signal_bars(rssi);
+        for (uint8_t k = 0; k < 4; ++k) {
+            int32_t bh = px(4 + k * 3);
+            g.fill_rect(x + k * px(4), yb - bh, px(3), bh, (on && k < bars) ? theme_.accent : theme_.divider);
+        }
+    };
 
-    // Modal limpo de senha quando uma rede protegida e clicada
+    // Cartao da conexao atual (como no Windows/macOS): rede, seguranca, IP e botao Desconectar
+    if (wf.connected() || wifi_pending_) {
+        Rect card = {r.x + pad, y, w - 2 * pad, px(66)};
+        g.fill_round(card, px(10), with_alpha(theme_.accent, 30));
+        g.stroke_round(card, px(10), theme_.accent);
+        const char* ss = wf.connected() ? wf.active_ssid() : wifi_pending_ssid_;
+        int8_t rs = -60; const wifi_ath9k::NetworkInfo* cn = nullptr;
+        for (size_t i = 0; i < wf.scan_count(); ++i) if (kstd::streq(wf.scan_list()[i].ssid, ss)) { cn = &wf.scan_list()[i]; rs = cn->rssi_dbm; }
+        bars_at(card.x + px(10), card.y + px(28), rs, true);
+        g.text(card.x + px(32), card.y + px(8), ss, theme_.text, fb, card.w - px(140));
+        char st[80];
+        if (wf.connected()) {
+            kstd::strcpy_safe(st, "Conectado", sizeof(st));
+            if (cn) { kstd::strcat_safe(st, " · ", sizeof(st)); kstd::strcat_safe(st, cn->security == wifi_ath9k::Security::OPEN ? "aberta" : "WPA2", sizeof(st)); }
+        } else {
+            kstd::strcpy_safe(st, "Conectando… (", sizeof(st));
+            kstd::strcat_safe(st, wifi_qca95xx::conn_state_name(wf.connect_state()), sizeof(st));
+            kstd::strcat_safe(st, ")", sizeof(st));
+        }
+        g.text(card.x + px(32), card.y + px(28), st, wf.connected() ? theme_.green : theme_.text2, fc, card.w - px(140));
+        if (wf.connected() && wf.ip()) {   // IP em linha propria: nao some com "…" em painel estreito
+            char ipl[32] = "IP "; char ipb[24]; net::format_ip(wf.ip(), ipb, sizeof(ipb)); kstd::strcat_safe(ipl, ipb, sizeof(ipl));
+            g.text(card.x + px(32), card.y + px(45), ipl, theme_.text2, fc, card.w - px(140));
+        }
+        Rect bd = {card.right() - px(104), card.y + px(18), px(94), px(30)};
+        ui_.next_label = wf.connected() ? "Desconectar" : "Cancelar conexão"; ui_.next_role = ROLE_BUTTON;
+        bool hd = ui_.hot(bd, Hit::WIFI_DISCONNECT);
+        g.fill_round(bd, px(8), hd ? theme_.card_hover : theme_.card);
+        g.stroke_round(bd, px(8), theme_.border_strong);
+        g.text_center(bd, wf.connected() ? "Desconectar" : "Cancelar", theme_.text, fc);
+        y = card.bottom() + px(10);
+    }
+
+    // Dialogo de senha quando uma rede protegida nova e escolhida
     if (wifi_pass_open_) {
-        Rect box = {r.x + pad, y, w - 2 * pad, px(118)};
+        Rect box = {r.x + pad, y, w - 2 * pad, px(132)};
         g.fill_round(box, px(10), theme_.window_alt);
         g.stroke_round(box, px(10), theme_.accent);
-        g.text(box.x + px(10), box.y + px(8), "Conectar a:", theme_.text2, fc);
-        g.text(box.x + px(78), box.y + px(8), wifi_pass_ssid_, theme_.text, fb, box.w - px(88));
-        Rect inp = {box.x + px(10), box.y + px(34), box.w - px(20), px(32)};
+        g.text(box.x + px(10), box.y + px(8), "Senha da rede", theme_.text2, fc, px(96));
+        g.text(box.x + px(10) + px(100), box.y + px(8), wifi_pass_ssid_, theme_.text, fb, box.w - px(120));
+        Rect inp = {box.x + px(10), box.y + px(34), box.w - px(20) - px(80), px(32)};
         g.fill_round(inp, px(6), theme_.card);
         g.stroke_round(inp, px(6), theme_.border_strong);
         char mask[68]{};
         size_t plen = kstd::strlen(wifi_pass_buf_);
-        for (size_t i = 0; i < plen && i < 24; ++i) mask[i] = '*';
-        if (caret_phase_) mask[plen < 24 ? plen : 24] = '|';
-        g.text(inp.x + px(8), g.vcenter(inp, fb), plen ? mask : "Digite a senha WPA2/WPA3...", plen ? theme_.text : theme_.text3, fb, inp.w - px(16));
-
-        Rect bc = {box.x + px(10), box.bottom() - px(38), (box.w - px(28)) / 2, px(28)};
+        if (wifi_pass_show_) kstd::strcpy_safe(mask, wifi_pass_buf_, sizeof(mask));
+        else for (size_t i = 0; i < plen && i < 63; ++i) mask[i] = '*';
+        size_t ml = kstd::strlen(mask);
+        if (caret_phase_ && ml + 1 < sizeof(mask)) { mask[ml] = '|'; mask[ml + 1] = 0; }
+        g.text(inp.x + px(8), g.vcenter(inp, fb), plen ? mask : "Senha (8 a 63 caracteres)", plen ? theme_.text : theme_.text3, fb, inp.w - px(16));
+        Rect bs = {inp.right() + px(6), inp.y, px(74), inp.h};
+        ui_.next_label = "Mostrar senha"; ui_.next_role = wifi_pass_show_ ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
+        g.fill_round(bs, px(6), ui_.hot(bs, Hit::WIFI_PASS_SHOW) ? theme_.card_hover : theme_.hover);
+        g.text_center(bs, wifi_pass_show_ ? "Ocultar" : "Mostrar", theme_.text, fc);
+        g.text(box.x + px(10), box.y + px(72), "A senha fica salva cifrada no cofre da conta.", theme_.text3, fc, box.w - px(20));
+        Rect bc = {box.x + px(10), box.bottom() - px(36), (box.w - px(28)) / 2, px(28)};
         Rect bo = {bc.right() + px(8), bc.y, bc.w, bc.h};
+        ui_.next_label = "Cancelar"; ui_.next_role = ROLE_BUTTON;
         g.fill_round(bc, px(6), ui_.hot(bc, Hit::WIFI_PASS_CANCEL) ? theme_.card_hover : theme_.hover);
         g.text_center(bc, "Cancelar", theme_.text, fc);
+        ui_.next_label = "Conectar"; ui_.next_role = ROLE_BUTTON;
         g.fill_round(bo, px(6), ui_.hot(bo, Hit::WIFI_PASS_OK) ? theme_.accent_hover : theme_.accent);
         g.text_center(bo, "Conectar", theme_.on_accent, fc);
         y = box.bottom() + px(12);
     }
 
-    // Secao 1: Redes Salvas
-    g.text(r.x + pad, y, "Redes salvas", theme_.text2, fc);
-    y += px(18);
+    // Redes disponiveis (beacons reais ouvidos pelo radio), com seguranca e sinal
+    char hdr[48];
+    kstd::strcpy_safe(hdr, wf.scanning() ? "Redes disponíveis · procurando…" : "Redes disponíveis", sizeof(hdr));
+    g.text(r.x + pad, y, hdr, theme_.text2, fc, w - 2 * pad);
+    y += lh + px(4);
+    int32_t saved_reserve = px(30) + px(36) * static_cast<int32_t>(kstd::min_i32(2, static_cast<int32_t>(wf.saved_count())));
+    size_t shown = 0;
+    for (size_t i = 0; i < wf.scan_count() && y + px(44) < r.bottom() - px(50) - saved_reserve; ++i) {
+        const auto& n = wf.scan_list()[i];
+        if (n.connected) continue;                       // ja esta no cartao de cima
+        ++shown;
+        Rect row = {r.x + pad, y, w - 2 * pad, px(42)};
+        char lab[80]; kstd::strcpy_safe(lab, n.ssid, sizeof(lab)); kstd::strcat_safe(lab, ", ", sizeof(lab)); kstd::strcat_safe(lab, sec_text(n), sizeof(lab));
+        if (n.saved) kstd::strcat_safe(lab, ", salva", sizeof(lab));
+        ui_.next_label = lab;
+        bool hv = ui_.hot(row, Hit::WIFI_NET_CLICK, static_cast<int32_t>(i));
+        g.fill_round(row, px(8), hv ? theme_.hover : theme_.window_alt);
+        bars_at(row.x + px(8), row.y + px(26), n.rssi_dbm, true);
+        g.text(row.x + px(30), row.y + px(5), n.ssid, theme_.text, fb, row.w - px(110));
+        char sub[64]; kstd::strcpy_safe(sub, sec_text(n), sizeof(sub));
+        if (n.saved) kstd::strcat_safe(sub, " · Salva", sizeof(sub));
+        g.text(row.x + px(30), row.y + px(24), sub, theme_.text3, fc, row.w - px(110));
+        if (n.security != wifi_ath9k::Security::OPEN) g.icon(row.right() - px(22), row.y + px(14), px(14), gfont::ICON_LOCK, theme_.text2);
+        g.text_right(row.right() - px(30), g.vcenter(row, fc), "Conectar", theme_.accent, fc);
+        y += px(46);
+    }
+    if (shown == 0) {
+        g.text(r.x + pad + px(4), y, wf.scanning() ? "Procurando redes próximas…" : "Nenhuma outra rede encontrada.", theme_.text3, fc, w - 2 * pad - px(8));
+        y += lh + px(8);
+    }
+
+    // Redes salvas (conhecidas): conectar, "Automático" (liga/desliga) e Esquecer
+    y += px(4);
+    g.text(r.x + pad, y, "Redes conhecidas", theme_.text2, fc, w - 2 * pad);
+    y += lh + px(4);
     int saved_shown = 0;
-    for (size_t i = 0; i < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED && y + px(34) < r.bottom() - px(110); ++i) {
+    for (size_t i = 0; i < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED && y + px(34) < r.bottom() - px(56); ++i) {
         const auto& sp = wf.saved_list()[i];
         if (!sp.used) continue;
         ++saved_shown;
-        Rect row = {r.x + pad, y, w - 2 * pad - px(34), px(30)};
+        const int32_t bw = px(30), aw = px(74);
+        Rect row = {r.x + pad, y, w - 2 * pad - bw - aw - px(8), px(32)};
+        const bool is_conn = wf.connected() && kstd::streq(wf.active_ssid(), sp.ssid);
+        char lab[72]; kstd::strcpy_safe(lab, sp.ssid, sizeof(lab)); kstd::strcat_safe(lab, is_conn ? ", conectada" : ", conectar", sizeof(lab));
+        ui_.next_label = lab;
         bool hv = ui_.hot(row, Hit::WIFI_SAVED_CONNECT, static_cast<int32_t>(i));
         g.fill_round(row, px(8), hv ? theme_.hover : theme_.window_alt);
-        const bool is_conn = wf.connected() && kstd::strcmp(wf.active_ssid(), sp.ssid) == 0;
-        if (is_conn) g.icon(row.x + px(8), row.y + px(7), px(15), gfont::ICON_CHECK, theme_.green);
-        g.text(row.x + px(28), g.vcenter(row, fb), sp.ssid, theme_.text, fb, row.w - px(36));
-        Rect del = {row.right() + px(4), y, px(30), px(30)};
+        if (is_conn) g.icon(row.x + px(8), row.y + px(8), px(15), gfont::ICON_CHECK, theme_.green);
+        g.text(row.x + px(28), g.vcenter(row, fb), sp.ssid, theme_.text, fb, row.w - px(34));
+        Rect au = {row.right() + px(4), y, aw, px(32)};
+        char al[64]; kstd::strcpy_safe(al, "Conectar automaticamente a ", sizeof(al)); kstd::strcat_safe(al, sp.ssid, sizeof(al));
+        ui_.next_label = al; ui_.next_role = sp.auto_connect ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
+        bool ha = ui_.hot(au, Hit::WIFI_SAVED_AUTO, static_cast<int32_t>(i));
+        g.fill_round(au, px(8), sp.auto_connect ? with_alpha(theme_.accent, ha ? 70 : 45) : (ha ? theme_.card_hover : theme_.window_alt));
+        g.text_center(au, sp.auto_connect ? "Auto: sim" : "Auto: não", sp.auto_connect ? theme_.text : theme_.text2, fc);
+        Rect del = {au.right() + px(4), y, bw, px(32)};
+        char dl[64]; kstd::strcpy_safe(dl, "Esquecer ", sizeof(dl)); kstd::strcat_safe(dl, sp.ssid, sizeof(dl));
+        ui_.next_label = dl; ui_.next_role = ROLE_BUTTON;
         bool hd = ui_.hot(del, Hit::WIFI_SAVED_FORGET, static_cast<int32_t>(i));
         g.fill_round(del, px(8), hd ? rgba(220, 38, 38, 60) : theme_.window_alt);
         g.icon_center(del, px(14), gfont::ICON_TRASH, theme_.red);
-        y += px(34);
+        y += px(36);
     }
-    if (!saved_shown) {
-        g.text(r.x + pad + px(4), y, "Nenhuma rede salva ainda.", theme_.text3, fc);
-        y += px(22);
-    }
-
-    // Secao 2: Redes Disponiveis
-    y += px(6);
-    g.text(r.x + pad, y, "Redes disponíveis", theme_.text2, fc);
-    y += px(18);
-    for (size_t i = 0; i < wf.scan_count() && y + px(36) < r.bottom() - px(8); ++i) {
-        const auto& n = wf.scan_list()[i];
-        Rect row = {r.x + pad, y, w - 2 * pad, px(34)};
-        bool hv = ui_.hot(row, Hit::WIFI_NET_CLICK, static_cast<int32_t>(i));
-        g.fill_round(row, px(8), hv ? theme_.hover : (n.connected ? with_alpha(theme_.accent, 35) : theme_.window_alt));
-        // Barras de sinal vetoriais (1..4)
-        const uint8_t bars = ui_v4::WifiFlyout::signal_bars(n.rssi_dbm);
-        for (uint8_t b = 0; b < 4; ++b) {
-            int32_t bh = px(4 + b * 3);
-            g.fill_rect(row.x + px(8) + b * px(4), row.bottom() - px(8) - bh, px(3), bh, b < bars ? theme_.accent : theme_.divider);
-        }
-        g.text(row.x + px(30), g.vcenter(row, fb), n.ssid, theme_.text, fb, row.w - px(105));
-        if (n.security != wifi_ath9k::Security::OPEN) {
-            g.icon(row.right() - px(24), row.y + px(9), px(14), gfont::ICON_LOCK, theme_.text2);
-        }
-        g.text_right(row.right() - px(30), g.vcenter(row, fc), n.connected ? "Conectada" : (n.saved ? "Salva" : "Conectar"), n.connected ? theme_.green : theme_.text2, fc);
-        y += px(38);
-    }
-    if (wf.scan_count() == 0u) {
-        g.text(r.x + pad + px(4), y, "Nenhuma rede Wi-Fi encontrada no alcance.", theme_.text3, fc, w - 2 * pad - px(8));
-    }
+    if (!saved_shown) g.text(r.x + pad + px(4), y, "Nenhuma rede salva ainda.", theme_.text3, fc, w - 2 * pad - px(8));
+    flyout_open_full_btn(ui_, r, pad, 0);
 }
 
 inline void DesktopEnvironment::render_bt_flyout(Compositor& g) {
@@ -2145,7 +2247,7 @@ inline void DesktopEnvironment::render_bt_flyout(Compositor& g) {
     auto& bt = bt_stack::stack();
     const int32_t w = kstd::min_i32(px(340), sw() - px(16));
     const int32_t pad = px(14);
-    int32_t h = px(380);
+    int32_t h = px(440);
     if (h > sh() - MB() - px(16)) h = sh() - MB() - px(16);
     Rect r = {sw() - w - px(10), MB() + px(6), w, h};
 
@@ -2156,43 +2258,242 @@ inline void DesktopEnvironment::render_bt_flyout(Compositor& g) {
     ui_.hot(r, Hit::SPOT_BOX);
 
     Font ft = F(Type::subtitle), fb = F(Type::body_med), fc = F(Type::caption);
+    const int32_t lh = g.line_height(fc);
     int32_t y = r.y + pad;
 
-    g.text(r.x + pad, y + px(4), "Bluetooth", theme_.text, ft);
+    g.text(r.x + pad, y + px(4), "Bluetooth", theme_.text, ft, px(110));
     Rect btn_tog = {r.right() - pad - px(74), y, px(74), px(28)};
+    ui_.next_label = "Bluetooth"; ui_.next_role = bt.powered() ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
     bool ht = ui_.hot(btn_tog, Hit::BT_TOGGLE);
     g.fill_round(btn_tog, px(14), bt.powered() ? theme_.accent : (ht ? theme_.card_hover : theme_.hover));
     g.text_center(btn_tog, bt.powered() ? "Ligado" : "Deslig.", bt.powered() ? theme_.on_accent : theme_.text, fc);
 
     Rect btn_ref = {btn_tog.x - px(88), y, px(80), px(28)};
+    ui_.next_label = "Procurar dispositivos"; ui_.next_role = ROLE_BUTTON;
     bool hr = ui_.hot(btn_ref, Hit::BT_REFRESH);
     g.fill_round(btn_ref, px(8), hr ? theme_.card_hover : theme_.hover);
     g.icon(btn_ref.x + px(6), btn_ref.y + px(6), px(15), gfont::ICON_REFRESH, theme_.text);
-    g.text(btn_ref.x + px(24), g.vcenter(btn_ref, fc), "Atualizar", theme_.text, fc);
+    g.text(btn_ref.x + px(24), g.vcenter(btn_ref, fc), "Atualizar", theme_.text, fc, btn_ref.w - px(28));
     y += px(40);
 
+    if (bt_flyout_msg_[0]) {
+        int32_t ml = kstd::clamp_i32(g.wrap_count(w - 2 * pad, bt_flyout_msg_, fc), 1, 2);
+        g.text_wrapped({r.x + pad, y, w - 2 * pad, ml * lh}, bt_flyout_msg_, theme_.accent, fc, 0, lh);
+        y += ml * lh + px(4);
+    }
     if (!bt.powered()) {
-        g.text(r.x + pad, y + px(14), "Bluetooth desligado. Ative para buscar dispositivos.", theme_.text2, fb, w - 2 * pad);
+        int32_t ml = kstd::clamp_i32(g.wrap_count(w - 2 * pad, "Bluetooth desligado. Ative para buscar dispositivos.", fb), 1, 3);
+        g.text_wrapped({r.x + pad, y + px(14), w - 2 * pad, ml * g.line_height(fb)}, "Bluetooth desligado. Ative para buscar dispositivos.", theme_.text2, fb, 0, g.line_height(fb));
+        flyout_open_full_btn(ui_, r, pad, 1);
         return;
     }
 
-    g.text(r.x + pad, y, "Dispositivos salvos e próximos", theme_.text2, fc);
-    y += px(20);
-    for (size_t i = 0; i < bt.max_devices() && y + px(42) < r.bottom() - px(8); ++i) {
-        const auto& dev = bt.devices()[i];
-        if (!dev.used) continue;
-        Rect row = {r.x + pad, y, w - 2 * pad, px(38)};
-        bool hv = ui_.hot(row, Hit::BT_PAIR_CLICK, static_cast<int32_t>(i));
-        g.fill_round(row, px(8), hv ? theme_.hover : theme_.window_alt);
-        g.icon(row.x + px(8), row.y + px(11), px(16), gfont::ICON_BLUETOOTH, dev.paired ? theme_.accent : theme_.text2);
-        g.text(row.x + px(30), row.y + px(4), dev.name, theme_.text, fb, row.w - px(120));
-        g.text(row.x + px(30), row.y + px(21), dev.paired ? (dev.pan_internet_active ? "Pareado · Internet PAN ativa" : "Pareado") : "Clique para parear", dev.pan_internet_active ? theme_.green : theme_.text2, fc, row.w - px(120));
-        if (dev.paired && dev.supports_pan) {
-            Rect pan = {row.right() - px(84), row.y + px(6), px(78), px(26)};
-            bool hp = ui_.hot(pan, Hit::BT_PAN_TOGGLE, static_cast<int32_t>(i));
-            g.fill_round(pan, px(6), dev.pan_internet_active ? theme_.green : (hp ? theme_.card_hover : theme_.hover));
-            g.text_center(pan, dev.pan_internet_active ? "PAN ON" : "Usar PAN", dev.pan_internet_active ? rgba(13, 17, 23) : theme_.text, fc);
-        }
-        y += px(42);
+    // Confirmacao numerica do Secure Simple Pairing (o mesmo codigo aparece no outro aparelho)
+    if (bt.ssp().state() == btprof::SspState::WAIT_USER_CONFIRM) {
+        Rect box = {r.x + pad, y, w - 2 * pad, px(112)};
+        g.fill_round(box, px(10), theme_.window_alt);
+        g.stroke_round(box, px(10), theme_.accent);
+        g.text(box.x + px(10), box.y + px(8), "Confirme que o código é o mesmo no outro aparelho:", theme_.text2, fc, box.w - px(20));
+        char code[12]; uint32_t v = bt.ssp().numeric_value() % 1000000u;
+        for (int k = 5; k >= 0; --k) { code[k] = static_cast<char>('0' + v % 10); v /= 10; }
+        code[6] = 0;
+        g.text(box.x + px(10), box.y + px(28), code, theme_.text, F(Type::title), box.w - px(20));
+        Rect bn = {box.x + px(10), box.bottom() - px(38), (box.w - px(28)) / 2, px(28)};
+        Rect by = {bn.right() + px(8), bn.y, bn.w, bn.h};
+        ui_.next_label = "Recusar código"; ui_.next_role = ROLE_BUTTON;
+        g.fill_round(bn, px(6), ui_.hot(bn, Hit::BT_SSP_REJECT) ? theme_.card_hover : theme_.hover);
+        g.text_center(bn, "Recusar", theme_.text, fc);
+        char cl[40]; kstd::strcpy_safe(cl, "Confirmar código ", sizeof(cl)); kstd::strcat_safe(cl, code, sizeof(cl));
+        ui_.next_label = cl; ui_.next_role = ROLE_BUTTON;
+        g.fill_round(by, px(6), ui_.hot(by, Hit::BT_SSP_ACCEPT) ? theme_.accent_hover : theme_.accent);
+        g.text_center(by, "Confirmar", theme_.on_accent, fc);
+        y = box.bottom() + px(12);
     }
+
+    auto kind_name = [](bt_stack::DeviceClass c) -> const char* {
+        switch (c) {
+            case bt_stack::DeviceClass::PHONE: return "Celular";
+            case bt_stack::DeviceClass::AUDIO: return "Áudio";
+            case bt_stack::DeviceClass::GAMEPAD: return "Controle";
+            case bt_stack::DeviceClass::KEYBOARD: return "Teclado";
+            default: return "Dispositivo";
+        }
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        g.text(r.x + pad, y, pass == 0 ? "Meus dispositivos" : "Dispositivos próximos", theme_.text2, fc, w - 2 * pad);
+        y += lh + px(4);
+        int cnt = 0;
+        for (size_t i = 0; i < bt.max_devices() && y + px(44) < r.bottom() - px(56); ++i) {
+            const auto& dev = bt.devices()[i];
+            if (!dev.used || dev.paired != (pass == 0)) continue;
+            ++cnt;
+            const int32_t rw = dev.paired ? px(74) : 0;
+            const int32_t pw = (dev.paired && dev.supports_pan) ? px(80) : 0;
+            Rect row = {r.x + pad, y, w - 2 * pad - rw - pw - (rw ? px(4) : 0) - (pw ? px(4) : 0), px(40)};
+            char st[56]; kstd::strcpy_safe(st, kind_name(dev.dev_class), sizeof(st));
+            kstd::strcat_safe(st, dev.paired ? (dev.connected ? " · Conectado" : " · Pareado") : " · Clique para parear", sizeof(st));
+            if (dev.pan_internet_active) kstd::strcat_safe(st, " · Internet", sizeof(st));
+            char lab[96]; kstd::strcpy_safe(lab, dev.name, sizeof(lab)); kstd::strcat_safe(lab, ", ", sizeof(lab)); kstd::strcat_safe(lab, st, sizeof(lab));
+            ui_.next_label = lab;
+            bool hv = ui_.hot(row, Hit::BT_PAIR_CLICK, static_cast<int32_t>(i));
+            g.fill_round(row, px(8), hv ? theme_.hover : theme_.window_alt);
+            g.icon(row.x + px(8), row.y + px(12), px(16), gfont::ICON_BLUETOOTH, dev.connected ? theme_.accent : theme_.text2);
+            g.text(row.x + px(30), row.y + px(4), dev.name, theme_.text, fb, row.w - px(36));
+            g.text(row.x + px(30), row.y + px(22), st, dev.connected ? theme_.green : theme_.text3, fc, row.w - px(36));
+            int32_t x = row.right() + px(4);
+            if (pw) {
+                Rect pan = {x, y, pw, px(40)};
+                ui_.next_label = "Internet pelo celular"; ui_.next_role = dev.pan_internet_active ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
+                bool hp = ui_.hot(pan, Hit::BT_PAN_TOGGLE, static_cast<int32_t>(i));
+                g.fill_round(pan, px(8), dev.pan_internet_active ? with_alpha(theme_.green, 90) : (hp ? theme_.card_hover : theme_.hover));
+                g.text_center(pan, dev.pan_internet_active ? "Internet: sim" : "Internet", theme_.text, fc);
+                x = pan.right() + px(4);
+            }
+            if (rw) {
+                Rect rm = {x, y, rw, px(40)};
+                char rl[64]; kstd::strcpy_safe(rl, "Remover ", sizeof(rl)); kstd::strcat_safe(rl, dev.name, sizeof(rl));
+                ui_.next_label = rl; ui_.next_role = ROLE_BUTTON;
+                bool hm = ui_.hot(rm, Hit::BT_REMOVE, static_cast<int32_t>(i));
+                g.fill_round(rm, px(8), hm ? rgba(220, 38, 38, 60) : theme_.window_alt);
+                g.text_center(rm, "Remover", theme_.red, fc);
+            }
+            y += px(44);
+        }
+        if (!cnt) {
+            g.text(r.x + pad + px(4), y, pass == 0 ? "Nenhum dispositivo pareado." : "Nenhum dispositivo encontrado por perto.", theme_.text3, fc, w - 2 * pad - px(8));
+            y += lh + px(8);
+        }
+    }
+    flyout_open_full_btn(ui_, r, pad, 1);
+}
+
+// ---- Telas dedicadas de Wi-Fi e Bluetooth (tela cheia) ----------------------------
+// Monta a visao a partir do estado vivo do driver e do stack (nada de dado de exemplo)
+// e desenha com netpg::draw_*_page. Rolagem e alvos de foco ficam em net_scroll_/net_layout_.
+inline void DesktopEnvironment::render_net_page(Compositor& g) {
+    const Rect screen = g.screen();
+    if (overlay_ == Overlay::WIFI_PAGE) {
+        auto& wf = wifi_ath9k::qca9565();
+        netpg::WifiPageView v;
+        v.hw_ready = wf.initialized();
+        v.radio_on = wf.radio_enabled();
+        v.scanning = wf.scanning();
+        v.connecting = wifi_pending_;
+        v.connected = wf.connected();
+        const char* act = wf.connected() ? wf.active_ssid() : "";
+        // Redes salvas (indice = posicao em saved_list)
+        const auto* saved = wf.saved_list();
+        auto saved_index = [&](const char* ssid) -> int32_t {
+            for (size_t i = 0; i < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED; ++i)
+                if (saved[i].used && kstd::streq(saved[i].ssid, ssid)) return static_cast<int32_t>(i);
+            return -1;
+        };
+        // Rede conectada: sinal e seguranca vem da varredura, se ela ainda estiver visivel
+        if (wf.connected()) {
+            kstd::strcpy_safe(v.conn_ssid, act, sizeof(v.conn_ssid));
+            v.conn_rssi = -60;
+            const auto* scan = wf.scan_list();
+            for (size_t i = 0; i < wf.scan_count(); ++i)
+                if (kstd::streq(scan[i].ssid, act)) { v.conn_rssi = scan[i].rssi_dbm; v.conn_sec = scan[i].security; v.conn_wpa_legacy = scan[i].wpa && !scan[i].rsn; break; }
+            v.conn_ip = wf.ip();
+            v.conn_saved_arg = saved_index(act);
+            v.conn_saved = v.conn_saved_arg >= 0;
+            kstd::strcpy_safe(v.conn_state, "Conectado", sizeof(v.conn_state));
+        } else if (wifi_pending_) {
+            kstd::strcpy_safe(v.conn_state, "Conectando… (", sizeof(v.conn_state));
+            kstd::strcat_safe(v.conn_state, wifi_qca95xx::conn_state_name(wf.connect_state()), sizeof(v.conn_state));
+            kstd::strcat_safe(v.conn_state, ")", sizeof(v.conn_state));
+        }
+        // Redes visiveis, mais fortes primeiro (a conectada tem cartao proprio)
+        netpg::NetRowView rows[wifi_ath9k::Ath9kPcieDriver::MAX_SCAN];
+        uint8_t order[wifi_ath9k::Ath9kPcieDriver::MAX_SCAN];
+        const auto* scan = wf.scan_list();
+        const size_t nord = netpg::order_by_signal(scan, wf.scan_count(), act, order, sizeof(order));
+        for (size_t k = 0; k < nord; ++k) {
+            const auto& n = scan[order[k]];
+            auto& rv = rows[k];
+            kstd::strcpy_safe(rv.ssid, n.ssid, sizeof(rv.ssid));
+            rv.rssi = n.rssi_dbm;
+            rv.security = n.security;
+            rv.wpa_legacy = n.wpa && !n.rsn;
+            rv.saved = saved_index(n.ssid) >= 0;
+            rv.arg = static_cast<int32_t>(order[k]);
+        }
+        v.rows = rows; v.n_rows = nord;
+        // Redes salvas
+        netpg::SavedRowView srows[wifi_ath9k::Ath9kPcieDriver::MAX_SAVED];
+        size_t ns = 0;
+        for (size_t i = 0; i < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED; ++i) {
+            if (!saved[i].used) continue;
+            auto& sv = srows[ns++];
+            kstd::strcpy_safe(sv.ssid, saved[i].ssid, sizeof(sv.ssid));
+            sv.auto_on = saved[i].auto_connect;
+            sv.connected = wf.connected() && kstd::streq(act, saved[i].ssid);
+            sv.arg = static_cast<int32_t>(i);
+        }
+        v.saved = srows; v.n_saved = ns;
+        if (nord == 0) v.empty_msg = wf.scanning() ? "Procurando redes…" : "Nenhuma rede encontrada";
+        // Dialogo de senha
+        v.dlg_open = wifi_pass_open_;
+        kstd::strcpy_safe(v.dlg_ssid, wifi_pass_ssid_, sizeof(v.dlg_ssid));
+        v.dlg_text = wifi_pass_buf_;
+        v.dlg_len = kstd::strlen(wifi_pass_buf_);
+        v.dlg_show = wifi_pass_show_;
+        v.dlg_auto = wifi_pass_auto_;
+        v.dlg_pin_ok = wifi_pass_open_ && !wifi_hidden_mode_ && wps::pin_valid(wifi_pass_buf_);
+        v.dlg_hidden = wifi_pass_open_ && wifi_hidden_mode_;
+        v.dlg_pass_focus = !wifi_hidden_mode_ || wifi_hidden_pass_focus_;
+        kstd::strcpy_safe(v.message, wifi_flyout_msg_, sizeof(v.message));
+        v.message_tone = wf.connect_state() == wifi_qca95xx::ConnState::FAILED ? netpg::TONE_ERR : netpg::TONE_INFO;
+        netpg::draw_wifi_page(ui_, screen, v, net_scroll_, net_layout_);
+    } else {
+        auto& bt = bt_stack::stack();
+        netpg::BtPageView v;
+        v.powered = bt.powered();
+        v.fw_ok = bt.firmware_loaded();
+        v.has_stack = true;
+        const btprof::SspState ss = bt.ssp().state();
+        v.busy = ss == btprof::SspState::WAIT_CONN_COMPLETE || ss == btprof::SspState::CONNECTED || ss == btprof::SspState::WAIT_USER_CONFIRM;
+        if (!v.fw_ok) kstd::strcpy_safe(v.status, "Controlador Bluetooth sem firmware carregado.", sizeof(v.status));
+        else if (!v.powered) kstd::strcpy_safe(v.status, "Bluetooth desligado.", sizeof(v.status));
+        else kstd::strcpy_safe(v.status, "Bluetooth ligado.", sizeof(v.status));
+        // Dispositivos conhecidos (pareados) e proximos, na mesma lista; a pagina separa pelos campos
+        static netpg::BtRowView rows[24];
+        const bt_stack::BtDevice* devs = bt.devices();
+        size_t nr = 0;
+        for (size_t i = 0; i < bt.max_devices() && nr < 24; ++i) {
+            const auto& d = devs[i];
+            if (!d.used) continue;
+            auto& rv = rows[nr++];
+            kstd::strcpy_safe(rv.name, d.name[0] ? d.name : "Dispositivo sem nome", sizeof(rv.name));
+            bt::format_bdaddr(d.bdaddr, rv.addr);
+            rv.type = netpg::bt_type_label(d.dev_class);
+            rv.rssi = d.rssi_dbm;
+            rv.has_rssi = !d.paired;
+            rv.paired = d.paired;
+            rv.link_up = netpg::bt_link_up(bt, d.bdaddr);
+            rv.arg = static_cast<int32_t>(i);
+        }
+        v.rows = rows; v.n_rows = nr;
+        v.ssp_confirm = ss == btprof::SspState::WAIT_USER_CONFIRM;
+        if (v.ssp_confirm) {
+            v.ssp_code = bt.ssp().numeric_value() % 1000000u;
+            if (bt.ssp().has_peer()) {
+                const uint8_t* pa = bt.ssp().peer_addr();
+                bt::format_bdaddr(pa, v.ssp_peer);
+                for (size_t i = 0; i < bt.max_devices(); ++i) {
+                    const auto& d = devs[i];
+                    if (!d.used) continue;
+                    bool same = true;
+                    for (int k = 0; k < 6; ++k) if (d.bdaddr[k] != pa[k]) { same = false; break; }
+                    if (same) { kstd::strcpy_safe(v.ssp_peer_name, d.name, sizeof(v.ssp_peer_name)); break; }
+                }
+            }
+        }
+        kstd::strcpy_safe(v.message, bt_flyout_msg_, sizeof(v.message));
+        v.message_tone = ss == btprof::SspState::FAILED ? netpg::TONE_ERR : netpg::TONE_INFO;
+        netpg::draw_bt_page(ui_, screen, v, net_scroll_, net_layout_);
+    }
+    const int32_t maxs = kstd::max_i32(0, net_layout_.content_h - net_layout_.body.h);
+    net_scroll_ = kstd::clamp_i32(net_scroll_, 0, maxs);
 }

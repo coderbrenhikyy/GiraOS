@@ -292,19 +292,27 @@ inline MountResult mount_image(OmniFS& fs, const uint8_t* img, uint64_t size, in
 // Copia a tabela DiskEntry entregue pelo bootloader para /disco.
 struct DiskImportResult { uint32_t files = 0, dirs = 0, skipped = 0; uint64_t bytes = 0; };
 
+// true se `path` comeca com `pre` (sem libc)
+inline bool prefixo_de(const char* path, const char* pre) { for (; *pre; ++path, ++pre) if (*path != *pre) return false; return true; }
+
 inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
     DiskImportResult r;
     int disco = fs.resolve("/disco", OmniFS::ROOT);
+    const int usuarios = fs.resolve("/usuarios", OmniFS::ROOT);   // FS-02: giraos_disk/usuarios/* volta para /usuarios
     if (disco < 0 || !bi.disk_entries) return r;
     const auto* e = reinterpret_cast<const DiskEntry*>(bi.disk_entries);
     for (uint32_t i = 0; i < bi.disk_entry_count; ++i) {
         if (e[i].path[0] == '/' || e[i].path[0] == '\\') { ++r.skipped; continue; }
+        if (kstd::streq(e[i].path, "usuarios")) continue;        // a pasta /usuarios ja existe na RAM
+        const bool de_usuarios = prefixo_de(e[i].path, "usuarios/");
+        const int base = de_usuarios ? usuarios : disco;
+        if (base < 0) { ++r.skipped; continue; }
         char dir[240], leaf[64];
-        kstd::strcpy_safe(dir, e[i].path, sizeof(dir));
+        kstd::strcpy_safe(dir, de_usuarios ? e[i].path + 9 : e[i].path, sizeof(dir));
         char* slash = nullptr;
         for (char* p = dir; *p; ++p) if (*p == '/') slash = p;
-        int parent = disco;
-        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs_rel(disco, dir); }
+        int parent = base;
+        if (slash) { *slash = 0; kstd::strcpy_safe(leaf, slash + 1, sizeof(leaf)); parent = fs.mkdirs_rel(base, dir); }
         else kstd::strcpy_safe(leaf, dir, sizeof(leaf));
         if (parent < 0 || !OmniFS::valid_name(leaf)) { ++r.skipped; continue; }
         if (e[i].is_dir) {
@@ -312,6 +320,7 @@ inline DiskImportResult import_boot_disk(const BootInfo& bi, OmniFS& fs) {
             continue;
         }
         if (e[i].truncated) { ++r.skipped; continue; }
+        if (fs.find_child(parent, leaf) >= 0) { ++r.skipped; continue; }   // ja existe na RAM: nao cria duplicata
         int f = fs.add_node_bin(parent, leaf, false, false, reinterpret_cast<const void*>(e[i].data), e[i].size);
         if (f < 0) { ++r.skipped; continue; }
         ++r.files;

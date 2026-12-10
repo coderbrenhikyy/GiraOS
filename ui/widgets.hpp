@@ -24,11 +24,27 @@ enum class Hit : uint8_t {
     WIFI_TOGGLE, WIFI_REFRESH, WIFI_NET_CLICK, WIFI_SAVED_CONNECT, WIFI_SAVED_FORGET, WIFI_PASS_OK, WIFI_PASS_CANCEL,
     BT_TOGGLE, BT_REFRESH, BT_PAIR_CLICK, BT_PAN_TOGGLE,
     // v4.1: campo dedicado de senha/PIN na tela de bloqueio
-    LOCK_FIELD
+    LOCK_FIELD,
+    // v4.5 Wi-Fi/Bluetooth como no Windows/macOS: desconectar, conectar automaticamente,
+    // mostrar senha; Bluetooth: remover dispositivo e confirmar/recusar o codigo SSP
+    WIFI_DISCONNECT, WIFI_SAVED_AUTO, WIFI_PASS_SHOW, BT_REMOVE, BT_SSP_ACCEPT, BT_SSP_REJECT,
+    // v4.6 telas dedicadas de Wi-Fi/Bluetooth em tela cheia (ui/net_pages.hpp): voltar, abrir a
+    // tela a partir do flyout, "conectar automaticamente" do dialogo de senha, desconectar BT
+    PAGE_BACK, PAGE_OPEN, PAGE_WIFI_DLG_AUTO, PAGE_BT_DISCONNECT,
+    // v4.6 WPS no dialogo de senha da tela cheia: botao do roteador (PBC) e PIN de 8 digitos
+    PAGE_WIFI_WPS_PBC, PAGE_WIFI_WPS_PIN,
+    // v4.6 WPS: o GiraOS gera o PIN (digitado no roteador, em "adicionar aparelho por PIN")
+    PAGE_WIFI_WPS_GENPIN,
+    // v4.6 "Outra rede (oculta)": abre o dialogo; os dois campos do dialogo (nome e senha) recebem foco por toque
+    PAGE_WIFI_HIDDEN, PAGE_WIFI_FIELD_SSID, PAGE_WIFI_FIELD_PASS
 };
 
-struct HotRect { Rect r; Hit kind; int32_t arg; char label[40] = ""; uint8_t role = 0; };   // v1.13: rotulo/papel p/ Narrador
+// v1.13: rotulo/papel p/ Narrador. v4.5 a11y: estado (selecionado) e valor (deslizante 0..1000, -1 = sem
+// valor) para a arvore de acessibilidade (ui/a11y.hpp); 'full' = retangulo antes do recorte (auditoria de corte).
+struct HotRect { Rect r; Hit kind; int32_t arg; char label[64] = ""; uint8_t role = 0; uint8_t state = 0; int16_t value = -1; Rect full{0, 0, 0, 0}; };
 enum : uint8_t { ROLE_NONE = 0, ROLE_BUTTON, ROLE_TOGGLE_ON, ROLE_TOGGLE_OFF, ROLE_SLIDER, ROLE_TAB };
+// HSTATE_FLOATING: sobreposicao flutuante de proposito (mascote, bilhete) — a auditoria de sobreposicao a ignora
+enum : uint8_t { HSTATE_SELECTED = 1, HSTATE_FLOATING = 2 };
 struct HitId {
     Hit kind = Hit::NONE; int32_t arg = 0;
     bool operator==(const HitId& o) const { return kind == o.kind && arg == o.arg; }
@@ -49,6 +65,40 @@ struct Ui {
     bool     animations = true;
     const char* next_label = nullptr;   // v1.13: o proximo hot() leva este rotulo (Narrador)
     uint8_t     next_role = 0;
+    uint8_t     next_state = 0;         // v4.5 a11y: HSTATE_* do proximo hot()
+    int16_t     next_value = -1;        // v4.5 a11y: valor 0..1000 do proximo hot() (deslizante)
+    // v4.5 a11y: auditoria de corte de rotulos (botao/guia cujo texto nao coube e ganhou "...")
+    int32_t     clipped_labels = 0;
+    char        last_clipped[40] = "";
+    void note_clip(const char* label, int32_t need, int32_t avail) {
+        if (label && *label && need > avail) { ++clipped_labels; kstd::strcpy_safe(last_clipped, label, sizeof(last_clipped)); }
+    }
+
+    // v4.5 a11y: controle sem rotulo herda o texto visivel desenhado dentro dele
+    static void name_from_text(void* ctx, int32_t x, int32_t y, int32_t h, const char* s) {
+        Ui* u = static_cast<Ui*>(ctx);
+        if (!u->hot_list || !u->hot_count) return;
+        int32_t cx = x + 1, cy = y + h / 2;
+        for (int32_t i = *u->hot_count - 1, k = 0; i >= 0 && k < 24; --i, ++k) {
+            HotRect& hr = u->hot_list[i];
+            if (!hr.r.contains(cx, cy)) continue;
+            if (!hr.label[0]) {
+                const char* p = s;
+                while (*p == ' ') ++p;
+                char buf[64]; size_t n = 0;
+                while (*p && *p != '\n' && n + 1 < sizeof(buf)) buf[n++] = *p++;
+                if (*p && (static_cast<uint8_t>(*p) & 0xC0) == 0x80) {   // nao parte UTF-8 ao truncar
+                    while (n && (static_cast<uint8_t>(buf[n - 1]) & 0xC0) == 0x80) --n;
+                    if (n) --n;
+                }
+                buf[n] = 0;
+                if (n) kstd::strcpy_safe(hr.label, buf, sizeof(hr.label));
+            }
+            return;   // o controle mais recente que contem o texto decide
+        }
+    }
+    void attach_text_names() { if (g) { g->text_sink = &Ui::name_from_text; g->text_sink_ctx = this; } }
+    void detach_text_names() { if (g) { g->text_sink = nullptr; g->text_sink_ctx = nullptr; } }
 
     int32_t px(int32_t v) const { return (v * pct + 50) / 100; }
     Font font(const Font& base) const { Font f = base; f.size = static_cast<uint16_t>((base.size * pct + 50) / 100); return f; }
@@ -59,10 +109,10 @@ struct Ui {
         Rect v = r.intersect(g->clip());
         if (!v.empty()) {
             HotRect& h = hot_list[(*hot_count)++];
-            h.r = v; h.kind = kind; h.arg = arg; h.role = next_role;
+            h.r = v; h.full = r; h.kind = kind; h.arg = arg; h.role = next_role; h.state = next_state; h.value = next_value;
             kstd::strcpy_safe(h.label, next_label ? next_label : "", sizeof(h.label));
         }
-        next_label = nullptr; next_role = 0;
+        next_label = nullptr; next_role = 0; next_state = 0; next_value = -1;
         return is_hover(kind, arg);
     }
     bool is_hover(Hit k, int32_t arg = 0) const { return hover.kind == k && hover.arg == arg; }
@@ -72,8 +122,10 @@ struct Ui {
     enum class Btn : uint8_t { PRIMARY, SECONDARY, SUBTLE, DANGER };
 
     void button(Rect r, const char* label, Hit k, int32_t arg = 0, Btn style = Btn::SECONDARY, uint16_t icon_id = 0xFFFF, bool enabled = true) {
-        next_label = label; next_role = ROLE_BUTTON;
+        if (label && *label) next_label = label;   // so icone: mantem o nome dado pelo app (Narrador)
+        next_role = ROLE_BUTTON;
         bool hv = enabled && hot(r, k, arg);
+        if (!enabled) { next_label = nullptr; next_role = 0; next_state = 0; next_value = -1; }   // desabilitado: nao vaza rotulo
         bool pr = hv && is_pressed(k, arg);
         int32_t rad = px(6);
         Color fill, fg, border = with_alpha(t->text, 0);
@@ -89,11 +141,15 @@ struct Ui {
         Font f = font(Type::body_med);
         int32_t isz = px(16);
         int32_t tw = label && *label ? g->text_width(label, f) : 0;
+        // v4.5 a11y: em escala alta o rotulo tem prioridade — sai o icone, depois a fonte desce um passo
+        const int32_t avail = r.w - px(10);
+        if (tw && icon_id != 0xFFFF && tw + isz + px(6) > avail) icon_id = 0xFFFF;
+        if (tw > avail) { Font fs = font(Type::caption_med); int32_t ts = g->text_width(label, fs); if (ts < tw) { f = fs; tw = ts; } }
         int32_t total = tw + (icon_id != 0xFFFF ? isz + (tw ? px(6) : 0) : 0);
         int32_t x = r.x + (r.w - total) / 2;
         if (x < r.x + px(6)) x = r.x + px(6);
         if (icon_id != 0xFFFF) { g->icon(x, r.y + (r.h - isz) / 2, isz, icon_id, fg); x += isz + px(6); }
-        if (tw) g->text(x, g->vcenter(r, f), label, fg, f, r.right() - x - px(4));
+        if (tw) { note_clip(label, tw, r.right() - x - px(4)); g->text(x, g->vcenter(r, f), label, fg, f, r.right() - x - px(4)); }
     }
 
     void icon_button(Rect r, uint16_t icon_id, Hit k, int32_t arg = 0, bool active = false, Color tint = {0, 0, 0, 0}) {
@@ -105,7 +161,8 @@ struct Ui {
     }
 
     // Interruptor estilo iOS/Win11.
-    void toggle(Rect r, bool on, Hit k, int32_t arg = 0) {
+    void toggle(Rect r, bool on, Hit k, int32_t arg = 0, const char* label = nullptr) {
+        if (label) next_label = label;
         next_role = on ? ROLE_TOGGLE_ON : ROLE_TOGGLE_OFF;
         bool hv = hot(r, k, arg);
         int32_t h = kstd::min_i32(r.h, px(22)), w = h * 2 - px(4);
@@ -118,8 +175,8 @@ struct Ui {
 
     // Controle deslizante (valor 0..1000); o desktop converte o clique em valor.
     void slider(Rect r, int32_t value, Hit k, int32_t arg = 0, uint16_t icon_id = 0xFFFF, bool enabled = true) {
-        if (enabled) { next_role = ROLE_SLIDER; hot(r, k, arg); }
-        else { next_label = nullptr; next_role = 0; }
+        if (enabled) { next_role = ROLE_SLIDER; next_value = static_cast<int16_t>(kstd::clamp_i32(value, 0, 1000)); hot(r, k, arg); }
+        else { next_label = nullptr; next_role = 0; next_state = 0; next_value = -1; }
         int32_t x0 = r.x, w = r.w;
         if (icon_id != 0xFFFF) { g->icon(r.x, r.y + (r.h - px(18)) / 2, px(18), icon_id, enabled ? t->text2 : t->text3); x0 += px(26); w -= px(26); }
         int32_t th = px(4);
@@ -181,11 +238,14 @@ struct Ui {
         Font f = font(Type::body_med);
         for (int32_t i = 0; i < n; ++i) {
             Rect c = {r.x + i * w + px(2), r.y + px(2), w - px(4), r.h - px(4)};
-            next_label = labels[i]; next_role = ROLE_TAB;
+            next_label = labels[i]; next_role = ROLE_TAB; next_state = i == sel ? HSTATE_SELECTED : 0;
             bool hv = hot(c, k, arg0 + i);
+            Font fl = f;   // v4.5 a11y: guia apertada desce um passo de fonte antes de cortar
+            if (g->text_width(labels[i], fl) > c.w - px(4)) fl = font(Type::caption_med);
+            note_clip(labels[i], g->text_width(labels[i], fl), c.w);
             if (i == sel) { g->fill_round(c, px(5), t->dark ? rgba(255, 255, 255, 34) : rgba(255, 255, 255)); }
             else if (hv) g->fill_round(c, px(5), t->hover);
-            g->text_center(c, labels[i], i == sel ? t->text : t->text2, f);
+            g->text_center(c, labels[i], i == sel ? t->text : t->text2, fl);
         }
     }
 

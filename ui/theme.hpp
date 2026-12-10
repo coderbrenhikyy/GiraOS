@@ -23,6 +23,7 @@ using gfont::Weight;
 // Escala tipografica (tamanhos a 100%; o desktop multiplica pela escala da UI).
 namespace Type {
 constexpr Font caption   {11, Weight::REGULAR, false};
+constexpr Font caption_med {12, Weight::MEDIUM, false};   // v4.5: rotulo de botao apertado (escala alta)
 constexpr Font body      {13, Weight::REGULAR, false};
 constexpr Font body_med  {13, Weight::MEDIUM, false};
 constexpr Font body_bold {13, Weight::SEMIBOLD, false};

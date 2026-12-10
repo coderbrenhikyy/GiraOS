@@ -15,16 +15,36 @@ inline kbuf& clipboard() {
     return c;
 }
 
-// Persistencia: arquivos sob /disco podem ser gravados de volta no volume de
+// Caminho VFS -> relativo ao volume de boot. /disco/x -> [giraos_disk/]x;
+// /usuarios/x -> [giraos_disk/]usuarios/x (FS-02). Rejeita '..' e '.'; nada sai de giraos_disk/.
+inline bool boot_rel_path(const BootInfo* info, const char* path, char* rel, size_t cap) {
+    const char* tail; bool usr = false;
+    if (kstd::starts_with(path, "/disco/")) tail = path + 7;
+    else if (kstd::starts_with(path, "/usuarios/")) { tail = path + 10; usr = true; }
+    else return false;
+    if (!*tail) return false;
+    for (const char* p = tail; *p; ) {
+        const char* e = p;
+        while (*e && *e != '/') ++e;
+        size_t l = static_cast<size_t>(e - p);
+        if (*p == '\\' || (l == 2 && p[0] == '.' && p[1] == '.') || (l == 1 && p[0] == '.')) return false;
+        for (const char* c = p; c < e; ++c) if (*c == '\\') return false;
+        p = *e ? e + 1 : e;
+    }
+    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", cap);
+    if (usr) kstd::strcat_safe(rel, "usuarios/", cap);
+    kstd::strcat_safe(rel, tail, cap);
+    return true;
+}
+
+// Persistencia: arquivos sob /disco e /usuarios podem ser gravados de volta no volume de
 // boot quando o firmware permite (modo firmware UEFI). Retorna true se gravou.
 inline bool persist_to_boot_volume(OmniFS& fs, const BootInfo* info, int node) {
     if (!info || !hal::can_write_boot_volume() || !fs.is_valid(node)) return false;
     char path[256];
     fs.build_path(node, path, sizeof(path));
-    if (!kstd::starts_with(path, "/disco/")) return false;
     char rel[300];
-    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
-    kstd::strcat_safe(rel, path + 7, sizeof(rel));
+    if (!boot_rel_path(info, path, rel, sizeof(rel))) return false;
     const OmniNode& n = fs.node(node);
     return hal::write_boot_file(rel, n.content, static_cast<size_t>(n.size_bytes));
 }
@@ -45,10 +65,9 @@ inline bool persist_bytes_to_boot_volume(const BootInfo* info, const char* subdi
 
 // Remove um arquivo correspondente sob /disco/... no volume de boot quando gravavel.
 inline bool delete_from_boot_volume(const BootInfo* info, const char* vfs_path) {
-    if (!info || !hal::can_write_boot_volume() || !vfs_path || !kstd::starts_with(vfs_path, "/disco/")) return false;
+    if (!info || !hal::can_write_boot_volume() || !vfs_path) return false;
     char rel[300];
-    kstd::strcpy_safe(rel, info->disk_from_subdir ? "giraos_disk/" : "", sizeof(rel));
-    kstd::strcat_safe(rel, vfs_path + 7, sizeof(rel));
+    if (!boot_rel_path(info, vfs_path, rel, sizeof(rel))) return false;
     return hal::delete_boot_file(rel);
 }
 
@@ -59,7 +78,8 @@ enum WinId : uint8_t {
     WIN_FORMA = 14, WIN_REVELA = 15, WIN_LUME = 16, WIN_CAMERA = 17, WIN_STUDIO = 18, WIN_PLATFORM = 19, WIN_USAGE = 20, WIN_INSTALLER = 21, WIN_CONNECT = 22,
     WIN_VEDITOR = 23, WIN_PHOTO_EDITOR = 24,
     WIN_CLIMA = 25, WIN_CONTATOS = 26, WIN_TELEFONE = 27, WIN_MENSAGENS = 28, WIN_LANTERNA = 29, WIN_ANCORAGEM = 30,   // v2.6
-    WIN_COUNT = 31
+    WIN_CLAUDE = 31,                                                                        // v4.8 Assistente (IA)
+    WIN_COUNT = 32
 };
 
 struct AppInfo {
@@ -106,6 +126,7 @@ inline const AppInfo& app_info(int id) {
         {"Mensagens", "Mensagens", "mensagens sms rcs chat conversa texto giralink", gfont::ICON_MESSAGE, {120, 230, 150, 255}, {36, 160, 90, 255}, 980, 680},
         {"Lanterna", "Lanterna", "lanterna luz flash led sos estroboscopio", gfont::ICON_FLASHLIGHT, {255, 220, 120, 255}, {230, 150, 30, 255}, 560, 600},
         {"Ancoragem", "Ancoragem e Roteador", "hotspot roteador ancoragem compartilhar internet tethering usb bluetooth wifi dados moveis 4g 5g operadora chip", gfont::ICON_HOTSPOT, {150, 140, 255, 255}, {80, 60, 220, 255}, 980, 680},
+        {"Assistente", "Assistente — IA", "assistente ia inteligencia artificial claude gemini groq chatgpt chat conversa ajuda openai mistral ollama api", gfont::ICON_STAR, {176, 140, 255, 255}, {96, 72, 232, 255}, 1000, 700},
     };
     return APPS[(id >= 0 && id < WIN_COUNT) ? id : 0];
 }
@@ -121,6 +142,16 @@ public:
     // v1.3: rotacao da tela (quartos de volta no sentido horario).
     virtual bool rotate_screen(int quarter_turns) = 0;
     virtual int  screen_rotation() const = 0;
+    // v4.5 a11y: maior escala manual (1=100% .. 4=200%) que esta tela comporta sem cortar
+    // (regra do Windows: a area logica resultante precisa ter ao menos 1024x576).
+    virtual int  max_ui_scale() const { return 4; }
+    // v4.6: abre a tela dedicada de Wi-Fi (0) ou Bluetooth (1) em tela cheia.
+    // Padrao sem efeito: quem nao tem tela propria simplesmente nao abre nada.
+    virtual void open_net_page(int /*which*/) {}
+    // v4.8 (Assistente): abre o endereco no Navegador; roda UMA linha no GiraShell e captura a saida.
+    virtual void open_url(const char* /*url*/) {}
+    virtual bool run_shell(const char* /*line*/, kbuf& /*out*/) { return false; }
+    virtual bool shell_is_alias(const char* /*name*/) { return false; }
 protected:
     ~DeskServices() = default;
 };

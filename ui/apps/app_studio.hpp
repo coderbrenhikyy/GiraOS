@@ -10,7 +10,7 @@ class StudioApp final : public App {
 public:
     enum Tab : uint8_t { T_INST = 0, T_MIXER, T_FX, TABS };
     enum : int32_t {
-        C_PLAY = 1, C_LOOP, C_EXPORT, C_SAVE, C_DEMO, C_ADD, C_DEL, C_OCT_UP, C_OCT_DN, C_BPM, C_TAP, C_SCALE, C_BARS = 20, C_LEN = 30, C_TAB = 40,
+        C_PLAY = 1, C_LOOP, C_EXPORT, C_SAVE, C_DEMO, C_ADD, C_DEL, C_OCT_UP, C_OCT_DN, C_BPM, C_TAP, C_SCALE, C_PANELSW = 13, C_BARS = 20, C_LEN = 30, C_TAB = 40,
         C_TRACK = 50, C_MUTE = 60, C_SOLO = 70, C_GRID = 80, C_WAVE = 90, C_P = 100, C_MIX = 200, C_FXP = 300
     };
     static constexpr const char* DIR = "/usuarios/admin/Estudio";
@@ -110,7 +110,7 @@ public:
 private:
     studio::Song  song_{};
     audio::Player* pl_ = nullptr;
-    int      sel_ = 0, base_ = 60, new_len_ = 2, held_ = -1, scale_mode_ = 0; // 0=Livre, 1=C Maior, 2=A Menor, 3=Pentatonica
+    int      sel_ = 0, base_ = 60, new_len_ = 2, held_ = -1, scale_mode_ = 0; bool panel_mode_ = false; // 0=Livre, 1=C Maior, 2=A Menor, 3=Pentatonica
     Tab      tab_ = T_INST;
     bool     loop_ = false, playing_ = false;
     uint64_t now_ = 0, play_t0_ = 0, play_ms_ = 0, last_tap_ms_ = 0;
@@ -233,6 +233,7 @@ inline void StudioApp::click(int32_t ctrl, int32_t mx, int32_t my) {
     else if (ctrl == C_EXPORT) export_wav();
     else if (ctrl == C_SAVE) save_project();
     else if (ctrl == C_DEMO) { studio::demo(song_); sel_ = 3; base_ = 64; }
+    else if (ctrl == C_PANELSW) { panel_mode_ = !panel_mode_; }
     else if (ctrl == C_ADD && song_.ntracks < studio::MAX_TRACKS) {
         studio::Track& n = song_.tracks[song_.ntracks];
         n = studio::Track{};
@@ -285,7 +286,10 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
     bpm_r_ = {0, 0, 0, 0};
     g.fill_rect(b, t.dark ? rgba(22, 22, 28) : rgba(236, 236, 242));
     // ---- barra de transporte
-    Rect top = {b.x, b.y, b.w, ui.px(48)};
+    // v4.5 a11y: janela estreita (< 900 px logicos: 640x480 ou texto ampliado) — transporte em
+    // 2 linhas e o painel direito alterna com o editor (botao "Painel"/"Editor") em vez de sobrepor.
+    const bool narrow = b.w < ui.px(900);
+    Rect top = {b.x, b.y, b.w, ui.px(narrow ? 88 : 48)};
     g.fill_rect(top, t.dark ? rgba(30, 30, 38) : rgba(246, 246, 250));
     g.hline(top.x, top.right(), top.bottom() - 1, t.divider);
     int32_t x = top.x + ui.px(12), by = top.y + ui.px(8), bh = ui.px(32);
@@ -312,12 +316,20 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
         g.fill_round(r, ui.px(6), song_.bars == BV[i] ? t.accent : (hv ? t.hover : t.card));
         g.text_center(r, BN[i], song_.bars == BV[i] ? t.on_accent : t.text, ui.font(Type::body_med));
     }
-    int32_t rx = top.right() - ui.px(12);
-    rx -= ui.px(124); ui.button({rx, by, ui.px(124), bh}, "Exportar WAV", Hit::APP, app_ctrl(WIN_STUDIO, C_EXPORT), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
-    rx -= ui.px(84); ui.button({rx, by, ui.px(78), bh}, "Salvar", Hit::APP, app_ctrl(WIN_STUDIO, C_SAVE), Ui::Btn::SECONDARY, gfont::ICON_SAVE);
-    rx -= ui.px(76); ui.button({rx, by, ui.px(70), bh}, "Demo", Hit::APP, app_ctrl(WIN_STUDIO, C_DEMO));
+    if (narrow) {
+        int32_t lx = top.x + ui.px(12), by2 = by + ui.px(40);
+        ui.button({lx, by2, ui.px(70), bh}, "Demo", Hit::APP, app_ctrl(WIN_STUDIO, C_DEMO)); lx += ui.px(76);
+        ui.button({lx, by2, ui.px(78), bh}, "Salvar", Hit::APP, app_ctrl(WIN_STUDIO, C_SAVE), Ui::Btn::SECONDARY, gfont::ICON_SAVE); lx += ui.px(84);
+        ui.button({lx, by2, ui.px(124), bh}, "Exportar WAV", Hit::APP, app_ctrl(WIN_STUDIO, C_EXPORT), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD); lx += ui.px(130);
+        ui.button({lx, by2, ui.px(96), bh}, panel_mode_ ? "Editor" : "Painel", Hit::APP, app_ctrl(WIN_STUDIO, C_PANELSW), panel_mode_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+    } else {
+        int32_t rx = top.right() - ui.px(12);
+        rx -= ui.px(124); ui.button({rx, by, ui.px(124), bh}, "Exportar WAV", Hit::APP, app_ctrl(WIN_STUDIO, C_EXPORT), Ui::Btn::SECONDARY, gfont::ICON_DOWNLOAD);
+        rx -= ui.px(84); ui.button({rx, by, ui.px(78), bh}, "Salvar", Hit::APP, app_ctrl(WIN_STUDIO, C_SAVE), Ui::Btn::SECONDARY, gfont::ICON_SAVE);
+        rx -= ui.px(76); ui.button({rx, by, ui.px(70), bh}, "Demo", Hit::APP, app_ctrl(WIN_STUDIO, C_DEMO));
+    }
     // ---- faixas
-    int32_t lw = ui.px(220), rw = ui.px(270);
+    int32_t lw = ui.px(narrow ? 170 : 220), rw = narrow ? 0 : ui.px(270);
     Rect left = {b.x, top.bottom(), lw, b.bottom() - top.bottom()};
     g.fill_rect(left, t.dark ? rgba(26, 26, 32) : rgba(242, 242, 246));
     g.vline(left.right() - 1, left.y, left.bottom(), t.divider);
@@ -344,7 +356,8 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
     // ---- editor
     Rect ed = {left.right(), top.bottom(), b.w - lw - rw, b.bottom() - top.bottom()};
     grid_r_ = {0, 0, 0, 0};
-    if (sel_ >= 0 && sel_ < song_.ntracks) {
+    if (narrow && panel_mode_) rw = ed.w;   // painel ocupa o lugar do editor
+    if (!(narrow && panel_mode_) && sel_ >= 0 && sel_ < song_.ntracks) {
         studio::Track& tr = song_.tracks[sel_];
         bool drums = tr.inst == studio::Inst::DRUMS;
         Rect hd = {ed.x + ui.px(12), ed.y + ui.px(8), ed.w - ui.px(24), ui.px(30)};
@@ -410,6 +423,7 @@ inline void StudioApp::render(Ui& ui, Rect b, bool focused) {
         ui.hot(gr, Hit::APP, app_ctrl(WIN_STUDIO, C_GRID));
     }
     // ---- painel direito
+    if (rw <= 0) return;
     Rect rp = {b.right() - rw, top.bottom(), rw, b.bottom() - top.bottom()};
     g.fill_rect(rp, t.dark ? rgba(26, 26, 32) : rgba(242, 242, 246));
     g.vline(rp.x, rp.y, rp.bottom(), t.divider);

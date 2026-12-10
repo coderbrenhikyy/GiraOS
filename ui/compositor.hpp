@@ -523,6 +523,13 @@ public:
     }
 
     // Uma linha; y = topo da caixa da linha. Com max_w > 0 corta com "…". Retorna x final.
+    // v4.5 a11y: auditoria — textos encurtados com "…" (zerado pelo chamador antes do quadro)
+    uint32_t ellipsized = 0;
+    char last_ellipsized[48] = "";
+    // v4.5 a11y: observador de texto desenhado (o Ui usa para dar nome a controles
+    // sem rotulo proprio a partir do texto visivel dentro deles, como faz um leitor de tela)
+    void (*text_sink)(void* ctx, int32_t x, int32_t y, int32_t h, const char* s) = nullptr;
+    void* text_sink_ctx = nullptr;
     int32_t text(int32_t x, int32_t y, const char* str, Color c, const Font& f, int32_t max_w = 0) {
         if (!str || !target_) return x;
         gfont::Metrics m = metrics(f);
@@ -530,6 +537,8 @@ public:
         bool y_vis = (y + m.line + m.descent > clip_.y) && (y - m.descent < clip_.bottom()) && c.a > 0;
         auto& e = gfont::engine();
         bool clip_dots = max_w > 0 && text_width(str, f) > max_w;
+        if (clip_dots && y_vis) { ++ellipsized; kstd::strcpy_safe(last_ellipsized, str, sizeof(last_ellipsized)); }
+        if (text_sink && y_vis && *str) text_sink(text_sink_ctx, x, y, m.line, str);
         int32_t ell = clip_dots ? e.advance_q(0x2026, f) : 0;
         int32_t limit = clip_dots ? (x + max_w) * 64 - ell : 0x7FFFFFFF;
         int32_t pen = x * 64;
@@ -565,6 +574,31 @@ public:
         return r.y + (r.h - m.cap) / 2 - (m.ascent - m.cap);
     }
 
+    // v4.5: so mede — quantas linhas text_wrapped() usaria em largura w (mesma regra de quebra).
+    int32_t wrap_count(int32_t w, const char* str, const Font& f) const {
+        if (!str) return 0;
+        auto& e = gfont::engine();
+        int32_t limit = w * 64, line = 0;
+        const char* p = str;
+        while (*p) {
+            const char* start = p; const char* q = p; const char* last_space = nullptr;
+            int32_t acc = 0; uint32_t prev = 0;
+            while (*q && *q != '\n') {
+                const char* nq = q;
+                uint32_t cp = kstd::utf8_next(nq);
+                int32_t a = e.advance_q(cp, f) + (prev ? e.kern_q(prev, cp, f) : 0);
+                if (acc + a > limit && q > start) break;
+                if (cp == ' ') last_space = q;
+                acc += a; prev = cp; q = nq;
+            }
+            const char* end = q;
+            if (*q && *q != '\n' && last_space && last_space > start) end = last_space;
+            ++line;
+            p = end;
+            if (*p == '\n' || *p == ' ') ++p;
+        }
+        return line;
+    }
     // Quebra por palavra (medida real); skip_lines permite rolagem. Retorna total de linhas.
     int32_t text_wrapped(Rect r, const char* str, Color c, const Font& f, int32_t skip_lines = 0, int32_t lh = 0) {
         if (!str) return 0;

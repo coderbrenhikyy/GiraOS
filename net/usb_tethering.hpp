@@ -4,6 +4,7 @@
 // de limites de pacote/frame para RNDIS, CDC-ECM e CDC-NCM.
 
 #include "../include/types.hpp"
+#include "../kernel/spinlock.hpp"
 #include "nic.hpp"
 
 namespace usb_tether {
@@ -53,6 +54,7 @@ public:
             (cls == USB_CLASS_MISC && sub == 0x04u && proto == 0x01u)) {
             return TetherProto::RNDIS;
         }
+        if (cls == USB_CLASS_CDC && sub == 0x02u && proto == 0xFFu) return TetherProto::RNDIS;   // RNDIS "no formato CDC" (QEMU usb-net)
         if (cls == USB_CLASS_CDC && sub == 0x06u) return TetherProto::CDC_ECM;
         if (cls == USB_CLASS_CDC && sub == 0x0Du) return TetherProto::CDC_NCM;
         return TetherProto::NONE;
@@ -61,6 +63,7 @@ public:
     bool attach(uint8_t cls, uint8_t sub, uint8_t proto, const uint8_t mac[6]) {
         const TetherProto p = classify_usb_interface(cls, sub, proto);
         if (p == TetherProto::NONE || !mac) return false;
+        gira::IrqSpinGuard g(lk_);
         proto_ = p;
         copy_bytes(mac_, mac, 6u);
         connected_ = true;
@@ -68,13 +71,9 @@ public:
         rx_tail_ = 0u;
         rx_count_ = 0u;
 
-        // Configuracao automatica instantanea via DHCPv4 + SLAAC IPv6 link-local
-        ip_.dhcp_bound = true;
-        ip_.ipv4    = (192u << 24) | (168u << 16) | (42u << 8) | 129u;
-        ip_.netmask = (255u << 24) | (255u << 16) | (255u << 8) | 0u;
-        ip_.gateway = (192u << 24) | (168u << 16) | (42u << 8) | 1u;
-        ip_.dns     = (1u << 24)   | (1u << 16)   | (1u << 8)   | 1u;
-
+        // v4.8: sem IPv4 inventado (antes: 192.168.42.129 fixo, com link "ativo" sem nenhum I/O USB). O IPv4 vem do
+        // DHCP que a pilha de rede roda sobre esta NIC; o link so sobe quando o transporte USB esta pronto (set_ready).
+        ready_ = false;
         // Link-local IPv6 EUI-64 (fe80::...)
         zero_bytes(ip_.ipv6_ll, sizeof(ip_.ipv6_ll));
         ip_.ipv6_ll[0] = 0xFEu; ip_.ipv6_ll[1] = 0x80u;
@@ -87,7 +86,16 @@ public:
         return true;
     }
 
+    // Transporte USB (v4.8): o xHCI registra a funcao que escreve no endpoint bulk OUT e avisa quando o handshake terminou.
+    using TxFn = bool (*)(void* ctx, const uint8_t* usb_pkt, size_t usb_len);
+    void bind_transport(void* ctx, TxFn tx) { gira::IrqSpinGuard g(lk_); tx_ctx_ = ctx; tx_fn_ = tx; }
+    void set_ready(bool r) { gira::IrqSpinGuard g(lk_); ready_ = connected_ && r; }
+    bool ready() const { return ready_; }
+
     void detach() {
+        gira::IrqSpinGuard g(lk_);
+        ready_ = false;
+        tx_fn_ = nullptr; tx_ctx_ = nullptr;
         connected_ = false;
         proto_ = TetherProto::NONE;
         ip_ = IpConfig{};
@@ -218,14 +226,21 @@ public:
         if (!connected_ || !frame || len < ETH_MIN_FRAME || len > ETH_MAX_FRAME) return false;
         size_t usb_len = 0u;
         if (!encapsulate_tx(frame, len, tx_scratch_, sizeof(tx_scratch_), &usb_len)) return false;
+        TxFn fn = nullptr; void* ctx = nullptr;
+        {   // le o transporte sob trava; a chamada ao xHCI fica FORA dela (o xHCI tem a propria trava)
+            gira::IrqSpinGuard g(lk_);
+            if (ready_) { fn = tx_fn_; ctx = tx_ctx_; }
+        }
+        if (!fn || !fn(ctx, tx_scratch_, usb_len)) return false;   // so conta se transmitiu de verdade
         ++tx_packets_;
         tx_bytes_ += len;
         return true;
     }
 
     bool receive_ethernet(const uint8_t* frame, size_t len) {
-        if (!connected_ || !frame || len < ETH_MIN_FRAME || len > ETH_MAX_FRAME) return false;
-        if (rx_count_ >= RX_QUEUE_CAP) return false;
+        if (!frame || len < ETH_MIN_FRAME || len > ETH_MAX_FRAME) return false;
+        gira::IrqSpinGuard g(lk_);
+        if (!connected_ || rx_count_ >= RX_QUEUE_CAP) return false;
         copy_bytes(rx_queue_[rx_tail_], frame, len);
         rx_lens_[rx_tail_] = len;
         rx_tail_ = (rx_tail_ + 1u) % RX_QUEUE_CAP;
@@ -246,12 +261,14 @@ public:
     // Implementacao net::Nic
     const char* name() const override { return proto_name(proto_); }
     const uint8_t* mac() const override { return mac_; }
-    bool link_up() const override { return connected_ && ip_.dhcp_bound; }
+    bool link_up() const override { return connected_ && ready_; }
     uint32_t speed_mbps() const override { return link_up() ? 480u : 0u; }
     bool send(const uint8_t* frame, size_t len) override { return send_ethernet(frame, len); }
 
     size_t recv(uint8_t* out, size_t max_len) override {
-        if (!connected_ || !out || max_len == 0u || rx_count_ == 0u) return 0u;
+        if (!out || max_len == 0u) return 0u;
+        gira::IrqSpinGuard g(lk_);
+        if (!connected_ || rx_count_ == 0u) return 0u;
         const size_t flen = rx_lens_[rx_head_];
         size_t copied = 0u;
         if (flen >= ETH_MIN_FRAME && flen <= ETH_MAX_FRAME && flen <= max_len) {
@@ -298,7 +315,9 @@ private:
                (static_cast<uint32_t>(p[3]) << 24);
     }
 
-    bool connected_ = false;
+    gira::Spinlock lk_{};   // protege fila de recepcao e estado de conexao (threads: entrada xHCI x pilha)
+    bool connected_ = false, ready_ = false;
+    TxFn tx_fn_ = nullptr; void* tx_ctx_ = nullptr;
     TetherProto proto_ = TetherProto::NONE;
     uint8_t mac_[6]{};
     IpConfig ip_{};

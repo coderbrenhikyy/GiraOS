@@ -1001,14 +1001,18 @@ inline void LumeApp::render_left(Ui& ui, Rect r) {
         }
         y += ui.px(32);
     } else {
-        int32_t bw = (r.w - ui.px(28)) / 3;
+        // v4.5 a11y: 3 botoes numa linha so quando os rotulos cabem; senao 2 + 1 (sem "Compart." cortado)
+        const int32_t need = ui.g->text_width("Compartilhar", ui.font(Type::body_med)) + ui.px(14);
+        const bool one = (r.w - ui.px(28)) / 3 >= need;
+        int32_t bw = one ? (r.w - ui.px(28)) / 3 : (r.w - ui.px(22)) / 2;
         Rect b0 = {r.x + ui.px(8), y, bw, ui.px(26)};
         if (inside(r, b0)) {
             ui.button(b0, "Salvar", Hit::APP, app_ctrl(WIN_LUME, C_PRESET_SAVE), Ui::Btn::SECONDARY);
             ui.button({r.x + ui.px(14) + bw, y, bw, ui.px(26)}, "Importar", Hit::APP, app_ctrl(WIN_LUME, C_PRESET_IMPORT), Ui::Btn::SECONDARY);
-            ui.button({r.x + ui.px(20) + 2 * bw, y, bw, ui.px(26)}, "Compart.", Hit::APP, app_ctrl(WIN_LUME, C_PRESET_SHARE), Ui::Btn::SECONDARY, 0xFFFF, sel_preset_ >= 0);
+            Rect b2 = one ? Rect{r.x + ui.px(20) + 2 * bw, y, bw, ui.px(26)} : Rect{r.x + ui.px(8), y + ui.px(32), 2 * bw + ui.px(6), ui.px(26)};
+            if (inside(r, b2)) ui.button(b2, "Compartilhar", Hit::APP, app_ctrl(WIN_LUME, C_PRESET_SHARE), Ui::Btn::SECONDARY, 0xFFFF, sel_preset_ >= 0);
         }
-        y += ui.px(32);
+        y += ui.px(one ? 32 : 64);
     }
     if (y >= r.y && y < r.bottom()) g.hline(r.x + ui.px(8), r.right() - ui.px(8), y, t.divider);
     header(ui, r, y, "Histórico");
@@ -1198,7 +1202,7 @@ inline void LumeApp::render_right(Ui& ui, Rect r) {
         Rect tr = {c.x + pad, y, c.w - 2 * pad, ui.px(28)};
         if (inside(c, tr)) {
             g.text(tr.x, g.vcenter(tr, ui.font(Type::caption)), label, t.text, ui.font(Type::caption), tr.w - ui.px(56));
-            ui.toggle({tr.right() - ui.px(44), tr.y + (tr.h - ui.px(22)) / 2, ui.px(44), ui.px(22)}, on, Hit::APP, app_ctrl(WIN_LUME, ctrl));
+            ui.toggle({tr.right() - ui.px(44), tr.y + (tr.h - ui.px(22)) / 2, ui.px(44), ui.px(22)}, on, Hit::APP, app_ctrl(WIN_LUME, ctrl), label);
         }
         y += ui.px(32);
     };

@@ -32,6 +32,7 @@
 #include "audit.hpp"
 #include "identity.hpp"
 #include "json_min.hpp"
+#include "log_paths.hpp"
 #include "mailbox_client.hpp"
 #include "screenshot.hpp"
 #include "sealed.hpp"
@@ -1681,9 +1682,9 @@ private:
             build_refusal(job_id, seq_num, "bad_args", "lines deve ser 1..200", out);
             return true;
         }
-        // So /gira/logs/ (PROTOCOL.md 3), sem "..".
-        if (!kstd::starts_with(path, "/gira/logs/") || detail::contains(path, "..")) {
-            build_refusal(job_id, seq_num, "op_denied", "log.read so em /gira/logs/", out);
+        // So /gira/logs/ (PROTOCOL.md 3) e os 3 logs da caixa-preta, sem "..".
+        if (!log_read_path_allowed(path)) {
+            build_refusal(job_id, seq_num, "op_denied", "log.read so em /gira/logs/ e nos logs da caixa-preta", out);
             return true;
         }
         if (!store_ || !log_buf_.reserve(256 * 1024)) {

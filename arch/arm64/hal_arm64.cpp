@@ -306,6 +306,7 @@ void init(const BootInfo& info) {
 }
 
 const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+void* usb_bus() { return g_usb.n ? &g_usb : nullptr; }
 int usb_devices(UsbDevRecord* out, int cap) {
     int k = 0;
     for (int c = 0; c < g_usb.n; ++c) {

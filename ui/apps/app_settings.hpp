@@ -83,8 +83,9 @@ public:
             }
             if (r) { if (env_.desk) env_.desk->request_redraw(); return true; }
         }
-        if (ev.key == Key::UP) { go_page((page_ + PAGES - 1) % PAGES); return true; }
-        if (ev.key == Key::DOWN) { go_page((page_ + 1) % PAGES); return true; }
+        // setas rolam o conteudo da secao (antes trocavam de pagina); a troca de pagina e pela lista lateral (Tab/clique)
+        if (ev.key == Key::UP) { scroll_ = kstd::max_i32(0, scroll_ - 40); if (env_.desk) env_.desk->request_redraw(); return true; }
+        if (ev.key == Key::DOWN) { scroll_ += 40; if (env_.desk) env_.desk->request_redraw(); return true; }
         if (ev.key == Key::CHAR && (ev.mods & Mod::CTRL) && (ev.cp | 0x20) == 's') { save(); return true; }
         return false;
     }
@@ -129,12 +130,15 @@ public:
             case 129: s.goose_enabled = !s.goose_enabled; break;
             case 135: s.console_wrap = !s.console_wrap; break;
             case 136: s.ram_wipe_lock = !s.ram_wipe_lock; break;
+            case 137: s.animations = !s.animations; break;   // v4.5: "Reduzir movimento" (inverso de Animacoes)
             case 130: case 131: s.kb_layout = static_cast<uint8_t>(ctrl - 130); hal::set_keyboard_layout(s.kb_layout == 1 ? KbLayout::US : KbLayout::ABNT2); break;
             case 140: if (s.tz_offset_min > -720) s.tz_offset_min = static_cast<int16_t>(s.tz_offset_min - 60); break;
             case 141: if (s.tz_offset_min < 840) s.tz_offset_min = static_cast<int16_t>(s.tz_offset_min + 60); break;
             case 142: s.tz_offset_min = -180; break;
             case 150: save(); return;
             case 160: net::stack().request_dhcp(); if (env_.desk) env_.desk->notify("Rede", "Solicitando endereço por DHCP…"); break;
+            case 161: if (env_.desk) env_.desk->open_net_page(0); return;
+            case 162: if (env_.desk) env_.desk->open_net_page(1); return;
             case 170: sync_disk(); return;
             case 180: { // volume (slider)
                 Rect r = vol_rect_;
@@ -185,6 +189,9 @@ public:
         int32_t y = nav.y + ui.px(10);
         if (!icons_only) {
             Rect head = {nav.x + ui.px(8), y - ui.px(4), nav_w - ui.px(16), ui.px(48)};
+            // v4.5 a11y: o Narrador le "Conta: <nome>" (antes lia so as iniciais do avatar, ex.: "AD")
+            char acc[64] = "Conta: "; kstd::strcat_safe(acc, user_profile().name, sizeof(acc));
+            ui.next_label = acc;
             if (ui.hot(head, Hit::APP, app_ctrl(WIN_SETTINGS, PAGE_ACCOUNT))) g.fill_round(head, ui.px(8), t.hover);
             Rect av = {nav.x + ui.px(14), y, ui.px(38), ui.px(38)};
             draw_avatar(g, av, t.accent, ui.font(Font{14, Weight::SEMIBOLD, false}));
@@ -204,6 +211,7 @@ public:
         for (int i = 0; i < PAGES; ++i) {
             if (!page_matches_search(i)) continue;
             Rect it = {nav.x + ui.px(8), y, nav_w - ui.px(16), pitch - ui.px(3)};
+            ui.next_label = PAGE_NAME[i]; ui.next_role = ROLE_TAB; ui.next_state = i == page_ ? HSTATE_SELECTED : 0;   // v4.5: so icones (compacto) tambem tem nome
             bool hv = ui.hot(it, Hit::APP, app_ctrl(WIN_SETTINGS, i));
             if (i == page_) g.fill_round(it, ui.px(6), t.dark ? rgba(255, 255, 255, 18) : rgba(0, 0, 0, 10));
             else if (hv) g.fill_round(it, ui.px(6), t.hover);
@@ -875,7 +883,7 @@ private:
         Rect r = row(ui, title, desc, icon);
         Rect tg = {r.right() - ui.px(70), r.y + (r.h - ui.px(22)) / 2, ui.px(50), ui.px(22)};
         ui.g->text_right(tg.x - ui.px(10), ui.g->vcenter(tg, ui.font(Type::body)), on ? "Ligado" : "Desligado", ui.t->text2, ui.font(Type::body));
-        ui.toggle(tg, on, Hit::APP, app_ctrl(WIN_SETTINGS, ctrl));
+        ui.toggle(tg, on, Hit::APP, app_ctrl(WIN_SETTINGS, ctrl), title);
     }
     void header(Ui& ui, const char* s) { cy_ += ui.px(8); ui.g->text(cx_, cy_, s, ui.t->text, ui.font(Type::body_bold)); cy_ += ui.px(28); }
     void kv(Ui& ui, const char* k, const char* v) {
@@ -939,7 +947,8 @@ private:
         int32_t bw = ui.px(62);
         for (int i = 0; i < 5; ++i) {
             Rect c = {r.right() - ui.px(20) - (5 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
-            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+            const bool ok = i == 0 || !env_.desk || i <= env_.desk->max_ui_scale();
+            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, 0xFFFF, ok);
         }
         // rotacao da tela
         r = row(ui, "Rotação da tela", "Retrato ou paisagem; a entrada (mouse e toque) gira junto", gfont::ICON_FULLSCREEN);
@@ -1010,6 +1019,11 @@ private:
         char v[96];
         Rect r = row(ui, n.up() ? "Conectado" : "Sem conexão", n.nic_name(), gfont::ICON_NETWORK);
         ui.button({r.right() - ui.px(170), r.y + (r.h - ui.px(32)) / 2, ui.px(150), ui.px(32)}, "Renovar DHCP", Hit::APP, app_ctrl(WIN_SETTINGS, 160), Ui::Btn::SECONDARY, gfont::ICON_REFRESH);
+        // Entrada unica para as telas dedicadas em tela cheia (mesmo alvo do painel de conectividade)
+        Rect rw = row(ui, "Wi-Fi", "Redes, senha e redes salvas em tela cheia", gfont::ICON_WIFI);
+        ui.button({rw.right() - ui.px(190), rw.y + (rw.h - ui.px(32)) / 2, ui.px(170), ui.px(32)}, "Abrir Wi-Fi", Hit::APP, app_ctrl(WIN_SETTINGS, 161), Ui::Btn::PRIMARY, gfont::ICON_WIFI);
+        Rect rb = row(ui, "Bluetooth", "Dispositivos pareados e próximos em tela cheia", gfont::ICON_BLUETOOTH);
+        ui.button({rb.right() - ui.px(190), rb.y + (rb.h - ui.px(32)) / 2, ui.px(170), ui.px(32)}, "Abrir Bluetooth", Hit::APP, app_ctrl(WIN_SETTINGS, 162), Ui::Btn::PRIMARY, gfont::ICON_BLUETOOTH);
         header(ui, "Propriedades IPv4 e IPv6");
         net::format_ip(n.ip(), v, sizeof(v)); kv(ui, "Endereço IPv4", n.ip() ? v : "—");
         net::format_ip(n.mask(), v, sizeof(v)); kv(ui, "Máscara", n.mask() ? v : "—");
@@ -1323,7 +1337,8 @@ private:
         int32_t bw = ui.px(62);
         for (int i = 0; i < 5; ++i) {
             Rect c = {r.right() - ui.px(20) - (5 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
-            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+            const bool ok = i == 0 || !env_.desk || i <= env_.desk->max_ui_scale();
+            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 110 + i), s.ui_scale == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, 0xFFFF, ok);
         }
         r = row(ui, "Rotação da tela", "Retrato ou paisagem; mouse e toque giram junto", gfont::ICON_FULLSCREEN);
         static constexpr const char* RT[4] = {"0°", "90°", "180°", "270°"};
@@ -1346,20 +1361,29 @@ private:
         toggle_row(ui, "Suavização da lupa", "Atalhos: Win + amplia, Win − reduz e Win + Esc desliga", gfont::ICON_SEARCH, s.zoom_smooth, 125);
         header(ui, "Contraste e cores");
         toggle_row(ui, "Alto contraste", "Aumenta a legibilidade de textos, bordas e botões", gfont::ICON_SUN, s.color_filter == dfx::CONTRAST, 126);
-        Rect r = row(ui, "Filtro de cor", dfx::filter_name(s.color_filter), gfont::ICON_PALETTE, ui.px(108));
         static constexpr const char* FL[dfx::FILTER_COUNT] = {"Nenhum", "Cinza", "Invertido", "Contraste", "Daltonismo"};
-        int32_t fw = kstd::min_i32(ui.px(104), (r.w - ui.px(78)) / dfx::FILTER_COUNT - ui.px(4));
+        // v4.5 a11y: em escala alta os 5 filtros quebram em 2 linhas em vez de cortar "Daltonismo"
+        int32_t need = 0;
+        for (int i = 0; i < dfx::FILTER_COUNT; ++i) need = kstd::max_i32(need, ui.g->text_width(FL[i], ui.font(Type::body_med)) + ui.px(16));
+        const int32_t avail_w = cw_ - ui.px(78);
+        const int per_row = avail_w / dfx::FILTER_COUNT - ui.px(4) >= need ? dfx::FILTER_COUNT : 3;
+        const int rows = (dfx::FILTER_COUNT + per_row - 1) / per_row;
+        Rect r = row(ui, "Filtro de cor", dfx::filter_name(s.color_filter), gfont::ICON_PALETTE, ui.px(108) + (rows - 1) * ui.px(36));
+        int32_t fw = kstd::min_i32(kstd::max_i32(ui.px(104), need), (r.w - ui.px(78)) / per_row - ui.px(4));
         for (int i = 0; i < dfx::FILTER_COUNT; ++i) {
-            Rect c = {r.x + ui.px(58) + i * (fw + ui.px(4)), r.y + ui.px(64), fw, ui.px(30)};
+            Rect c = {r.x + ui.px(58) + (i % per_row) * (fw + ui.px(4)), r.y + ui.px(64) + (i / per_row) * ui.px(36), fw, ui.px(30)};
             ui.button(c, FL[i], Hit::APP, app_ctrl(WIN_SETTINGS, 220 + i), s.color_filter == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
         }
+        header(ui, "Movimento");
+        toggle_row(ui, "Reduzir movimento", "Desliga animações de janelas, menus e avisos", gfont::ICON_STAR, !s.animations, 137);
         header(ui, "Leitura confortável");
         r = row(ui, "Tamanho de textos e ícones", "Amplia toda a interface para facilitar a leitura", gfont::ICON_TEXT);
         static constexpr const char* SC[4] = {"100%", "125%", "150%", "200%"};
         int32_t bw = ui.px(64);
         for (int i = 0; i < 4; ++i) {
             Rect c = {r.right() - ui.px(20) - (4 - i) * (bw + ui.px(4)), r.y + (r.h - ui.px(30)) / 2, bw, ui.px(30)};
-            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 111 + i), s.ui_scale == i + 1 ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+            const bool ok = !env_.desk || i + 1 <= env_.desk->max_ui_scale();   // escala maior que a tela comporta: indisponivel
+            ui.button(c, SC[i], Hit::APP, app_ctrl(WIN_SETTINGS, 111 + i), s.ui_scale == i + 1 ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY, 0xFFFF, ok);
         }
         save_row(ui);
     }

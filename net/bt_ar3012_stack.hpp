@@ -283,6 +283,16 @@ public:
     bool powered() const { return powered_; }
     bool firmware_loaded() const { return firmware_loaded_; }
 
+    // [v4.7] Controlador nativo pronto: so arch/bt_native.hpp chama, depois do Ar3012Bringup OK
+    // (firmware ar3k/ verificado por SHA-256, ou o aparelho ja estava em modo HCI) e do HCI READY.
+    // O PID muda depois da troca de PID (REQ_SWITCH_PID), por isso so o fabricante e conferido aqui:
+    // a identidade do AR3012 ja foi validada antes da troca (xhci_ar3012::is_ar3012_id).
+    bool attach_native_controller(uint16_t vid, uint16_t pid) {
+        if (vid != USB_VID_ATHEROS) return false;
+        vid_ = vid; pid_ = pid; firmware_loaded_ = true; initialized_ = true; powered_ = true;
+        return true;
+    }
+
     // Adiciona dispositivo descoberto via HCI Inquiry
     bool add_discovered(const uint8_t bdaddr[6], const char* name, DeviceClass cls, int8_t rssi, bool supports_pan) {
         if (!initialized_ || !powered_ || !bdaddr || !name) return false;

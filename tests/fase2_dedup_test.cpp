@@ -221,7 +221,7 @@ void test_desktop_smoke() {
     // continuam validas apos a consolidacao.
     check(sizeof(DesktopEnvironment) > 0, "desktop sizeof(DesktopEnvironment) > 0");
     check(win_order_ok(), "desktop WIN_ORDER lista cada janela exatamente uma vez");
-    check(WIN_COUNT == 31, "desktop WIN_COUNT == 31");
+    check(WIN_COUNT == 32, "desktop WIN_COUNT == 32");
     // Chamada real a um metodo movido para fora da classe (public static):
     // prova que a definicao em desktop_impl.hpp existe e linka.
     kbuf empty{};

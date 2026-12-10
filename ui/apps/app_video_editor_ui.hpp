@@ -532,12 +532,19 @@ private:
         static const int MAP[5] = {0, 4, 5, 6, 7};
         int sel = 0;
         for (int i = 0; i < 5; ++i) if (MAP[i] == static_cast<int>(st_.panel)) sel = i;
+        // v4.5 a11y: abas em 1 linha se os rotulos cabem; senao 3 + 2 (sem "Multicam" cortado)
+        int32_t need = 0;
+        for (int i = 0; i < 5; ++i) need = kstd::max_i32(need, ui.g->text_width(SHOWN[i], ui.font(Type::caption_med)) + ui.px(12));
+        int per = 5;   // 5 numa linha; senao 3+2; senao 2+2+1; senao 1 por linha
+        while (per > 1 && (r.w - 16) / per - 4 < need) per = per == 5 ? 3 : per - 1;
+        const int32_t tbw = (r.w - 16) / per;
+        const int32_t th = ui.px(28);
         for (int i = 0; i < 5; ++i) {
-            ui.button({r.x + 8 + i * ((r.w - 16) / 5), r.y + 8, (r.w - 16) / 5 - 4, 28}, SHOWN[i], Hit::APP,
+            ui.button({r.x + 8 + (i % per) * tbw, r.y + 8 + (i / per) * (th + 4), tbw - 4, th}, SHOWN[i], Hit::APP,
                       app_ctrl(WIN_VEDITOR, C_PANEL + i),
                       i == sel ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
         }
-        int32_t y = r.y + 48;
+        int32_t y = r.y + 8 + ((5 + per - 1) / per) * (th + 4) + 8;
         Font f = ui.font(12);
         if (st_.panel == veditor_app::Panel::TIMELINE) {
             ui.section(r.x + 10, y, "FAIXAS");

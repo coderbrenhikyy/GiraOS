@@ -232,3 +232,13 @@ __int128 __modti3(__int128 a, __int128 b) {
 #endif
 } // extern "C"
 #endif // !__STDC_HOSTED__
+
+// [N2-LINK] Destrutores virtuais (net/giralink/*, arch/tv_cable.hpp,
+// arch/radio_fm.hpp) fazem o compilador emitir o "deleting destructor",
+// que referencia operator delete(void*) / operator delete(void*, size_t)
+// mesmo que nenhum `delete` exista no codigo. Sem estas definicoes o link
+// freestanding do BOOTX64.EFI falha (lld-link: undefined symbol
+// ??3@YAXPEAX_K@Z). O kernel nunca libera objetos com `delete` (nao ha
+// operator new global): qualquer chamada real e um bug, entao falha alto.
+void operator delete(void*) noexcept { __builtin_trap(); }
+void operator delete(void*, size_t) noexcept { __builtin_trap(); }

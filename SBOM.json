@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "version": 5,
+  "version": 6,
   "metadata": {
     "component": {
       "type": "operating-system",
@@ -40,7 +40,7 @@
         },
         {
           "alg": "SHA-256",
-          "content": "9e8f4ed589a3ba20fc6b62aeddf34dc32ef9f6afbbb58b9cc3f6ac9a176231d5",
+          "content": "1ee6b054bf426a707d9dfc7d9a79376706b04f2c00fb7fdd5dec448d7c95b234",
           "file": "kernel/crypto/ecc.hpp"
         }
       ]
@@ -81,7 +81,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "cdf160481b871ba3e6fb584a05fdbe5b04977fe94ace7fa8ad718c4a044b66d2",
+          "content": "4ceab9977414c2dcd43a6eb3f42e8d74eedc4e86b99960cfc70d4382ece3658f",
           "file": "arch/dell_safe_charge.hpp"
         },
         {
@@ -119,17 +119,17 @@
         },
         {
           "alg": "SHA-256",
-          "content": "5f3f33a036db14c37cc22024bd07e662aa12e46cab0888cf9879df30aab6982b",
+          "content": "ca659455d93c5d679c295d57c96264a9744784f2c263363a5b32cae357e029f0",
           "file": "kernel/vmm.hpp"
         },
         {
           "alg": "SHA-256",
-          "content": "24662e42bfc1e65b58b6f8d495a316fc060dd94b8d43f0d67735477d61be6253",
+          "content": "2cffd8b86ae83eba7cd93fc159c9f1e37268542a13ba0c01e85a808cfd7c6c71",
           "file": "kernel/page_fault.hpp"
         },
         {
           "alg": "SHA-256",
-          "content": "69d0d04d2bd83966cd1ffd90d906776d022824cda28c725eaa62eed42ff4c7b2",
+          "content": "112743b6ac5ffb58387f25f35d044d35f1f5927b56502a131cbcf04d28a03cbc",
           "file": "kernel/process.hpp"
         }
       ]
@@ -142,12 +142,12 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "62821aeef85026517ebe214b1fdb2f2b39d6959527c7c093c3f904d5eb3a83df",
+          "content": "c23f3040cc61a9bded5ebd8d48fb66c4333f9e189f124c1469e3967abdc6868a",
           "file": "arch/x86_64/ring3_x86.hpp"
         },
         {
           "alg": "SHA-256",
-          "content": "69c51a727f68f008b504c4c20bc26d8e8d4e2a68547685c0a3724145553805ea",
+          "content": "4d8cb5e8b0ee49ac0a878c58a41ea97c744eb0656e8798deb1c89e0372ea4ffd",
           "file": "arch/arm64/el0_arm64.hpp"
         }
       ]
@@ -165,7 +165,7 @@
         },
         {
           "alg": "SHA-256",
-          "content": "b58d9c61cf33a0f242344fae5672e37f3cdc67752441a73a73483e9f302b2910",
+          "content": "e0b0314ad183e53b495392b97d161b186330445057595ff62cdf01e6d6823264",
           "file": "tools/runbook/70_qemu_ring3_smoke.sh"
         }
       ]
@@ -220,32 +220,32 @@
         },
         {
           "alg": "SHA-256",
-          "content": "247ab645d40296181070aca4884801bbc9b57353aed4d72823f64ca1b0369c2d",
+          "content": "0e95da20c7d13acb23da2bd9bf4b7c442529253e318ba583bd182d62059f633c",
           "file": "arch/x86_64/kernel_x86.cpp"
         },
         {
           "alg": "SHA-256",
-          "content": "7de913bda61e5175ba6e6d4f7f835ad1512c84156dc8d15c7d4334717b8af7e9",
+          "content": "8b2e3e1803f5919f0c70dcb2303bca8ad51008827f28a72ef0a9f821ef3c8f58",
           "file": "arch/arm64/kernel_arm64.cpp"
         },
         {
           "alg": "SHA-256",
-          "content": "77626467602824ceba90e12542cbe4b335b9010adc05d65e5858daaa568fe742",
+          "content": "8fd1958c89ef890f19110751059f1769c9706a4cb937f6d4bb6cbd3166801d0f",
           "file": "Makefile"
         },
         {
           "alg": "SHA-256",
-          "content": "58fbf20aec0598776a5243fc66093e6d155bfcd1208c0a8383c9e4065d4e5d1d",
+          "content": "76ed6b9fdf20d435c746d4e23ee4c603f65e38636d72f635db1d46c13dce55d8",
           "file": ".github/workflows/giraos.yml"
         },
         {
           "alg": "SHA-256",
-          "content": "df6376e944e3d2a479127fd49c6281be0ab5ded591e9bfe7d80da44ca72e30fe",
+          "content": "69152c775377e1decc37e6923f959ddd1f694cade85eabf2e024bcd886b56bb4",
           "file": "ui/desktop.hpp"
         },
         {
           "alg": "SHA-256",
-          "content": "ca893e44a42cc8ba1b446b8a27858f34046b6f8994e77364ba0914852f7a2e5d",
+          "content": "0788734c6eec9527e8b69b197437e2431fa29b7f9b20ea1d5e45c80b6b3d008e",
           "file": "ui/desktop_impl.hpp"
         },
         {
@@ -260,7 +260,7 @@
         },
         {
           "alg": "SHA-256",
-          "content": "d573eeb29bab234ae26634554d0cc62c8d3c962092cd3b4fff12e64ccceb58c5",
+          "content": "c7b5d12cf1abb4e1cde837645674fa5f3b4d82e64a5ab19799bd357d8c1a4cd0",
           "file": "kernel/fat32_rw.hpp"
         },
         {
@@ -305,12 +305,12 @@
         },
         {
           "alg": "SHA-256",
-          "content": "eec0484486fa52c6c980442d6f51bfd8d1d17e02f2dfd1ed6f1fd152e7f78945",
+          "content": "6aecaf5b19ed102da303cf199adce6d6c11c1ca297f3cddfd95c65aac376fdaa",
           "file": "docs/RUBRICA-SCORECARD.md"
         },
         {
           "alg": "SHA-256",
-          "content": "d8913376dc376700f38cf223695e589117f608f0cbcbb665674eff21a1d6ac3f",
+          "content": "67dc03ed5f3fd84024edfee9bb67318136fdf1ad9e94520beb6aeaee5b259e69",
           "file": "CHANGELOG.md"
         }
       ]

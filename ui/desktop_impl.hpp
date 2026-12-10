@@ -1,4 +1,5 @@
 #pragma once
+#include "ui_trace.hpp"
 // Definicoes fora-da-classe de `DesktopEnvironment` (ui/desktop.hpp).
 //
 // [FASE2-R2 dedup Nota 7] Este arquivo existe para `ui/desktop.hpp` ficar
@@ -48,7 +49,7 @@ inline void DesktopEnvironment::init(const BootInfo& info, MemoryManager& mm, Ta
     apps_[WIN_VEDITOR] = &veditor_app_; apps_[WIN_PHOTO_EDITOR] = &photo_editor_app_;
     // v2.6: clima, telefonia (Contatos/Telefone/Mensagens), Lanterna e Ancoragem.
     apps_[WIN_CLIMA] = &clima_app_; apps_[WIN_CONTATOS] = &contatos_app_; apps_[WIN_TELEFONE] = &telefone_app_;
-    apps_[WIN_MENSAGENS] = &mensagens_app_; apps_[WIN_LANTERNA] = &lanterna_app_; apps_[WIN_ANCORAGEM] = &ancoragem_app_;
+    apps_[WIN_MENSAGENS] = &mensagens_app_; apps_[WIN_CLAUDE] = &claude_app_; apps_[WIN_LANTERNA] = &lanterna_app_; apps_[WIN_ANCORAGEM] = &ancoragem_app_;
     contatos_app_.set_abrir(&DesktopEnvironment::abrir_com_numero, this);
     studio_app_.set_player(player);
     revela_app_.set_player(player);
@@ -83,6 +84,42 @@ inline void DesktopEnvironment::handle_input(const InputEvent& ev) {
     last_input_ms_ = now_ms_;
     if (ev.type == InputEvent::Type::MOUSE) { handle_mouse(ev); return; }
     if (ev.type != InputEvent::Type::KEY) return;
+    // v4.7.1: rastreamento de teclado na Caixa-Preta com redacao estrita de senhas/PINs
+    if (!ev.released) {
+        const bool is_secret =
+            (screen_ == SystemScreen::LOCK_SCREEN) ||
+            (wifi_pass_open_ && (!wifi_hidden_mode_ || wifi_hidden_pass_focus_));
+        const int fwin = focused();
+        const char* scr_s = (screen_ == SystemScreen::BOOT_SPLASH) ? "BOOT_SPLASH"
+                          : (screen_ == SystemScreen::LOCK_SCREEN) ? "LOCK_SCREEN" : "DESKTOP";
+        const char* ov_s = (overlay_ == Overlay::NONE) ? "NONE"
+                         : (overlay_ == Overlay::HELP) ? "HELP"
+                         : (overlay_ == Overlay::STRESS) ? "STRESS"
+                         : (overlay_ == Overlay::VIEWER) ? "VIEWER"
+                         : (overlay_ == Overlay::ARCHIVE) ? "ARCHIVE"
+                         : (overlay_ == Overlay::WIFI_PAGE) ? "WIFI_PAGE" : "BT_PAGE";
+        const char* pop_s = (popup_ == Popup::NONE) ? "NONE" : "POPUP_ACTIVE";
+        const char* route_s = (screen_ == SystemScreen::BOOT_SPLASH) ? "boot_splash"
+                            : (screen_ == SystemScreen::LOCK_SCREEN) ? "lock_screen"
+                            : (overlay_ != Overlay::NONE) ? "overlay"
+                            : sel_.on ? "area_select"
+                            : (popup_ != Popup::NONE) ? "popup"
+                            : (fwin >= 0 && fwin < WIN_COUNT) ? window_title(fwin) : "desktop_global";
+        flightlog::KeyEventLog kl{};
+        kl.key_name = uitrace::key_name(ev.key);
+        kl.mods = ev.mods;
+        kl.cp = ev.cp;
+        kl.released = false;
+        kl.is_secret_field = is_secret;
+        kl.screen = scr_s;
+        kl.overlay = ov_s;
+        kl.popup = pop_s;
+        kl.focused_win = fwin;
+        kl.focused_name = (fwin >= 0 && fwin < WIN_COUNT) ? window_title(fwin) : "none";
+        kl.route = route_s;
+        kl.handled = true;
+        flightlog::log_key(kl);
+    }
     if (ev.released) {   // tecla solta: so para o app em foco que pede (jogos); nunca dispara atalhos
         int fr = screen_ == SystemScreen::DESKTOP && overlay_ == Overlay::NONE ? focused() : -1;
         if (fr >= 0 && apps_[fr] && apps_[fr]->wants_key_up()) apps_[fr]->key(ev);
@@ -153,6 +190,9 @@ inline void DesktopEnvironment::handle_input(const InputEvent& ev) {
         if (!ide_.handle_key(ev) && ev.key == Key::CHAR) close_window(f);
         return;
     }
+    // v4.5 a11y: Ctrl+F6 (Shift volta) entra nos controles de QUALQUER app, inclusive os que usam
+    // Tab para si (Notas, Terminal, IDE, Arquivos, jogos): sem armadilha de foco. Esc devolve ao app.
+    if (ev.key == Key::F6 && ctrl && !alt && f >= 0) { kf_move(shf ? -1 : 1); return; }
     switch (ev.key) {
         case Key::F1: overlay_ = Overlay::HELP; return;
         case Key::F2: focus_window(WIN_EXPLORER); return;
@@ -203,14 +243,20 @@ inline void DesktopEnvironment::tick(uint64_t now_ms) {
         scene_dirty_ = true;
         if (boot_progress_ >= 100) { boot_progress_ = 100; finish_boot(); }
     }
-    for (int i = 0; i < MAX_NOTES; ++i)
+    for (int i = 0; i < MAX_NOTES; ++i) {
         if (notes_[i].until && now_ms >= notes_[i].until) { notes_[i].until = 0; scene_dirty_ = true; }
+        // v4.5: o deslize de entrada do aviso precisa de quadros ate o fim (antes parava no meio e
+        // o cartao ficava ~47 px para fora da borda direita ate outro evento redesenhar)
+        if (notes_[i].until && now_ms - notes_[i].t0 <= 260) scene_dirty_ = true;
+    }
     if (clips_.observe(clipboard()) && popup_ == Popup::CLIPBOARD) scene_dirty_ = true;
     if (flash_until_) { if (now_ms >= flash_until_) flash_until_ = 0; scene_dirty_ = true; }
     if (gfx_ && gfx_->fx_pending()) scene_dirty_ = true;   // ex.: 'luz'/'filtro' pelo terminal
     // v1.12: agendamento da luz noturna (1 vez por segundo de relogio)
     if (now_ms / 1000 != night_tick_s_) { night_tick_s_ = now_ms / 1000; night_schedule_tick(); }
     narrator_tick();   // v1.13: voz do Narrador e anuncios
+    wifi_tick();       // v4.5: bombeia o radio, varredura periodica, conexao nao bloqueante
+    btnative::native().poll(static_cast<uint32_t>(now_ms));   // v4.7: eventos HCI do AR3012 nativo (sem hardware: nada)
     // v1.12: gravacao de tela
     if (rec_.active()) {
         if (rec_follow_ >= 0 && visible(rec_follow_)) rec_.move_source(*gfx_, windows_[rec_follow_].r.x, windows_[rec_follow_].r.y);
@@ -484,6 +530,7 @@ inline void DesktopEnvironment::run_stress_suite() {
 
 inline void DesktopEnvironment::render_scene(Compositor& gfx) {
     hot_count_ = 0;
+    ui_.clipped_labels = 0; ui_.last_clipped[0] = 0;   // v4.5 a11y: auditoria de rotulos cortados por quadro
     ui_.g = &gfx;
     ui_.t = &theme_;
     ui_.hot_list = hot_;
@@ -495,9 +542,11 @@ inline void DesktopEnvironment::render_scene(Compositor& gfx) {
     ui_.now_ms = now_ms_;
     gfx.reset_clip();
     gfx.blit_wallpaper();
+    ui_.attach_text_names();   // v4.5 a11y: controles sem rotulo herdam o texto visivel
     if (screen_ == SystemScreen::BOOT_SPLASH) render_boot(gfx);
     else if (screen_ == SystemScreen::LOCK_SCREEN) render_lock(gfx);
     else render_desktop(gfx);
+    ui_.detach_text_names();
     gfx.reset_clip();
     if (screen_ == SystemScreen::DESKTOP && kf_active()) {   // v1.13: anel de foco do teclado (2 px, cor de destaque)
         Rect fr = kf_rect();
@@ -694,34 +743,67 @@ inline void DesktopEnvironment::set_narrator(bool on) {
     if (on == n.enabled) return;
     n.enabled = false;                                        // o aviso visual nao e lido (a fala abaixo ja informa)
     toast(on ? "Narrador ligado (Win+Ctrl+Enter desliga)" : "Narrador desligado");
-    if (on) { n.enabled = true; nar_win_ = focused(); n.say("Narrador ligado. Tab percorre os controles, Enter ativa."); }
-    else n.say("Narrador desligado", true);
+    if (on) { n.enabled = true; nar_win_ = focused(); narrate("Narrador ligado. Tab percorre os controles, Enter ativa."); }
+    else { n.say("Narrador desligado", true); hal::serial_write("[narrador] Narrador desligado\n"); }
 }
 
-// Descreve um alvo clicavel: rotulo + papel ("Salvar, botão")
+// Descreve um alvo clicavel pelo mesmo caminho da arvore de acessibilidade:
+// "Nome, papel[, estado][, valor]" (ex.: "Salvar, botão"; "Wi-Fi, interruptor, ligado").
 inline void DesktopEnvironment::describe_hot(const HotRect& h, char* out, size_t n) const {
-    out[0] = 0;
-    if (h.label[0]) kstd::strcpy_safe(out, h.label, n);
-    else if (h.kind == Hit::CC_TILE) kstd::strcpy_safe(out, "Mosaico", n);
-    else kstd::strcpy_safe(out, "Controle", n);
-    const char* role = h.role == ROLE_BUTTON ? ", botão" : h.role == ROLE_TOGGLE_ON ? ", interruptor, ligado" : h.role == ROLE_TOGGLE_OFF ? ", interruptor, desligado"
-                     : h.role == ROLE_SLIDER ? ", controle deslizante" : h.role == ROLE_TAB ? ", guia" : ", botão";
-    kstd::strcat_safe(out, role, n);
+    static a11y::Tree one;          // arvore de 1 no: mesmo nome/papel/estado/valor da arvore cheia
+    one.clear();
+    one.add(a11y::Role::DESKTOP, "Área de trabalho", -1, HitId{}, Rect{0, 0, 0, 0});
+    a11y::describe(one, one.add_control(h, 0), out, n);
 }
 
-// Os alvos focaveis sao os HotRects que o proprio app desenhou no ultimo quadro: Hit::APP do
-// app em foco (e EXP_*/TM_* do Arquivos/Monitor), dentro da janela, sem repetidos, em ordem
-// de leitura (linhas de 8 px, depois x).
+inline int DesktopEnvironment::kf_scope() const {
+    if (screen_ == SystemScreen::DESKTOP && (overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE)) return KF_PAGE;
+    if (screen_ == SystemScreen::DESKTOP && (popup_ == Popup::WIFI_FLYOUT || popup_ == Popup::BT_FLYOUT)) return KF_POPUP;
+    return focused();
+}
+
+// Um HotRect e controle do escopo quando o app/painel o desenhou: Hit::APP da janela, botoes da
+// barra de titulo, EXP_* do Arquivos, TM_* do Monitor, WIFI_*/BT_* do painel. WIN_TITLE/WIN_BODY/
+// WIN_RESIZE/TERM_BODY sao superficies (arrastar/digitar), nao controles.
+inline bool DesktopEnvironment::kf_member(int scope, const HotRect& h) const {
+    if (scope == KF_POPUP) {
+        switch (h.kind) {
+            case Hit::WIFI_TOGGLE: case Hit::WIFI_REFRESH: case Hit::WIFI_NET_CLICK: case Hit::WIFI_SAVED_CONNECT: case Hit::WIFI_SAVED_FORGET:
+            case Hit::WIFI_PASS_OK: case Hit::WIFI_PASS_CANCEL: case Hit::WIFI_DISCONNECT: case Hit::WIFI_SAVED_AUTO: case Hit::WIFI_PASS_SHOW:
+            case Hit::BT_TOGGLE: case Hit::BT_REFRESH: case Hit::BT_PAIR_CLICK: case Hit::BT_PAN_TOGGLE: case Hit::BT_REMOVE:
+            case Hit::BT_SSP_ACCEPT: case Hit::BT_SSP_REJECT: return true;
+            default: return false;
+        }
+    }
+    if (scope == KF_PAGE) {
+        switch (h.kind) {
+            case Hit::PAGE_BACK: case Hit::PAGE_WIFI_DLG_AUTO: case Hit::PAGE_BT_DISCONNECT:
+            case Hit::PAGE_WIFI_WPS_PBC: case Hit::PAGE_WIFI_WPS_PIN: case Hit::PAGE_WIFI_WPS_GENPIN:
+            case Hit::PAGE_WIFI_HIDDEN: case Hit::PAGE_WIFI_FIELD_SSID: case Hit::PAGE_WIFI_FIELD_PASS:
+            case Hit::WIFI_TOGGLE: case Hit::WIFI_REFRESH: case Hit::WIFI_NET_CLICK: case Hit::WIFI_SAVED_CONNECT: case Hit::WIFI_SAVED_FORGET:
+            case Hit::WIFI_PASS_OK: case Hit::WIFI_PASS_CANCEL: case Hit::WIFI_DISCONNECT: case Hit::WIFI_SAVED_AUTO: case Hit::WIFI_PASS_SHOW:
+            case Hit::BT_TOGGLE: case Hit::BT_REFRESH: case Hit::BT_PAIR_CLICK: case Hit::BT_REMOVE:
+            case Hit::BT_SSP_ACCEPT: case Hit::BT_SSP_REJECT: return true;
+            default: return false;
+        }
+    }
+    if (scope < 0 || scope >= WIN_COUNT) return false;
+    if (h.kind == Hit::APP) return (h.arg >> 16) == scope;
+    if (h.kind == Hit::WIN_MIN || h.kind == Hit::WIN_MAX || h.kind == Hit::WIN_CLOSE) return h.arg == scope;
+    if (scope == WIN_TASKS) return h.kind == Hit::TM_NEW || h.kind == Hit::TM_KILL || h.kind == Hit::TM_PAUSE || h.kind == Hit::TM_TAB || h.kind == Hit::TM_SORT || h.kind == Hit::TM_ROW;
+    if (scope == WIN_EXPLORER) return h.kind >= Hit::EXP_SIDE && h.kind <= Hit::EXP_SORT;
+    return false;
+}
+
+// Os alvos focaveis sao os HotRects que o proprio app desenhou no ultimo quadro (kf_member),
+// sem repetidos, em ordem de leitura (linhas de 8 px, depois x). v4.5: sem o filtro antigo de
+// tamanho minimo / centro dentro da janela — todo alvo clicavel visivel entra no Tab.
 inline int DesktopEnvironment::kf_collect(int win, int32_t* idx, int max) const {
-    if (win < 0 || win >= WIN_COUNT || !visible(win)) return 0;
-    Rect wr = windows_[win].r;
+    if (win != KF_POPUP && win != KF_PAGE && (win < 0 || win >= WIN_COUNT || !visible(win))) return 0;
     int n = 0;
     for (int32_t i = 0; i < hot_count_ && n < max; ++i) {
         const HotRect& h = hot_[i];
-        bool mine = (h.kind == Hit::APP && (h.arg >> 16) == win) ||
-                    ((h.kind == Hit::WIN_MIN || h.kind == Hit::WIN_MAX || h.kind == Hit::WIN_CLOSE) && h.arg == win) ||
-                    (win == WIN_TASKS && (h.kind == Hit::TM_NEW || h.kind == Hit::TM_KILL || h.kind == Hit::TM_PAUSE || h.kind == Hit::TM_TAB || h.kind == Hit::TM_SORT));
-        if (!mine || h.r.w < 4 || h.r.h < 4 || !wr.contains(h.r.x + h.r.w / 2, h.r.y + h.r.h / 2)) continue;
+        if (h.r.empty() || !kf_member(win, h)) continue;
         bool dup = false;
         for (int k = 0; k < n && !dup; ++k) if (hot_[idx[k]].kind == h.kind && hot_[idx[k]].arg == h.arg) dup = true;
         if (!dup) idx[n++] = i;
@@ -735,8 +817,54 @@ inline int DesktopEnvironment::kf_collect(int win, int32_t* idx, int max) const 
     return n;
 }
 
-inline bool DesktopEnvironment::kf_move(int dir) {
+// Arvore: raiz -> janelas visiveis (de tras para a frente) e painel Wi-Fi/Bluetooth -> controles.
+inline const a11y::Tree& DesktopEnvironment::a11y_tree() const {
+    a11y::Tree& t = a11y_;
+    t.clear();
+    int root = t.add(a11y::Role::DESKTOP, "Área de trabalho", -1, HitId{}, gfx_ ? gfx_->screen() : Rect{0, 0, 0, 0});
+    static int32_t idx[MAX_HOT];
     int f = focused();
+    const bool page = overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE;
+    for (int i = 0; i < WIN_COUNT && !page; ++i) {
+        int id = order_[i];
+        if (!visible(id)) continue;
+        int wn = t.add(a11y::Role::WINDOW, display_app_name(id), root, HitId{Hit::WIN_BODY, id}, windows_[id].r, id == f ? a11y::ST_ACTIVE : 0);
+        if (wn < 0) break;
+        int n = kf_collect(id, idx, MAX_HOT);
+        for (int k = 0; k < n; ++k) {
+            int c = t.add_control(hot_[idx[k]], wn);
+            if (c >= 0 && kf_on_ && kf_win_ == id && hot_[idx[k]].kind == kf_.kind && hot_[idx[k]].arg == kf_.arg) t.nodes[c].state |= a11y::ST_FOCUSED;
+        }
+    }
+    if (page) {
+        // v4.6: tela dedicada em tela cheia — um no de dialogo com o nome da tela e os controles visiveis
+        const char* pname = overlay_ == Overlay::WIFI_PAGE ? "Wi-Fi" : "Bluetooth";
+        int pn = t.add(a11y::Role::POPUP, pname, root, HitId{Hit::NONE, KF_PAGE}, gfx_ ? gfx_->screen() : Rect{0, 0, 0, 0}, a11y::ST_ACTIVE);
+        int n = pn >= 0 ? kf_collect(KF_PAGE, idx, MAX_HOT) : 0;
+        for (int k = 0; k < n; ++k) {
+            int c = t.add_control(hot_[idx[k]], pn);
+            if (c >= 0 && kf_on_ && kf_win_ == KF_PAGE && hot_[idx[k]].kind == kf_.kind && hot_[idx[k]].arg == kf_.arg) t.nodes[c].state |= a11y::ST_FOCUSED;
+        }
+    } else if (kf_scope() == KF_POPUP) {
+        int pn = t.add(a11y::Role::POPUP, popup_ == Popup::WIFI_FLYOUT ? "Wi-Fi" : "Bluetooth", root, HitId{Hit::SPOT_BOX, KF_POPUP}, Rect{0, 0, 0, 0}, a11y::ST_ACTIVE);
+        int n = pn >= 0 ? kf_collect(KF_POPUP, idx, MAX_HOT) : 0;
+        for (int k = 0; k < n; ++k) {
+            int c = t.add_control(hot_[idx[k]], pn);
+            if (c >= 0 && kf_on_ && kf_win_ == KF_POPUP && hot_[idx[k]].kind == kf_.kind && hot_[idx[k]].arg == kf_.arg) t.nodes[c].state |= a11y::ST_FOCUSED;
+        }
+    }
+    return t;
+}
+
+inline int DesktopEnvironment::a11y_focus_node() const {
+    if (!kf_active()) return -1;
+    const a11y::Tree& t = a11y_tree();
+    for (int i = 0; i < t.n; ++i) if (t.nodes[i].state & a11y::ST_FOCUSED) return i;
+    return -1;
+}
+
+inline bool DesktopEnvironment::kf_move(int dir) {
+    int f = kf_scope();
     if (scene_dirty_ && gfx_) render_scene(*gfx_);
     static int32_t idx[MAX_HOT];
     int n = kf_collect(f, idx, MAX_HOT);
@@ -746,7 +874,10 @@ inline bool DesktopEnvironment::kf_move(int dir) {
     int nx = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
     kf_ = {hot_[idx[nx]].kind, hot_[idx[nx]].arg};
     kf_win_ = f; kf_on_ = true; kf_count_ = n; kf_index_ = nx;
-    char d[96]; describe_hot(hot_[idx[nx]], d, sizeof(d));
+    // O Narrador le da arvore de acessibilidade (no focado), nao do rotulo solto
+    int node = a11y_focus_node();
+    char d[96];
+    if (node >= 0) a11y::describe(a11y_tree(), node, d, sizeof(d)); else describe_hot(hot_[idx[nx]], d, sizeof(d));
     kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
     narrate(d);
     scene_dirty_ = true;
@@ -767,21 +898,28 @@ inline bool DesktopEnvironment::kf_activate() {
     capture_app_ = -1; slider_active_ = {}; press_hit_ = {};
     cursor_x_ = ox; cursor_y_ = oy;
     ++kf_activations_;
-    kf_ = keep; kf_win_ = win; kf_on_ = focused() == win;
+    kf_ = keep; kf_win_ = win; kf_on_ = kf_scope() == win;
     render_scene(*gfx_);                                   // estado novo (ex.: interruptor) para o anuncio
-    for (int32_t i = 0; i < hot_count_; ++i) if (hot_[i].kind == kf_.kind && hot_[i].arg == kf_.arg) {
-        char d[96]; describe_hot(hot_[i], d, sizeof(d)); kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
-        if (hot_[i].role == ROLE_TOGGLE_ON || hot_[i].role == ROLE_TOGGLE_OFF) narrate(hot_[i].role == ROLE_TOGGLE_ON ? "ligado" : "desligado");
-        break;
+    int node = a11y_focus_node();
+    if (node >= 0) {
+        const a11y::Node& nd = a11y_tree().nodes[node];
+        char d[96]; a11y::describe(nd, d, sizeof(d)); kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
+        if (nd.state & a11y::ST_CHECKABLE) narrate((nd.state & a11y::ST_CHECKED) ? "ligado" : "desligado");
     }
     scene_dirty_ = true;
     return true;
 }
 
 inline Rect DesktopEnvironment::kf_rect() const {
-    if (!kf_on_ || kf_win_ != focused()) return {0, 0, 0, 0};
+    if (!kf_on_ || kf_win_ != kf_scope()) return {0, 0, 0, 0};
     for (int32_t i = hot_count_ - 1; i >= 0; --i) if (hot_[i].kind == kf_.kind && hot_[i].arg == kf_.arg) return hot_[i].r;
     return {0, 0, 0, 0};
+}
+
+inline float DesktopEnvironment::motion_t(uint64_t t0, uint32_t ms) const {
+    if (!settings_->animations || ms == 0) return 1.0f;
+    float t = static_cast<float>(now_ms_ - t0) / static_cast<float>(ms);
+    return t < 0 ? 0 : (t > 1 ? 1 : t);
 }
 
 // anuncios por tick: janela focada, Alt+Tab, mosaico da central
@@ -901,8 +1039,25 @@ inline void DesktopEnvironment::clip_activate(int i) {
     toast("Copiado do histórico", Tone::OK);
 }
 
+// v4.5 a11y: como o Windows, so oferece escalas cuja area logica fica >= 1024x576
+// (1280x720 -> 100/125%; 1366x768 -> 125%; 1920x1080 -> 150%; 2048x1152+ -> 200%).
+// Celular/tablet (toque, retrato) seguem a escala que pedirem: o layout deles e o compacto.
+inline int DesktopEnvironment::max_ui_scale() const {
+    devc::Kind k = devc::classify(sw(), sh(), devc::state().touch_seen, devc::state().hw_hint);
+    if (k == devc::Kind::PHONE || k == devc::Kind::TABLET || devc::force_compact(k)) return 4;
+    static constexpr int32_t PCT[5] = {0, 100, 125, 150, 200};
+    int32_t lo = kstd::min_i32(sw(), sh()), hi = kstd::max_i32(sw(), sh());
+    int best = 1;
+    for (int i = 2; i <= 4; ++i) if (hi * 100 / PCT[i] >= 1024 && lo * 100 / PCT[i] >= 576) best = i;
+    return best;
+}
+
 inline void DesktopEnvironment::update_scale() {
     int32_t pct;
+    if (settings_->ui_scale >= 1 && settings_->ui_scale <= 4) {
+        int mx = max_ui_scale();
+        if (settings_->ui_scale > mx) settings_->ui_scale = static_cast<uint8_t>(mx);
+    }
     switch (settings_->ui_scale) {
         case 1: pct = 100; break;
         case 2: pct = 125; break;
@@ -982,7 +1137,16 @@ inline void DesktopEnvironment::raise(int id) {
 }
 
 inline void DesktopEnvironment::focus_window(int id) {
-    if (id < 0 || id >= WIN_COUNT) return;
+    const int prev = focused();
+    if (id < 0 || id >= WIN_COUNT) {
+        flightlog::log_focus(prev, (prev >= 0 && prev < WIN_COUNT) ? window_title(prev) : "none",
+                             id, "INVALID", "focus_window_oob", false);
+        return;
+    }
+    if (prev != id) {
+        flightlog::log_focus(prev, (prev >= 0 && prev < WIN_COUNT) ? window_title(prev) : "none",
+                             id, window_title(id), "focus_window", true);
+    }
     Window& w = windows_[id];
     bool was_open = w.open && w.anim != 2;
     if (!was_open) {
@@ -1003,8 +1167,13 @@ inline void DesktopEnvironment::focus_window(int id) {
 }
 
 inline void DesktopEnvironment::close_window(int id) {
+    if (id < 0 || id >= WIN_COUNT) {
+        FLOG_MISROUTE("close_window", "0..WIN_COUNT-1", "out_of_bounds", "id de janela invalido");
+        return;
+    }
     Window& w = windows_[id];
     if (!w.open) return;
+    flightlog::log_kv(flightlog::Level::INFO, flightlog::Cat::UI, "WINDOW_CLOSE", "win", window_title(id));
     if (settings_->animations && visible(id)) { w.anim = 2; w.anim_t0 = now_ms_; }
     else { w.open = false; w.anim = 0; }
     w.minimized = false;
@@ -1142,8 +1311,15 @@ inline void DesktopEnvironment::commit_alttab() {
 
 // Teclas com popup aberto. true = consumida.
 inline bool DesktopEnvironment::popup_key(const InputEvent& ev) {
+    // v4.5 a11y: painel Wi-Fi/Bluetooth navegavel por Tab/Shift+Tab/Enter/Espaco; Esc sai do foco e depois fecha
+    if (popup_ == Popup::WIFI_FLYOUT || popup_ == Popup::BT_FLYOUT) {
+        bool sh = (ev.mods & Mod::SHIFT) != 0;
+        if (ev.key == Key::TAB && !(ev.mods & Mod::CTRL)) { kf_move(sh ? -1 : 1); return true; }
+        if (kf_active() && (ev.key == Key::ENTER || (ev.key == Key::CHAR && ev.cp == ' ' && !wifi_pass_open_))) { kf_activate(); return true; }
+        if (kf_active() && ev.key == Key::ESC) { kf_on_ = false; scene_dirty_ = true; return true; }
+    }
     if (popup_ == Popup::WIFI_FLYOUT && wifi_pass_open_) {
-        if (ev.key == Key::ESC) { wifi_pass_open_ = false; wifi_pass_buf_[0] = 0; wifi_flyout_msg_[0] = 0; return true; }
+        if (ev.key == Key::ESC) { wifi_pass_open_ = false; wifi_pass_show_ = false; wipe_wifi_pass(); wifi_flyout_msg_[0] = 0; return true; }
         if (ev.key == Key::ENTER) { submit_wifi_pass(); return true; }
         if (ev.key == Key::BACKSPACE) {
             size_t n = kstd::strlen(wifi_pass_buf_);
@@ -1515,6 +1691,11 @@ inline void DesktopEnvironment::open_context_menu(bool on_file) {
 
 inline void DesktopEnvironment::do_action(int32_t a) {
     int f = focused();
+    const bool known_action = (a >= ACT_KEY_BASE) || (a > ACT_NONE && a <= ACT_ROTATE_90);
+    flightlog::log_action("menu/hotkey", a,
+                          a >= ACT_KEY_BASE ? "ACT_KEY_CTRL" : (known_action ? "ACT_SYS" : "ACT_UNKNOWN"),
+                          f, known_action,
+                          known_action ? "" : "codigo de acao desconhecido/desviado");
     if (a >= ACT_KEY_BASE) {
         InputEvent e = make_key(Key::CHAR, Mod::CTRL, static_cast<uint32_t>(a - ACT_KEY_BASE));
         handle_input(e);
@@ -1662,8 +1843,61 @@ inline void DesktopEnvironment::handle_mouse(const InputEvent& ev) {
         else if (pet_.hit(cursor_x_, cursor_y_, ui_pct_)) { pet_.poke(); pet_click = true; }
         if (pet_click) scene_dirty_ = true;
     }
-    if (pressed && !pet_click) { press_hit_ = hit_test(cursor_x_, cursor_y_); click(press_hit_); }
-    if (rpressed) right_click(hit_test(cursor_x_, cursor_y_));
+    auto log_mouse_click = [&](const HitId& hh, uint8_t btn, bool is_handled, const char* note_s) {
+        const char* lbl = "";
+        for (int32_t i = hot_count_ - 1; i >= 0; --i) {
+            if (hot_[i].kind == hh.kind && hot_[i].arg == hh.arg && hot_[i].r.contains(cursor_x_, cursor_y_)) {
+                lbl = hot_[i].label;
+                break;
+            }
+        }
+        const int fwin = focused();
+        const bool modal_on = (screen_ == SystemScreen::LOCK_SCREEN) || (overlay_ != Overlay::NONE);
+        bool invalid_t = false;
+        if (hh.kind == Hit::APP) {
+            int app_id = hh.arg >> 16;
+            if (app_id < 0 || app_id >= WIN_COUNT || !apps_[app_id]) invalid_t = true;
+        }
+        flightlog::ClickEvent ce{};
+        ce.x = cursor_x_;
+        ce.y = cursor_y_;
+        ce.button = btn;
+        ce.pressed = true;
+        ce.is_touch = last_touch_;
+        ce.hit_kind = uitrace::hit_name(hh.kind);
+        ce.hit_arg = hh.arg;
+        ce.hit_label = lbl;
+        ce.focused_win = fwin;
+        ce.focused_name = (fwin >= 0 && fwin < WIN_COUNT) ? window_title(fwin) : "none";
+        ce.screen = (screen_ == SystemScreen::BOOT_SPLASH) ? "BOOT_SPLASH"
+                  : (screen_ == SystemScreen::LOCK_SCREEN) ? "LOCK_SCREEN" : "DESKTOP";
+        ce.overlay = (overlay_ == Overlay::NONE) ? "NONE"
+                   : (overlay_ == Overlay::HELP) ? "HELP"
+                   : (overlay_ == Overlay::STRESS) ? "STRESS"
+                   : (overlay_ == Overlay::VIEWER) ? "VIEWER"
+                   : (overlay_ == Overlay::ARCHIVE) ? "ARCHIVE"
+                   : (overlay_ == Overlay::WIFI_PAGE) ? "WIFI_PAGE" : "BT_PAGE";
+        ce.popup = (popup_ == Popup::NONE) ? "NONE" : "POPUP_ACTIVE";
+        ce.handled = is_handled;
+        ce.modal_active = modal_on;
+        ce.hit_is_background_win = uitrace::is_background_window_hit(hh.kind);
+        ce.invalid_target = invalid_t;
+        ce.note = note_s;
+        flightlog::log_click(ce);
+    };
+    if (pressed && !pet_click) {
+        press_hit_ = hit_test(cursor_x_, cursor_y_);
+        const bool handled_l = (press_hit_.kind != Hit::NONE) || (screen_ != SystemScreen::DESKTOP);
+        log_mouse_click(press_hit_, 1, handled_l, "");
+        click(press_hit_);
+    } else if (pressed && pet_click) {
+        log_mouse_click(HitId{Hit::NONE, 0}, 1, true, "pet_companion");
+    }
+    if (rpressed) {
+        HitId rh = hit_test(cursor_x_, cursor_y_);
+        log_mouse_click(rh, 2, true, "context_or_right");
+        right_click(rh);
+    }
 
     HitId h = hit_test(cursor_x_, cursor_y_);
     if (h != hover_) {
@@ -1687,6 +1921,7 @@ inline void DesktopEnvironment::handle_mouse(const InputEvent& ev) {
 }
 
 inline void DesktopEnvironment::wheel(int32_t d) {
+    if (overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE) { page_scroll_by(-d * px(40)); return; }
     HitId h = hit_test(cursor_x_, cursor_y_);
     int id = focused();
     if (h.kind == Hit::WIN_BODY || h.kind == Hit::TERM_BODY) id = h.arg;
@@ -1745,7 +1980,25 @@ inline void DesktopEnvironment::click(HitId h) {
         else lock_pw_.focus = true;
         return;
     }
-    if (overlay_ != Overlay::NONE) {
+    if (overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE) {
+        // v4.6 telas em tela cheia: so Voltar e o interruptor do dialogo sao proprios. Os demais
+        // alvos (WIFI_*, BT_*, PAGE_BT_DISCONNECT) seguem para os mesmos handlers do flyout abaixo.
+        if (h.kind == Hit::PAGE_BACK) { close_net_page(); return; }
+        if (h.kind == Hit::PAGE_WIFI_DLG_AUTO) { wifi_pass_auto_ = !wifi_pass_auto_; scene_dirty_ = true; return; }
+        if (h.kind == Hit::PAGE_WIFI_WPS_PBC) { submit_wifi_wps(true); return; }
+        if (h.kind == Hit::PAGE_WIFI_WPS_PIN) { submit_wifi_wps(false); return; }
+        if (h.kind == Hit::PAGE_WIFI_WPS_GENPIN) { submit_wifi_wps(false, true); return; }
+        if (h.kind == Hit::PAGE_WIFI_HIDDEN) {
+            auto& wfh = wifi_ath9k::qca9565();
+            if (!wfh.initialized() || !wfh.radio_enabled()) { kstd::strcpy_safe(wifi_flyout_msg_, "Ligue o Wi-Fi para entrar numa rede oculta.", sizeof(wifi_flyout_msg_)); scene_dirty_ = true; return; }
+            wifi_hidden_mode_ = true; wifi_hidden_pass_focus_ = false;
+            wifi_pass_ssid_[0] = 0; wifi_pass_buf_[0] = 0; wifi_pass_show_ = false; wifi_pass_auto_ = true;
+            wifi_flyout_msg_[0] = 0; wifi_pass_open_ = true; kf_on_ = false; scene_dirty_ = true;
+            return;
+        }
+        if (h.kind == Hit::PAGE_WIFI_FIELD_SSID) { wifi_hidden_pass_focus_ = false; scene_dirty_ = true; return; }
+        if (h.kind == Hit::PAGE_WIFI_FIELD_PASS) { wifi_hidden_pass_focus_ = true; scene_dirty_ = true; return; }
+    } else if (overlay_ != Overlay::NONE) {
         if (h.kind == Hit::OVERLAY_BG || h.kind == Hit::OVERLAY_CLOSE) overlay_ = Overlay::NONE;
         if (h.kind == Hit::ARC_EXTRACT) { overlay_ = Overlay::NONE; extract_selected(); }
         if (h.kind == Hit::ARC_RUN) { overlay_ = Overlay::NONE; run_and_show(viewer_node_); }
@@ -1814,21 +2067,16 @@ inline void DesktopEnvironment::click(HitId h) {
             if (h.arg >= 0 && static_cast<size_t>(h.arg) < wf.scan_count()) {
                 const auto& n = wf.scan_list()[h.arg];
                 if (n.connected) {
-                    wf.disconnect();
-                    kstd::strcpy_safe(wifi_flyout_msg_, "Desconectado.", sizeof(wifi_flyout_msg_));
-                } else if (n.security == wifi_ath9k::Security::OPEN) {
-                    // Rede aberta: nao ha senha para guardar e o driver
-                    // nao persiste o perfil no cofre (so em RAM, ate o
-                    // reboot). Dizer "salvo" seria falso — e o retorno
-                    // do connect() nem era checado antes.
-                    const bool ok = wf.connect(n.ssid, "", true, static_cast<uint32_t>(now_ms_), &persist::store());
-                    kstd::strcpy_safe(wifi_flyout_msg_, ok ? "Conectado (rede aberta — sem senha para guardar)."
-                                                           : "Nao foi possivel conectar.",
-                                      sizeof(wifi_flyout_msg_));
+                    kstd::strcpy_safe(wifi_flyout_msg_, "Conectada. Use Desconectar no cartao acima.", sizeof(wifi_flyout_msg_));
+                } else if (n.saved || n.security == wifi_ath9k::Security::OPEN) {
+                    // Rede salva: senha vem do cofre/RAM (connect_start revela sob demanda).
+                    // Rede aberta: sem senha e sem perfil cifrado (so RAM ate o reboot).
+                    wifi_begin_connect(n.ssid, "", n.security != wifi_ath9k::Security::OPEN, false);
                 } else {
                     kstd::strcpy_safe(wifi_pass_ssid_, n.ssid, sizeof(wifi_pass_ssid_));
                     wifi_pass_buf_[0] = 0;
-                    wifi_pass_open_ = true;
+                    wifi_hidden_mode_ = false;
+                    wifi_pass_open_ = true; kf_on_ = false; wifi_pass_show_ = false;
                     wifi_flyout_msg_[0] = 0;
                 }
             }
@@ -1840,16 +2088,50 @@ inline void DesktopEnvironment::click(HitId h) {
             if (h.arg >= 0 && static_cast<size_t>(h.arg) < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED) {
                 const auto& sp = wf.saved_list()[h.arg];
                 if (sp.used) {
-                    // Rede oculta salva: probe dirigido (connect() so
-                    // acha redes na varredura). Senha vazia = vive no
-                    // cofre; connect() revela sob demanda.
-                    bool ok = sp.hidden ? wf.connect_hidden(sp.ssid, sp.passphrase, false, static_cast<uint32_t>(now_ms_), &persist::store())
-                                        : wf.connect(sp.ssid, sp.passphrase, false, static_cast<uint32_t>(now_ms_), &persist::store());
-                    kstd::strcpy_safe(wifi_flyout_msg_, ok ? "Conectado a rede salva." : "Rede fora de alcance.", sizeof(wifi_flyout_msg_));
+                    if (wf.connected() && kstd::streq(wf.active_ssid(), sp.ssid)) { kstd::strcpy_safe(wifi_flyout_msg_, "Já conectado a esta rede.", sizeof(wifi_flyout_msg_)); return; }
+                    char ssid[33]; kstd::strcpy_safe(ssid, sp.ssid, sizeof(ssid));
+                    char pass[65]; kstd::strcpy_safe(pass, sp.passphrase, sizeof(pass));
+                    wifi_begin_connect(ssid, pass, false, sp.hidden);
+                    volatile char* vp = pass; for (size_t i = 0; i < sizeof(pass); ++i) vp[i] = 0;
                 }
             }
             return;
         }
+        case Hit::WIFI_DISCONNECT: {
+            auto& wf = wifi_ath9k::qca9565();
+            if (wf.connected()) {
+                kstd::strcpy_safe(wifi_user_disc_, wf.active_ssid(), sizeof(wifi_user_disc_));
+                wf.disconnect();
+                kstd::strcpy_safe(wifi_flyout_msg_, "Desconectado de ", sizeof(wifi_flyout_msg_));
+                kstd::strcat_safe(wifi_flyout_msg_, wifi_user_disc_, sizeof(wifi_flyout_msg_));
+                kstd::strcat_safe(wifi_flyout_msg_, ".", sizeof(wifi_flyout_msg_));
+                narrate(wifi_flyout_msg_);
+            } else if (wifi_pending_) {
+                // "Cancelar conexão": aborta de verdade a tentativa no driver (SAE/WPS/handshake/DHCP);
+                // so limpar o aviso da tela deixava o driver ocupado e o proximo connect voltava BUSY.
+                wf.disconnect();
+                kstd::strcpy_safe(wifi_flyout_msg_, "Conexão cancelada.", sizeof(wifi_flyout_msg_));
+                narrate(wifi_flyout_msg_);
+            }
+            wifi_pending_ = false;
+            scene_dirty_ = true;
+            return;
+        }
+        case Hit::WIFI_SAVED_AUTO: {
+            auto& wf = wifi_ath9k::qca9565();
+            if (h.arg >= 0 && static_cast<size_t>(h.arg) < wifi_ath9k::Ath9kPcieDriver::MAX_SAVED) {
+                const auto& sp = wf.saved_list()[h.arg];
+                if (sp.used) {
+                    const bool on = !sp.auto_connect;
+                    char ssid[33]; kstd::strcpy_safe(ssid, sp.ssid, sizeof(ssid));
+                    wf.set_auto_connect(ssid, on);
+                    if (wifi_vault_.unlocked()) wifi_vault_.set_auto_connect(ssid, on, static_cast<uint32_t>(now_ms_));
+                    kstd::strcpy_safe(wifi_flyout_msg_, on ? "Conectar automaticamente: ligado." : "Conectar automaticamente: desligado.", sizeof(wifi_flyout_msg_));
+                }
+            }
+            return;
+        }
+        case Hit::WIFI_PASS_SHOW: wifi_pass_show_ = !wifi_pass_show_; return;
         case Hit::WIFI_SAVED_FORGET: {
             ensure_v4_wireless_ready();
             auto& wf = wifi_ath9k::qca9565();
@@ -1863,7 +2145,28 @@ inline void DesktopEnvironment::click(HitId h) {
             return;
         }
         case Hit::WIFI_PASS_OK: submit_wifi_pass(); return;
-        case Hit::WIFI_PASS_CANCEL: wifi_pass_open_ = false; wifi_pass_buf_[0] = 0; wifi_flyout_msg_[0] = 0; return;
+        case Hit::WIFI_PASS_CANCEL: wifi_pass_open_ = false; wipe_wifi_pass(); wifi_flyout_msg_[0] = 0; return;
+        case Hit::BT_SSP_ACCEPT: case Hit::BT_SSP_REJECT: {
+            auto& bt = bt_stack::stack();
+            const bool ok = bt.confirm_ssp(h.kind == Hit::BT_SSP_ACCEPT, static_cast<uint32_t>(now_ms_));
+            kstd::strcpy_safe(bt_flyout_msg_, h.kind == Hit::BT_SSP_ACCEPT ? (ok ? "Codigo confirmado. Concluindo pareamento…" : "Prazo da confirmacao expirou.")
+                                                                         : "Pareamento recusado.", sizeof(bt_flyout_msg_));
+            narrate(bt_flyout_msg_);
+            return;
+        }
+        case Hit::BT_REMOVE: {
+            auto& bt = bt_stack::stack();
+            if (h.arg >= 0 && static_cast<size_t>(h.arg) < bt.max_devices() && bt.devices()[h.arg].used) {
+                uint8_t a[6]; for (int k = 0; k < 6; ++k) a[k] = bt.devices()[h.arg].bdaddr[k];
+                if (bt.pan_state().active) bt.disable_pan_tethering();
+                bt.ssp().forget(a);
+                bt.saved_devices().forget(a, static_cast<uint32_t>(now_ms_));
+                bt.mark_unpaired(a);
+                kstd::strcpy_safe(bt_flyout_msg_, "Dispositivo removido (chave de pareamento apagada).", sizeof(bt_flyout_msg_));
+                narrate(bt_flyout_msg_);
+            }
+            return;
+        }
         case Hit::BT_TOGGLE: {
             ensure_v4_wireless_ready();
             auto& bt = bt_stack::stack();
@@ -1874,7 +2177,27 @@ inline void DesktopEnvironment::click(HitId h) {
         case Hit::BT_REFRESH:
             ensure_v4_wireless_ready();
             refresh_bt_scan();
+            // Sem transporte HCI ligado ao Desktop, a busca nao produz resultados: a mensagem diz isso
+            // (nunca uma lista inventada). Os pares so aparecem por add_discovered() do controlador.
+            kstd::strcpy_safe(bt_flyout_msg_, bt_stack::stack().powered()
+                ? "Procura feita. Sem dispositivos novos: a busca depende do controlador Bluetooth."
+                : "Ligue o Bluetooth para procurar dispositivos.", sizeof(bt_flyout_msg_));
             return;
+        case Hit::PAGE_OPEN:
+            open_net_page(h.arg);
+            return;
+        case Hit::PAGE_BT_DISCONNECT: {
+            // Desconecta o enlace e mantem o pareamento (netpg::bt_disconnect). Sem transporte HCI,
+            // o comando e recusado e nada muda na tela.
+            auto& bt = bt_stack::stack();
+            if (h.arg >= 0 && static_cast<size_t>(h.arg) < bt.max_devices() && bt.devices()[h.arg].used) {
+                uint8_t a[6];
+                for (int k = 0; k < 6; ++k) a[k] = bt.devices()[h.arg].bdaddr[k];
+                netpg::bt_disconnect(bt, a, bt_flyout_msg_, sizeof(bt_flyout_msg_));
+                narrate(bt_flyout_msg_);
+            }
+            return;
+        }
         case Hit::BT_PAIR_CLICK: {
             ensure_v4_wireless_ready();
             auto& bt = bt_stack::stack();
@@ -1886,7 +2209,9 @@ inline void DesktopEnvironment::click(HitId h) {
                 // O caminho de 1 clique sem SSP foi removido da pilha:
                 // sem sink HCI ligado, o pareamento recusa em vez de
                 // marcar pareado.
-                bt.pair_via_ssp(bt.devices()[h.arg].bdaddr);
+                if (bt.devices()[h.arg].paired) { kstd::strcpy_safe(bt_flyout_msg_, "Ja pareado. Use Remover para esquecer.", sizeof(bt_flyout_msg_)); return; }
+                const bool ok = bt.pair_via_ssp(bt.devices()[h.arg].bdaddr);
+                kstd::strcpy_safe(bt_flyout_msg_, ok ? "Pareando… confirme o codigo nos dois aparelhos." : "Nao foi possivel iniciar o pareamento (controlador HCI indisponivel).", sizeof(bt_flyout_msg_));
             }
             return;
         }
@@ -2181,6 +2506,7 @@ inline void DesktopEnvironment::push_note(const char* title, const char* msg, To
 }
 
 inline void DesktopEnvironment::overlay_key(const InputEvent& ev) {
+    if (overlay_ == Overlay::WIFI_PAGE || overlay_ == Overlay::BT_PAGE) { page_key(ev); return; }
     if (overlay_ == Overlay::ARCHIVE && ev.key == Key::CHAR) {
         uint32_t c = ev.cp | 0x20;
         if (c == 'x') { overlay_ = Overlay::NONE; extract_selected(); return; }
@@ -2744,6 +3070,24 @@ inline void DesktopEnvironment::ensure_v4_wireless_ready() {
     shell_v4::init_subsystems();
     if (v4_wireless_bootstrapped_) return;
     v4_wireless_bootstrapped_ = true;
+    // v4.7: Bluetooth nativo (AR3012 no xHCI; firmware ar3k/ verificado em /disco/firmware/manifest.txt)
+    {
+        static fwverify::Reader rd{this, [](void* ctx, const char* path, uint8_t* buf, size_t cap, size_t* out) -> bool {
+            auto* self = static_cast<DesktopEnvironment*>(ctx);
+            if (!self->fs_) return false;
+            const int f = self->fs_->resolve(path, OmniFS::ROOT);
+            if (f < 0) return false;
+            const uint64_t sz = self->fs_->node(f).size_bytes;
+            if (sz > cap) return false;
+            size_t got = 0;
+            if (!self->fs_->read_stream(f, 0, buf, static_cast<size_t>(sz), got)) return false;
+            *out = got;
+            return got == sz;
+        }};
+        (void)btnative::native().start(static_cast<xhci::Bus*>(hal::usb_bus()), &rd,
+                                       [](const uint8_t* d, size_t n, uint8_t o[32]) { crypto::Sha256::hash(d, n, o); },
+                                       bt_stack::stack());
+    }
     // v4.1 (zero dados falsos): nao inicializa driver Wi-Fi com MMIO stub nem injeta redes inventadas.
     // O flyout de Wi-Fi reflete o estado real de wifi_ath9k::qca9565().
     refresh_wifi_scan();
@@ -2752,33 +3096,188 @@ inline void DesktopEnvironment::ensure_v4_wireless_ready() {
 inline void DesktopEnvironment::refresh_wifi_scan() {
     auto& wf = wifi_ath9k::qca9565();
     if (!wf.initialized() || !wf.radio_enabled()) return;
-    // Apenas beacons reais entregues pelo driver ath9k ativo; zero redes sinteticas.
+    // Apenas beacons reais entregues pelo driver ativo (on_rx_frame); zero redes sinteticas.
+    // start_scan() limpa a lista; o poll() do tick acumula os beacons ouvidos.
+    wf.start_scan(static_cast<uint32_t>(now_ms_));
+    wifi_last_scan_ms_ = now_ms_ ? now_ms_ : 1;
+    for (int i = 0; i < 4; ++i) wf.poll(static_cast<uint32_t>(now_ms_));   // beacons ja na fila de RX
+    scene_dirty_ = true;
 }
 
 inline void DesktopEnvironment::refresh_bt_scan() {
     auto& bt = bt_stack::stack();
     if (!bt.powered()) return;
     // Apenas dispositivos reais descobertos pelo controlador Bluetooth HCI (zero mocks hardcoded).
+    // v4.7: dispara o Inquiry de verdade no AR3012 nativo; os resultados chegam por add_discovered().
+    (void)btnative::native().inquiry();
+    scene_dirty_ = true;
+}
+
+inline void DesktopEnvironment::wifi_begin_connect(const char* ssid, const char* pass, bool save, bool hidden) {
+    auto& wf = wifi_ath9k::qca9565();
+    if (!wf.initialized() || !wf.radio_enabled()) {
+        kstd::strcpy_safe(wifi_flyout_msg_, "Wi-Fi indisponível neste aparelho.", sizeof(wifi_flyout_msg_));
+        return;
+    }
+    if (wf.connected() && !kstd::streq(wf.active_ssid(), ssid)) wf.disconnect();   // troca de rede, como no Windows
+    if (wifi_user_disc_[0] && kstd::streq(wifi_user_disc_, ssid)) wifi_user_disc_[0] = 0;
+    const auto r = wf.connect_start(ssid, pass, save, static_cast<uint32_t>(now_ms_), hidden);
+    if (r == wifi_qca95xx::ConnectResult::ALREADY_CONNECTED) {
+        kstd::strcpy_safe(wifi_flyout_msg_, "Já conectado a esta rede.", sizeof(wifi_flyout_msg_));
+        return;
+    }
+    if (r != wifi_qca95xx::ConnectResult::STARTED) {
+        wifi_keep_auto_off_ = false;
+        // v4.6: motivo em portugues e sem a senha (netpg::connect_error_text: texto fixo)
+        netpg::connect_error_text(r, wf.last_error(), wifi_flyout_msg_, sizeof(wifi_flyout_msg_));
+        return;
+    }
+    wifi_pending_ = true; wifi_pending_auto_ = false; wifi_pending_hidden_ = hidden;
+    kstd::strcpy_safe(wifi_pending_ssid_, ssid, sizeof(wifi_pending_ssid_));
+    kstd::strcpy_safe(wifi_flyout_msg_, "Conectando a ", sizeof(wifi_flyout_msg_));
+    kstd::strcat_safe(wifi_flyout_msg_, ssid, sizeof(wifi_flyout_msg_));
+    kstd::strcat_safe(wifi_flyout_msg_, "…", sizeof(wifi_flyout_msg_));
+    scene_dirty_ = true;
+}
+
+inline void DesktopEnvironment::wifi_tick() {
+    if (screen_ != SystemScreen::DESKTOP && screen_ != SystemScreen::LOCK_SCREEN) return;
+    auto& wf = wifi_ath9k::qca9565();
+    if (!wf.initialized()) return;
+    const uint32_t now = static_cast<uint32_t>(now_ms_);
+    const size_t before = wf.scan_count();
+    const bool was_conn = wf.connected();
+    const auto st = wf.poll(now);
+    if (wf.scan_count() != before || wf.connected() != was_conn) scene_dirty_ = true;
+    if (!wf.radio_enabled()) { wifi_pending_ = false; return; }
+    // varredura periodica: a cada 30 s com o painel aberto, a cada 60 s fechado
+    const uint64_t every = popup_ == Popup::WIFI_FLYOUT ? 30000u : 60000u;
+    if (!wifi_pending_ && !wf.scanning() && (!wifi_last_scan_ms_ || now_ms_ - wifi_last_scan_ms_ >= every)) refresh_wifi_scan();
+    if (wifi_pending_) {
+        if (st == wifi_qca95xx::ConnState::CONNECTED || wf.connected()) {
+            wifi_pending_ = false;
+            char ipb[24] = "";
+            net::format_ip(wf.ip(), ipb, sizeof(ipb));
+            kstd::strcpy_safe(wifi_flyout_msg_, "Conectado a ", sizeof(wifi_flyout_msg_));
+            kstd::strcat_safe(wifi_flyout_msg_, wf.active_ssid(), sizeof(wifi_flyout_msg_));
+            if (wf.ip()) { kstd::strcat_safe(wifi_flyout_msg_, " · IP ", sizeof(wifi_flyout_msg_)); kstd::strcat_safe(wifi_flyout_msg_, ipb, sizeof(wifi_flyout_msg_)); }
+            if (wifi_keep_auto_off_ && !wifi_pending_auto_) {   // dialogo com "Conectar automaticamente" desligado
+                wifi_keep_auto_off_ = false;
+                (void)wf.set_auto_connect(wf.active_ssid(), false);
+                if (wifi_vault_.unlocked()) (void)wifi_vault_.set_auto_connect(wf.active_ssid(), false, static_cast<uint32_t>(now_ms_));
+            }
+            if (wifi_pending_auto_) push_note("Wi-Fi", wifi_flyout_msg_, Tone::OK, -1);
+            wifi_pass_open_ = false;
+            wipe_wifi_pass();
+            narrate(wifi_flyout_msg_);
+            scene_dirty_ = true;
+        } else if (st == wifi_qca95xx::ConnState::FAILED || st == wifi_qca95xx::ConnState::IDLE) {
+            wifi_pending_ = false;
+            const auto r = wf.connect_result();
+            const bool bad_pass = r == wifi_qca95xx::ConnectResult::WRONG_PASSWORD || r == wifi_qca95xx::ConnectResult::INVALID_PASSWORD;
+            kstd::strcpy_safe(wifi_flyout_msg_, bad_pass ? "Senha incorreta para " : "Falha ao conectar a ", sizeof(wifi_flyout_msg_));
+            kstd::strcat_safe(wifi_flyout_msg_, wifi_pending_ssid_, sizeof(wifi_flyout_msg_));
+            if (!bad_pass && wf.last_error()[0]) { kstd::strcat_safe(wifi_flyout_msg_, ": ", sizeof(wifi_flyout_msg_)); kstd::strcat_safe(wifi_flyout_msg_, wf.last_error(), sizeof(wifi_flyout_msg_)); }
+            if (bad_pass && !wifi_pending_auto_) { kstd::strcpy_safe(wifi_pass_ssid_, wifi_pending_ssid_, sizeof(wifi_pass_ssid_)); wifi_pass_buf_[0] = 0; wifi_pass_open_ = true; kf_on_ = false; wifi_hidden_mode_ = wifi_pending_hidden_; wifi_hidden_pass_focus_ = true; }
+            narrate(wifi_flyout_msg_);
+            scene_dirty_ = true;
+        }
+        return;
+    }
+    // Reconexao automatica a redes conhecidas visiveis (no maximo a cada 15 s)
+    if (!wf.connected() && wf.scan_count() && (!wifi_last_auto_ms_ || now_ms_ - wifi_last_auto_ms_ >= 15000u)) {
+        wifi_last_auto_ms_ = now_ms_ ? now_ms_ : 1;
+        char ssid[33] = "";
+        const auto r = wf.reconnect_auto_start(now, ssid, sizeof(ssid), wifi_user_disc_);
+        if (r == wifi_qca95xx::ConnectResult::STARTED) {
+            wifi_pending_ = true; wifi_pending_auto_ = true;
+            kstd::strcpy_safe(wifi_pending_ssid_, ssid, sizeof(wifi_pending_ssid_));
+            kstd::strcpy_safe(wifi_flyout_msg_, "Conectando automaticamente a ", sizeof(wifi_flyout_msg_));
+            kstd::strcat_safe(wifi_flyout_msg_, ssid, sizeof(wifi_flyout_msg_));
+            kstd::strcat_safe(wifi_flyout_msg_, "…", sizeof(wifi_flyout_msg_));
+            scene_dirty_ = true;
+        }
+    }
 }
 
 inline void DesktopEnvironment::submit_wifi_pass() {
-    auto& wf = wifi_ath9k::qca9565();
-    if (!wf.initialized() || !wf.radio_enabled()) {
-        kstd::strcpy_safe(wifi_flyout_msg_, "Radio Wi-Fi indisponivel neste hardware.", sizeof(wifi_flyout_msg_));
+    if (wifi_hidden_mode_) {   // "Outra rede (oculta)": nome digitado; senha vazia = rede aberta
+        const size_t pl = kstd::strlen(wifi_pass_buf_);
+        if (!wifi_pass_ssid_[0] || (pl != 0 && !netpg::pass_len_ok(pl))) {
+            kstd::strcpy_safe(wifi_flyout_msg_, !wifi_pass_ssid_[0] ? "Digite o nome da rede." : "A senha precisa ter de 8 a 63 caracteres.", sizeof(wifi_flyout_msg_));
+            scene_dirty_ = true;
+            return;
+        }
+        wifi_keep_auto_off_ = !wifi_pass_auto_;
+        wifi_begin_connect(wifi_pass_ssid_, wifi_pass_buf_, pl != 0, true);
         return;
     }
-    if (wf.connect(wifi_pass_ssid_, wifi_pass_buf_, true, static_cast<uint32_t>(now_ms_), &persist::store())) {
-        wifi_pass_open_ = false;
-        volatile char* wp = wifi_pass_buf_;
-        for (size_t i = 0; i < sizeof(wifi_pass_buf_); ++i) wp[i] = 0;
-        // Honesto: o driver persiste o perfil no cofre cifrado quando
-        // ele esta destravado (login com a senha da conta); sem cofre,
-        // o perfil fica so em RAM ate o reboot. A mensagem reflete o
-        // estado do cofre no instante da conexao.
-        kstd::strcpy_safe(wifi_flyout_msg_, wifi_vault_.unlocked() ? "Conectado (rede salva cifrada)." : "Conectado (rede nao salva — cofre bloqueado).", sizeof(wifi_flyout_msg_));
-    } else {
-        kstd::strcpy_safe(wifi_flyout_msg_, "Nao foi possivel conectar (verifique a senha ou o radio).", sizeof(wifi_flyout_msg_));
+    // v4.6: WPA2-PSK aceita de 8 a 63 caracteres; a regra vale antes de qualquer tentativa.
+    if (!netpg::pass_len_ok(kstd::strlen(wifi_pass_buf_))) {
+        kstd::strcpy_safe(wifi_flyout_msg_, "A senha precisa ter de 8 a 63 caracteres.", sizeof(wifi_flyout_msg_));
+        scene_dirty_ = true;
+        return;
     }
+    // Nao bloqueia a UI: inicia o fluxo e o tick acompanha (handshake WPA2 + DHCP).
+    // A senha so e apagada do buffer quando a conexao conclui (ou o usuario cancela);
+    // em senha errada o dialogo reabre vazio.
+    wifi_keep_auto_off_ = !wifi_pass_auto_;
+    wifi_begin_connect(wifi_pass_ssid_, wifi_pass_buf_, true, false);
+}
+
+// v4.6: WPS a partir do dialogo da rede. PBC nao usa o campo; PIN usa o campo como PIN do roteador
+// (8 digitos, ultimo e o verificador). Nao bloqueia: o wifi_tick acompanha ate CONNECTED/FAILED e,
+// no sucesso, o driver guarda a senha recebida como rede salva (connect_start(..., save=true)).
+// Validado so contra o Registrar simulado; nunca contra um roteador real.
+inline void DesktopEnvironment::submit_wifi_wps(bool pbc, bool gen_pin) {
+    auto& wf = wifi_ath9k::qca9565();
+    if (!wf.initialized() || !wf.radio_enabled()) {
+        kstd::strcpy_safe(wifi_flyout_msg_, "Wi-Fi indisponível neste aparelho.", sizeof(wifi_flyout_msg_));
+        scene_dirty_ = true;
+        return;
+    }
+    char gen[9] = "";
+    if (gen_pin) {
+        // PIN novo a cada toque: 7 digitos sem vies (rejeita acima de 4.29e9, multiplo de 1e7) + digito verificador.
+        // Nunca fica no campo da senha; aparece so na mensagem enquanto o WPS esta em andamento.
+        uint32_t v = 0xFFFFFFFFu;
+        for (int i = 0; i < 8 && v >= 4290000000u; ++i)
+            if (!crypto::rng().fill_ephemeral(&v, sizeof(v))) v = 0xFFFFFFFFu;
+        if (v >= 4290000000u) {
+            kstd::strcpy_safe(wifi_flyout_msg_, "Sem fonte de aleatoriedade segura para gerar o PIN.", sizeof(wifi_flyout_msg_));
+            scene_dirty_ = true;
+            return;
+        }
+        v %= 10000000u;
+        for (int i = 6; i >= 0; --i) { gen[i] = static_cast<char>('0' + v % 10u); v /= 10u; }
+        gen[7] = static_cast<char>('0' + wps::checksum7(gen)); gen[8] = 0;
+    }
+    if (!pbc && !gen_pin && !wps::pin_valid(wifi_pass_buf_)) {
+        kstd::strcpy_safe(wifi_flyout_msg_, "PIN do WPS inválido: são 8 dígitos e o último é o verificador.", sizeof(wifi_flyout_msg_));
+        scene_dirty_ = true;
+        return;
+    }
+    if (wifi_user_disc_[0] && kstd::streq(wifi_user_disc_, wifi_pass_ssid_)) wifi_user_disc_[0] = 0;
+    const auto r = wf.connect_wps(wifi_pass_ssid_, pbc, pbc ? nullptr : gen_pin ? gen : wifi_pass_buf_, static_cast<uint32_t>(now_ms_));
+    if (r != wifi_qca95xx::ConnectResult::STARTED) {
+        volatile char* gz0 = gen; for (size_t i = 0; i < sizeof(gen); ++i) gz0[i] = 0;
+        wifi_keep_auto_off_ = false;
+        netpg::connect_error_text(r, wf.last_error(), wifi_flyout_msg_, sizeof(wifi_flyout_msg_));
+        scene_dirty_ = true;
+        return;
+    }
+    wifi_keep_auto_off_ = !wifi_pass_auto_;
+    wifi_pending_ = true; wifi_pending_auto_ = false; wifi_pending_hidden_ = false;
+    kstd::strcpy_safe(wifi_pending_ssid_, wifi_pass_ssid_, sizeof(wifi_pending_ssid_));
+    if (gen_pin) {   // o PIN e a ultima palavra da mensagem: e o que o usuario digita no roteador
+        kstd::strcpy_safe(wifi_flyout_msg_, "WPS: no roteador, adicione um aparelho por PIN e digite ", sizeof(wifi_flyout_msg_));
+        kstd::strcat_safe(wifi_flyout_msg_, gen, sizeof(wifi_flyout_msg_));
+        narrate(wifi_flyout_msg_);
+    } else
+        kstd::strcpy_safe(wifi_flyout_msg_, pbc ? "WPS: aperte o botão WPS no roteador (a janela é de 2 minutos)…"
+                                               : "WPS: enviando o PIN ao roteador…", sizeof(wifi_flyout_msg_));
+    volatile char* gz = gen; for (size_t i = 0; i < sizeof(gen); ++i) gz[i] = 0;
+    scene_dirty_ = true;
 }
 
 inline float DesktopEnvironment::anim_t(const Window& w) const {
@@ -2828,4 +3327,141 @@ inline void DesktopEnvironment::abrir_com_numero(void* ctx, int app, const char*
     DesktopEnvironment& d = *static_cast<DesktopEnvironment*>(ctx);
     if (app == WIN_TELEFONE) d.telefone_app_.set_numero(num); else d.mensagens_app_.abrir_com(num);
     d.focus_window(app);
+}
+
+// ---- v4.6 telas dedicadas de Wi-Fi e Bluetooth em tela cheia (ui/net_pages.hpp) ------------
+// Mesmos handlers do flyout (WIFI_*/BT_*): a pagina so muda a apresentacao, o teclado e a rolagem.
+// v4.8 (Assistente): abre o endereco no Navegador.
+inline void DesktopEnvironment::open_url(const char* url) {
+    if (!url || !url[0]) return;
+    focus_window(WIN_BROWSER);
+    browser_app_.navigate(url, true);
+}
+// v4.8 (Assistente): roda UMA linha no GiraShell do desktop e captura a saida (nao aparece no terminal).
+// shortcut: o GiraShell nao devolve codigo de saida; a saida em texto e o que a IA le.
+inline bool DesktopEnvironment::run_shell(const char* line, kbuf& out) {
+    kbuf* prev = con_->capture();
+    con_->set_capture(&out, false);
+    shell_.execute(line);
+    con_->set_capture(prev, false);
+    return true;
+}
+
+inline void DesktopEnvironment::open_net_page(int which) {
+    if (screen_ != SystemScreen::DESKTOP) return;
+    close_popups();
+    overlay_ = which == 1 ? Overlay::BT_PAGE : Overlay::WIFI_PAGE;
+    net_scroll_ = 0;
+    kf_on_ = false;
+    ensure_v4_wireless_ready();
+    if (overlay_ == Overlay::WIFI_PAGE) refresh_wifi_scan();
+    narrate(overlay_ == Overlay::BT_PAGE ? "Bluetooth, tela cheia. Tab percorre os controles, Esc volta."
+                                         : "Wi-Fi, tela cheia. Tab percorre os controles, Esc volta.");
+    scene_dirty_ = true;
+}
+
+inline void DesktopEnvironment::close_net_page() {
+    // a senha digitada nao sobrevive ao fechamento da tela
+    wipe_wifi_pass();
+    wifi_pass_open_ = false;
+    wifi_pass_show_ = false;
+    wifi_pass_ssid_[0] = 0;
+    overlay_ = Overlay::NONE;
+    kf_on_ = false;
+    net_scroll_ = 0;
+    scene_dirty_ = true;
+}
+
+inline void DesktopEnvironment::page_scroll_by(int32_t dy) {
+    const int32_t maxs = kstd::max_i32(0, net_layout_.content_h - net_layout_.body.h);
+    net_scroll_ = kstd::clamp_i32(net_scroll_ + dy, 0, maxs);
+    scene_dirty_ = true;
+}
+
+// Move o foco entre os alvos da pagina (Tab/setas). Os alvos da lista podem estar fora da
+// area visivel: a pagina rola ate o alvo e redesenha, para que ele receba o clique/Enter.
+inline bool DesktopEnvironment::page_move(int dir) {
+    const netpg::PageLayout& L = net_layout_;
+    const int n = static_cast<int>(L.n_focus);
+    if (n == 0) return false;
+    int cur = -1;
+    if (kf_on_ && kf_win_ == KF_PAGE)
+        for (int i = 0; i < n; ++i) if (L.focus[i].kind == kf_.kind && L.focus[i].arg == kf_.arg) { cur = i; break; }
+    const int nx = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
+    kf_ = {L.focus[nx].kind, L.focus[nx].arg};
+    kf_win_ = KF_PAGE; kf_on_ = true; kf_count_ = n; kf_index_ = nx;
+    const netpg::FocusItem& it = L.focus[nx];
+    if (!it.fixed) {
+        if (it.full.y < L.body.y) page_scroll_by(it.full.y - L.body.y - px(12));
+        else if (it.full.bottom() > L.body.bottom()) page_scroll_by(it.full.bottom() - L.body.bottom() + px(12));
+    }
+    render_scene(*gfx_);   // redesenha com a rolagem nova: o alvo passa a ter retangulo "quente"
+    const int node = a11y_focus_node();
+    char d[96];
+    if (node >= 0) a11y::describe(a11y_tree(), node, d, sizeof(d));
+    else d[0] = 0;
+    kstd::strcpy_safe(kf_desc_, d, sizeof(kf_desc_));
+    narrate(d);
+    scene_dirty_ = true;
+    return true;
+}
+
+// Teclado nas telas em tela cheia. Com um dialogo aberto (senha do Wi-Fi ou confirmacao SSP),
+// o foco fica no dialogo: texto vai para o campo de senha, Esc cancela o dialogo (e nao a tela).
+inline void DesktopEnvironment::page_key(const InputEvent& ev) {
+    const bool wifi = overlay_ == Overlay::WIFI_PAGE;
+    const bool bt_dialog = !wifi && bt_stack::stack().ssp().state() == btprof::SspState::WAIT_USER_CONFIRM;
+    const bool dlg = wifi ? wifi_pass_open_ : bt_dialog;
+    const bool shf = (ev.mods & Mod::SHIFT) != 0;
+    if (ev.key == Key::ESC) {
+        if (dlg) {
+            if (wifi) { wifi_pass_open_ = false; wifi_pass_show_ = false; wipe_wifi_pass(); wifi_flyout_msg_[0] = 0; }
+            else click(HitId{Hit::BT_SSP_REJECT, 0});
+            scene_dirty_ = true;
+            return;
+        }
+        close_net_page();
+        return;
+    }
+    if (ev.key == Key::TAB) { page_move(shf ? -1 : 1); return; }
+    if (ev.key == Key::DOWN || ev.key == Key::RIGHT) { page_move(1); return; }
+    if (ev.key == Key::UP || ev.key == Key::LEFT) { page_move(-1); return; }
+    if (ev.key == Key::PGDN) { page_scroll_by(net_layout_.body.h - px(48)); return; }
+    if (ev.key == Key::PGUP) { page_scroll_by(-(net_layout_.body.h - px(48))); return; }
+    if (ev.key == Key::ENTER) {
+        if (kf_active()) { kf_activate(); return; }
+        if (wifi && dlg && wifi_hidden_mode_ && !wifi_hidden_pass_focus_) {   // Enter no nome da rede: passa para a senha
+            if (wifi_pass_ssid_[0]) wifi_hidden_pass_focus_ = true;
+            else kstd::strcpy_safe(wifi_flyout_msg_, "Digite o nome da rede.", sizeof(wifi_flyout_msg_));
+            scene_dirty_ = true;
+            return;
+        }
+        if (wifi && dlg) click(HitId{Hit::WIFI_PASS_OK, 0});   // Enter sem foco no dialogo = conectar
+        else page_move(1);
+        return;
+    }
+    if (ev.key == Key::CHAR && ev.cp == ' ' && kf_active()) { kf_activate(); return; }   // Espaco ativa o botao focado (Windows/macOS/Android)
+    if (dlg && wifi) {   // campo de senha: texto ASCII imprimivel, 63 no maximo (WPA2-PSK)
+        if (wifi_hidden_mode_ && !wifi_hidden_pass_focus_) {   // nome da rede: ASCII, 32 no maximo
+            // shortcut: SSID so ASCII (um SSID UTF-8 nao se digita aqui); upgrade quando houver teclado completo
+            if (ev.key == Key::BACKSPACE) { utf8_pop(wifi_pass_ssid_); scene_dirty_ = true; return; }
+            if (ev.key == Key::CHAR && ev.cp >= 0x20 && ev.cp <= 0x7E) {
+                const size_t n = kstd::strlen(wifi_pass_ssid_);
+                if (n < 32) { wifi_pass_ssid_[n] = static_cast<char>(ev.cp); wifi_pass_ssid_[n + 1] = 0; }
+                scene_dirty_ = true;
+            }
+            return;
+        }
+        if (ev.key == Key::BACKSPACE) { utf8_pop(wifi_pass_buf_); scene_dirty_ = true; return; }
+        if (ev.key == Key::CHAR && ev.cp >= 0x20 && ev.cp <= 0x7E) {
+            const size_t n = kstd::strlen(wifi_pass_buf_);
+            if (n < wifi_saved::MAX_PASSPHRASE && n + 1 < sizeof(wifi_pass_buf_)) {
+                wifi_pass_buf_[n] = static_cast<char>(ev.cp);
+                wifi_pass_buf_[n + 1] = 0;
+            }
+            scene_dirty_ = true;
+        }
+        return;
+    }
+    if (ev.key == Key::CHAR && ev.cp == ' ') { if (kf_active()) kf_activate(); else page_move(1); }
 }

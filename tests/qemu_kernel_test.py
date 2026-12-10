@@ -30,6 +30,18 @@ Requer: qemu-system-x86_64/aarch64, OVMF e AAVMF. Saida: N verificacoes, M falha
 """
 import os, re, subprocess, sys, tempfile
 
+# [N2] O ganho paralelo medido nao pode passar do numero de nucleos REAIS do
+# hospedeiro (TCG multithread: 1 vCPU = 1 thread do host). Com >= 4 nucleos
+# (runner do CI) valem os limiares originais; com menos, o limiar e escalado
+# para 70% do teto fisico e a saida diz isso — nunca e afrouxado em silencio.
+HOST_CPUS = os.cpu_count() or 1
+def limiar(original, threads):
+    teto = min(HOST_CPUS, threads)
+    if teto >= threads or teto * 0.7 >= original:
+        return original, ""
+    lim = round(max(1.2, teto * 0.7), 2)
+    return lim, " [hospedeiro com %d nucleo(s): limiar %.2fx em vez de %.1fx]" % (HOST_CPUS, lim, original)
+
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "build", "qemu", "x86_64_nucleo")
 os.makedirs(out, exist_ok=True)
@@ -59,7 +71,7 @@ def run(name, script, smp, extra=None, timeout=150, arch="x86_64"):
 
 def hash_rows(seg):
     """Linhas HashFNV do ultimo 'ps' do trecho: [(tempo de CPU em ms, MiB)]."""
-    i = seg.rfind("CAP     NOME")
+    i = max(seg.rfind("CAP     NOME"), seg.rfind("ID      NOME"))
     rows = []
     for m in re.finditer(r"^\d+\s+HashFNV\s+EXECUTANDO\s+[\d.]+\s+(\d+)\s+(\d+) MiB hash", seg[i:] if i >= 0 else "", re.M):
         rows.append((int(m.group(1)), int(m.group(2))))
@@ -101,7 +113,7 @@ r, log = run("smp1", [
 check("boot com preempcao e paginacao propria (1 CPU)",
       re.search(r"Nucleo: preemptiva, x2?APIC, timer 1000 Hz, 1 CPU online, (XSAVE|FXSAVE) \d+ B; paginacao propria", log) is not None)
 check("a interface responde com dois lacos que nunca cedem na mesma CPU (mem)",
-      re.search(r"tarefa criada: CAP \d+[\s\S]*tarefa criada: CAP \d+[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
+      re.search(r"tarefa criada: (?:CAP|ID) \d+[\s\S]*tarefa criada: (?:CAP|ID) \d+[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
 lacos = re.findall(r"^\d+\s+Laco\s+normal\s+(?:EXECUTANDO|PRONTA)\s+0\s+([\d.]+)%\s+(\d+)", log, re.M)
 check("os dois lacos dividem a CPU 0 (preemptados pelo timer)",
       len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
@@ -115,13 +127,13 @@ r, log = run("smp4", [
     "send cpus", "wait 2",
     "send spawn hash", "wait 6",
     "send ps", "wait 2",
-    "send kill 106", "wait 2",
+    "send kill 107", "wait 2",   # 7 servicos do kernel ocupam 100-106
     "send spawn hash", "wait 1", "send spawn hash", "wait 1", "send spawn hash", "wait 6",
     "send ps", "wait 2",
     "send cpus", "wait 3",
     "shot quatro_cpus",
     "send mem", "wait 3",
-    "send kill 107", "send kill 108", "send kill 109", "wait 2",
+    "send kill 108", "send kill 109", "send kill 110", "wait 2",
     "send paralelo teste", "wait 45",
     "send paralelo", "wait 2",
     "send cpus", "wait 2",
@@ -149,14 +161,14 @@ three = hash_rows(log[:end])
 rate = lambda rows: sum(mib / ms for ms, mib in rows if ms > 0)
 speed = rate(three) / rate(one) if one and rate(one) > 0 else 0
 check("3 threads de hash fazem mais trabalho por unidade de tempo que 1 (ganho >= 1,8x)",
-      len(one) == 1 and len(three) == 3 and speed >= 1.8,
-      "1 thread: %s; 3 threads: %s; ganho %.2fx" % (one, three, speed))
+      len(one) == 1 and len(three) == 3 and speed >= limiar(1.8, 3)[0],
+      "1 thread: %s; 3 threads: %s; ganho %.2fx%s" % (one, three, speed, limiar(1.8, 3)[1]))
 check("a interface segue respondendo com 4 CPUs ocupadas (mem)", log.rfind("Heap kernel") > log.rfind("spawn hash"))
 m = re.search(r"serie (\d+) ms, paralelo (\d+) ms em 4 CPU\(s\)\s+ganho (\d+)\.(\d+)x; estagios em paralelo: (\d+); saida identica a serial \(FNV (0x[0-9A-F]+)\)", log)
 check("Lume revelado em paralelo nas 4 CPUs da saida identica a serial (bit a bit)",
       m is not None and int(m.group(5)) >= 10, m.group(0) if m else "sem resultado")
 gain = float(m.group(3) + "." + m.group(4)) if m else 0
-check("revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= 1.5, "ganho %.2fx" % gain)
+check("revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= limiar(1.5, 4)[0], "ganho %.2fx%s" % (gain, limiar(1.5, 4)[1]))
 m = re.search(r"Paralelo\s+3 ajudantes\s+Uso\s+\d+ de \d+ chamadas em paralelo; ([\d.]+)% das linhas feitas pelas ajudantes", log)
 check("3 ajudantes (uma por CPU extra) fazem parte das linhas", m is not None and float(m.group(1)) >= 30,
       (m.group(1) + "% das linhas") if m else "sem estado")
@@ -220,7 +232,7 @@ r, log = run("arm64_smp1", [
 check("ARM64: boot com preempcao (GICv2, timer virtual 1000 Hz, 1 CPU)",
       re.search(r"Nucleo: preemptiva, GICv2, timer virtual 1000 Hz \(PPI 27\), 1 CPU online", log) is not None)
 check("ARM64: a interface responde com dois lacos que nunca cedem na mesma CPU (mem)",
-      re.search(r"tarefa criada: CAP \d+[\s\S]*tarefa criada: CAP \d+[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
+      re.search(r"tarefa criada: (?:CAP|ID) \d+[\s\S]*tarefa criada: (?:CAP|ID) \d+[\s\S]*Heap kernel\s+\d+ KiB usados", log) is not None)
 lacos = re.findall(r"^\d+\s+Laco\s+normal\s+(?:EXECUTANDO|PRONTA)\s+0\s+([\d.]+)%\s+(\d+)", log, re.M)
 check("ARM64: os dois lacos dividem a CPU 0 (preemptados pelo timer virtual)",
       len(lacos) >= 2 and all(float(p) >= 15 and int(sw) >= 50 for p, sw in lacos[-2:]),
@@ -237,7 +249,7 @@ r, log = run("arm64_smp4_gicv3", [
     "send cpus", "wait 3",
     "shot arm64_quatro_cpus",
     "send mem", "wait 3",
-    "send kill 106", "send kill 107", "send kill 108", "wait 2",
+    "send kill 107", "send kill 108", "send kill 109", "wait 2",
     "send paralelo teste", "wait 60",
     "send paralelo", "wait 2",
     "shot arm64_paralelo_lume",
@@ -255,7 +267,7 @@ m = re.search(r"serie (\d+) ms, paralelo (\d+) ms em 4 CPU\(s\)\s+ganho (\d+)\.(
 check("ARM64: Lume revelado em paralelo nas 4 CPUs da saida identica a serial (bit a bit)",
       m is not None and int(m.group(5)) >= 10, m.group(0) if m else "sem resultado")
 gain = float(m.group(3) + "." + m.group(4)) if m else 0
-check("ARM64: revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= 1.5, "ganho %.2fx" % gain)
+check("ARM64: revelacao em paralelo e mais rapida (ganho >= 1,5x com 4 CPUs)", gain >= limiar(1.5, 4)[0], "ganho %.2fx%s" % (gain, limiar(1.5, 4)[1]))
 check("QEMU chegou ao fim do roteiro (ARM64, 4 CPUs)", r.returncode == 0)
 
 # ---------------------------------------------------------------- 7. ARM64, falhas isoladas e panico (GICv2, 2 CPUs)

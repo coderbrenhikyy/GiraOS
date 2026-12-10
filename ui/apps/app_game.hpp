@@ -90,9 +90,13 @@ public:
         static constexpr int32_t MCTRL[3] = {900, 901, 903};
         Rect seg = {b.x + ui.px(16), b.y + ui.px(12), ui.px(320), ui.px(30)};
         for (int i = 0; i < 3; ++i) ui.button({seg.x + i * ui.px(102), seg.y, ui.px(96), seg.h}, MODES[i], Hit::APP, app_ctrl(WIN_GAME, MCTRL[i]), mode_ == i ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
-        if (mode_ == 0) ui.button({b.right() - ui.px(252), seg.y, ui.px(118), seg.h}, wrap_walls_ ? "Bordas: livre" : "Bordas: muro", Hit::APP, app_ctrl(WIN_GAME, 904), wrap_walls_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
-        ui.button({b.right() - ui.px(126), seg.y, ui.px(110), seg.h}, "Novo jogo", Hit::APP, app_ctrl(WIN_GAME, 902), Ui::Btn::SECONDARY, gfont::ICON_REFRESH);
-        Rect area = {b.x + ui.px(16), seg.bottom() + ui.px(12), b.w - ui.px(32), b.bottom() - seg.bottom() - ui.px(28)};
+        // v4.5 a11y: janela estreita/escala alta — as acoes descem para a linha de baixo em vez de cobrir os modos
+        const bool wrap = ui.px(16 + 3 * 102 + 12 + 252) > b.w;
+        Rect act = wrap ? Rect{seg.x, seg.bottom() + ui.px(8), seg.w, seg.h} : seg;
+        int32_t ar = wrap ? seg.x + ui.px(252) : b.right();
+        if (mode_ == 0) ui.button({ar - ui.px(252), act.y, ui.px(118), act.h}, wrap_walls_ ? "Bordas: livre" : "Bordas: muro", Hit::APP, app_ctrl(WIN_GAME, 904), wrap_walls_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        ui.button({ar - ui.px(126), act.y, ui.px(110), act.h}, "Novo jogo", Hit::APP, app_ctrl(WIN_GAME, 902), Ui::Btn::SECONDARY, gfont::ICON_REFRESH);
+        Rect area = {b.x + ui.px(16), act.bottom() + ui.px(12), b.w - ui.px(32), b.bottom() - act.bottom() - ui.px(28)};
         if (mode_ == 0) render_snake(ui, area);
         else if (mode_ == 1) render_memory(ui, area);
         else render_2048(ui, area);

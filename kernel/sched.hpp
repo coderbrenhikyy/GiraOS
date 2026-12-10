@@ -184,8 +184,11 @@ public:
         spawn_kernel("DriverEntrada",  128);
         spawn_kernel("OmniFS_Serv",    256);
         spawn_kernel("GiraShell",      192);
-        spawn_kernel("GiraLink",       256);   // v4.5 L1: agente remoto (servico do kernel, nao Ring 3)
+        // [N2] A ordem TEM de seguir o enum Service: indice 5 = SVC_SCHED,
+        // indice 6 = SVC_GIRALINK (antes estavam trocados e a contabilidade
+        // de CPU do escalonador caia na linha do GiraLink e vice-versa).
         spawn_kernel("Escalonador",    64);
+        spawn_kernel("GiraLink",       256);   // v4.5 L1: agente remoto (servico do kernel, nao Ring 3)
     }
 
     // Tarefas que so existem com preempcao (laco infinito, falha provocada).

@@ -66,6 +66,9 @@
 #include "wifi_detect.hpp"
 #include "wifi_assoc.hpp"
 #include "wifi_ath9k_htc.hpp"
+#include "wpa3_sae.hpp"
+#include "wps.hpp"
+#include "wps_eap.hpp"
 #include "nic.hpp"
 #include "dhcp.hpp"
 
@@ -121,6 +124,8 @@ struct RadioTransport {
     // pendente). `rssi_dbm_out` recebe o RSSI do descritor de RX (0 =
     // desconhecido). Chamado por poll(), ate 32 quadros por ciclo.
     size_t (*rx_frame)(void* ctx, uint8_t* buf, size_t cap, int8_t* rssi_dbm_out) = nullptr;
+    // [v4.7] Opcional: sintoniza o canal 2,4 GHz (1..14) no radio QCA9565 real (arch/qca9565/radio.hpp).
+    bool (*set_channel)(void* ctx, uint8_t ch) = nullptr;
 };
 
 // Fonte de aleatoriedade para o SNonce do handshake (em producao: RNG
@@ -153,6 +158,8 @@ enum class ConnectResult : uint8_t {
     WRONG_PASSWORD,     // Msg 3 recusada (MIC/GTK) — senha incorreta
     DHCP_TIMEOUT,       // sem resposta do servidor DHCP no prazo
     TIMEOUT,            // AP sem resposta no prazo
+    WPS_FAILED,         // WPS: PIN errado, NACK, EAP-Failure ou mensagem invalida
+    WPS_UNSUPPORTED_KEY,// credencial WPS sem senha WPA2 de 8..63 ASCII (PSK bruta)
     FAILED,             // falha generica (ver last_error())
 };
 
@@ -177,6 +184,8 @@ inline const char* connect_result_name(ConnectResult r) {
         case ConnectResult::WRONG_PASSWORD: return "senha incorreta";
         case ConnectResult::DHCP_TIMEOUT: return "DHCP sem resposta";
         case ConnectResult::TIMEOUT: return "tempo esgotado";
+        case ConnectResult::WPS_FAILED: return "WPS falhou";
+        case ConnectResult::WPS_UNSUPPORTED_KEY: return "WPS: chave nao suportada";
         case ConnectResult::FAILED: return "falhou";
         default: return "?";
     }
@@ -187,7 +196,9 @@ enum class ConnState : uint8_t {
     IDLE = 0,
     PROBING,      // rede oculta: probe request enviado, aguardando resposta
     ASSOCIATING,  // rede aberta: aguardando confirmacao da associacao
-    HANDSHAKE,    // WPA2: 4-Way Handshake em andamento
+    HANDSHAKE,    // WPA2/WPA3: 4-Way Handshake em andamento
+    SAE_EXCHANGE, // WPA3-SAE: commit/confirm (auth algoritmo 3) antes da associacao
+    WPS_EXCHANGE, // WPS: EAP-WSC (M1..M8) sobre 802.1X, antes do 4-Way
     DHCP,         // associado: DHCP em andamento (cliente interno)
     CONNECTED,
     FAILED,
@@ -198,6 +209,8 @@ inline const char* conn_state_name(ConnState s) {
         case ConnState::IDLE: return "ocioso";
         case ConnState::PROBING: return "sondando rede oculta";
         case ConnState::ASSOCIATING: return "associando";
+        case ConnState::SAE_EXCHANGE: return "trocando chaves SAE (WPA3)";
+        case ConnState::WPS_EXCHANGE: return "WPS: trocando credenciais (EAP-WSC)";
         case ConnState::HANDSHAKE: return "handshake WPA2";
         case ConnState::DHCP: return "DHCP";
         case ConnState::CONNECTED: return "conectado";
@@ -543,6 +556,46 @@ public:
     // para shell/testes; em hardware real, prefira connect_start()+poll()
     // no laco principal (o relogio simulado pode esgotar antes de o AP
     // responder em tempo real).
+    // WPS (PBC ou PIN do AP) sobre 802.1X/EAP-WSC: auth aberta + assoc sem RSN ->
+    // EAP-Identity -> WSC_Start -> M1..M8 -> WSC_Done -> EAP-Success -> credencial ->
+    // conexao WPA2 normal (4-Way) com a senha recebida. Nao bloqueia: chame poll().
+    // So validado contra o Registrar simulado (tests/); NAO contra AP real.
+    ConnectResult connect_wps(const char* ssid, bool pbc, const char* pin8, uint32_t now_ms) {
+        if (!initialized_) return reject_result(ConnectResult::NOT_INITIALIZED, "driver Wi-Fi nao inicializado");
+        if (airplane_) return reject_result(ConnectResult::AIRPLANE_MODE, "modo aviao ativo");
+        if (!radio_enabled_) return reject_result(ConnectResult::RADIO_OFF, "radio Wi-Fi desligado");
+        if (!ssid || !ssid[0] || kstd::strlen(ssid) > 32)
+            return reject_result(ConnectResult::NETWORK_NOT_FOUND, "SSID invalido");
+        if (conn_state_ == ConnState::PROBING || conn_state_ == ConnState::ASSOCIATING ||
+            conn_state_ == ConnState::HANDSHAKE || conn_state_ == ConnState::DHCP ||
+            conn_state_ == ConnState::SAE_EXCHANGE || conn_state_ == ConnState::WPS_EXCHANGE)
+            return reject_result(ConnectResult::BUSY, "outra conexao em andamento");
+        if (!pbc && (!pin8 || !wps::pin_valid(pin8)))
+            return reject_result(ConnectResult::INVALID_PASSWORD, "PIN WPS invalido (8 digitos com checksum)");
+        const int idx = find_scan(ssid);
+        if (idx < 0) return reject_result(ConnectResult::NETWORK_NOT_FOUND, "rede WPS ausente da varredura");
+        if (!rng_.fill_random) return reject_result(ConnectResult::NO_RANDOM, "fonte de aleatoriedade ausente (WPS)");
+        if (connected_) disconnect();
+        clear_connection_state();
+        kstd::strcpy_safe(pending_ssid_, ssid, sizeof(pending_ssid_));
+        wps_pbc_ = pbc;
+        if (pbc) wps_pin_[0] = 0;
+        else kstd::strcpy_safe(wps_pin_, pin8, sizeof(wps_pin_));
+        wps_.set_rng(rng_thunk, this);
+        wps_mode_ = true;
+        conn_deadline_ms_ = now_ms + kWpsTimeoutMs;
+        const NetworkInfo& net = scan_[idx];
+        if (!associate_thunk(this, net.bssid, net.channel))
+            return fail_result(ConnectResult::FAILED, "falha ao enviar autenticacao/associacao WPS");
+        conn_state_ = ConnState::ASSOCIATING;
+        connect_result_ = ConnectResult::STARTED;
+        last_error_[0] = 0;
+        return ConnectResult::STARTED;
+    }
+
+    // Bloqueia (poll a cada 100 ms) ate CONNECTED/FAILED ou estourar o orcamento. Para o WPS.
+    bool wait_connected(uint32_t now_ms, uint32_t budget_ms) { return connect_wait(now_ms, budget_ms); }
+
     ConnectResult connect_start(const char* ssid, const char* passphrase, bool save,
                                 uint32_t now_ms, bool hidden = false) {
         if (!initialized_) return reject_result(ConnectResult::NOT_INITIALIZED, "driver Wi-Fi nao inicializado");
@@ -556,7 +609,8 @@ public:
                 return reject_result(ConnectResult::NETWORK_NOT_FOUND, "SSID com byte de controle");
         }
         if (conn_state_ == ConnState::PROBING || conn_state_ == ConnState::ASSOCIATING ||
-            conn_state_ == ConnState::HANDSHAKE || conn_state_ == ConnState::DHCP)
+            conn_state_ == ConnState::HANDSHAKE || conn_state_ == ConnState::DHCP ||
+            conn_state_ == ConnState::SAE_EXCHANGE || conn_state_ == ConnState::WPS_EXCHANGE)
             return reject_result(ConnectResult::BUSY, "outra conexao em andamento");
         if (connected_ && kstd::streq(active_ssid_, ssid)) {
             connect_result_ = ConnectResult::ALREADY_CONNECTED;
@@ -569,9 +623,6 @@ public:
         if (!net && !hidden)
             return reject_result(ConnectResult::NETWORK_NOT_FOUND,
                                "rede nao encontrada na varredura (use rede oculta para SSID nao anunciado)");
-        if (net && net->security == Security::WPA3_SAE)
-            return reject_result(ConnectResult::WPA3_UNSUPPORTED,
-                               "rede WPA3-SAE: SAE nao implementado nesta versao");
         // Decisao unica de seguranca (snapshot): vale para todo o fluxo ate
         // o fim da conexao; nenhum beacon posterior a muda (anti-TOCTOU).
         const bool is_open = decide_open(ssid, net, passphrase);
@@ -588,7 +639,9 @@ public:
             }
             if (!pass || !pass[0]) {
                 secure_zero(vault_pass, sizeof(vault_pass));
-                return reject_result(ConnectResult::INVALID_PASSWORD, "senha necessaria (WPA2)");
+                return reject_result(ConnectResult::INVALID_PASSWORD,
+                                     (net && net->security == Security::WPA3_SAE) ? "senha necessaria (WPA3-SAE)"
+                                                                                  : "senha necessaria (WPA2)");
             }
             const size_t plen = kstd::strlen(pass);
             if (plen < 8 || plen > 63) {
@@ -713,6 +766,62 @@ public:
         return false;
     }
 
+    // v4.5 UI: versao NAO bloqueante de reconnect_auto() para o laco da UI
+    // (como Windows/macOS: ao ver uma rede conhecida, conecta sozinho).
+    // So redes VISIVEIS na varredura com auto_connect ligado; inicia o fluxo
+    // e devolve STARTED — quem chama acompanha com poll()/connect_state().
+    // Mesma ordem de candidatos do reconnect_auto() (cofre, depois RAM).
+    ConnectResult reconnect_auto_start(uint32_t now_ms, char* ssid_out = nullptr, size_t ssid_cap = 0,
+                                       const char* skip_ssid = nullptr) {
+        if (!initialized_ || !radio_enabled_ || airplane_) return ConnectResult::NONE;
+        if (connected_) return ConnectResult::ALREADY_CONNECTED;
+        if (conn_state_ == ConnState::PROBING || conn_state_ == ConnState::ASSOCIATING ||
+            conn_state_ == ConnState::HANDSHAKE || conn_state_ == ConnState::DHCP)
+            return ConnectResult::BUSY;
+        char candidates[16][33]{};
+        bool cand_vault[16]{};
+        size_t n_cand = 0;
+        if (vault_ops_.auto_connect_order) {
+            n_cand = vault_ops_.auto_connect_order(vault_ops_.ctx, candidates, 16);
+            for (size_t i = 0; i < n_cand; ++i) cand_vault[i] = true;
+        }
+        for (size_t i = 0; i < MAX_SAVED && n_cand < 16; ++i) {
+            if (!saved_[i].used || !saved_[i].auto_connect) continue;
+            bool dup = false;
+            for (size_t j = 0; j < n_cand; ++j)
+                if (kstd::streq(candidates[j], saved_[i].ssid)) { dup = true; break; }
+            if (dup) continue;
+            kstd::strcpy_safe(candidates[n_cand], saved_[i].ssid, sizeof(candidates[n_cand]));
+            ++n_cand;
+        }
+        for (size_t c = 0; c < n_cand; ++c) {
+            if (find_scan(candidates[c]) < 0) continue;
+            if (skip_ssid && skip_ssid[0] && kstd::streq(skip_ssid, candidates[c])) continue;  // desconectada pelo usuario
+            const int p = find_saved(candidates[c]);
+            if (p >= 0 && !saved_[p].auto_connect) continue;   // usuario desligou "conectar automaticamente"
+            char pass_copy[65]{};
+            size_t n = 0;
+            if (cand_vault[c] && vault_ops_.reveal) n = vault_ops_.reveal(vault_ops_.ctx, candidates[c], pass_copy, sizeof(pass_copy));
+            if (n == 0 && p >= 0) kstd::strcpy_safe(pass_copy, saved_[p].passphrase, sizeof(pass_copy));
+            const ConnectResult r = connect_start(candidates[c], pass_copy, false, now_ms, false);
+            secure_zero(pass_copy, sizeof(pass_copy));
+            if (r == ConnectResult::STARTED || r == ConnectResult::ALREADY_CONNECTED) {
+                if (ssid_out && ssid_cap) kstd::strcpy_safe(ssid_out, candidates[c], ssid_cap);
+                return r;
+            }
+        }
+        return ConnectResult::NETWORK_NOT_FOUND;
+    }
+
+    // Liga/desliga "conectar automaticamente" no perfil em RAM (o cofre tem
+    // o seu set_auto_connect; a UI chama os dois).
+    bool set_auto_connect(const char* ssid, bool on) {
+        const int p = find_saved(ssid);
+        if (p < 0) return false;
+        saved_[p].auto_connect = on;
+        return true;
+    }
+
     // Bombeia o transporte de RX e avanca a maquina de conexao/DHCP.
     // Deve ser chamado pelo laco principal com o relogio real (ms).
     ConnState poll(uint32_t now_ms) {
@@ -727,10 +836,6 @@ public:
                 const int idx = find_scan(pending_ssid_);
                 if (idx >= 0) {
                     const NetworkInfo* net = &scan_[idx];
-                    if (net->security == Security::WPA3_SAE) {
-                        fail_now(ConnectResult::WPA3_UNSUPPORTED, "rede WPA3-SAE: SAE nao implementado nesta versao");
-                        return ConnState::FAILED;
-                    }
                     // A resposta do probe diz WPA2 e nao ha senha nem perfil
                     // salvo: conectar em claro seria errado (o snapshot de
                     // connect_start ja teria recusado com senha).
@@ -747,12 +852,76 @@ public:
                 }
                 break;
             }
+            case ConnState::SAE_EXCHANGE: {
+                if (sae_rx_bad_) {
+                    if (sae_confirm_sent_)
+                        fail_now(ConnectResult::WRONG_PASSWORD,
+                                 "AP rejeitou o confirm SAE: senha incorreta e a causa mais provavel");
+                    else
+                        fail_now(ConnectResult::AP_REFUSED, "AP recusou o commit SAE");
+                    return ConnState::FAILED;
+                }
+                if (sae_have_commit_ && !sae_confirm_sent_) {
+                    if (!sae_.process_peer_commit(sae_rx_scalar_, sae_rx_elem_)) {
+                        fail_now(ConnectResult::HANDSHAKE_FAILED,
+                                 "commit SAE do AP invalido (escalar ou ponto fora da curva)");
+                        return ConnState::FAILED;
+                    }
+                    const uint16_t sc = sae_.next_send_confirm();
+                    uint8_t conf[32];
+                    if (!sae_.make_confirm(sc, conf)) {
+                        fail_now(ConnectResult::HANDSHAKE_FAILED, "sessao SAE nao pronta para o confirm");
+                        return ConnState::FAILED;
+                    }
+                    uint8_t body[34];
+                    body[0] = static_cast<uint8_t>(sc & 0xFF);
+                    body[1] = static_cast<uint8_t>(sc >> 8);
+                    memcpy(body + 2, conf, 32);
+                    uint8_t frame[128];
+                    const size_t n = ath9khtc::build_sae_auth_frame(mac_, assoc_bssid_, 2, body, sizeof(body),
+                                                                    frame, sizeof(frame));
+                    secure_zero(conf, sizeof(conf));
+                    if (n == 0 || !transport_.tx_frame(transport_.ctx, frame, n)) {
+                        fail_now(ConnectResult::FAILED, "falha ao enviar o confirm SAE");
+                        return ConnState::FAILED;
+                    }
+                    sae_confirm_sent_ = true;
+                    break;
+                }
+                if (sae_have_confirm_) {
+                    if (!sae_.verify_peer_confirm(sae_rx_sc_, sae_rx_conf_)) {
+                        fail_now(ConnectResult::WRONG_PASSWORD,
+                                 "confirm SAE do AP nao confere: senha incorreta ou AP sem a senha");
+                        return ConnState::FAILED;
+                    }
+                    memcpy(sae_pmk_, sae_.pmk(), 32);
+                    if (begin_sae_association(now_ms) != ConnectResult::STARTED) {
+                        fail_now(ConnectResult::FAILED, assoc_.last_error());
+                        return ConnState::FAILED;
+                    }
+                    break;
+                }
+                if (now_ms > conn_deadline_ms_) {
+                    fail_now(ConnectResult::TIMEOUT, "SAE sem resposta do AP no prazo");
+                    return ConnState::FAILED;
+                }
+                break;
+            }
+            case ConnState::WPS_EXCHANGE: {
+                if (!step_wps(now_ms)) return ConnState::FAILED;
+                break;
+            }
             case ConnState::ASSOCIATING: {
                 if (assoc_refused_) {
                     fail_now(ConnectResult::AP_REFUSED, "AP recusou autenticacao/associacao");
                     return ConnState::FAILED;
                 }
                 if (assoc_confirmed_) {
+                    if (wps_mode_) {   // WPS: sem DHCP; segue a troca EAP-WSC
+                        conn_state_ = ConnState::WPS_EXCHANGE;
+                        conn_deadline_ms_ = now_ms + kWpsTimeoutMs;
+                        break;
+                    }
                     link_up_ = true;
                     start_dhcp(now_ms);
                     break;
@@ -888,6 +1057,10 @@ public:
             kstd::strcat_safe(key, ssid, sizeof(key));
             pstore->remove_silent(key, now_ms);
         }
+        // v4.8: a lista de varredura guarda `saved` por beacon; sem isto a rede esquecida continuava "salva" ate o proximo beacon/rescan
+        // e tocar nela tentava conectar com senha vazia em vez de abrir o dialogo de senha (achado pela a11y: "Gerar PIN" sem dialogo).
+        for (size_t i = 0; i < scan_count_; ++i)
+            if (kstd::streq(scan_[i].ssid, ssid)) scan_[i].saved = false;
         return true;
     }
 
@@ -1154,6 +1327,7 @@ private:
             ingest_beacon(net, f, n, rssi_dbm);
             return true;
         }
+        if (subtype == 11 && conn_state_ == ConnState::SAE_EXCHANGE) return on_sae_auth_frame(f, n);
         if ((subtype == 11 || subtype == 1) &&
             (conn_state_ == ConnState::ASSOCIATING || conn_state_ == ConnState::HANDSHAKE)) {
             if (memcmp(f + 4, mac_, 6) != 0) return false; // resposta para outra estacao
@@ -1194,6 +1368,22 @@ private:
         const uint8_t* eapol = nullptr;
         size_t elen = 0;
         if (ath9khtc::parse_eapol_data_frame(f, n, &eapol, &elen)) {
+            if (wps_mode_ && (conn_state_ == ConnState::WPS_EXCHANGE || conn_state_ == ConnState::ASSOCIATING)) {
+                // WPS: so EAP-Packet do BSSID associado, na fila do WPS (nunca na do 4-Way).
+                if (!assoc_bssid_set_ || memcmp(f + 10, assoc_bssid_, 6) != 0 || elen < 4 ||
+                    elen > kWpsFrameMax || eapol[1] != wpseap::kEapolEapPacket) {
+                    ++eapol_junk_;
+                    return false;
+                }
+                if (wps_n_ < 2) {
+                    memcpy(wps_queue_[wps_n_], eapol, elen);
+                    wps_lens_[wps_n_] = elen;
+                    ++wps_n_;
+                    return true;
+                }
+                ++eapol_junk_;
+                return false;
+            }
             const bool rekey_eapol = conn_state_ == ConnState::CONNECTED && has_ptk_;
             if ((conn_state_ != ConnState::HANDSHAKE && !rekey_eapol) || !assoc_bssid_set_ ||
                 memcmp(f + 10, assoc_bssid_, 6) != 0) {
@@ -1632,10 +1822,235 @@ private:
     // A decisao de seguranca e o snapshot de connect_start() (pending_open_):
     // um beacon que chega entre connect_start() e aqui NAO muda a decisao
     // (TOCTOU). `net` so e usado para a defesa em profundidade WPA3.
+    // ---- WPA3-SAE: auth algoritmo 3 (commit/confirm) antes da associacao; o
+    // 4-Way usa o PMK do SAE com AKM 8 e descritor versao 3 (AES-CMAC).
+    static bool rng_thunk(void* ctx, uint8_t* out, size_t n) {
+        auto* self = static_cast<Qca95xxPcieDriver*>(ctx);
+        return self->rng_.fill_random && self->rng_.fill_random(self->rng_.ctx, out, n);
+    }
+    void sae_reset() {
+        sae_.wipe();
+        sae_assoc_ = false;
+        sae_have_commit_ = false;
+        sae_have_confirm_ = false;
+        sae_confirm_sent_ = false;
+        sae_rx_bad_ = false;
+        sae_status_ = 0;
+        sae_rx_sc_ = 0;
+        secure_zero(sae_rx_scalar_, sizeof(sae_rx_scalar_));
+        secure_zero(sae_rx_elem_, sizeof(sae_rx_elem_));
+        secure_zero(sae_rx_conf_, sizeof(sae_rx_conf_));
+        secure_zero(sae_pmk_, sizeof(sae_pmk_));
+    }
+    // Envia o commit SAE (seq 1). A senha vem de pending_pass_ (snapshot de connect_start).
+    ConnectResult begin_sae(const char* ssid, uint32_t now_ms, const NetworkInfo* net) {
+        sae_reset();
+        kstd::strcpy_safe(pending_ssid_, ssid, sizeof(pending_ssid_));
+        pending_open_ = false;
+        assoc_confirmed_ = false;
+        assoc_refused_ = false;
+        m2_sent_ = false;
+        m2_sent_ms_ = 0;
+        m4_sent_ = false;
+        conn_deadline_ms_ = now_ms + 30000;
+        if (!rng_.fill_random)
+            return fail_result(ConnectResult::NO_RANDOM, "fonte de aleatoriedade ausente (SAE)");
+        if (!sae_.begin(reinterpret_cast<const uint8_t*>(net->ssid), kstd::strlen(net->ssid),
+                        reinterpret_cast<const uint8_t*>(pending_pass_), kstd::strlen(pending_pass_),
+                        mac_, net->bssid))
+            return fail_result(ConnectResult::INVALID_PASSWORD, "senha WPA3 deve ter 8..63 caracteres");
+        wpa3::SaeRandSource rs{rng_thunk, this};
+        uint8_t cs[32], ce[64];
+        if (!sae_.make_commit(rs, cs, ce))
+            return fail_result(ConnectResult::NO_RANDOM, "falha ao gerar o commit SAE");
+        uint8_t body[2 + 32 + 64];
+        body[0] = 19; body[1] = 0;                       // grupo 19 (P-256), LE
+        memcpy(body + 2, cs, 32);
+        memcpy(body + 34, ce, 64);
+        uint8_t frame[128];
+        const size_t n = ath9khtc::build_sae_auth_frame(mac_, net->bssid, 1, body, sizeof(body), frame, sizeof(frame));
+        secure_zero(cs, sizeof(cs));
+        secure_zero(body, sizeof(body));
+        if (n == 0 || !transport_.tx_frame || !transport_.tx_frame(transport_.ctx, frame, n))
+            return fail_result(ConnectResult::FAILED, "falha ao enviar o commit SAE");
+        copy_bytes(assoc_bssid_, net->bssid, 6);
+        assoc_bssid_set_ = true;
+        conn_state_ = ConnState::SAE_EXCHANGE;
+        connect_result_ = ConnectResult::STARTED;
+        last_error_[0] = 0;
+        return ConnectResult::STARTED;
+    }
+    // Depois do confirm verificado: associa com o PMK do SAE (sem auth aberta).
+    ConnectResult begin_sae_association(uint32_t now_ms) {
+        assoc_confirmed_ = false;
+        assoc_refused_ = false;
+        m2_sent_ = false;
+        m2_sent_ms_ = 0;
+        m4_sent_ = false;
+        conn_deadline_ms_ = now_ms + 30000;
+        uint8_t snonce[32]{};
+        if (!rng_.fill_random || !rng_.fill_random(rng_.ctx, snonce, sizeof(snonce))) {
+            secure_zero(snonce, sizeof(snonce));
+            return fail_result(ConnectResult::NO_RANDOM, "fonte de aleatoriedade falhou ao gerar o SNonce");
+        }
+        if (!assoc_.set_identity(mac_, snonce)) {
+            secure_zero(snonce, sizeof(snonce));
+            return fail_result(ConnectResult::NO_RANDOM, "identidade do radio invalida (MAC ou SNonce zero)");
+        }
+        secure_zero(snonce, sizeof(snonce));
+        assoc_.scan();
+        if (!assoc_.select(pending_ssid_)) return fail_result(ConnectResult::NETWORK_NOT_FOUND, assoc_.last_error());
+        uint8_t rsn[24] = {};
+        assoc_.set_rsn(rsn, ath9khtc::build_rsn_ie(true, rsn, sizeof(rsn)));
+        sae_assoc_ = true;
+        const bool ok = assoc_.connect_sae(sae_pmk_);   // assoc req dentro (sincrono)
+        sae_assoc_ = false;
+        secure_zero(sae_pmk_, sizeof(sae_pmk_));        // o PMK agora vive no Associator
+        if (!ok) return fail_result(ConnectResult::FAILED, assoc_.last_error());
+        conn_state_ = ConnState::HANDSHAKE;
+        connect_result_ = ConnectResult::STARTED;
+        last_error_[0] = 0;
+        return ConnectResult::STARTED;
+    }
+    // Quadro de auth SAE recebido do AP (IEEE 802.11-2020 12.4.8): commit = seq 1
+    // com 98 bytes; confirm = seq 2 com 34 bytes. Receptor = nossa MAC; origem = BSSID.
+    bool on_sae_auth_frame(const uint8_t* f, size_t n) {
+        if (n < 30 || memcmp(f + 4, mac_, 6) != 0) return false;
+        if (assoc_bssid_set_ && memcmp(f + 10, assoc_bssid_, 6) != 0) return false;
+        const uint16_t alg = static_cast<uint16_t>(f[24] | (f[25] << 8));
+        if (alg != 3) return false;
+        const uint16_t seq = static_cast<uint16_t>(f[26] | (f[27] << 8));
+        const uint16_t status = static_cast<uint16_t>(f[28] | (f[29] << 8));
+        if (status != 0) { sae_rx_bad_ = true; sae_status_ = status; return true; }
+        const size_t body = n - 30;
+        if (seq == 1 && body == 98 && !sae_have_commit_) {
+            if (f[30] != 19 || f[31] != 0) { sae_rx_bad_ = true; sae_status_ = 77; return true; }  // grupo nao suportado
+            memcpy(sae_rx_scalar_, f + 32, 32);
+            memcpy(sae_rx_elem_, f + 64, 64);
+            sae_have_commit_ = true;
+            return true;
+        }
+        if (seq == 2 && body == 34 && sae_confirm_sent_ && !sae_have_confirm_) {
+            sae_rx_sc_ = static_cast<uint16_t>(f[30] | (f[31] << 8));
+            memcpy(sae_rx_conf_, f + 32, 32);
+            sae_have_confirm_ = true;
+            return true;
+        }
+        return false;
+    }
+    // ---- WPS: passos privados
+    void wps_wipe() {
+        wps_.reset();
+        secure_zero(wps_pin_, sizeof(wps_pin_));
+        wps_mode_ = false;
+        wps_pbc_ = false;
+        wps_n_ = 0;
+    }
+    bool wps_fail(const char* msg) {
+        fail_now(ConnectResult::WPS_FAILED, msg);
+        return false;
+    }
+    bool wps_send_eap(const uint8_t* eap, size_t n) {
+        uint8_t buf[kWpsFrameMax + 64];
+        const size_t fn = ath9khtc::build_eapol_data_frame(mac_, assoc_bssid_, eap, n, buf, sizeof(buf));
+        return fn != 0 && transport_.tx_frame && transport_.tx_frame(transport_.ctx, buf, fn);
+    }
+    bool wps_reply(uint8_t id, uint8_t opcode, const uint8_t* msg, size_t mlen) {
+        uint8_t eap[kWpsFrameMax + 64];
+        const size_t n = wpseap::build_response_wsc(id, opcode, msg, mlen, eap, sizeof(eap));
+        if (n == 0) return wps_fail("mensagem WPS grande demais");
+        if (!wps_send_eap(eap, n)) return wps_fail("falha ao enviar quadro WPS");
+        return true;
+    }
+    bool wps_identity(wps::Identity& id) {
+        if (!rng_.fill_random || !rng_.fill_random(rng_.ctx, id.uuid_e, sizeof(id.uuid_e))) return false;
+        memcpy(id.mac, mac_, 6);
+        id.config_methods = 0x0084;   // Label | Push Button
+        id.auth_flags = 0x0020;       // WPA2-PSK
+        id.encr_flags = 0x0008;       // AES
+        return true;
+    }
+    // Consome no maximo um quadro EAP pendente. false = falhou (fail_now ja chamado).
+    bool step_wps(uint32_t now_ms) {
+        if (now_ms > conn_deadline_ms_) {
+            fail_now(ConnectResult::TIMEOUT, "WPS sem resposta do AP no prazo");
+            return false;
+        }
+        if (wps_n_ <= 0) return true;
+        uint8_t frame[kWpsFrameMax];
+        const size_t fl = wps_lens_[0];
+        memcpy(frame, wps_queue_[0], fl);
+        for (int i = 1; i < wps_n_; ++i) {
+            memcpy(wps_queue_[i - 1], wps_queue_[i], wps_lens_[i]);
+            wps_lens_[i - 1] = wps_lens_[i];
+        }
+        --wps_n_;
+        wpseap::EapView ev;
+        if (!wpseap::parse_eap(frame, fl, ev)) return true;   // lixo: ignora
+        if (ev.code == wpseap::kEapFailure) return wps_fail("AP recusou o WPS (EAP-Failure)");
+        if (ev.code == wpseap::kEapSuccess) return wps_finish(now_ms);
+        if (ev.code != wpseap::kEapRequest || !ev.has_type) return true;
+        if (ev.type == wpseap::kEapTypeIdentity) {
+            uint8_t out[96];
+            const size_t n = wpseap::build_response_identity(ev.id, out, sizeof(out));
+            if (n == 0 || !wps_send_eap(out, n)) return wps_fail("falha ao enviar a identidade WPS");
+            return true;
+        }
+        wpseap::WscView w;
+        if (!wpseap::parse_wsc(ev, w)) return true;
+        if (w.opcode == wpseap::kOpNack) return wps_fail("registrar recusou a mensagem WPS (WSC_NACK)");
+        if (w.opcode == wpseap::kOpStart) {
+            wps::Identity id{};
+            if (!wps_identity(id)) return wps_fail("fonte de aleatoriedade falhou (UUID do WPS)");
+            uint8_t m1[wps::kMaxMsg];
+            size_t ml = 0;
+            const bool ok = wps_pbc_ ? wps_.start_pbc(id, m1, ml) : wps_.start_pin(id, wps_pin_, m1, ml);
+            if (!ok) return wps_fail("enrollee WPS nao iniciou (PIN ou aleatoriedade)");
+            return wps_reply(ev.id, wpseap::kOpMsg, m1, ml);
+        }
+        if (w.opcode == wpseap::kOpMsg) {
+            uint8_t out[wps::kMaxMsg];
+            size_t ol = 0;
+            if (!wps_.handle(w.msg, w.mlen, out, ol)) return wps_fail("WPS: PIN incorreto ou mensagem recusada");
+            if (ol == 0) return true;
+            uint8_t mt = 0;
+            const bool done = wpseap::wsc_message_type(out, ol, mt) && mt == wps::mt::DONE;
+            return wps_reply(ev.id, done ? wpseap::kOpDone : wpseap::kOpMsg, out, ol);
+        }
+        return true;   // ACK e afins
+    }
+    // EAP-Success: pega a credencial e abre a conexao WPA2 normal com a senha recebida.
+    bool wps_finish(uint32_t now_ms) {
+        if (!wps_.done()) return wps_fail("EAP-Success antes do WSC_Done");
+        const wps::Credential& c = wps_.credential();
+        bool ok = c.ssid_len > 0 && c.ssid_len <= 32 && c.net_key_len >= 8 && c.net_key_len <= 63;
+        for (size_t i = 0; ok && i < c.net_key_len; ++i)
+            if (c.net_key[i] < 0x20 || c.net_key[i] >= 0x7F) ok = false;
+        if (!ok) {
+            fail_now(ConnectResult::WPS_UNSUPPORTED_KEY,
+                     "credencial WPS sem senha WPA2 de 8..63 caracteres (PSK bruta nao suportada)");
+            return false;
+        }
+        char ssid[33] = {};
+        char pass[64] = {};
+        memcpy(ssid, c.ssid, c.ssid_len);
+        memcpy(pass, c.net_key, c.net_key_len);
+        if (!kstd::streq(ssid, pending_ssid_)) {
+            secure_zero(pass, sizeof(pass));
+            return wps_fail("credencial WPS e de outra rede");
+        }
+        clear_connection_state();   // sai do modo WPS (apaga o enrollee); 4-Way comeca do zero
+        const ConnectResult r = connect_start(ssid, pass, true, now_ms);
+        secure_zero(pass, sizeof(pass));
+        if (r != ConnectResult::STARTED) {
+            fail_now(ConnectResult::WPS_FAILED, "credencial WPS recebida, mas a conexao WPA2 nao iniciou");
+            return false;
+        }
+        return true;
+    }
+
     ConnectResult begin_association(const char* ssid, uint32_t now_ms, const NetworkInfo* net) {
-        if (net && net->security == Security::WPA3_SAE)
-            return fail_result(ConnectResult::WPA3_UNSUPPORTED,
-                               "rede WPA3-SAE: SAE nao implementado nesta versao");
+        if (net && net->security == Security::WPA3_SAE) return begin_sae(ssid, now_ms, net);
         const bool is_open = pending_open_;
         kstd::strcpy_safe(pending_ssid_, ssid, sizeof(pending_ssid_));
         pending_open_ = is_open;
@@ -1663,6 +2078,10 @@ private:
         }
         assoc_.scan();
         if (!assoc_.select(ssid)) return fail_result(ConnectResult::NETWORK_NOT_FOUND, assoc_.last_error());
+        if (!is_open) {   // WPA2: IE RSN (AKM PSK) no assoc req e na Msg 2 do 4-Way
+            uint8_t rsn[24] = {};
+            assoc_.set_rsn(rsn, ath9khtc::build_rsn_ie(false, rsn, sizeof(rsn)));
+        }
         if (!assoc_.connect(is_open ? nullptr : pending_pass_)) {
             return fail_result(ConnectResult::FAILED, assoc_.last_error());
         }
@@ -1755,6 +2174,8 @@ private:
         pending_hidden_ = false;
         assoc_confirmed_ = false;
         assoc_refused_ = false;
+        sae_reset();
+        wps_wipe();
         assoc_bssid_set_ = false;
         m2_sent_ = false;
         m2_sent_ms_ = 0;
@@ -1779,6 +2200,7 @@ private:
         connect_result_ = r;
         kstd::strcpy_safe(last_error_, msg ? msg : "falha", sizeof(last_error_));
         conn_state_ = ConnState::FAILED;
+        wps_wipe();
         connected_ = false;
         link_up_ = false;
         ip_ = mask_ = gw_ = dns_ = 0;
@@ -1919,10 +2341,18 @@ private:
         copy_bytes(self->assoc_bssid_, bssid, 6);
         self->assoc_bssid_set_ = true;
         uint8_t frame[128];
-        size_t n = ath9khtc::build_auth_frame(self->mac_, bssid, frame, sizeof(frame));
-        if (n == 0 || !self->transport_.tx_frame(self->transport_.ctx, frame, n)) return false;
-        n = ath9khtc::build_assoc_req_frame(self->mac_, bssid, self->scan_[idx].ssid,
-                                            frame, sizeof(frame));
+        if (!self->sae_assoc_) {   // WPA3: a autenticacao ja foi feita pelo SAE (alg 3)
+            size_t na = ath9khtc::build_auth_frame(self->mac_, bssid, frame, sizeof(frame));
+            if (na == 0 || !self->transport_.tx_frame(self->transport_.ctx, frame, na)) return false;
+        }
+        uint8_t rsn[24] = {};
+        size_t rl = 0;
+        const Security sec = self->scan_[idx].security;
+        if (self->wps_mode_) rl = 0;   // WPS: associacao 802.11 aberta, sem RSN
+        else if (sec == Security::WPA3_SAE) rl = ath9khtc::build_rsn_ie(true, rsn, sizeof(rsn));
+        else if (sec == Security::WPA2_PSK) rl = ath9khtc::build_rsn_ie(false, rsn, sizeof(rsn));
+        const size_t n = ath9khtc::build_assoc_req_frame_rsn(self->mac_, bssid, self->scan_[idx].ssid,
+                                                             rsn, rl, frame, sizeof(frame));
         if (n == 0 || !self->transport_.tx_frame(self->transport_.ctx, frame, n)) return false;
         return true;
     }
@@ -1978,6 +2408,23 @@ private:
     uint32_t probe_deadline_ms_ = 0;
     uint32_t scan_started_ms_ = 0;
     bool scanning_ = false;
+    // ---- WPA3-SAE (estado do handshake de autenticacao, auth algoritmo 3)
+    wpa3::SaeSession sae_;
+    bool sae_assoc_ = false;                 // associacao com PMK do SAE (sem auth aberta)
+    bool sae_have_commit_ = false, sae_have_confirm_ = false;
+    bool sae_confirm_sent_ = false, sae_rx_bad_ = false;
+    uint16_t sae_status_ = 0, sae_rx_sc_ = 0;
+    uint8_t sae_rx_scalar_[32] = {}, sae_rx_elem_[64] = {}, sae_rx_conf_[32] = {}, sae_pmk_[32] = {};
+    // ---- WPS (enrollee sobre EAP-WSC)
+    static constexpr size_t kWpsFrameMax = 1100;
+    static constexpr uint32_t kWpsTimeoutMs = 120000;
+    wps::Enrollee wps_;
+    bool wps_mode_ = false;
+    bool wps_pbc_ = false;
+    char wps_pin_[9] = {};
+    uint8_t wps_queue_[2][kWpsFrameMax] = {};
+    size_t wps_lens_[2] = {};
+    int wps_n_ = 0;
     bool assoc_confirmed_ = false;
     bool assoc_refused_ = false;
     bool assoc_bssid_set_ = false;

@@ -27,6 +27,7 @@
 #include "../intel_hd5500_boot.hpp"  // [GPU-HD5500] bring-up nativo com fallback GOP
 #include "../inspiron5558_backlight_hotkeys.hpp"  // [GPU-HD5500] backlight PWM (mesma base MMIO)
 #include "../pci_access.hpp"         // [GPU-HD5500] pci::system_access()
+#include "../qca9565_native.hpp"     // [v4.7] Wi-Fi nativo do Dell 5558 (QCA9565)
 
 namespace {
 constexpr uint16_t COM1 = 0x3F8;
@@ -282,6 +283,10 @@ void init(const BootInfo& info) {
         serial_write("[GiraOS] xHCI nativo: ");
         serial_write(g_usb.desc);
         serial_write("\n");
+        qca_native::init(*pa);   // v4.7: Wi-Fi QCA9565 nativo (Dell 5558); sem a placa, so registra o motivo
+        serial_write("[GiraOS] Wi-Fi: ");
+        serial_write(qca_native::g_status);
+        serial_write("\n");
         if (int nd = g_usb.register_disks()) {            // v2.5: armazenamento USB (Bulk-Only)
             serial_write("[GiraOS] USB armazenamento: ");
             char t[4] = {static_cast<char>('0' + nd), 0, 0, 0};
@@ -350,6 +355,7 @@ void init(const BootInfo& info) {
 }
 
 const char* boot_mode_name()  { return g_fw_mode ? "firmware UEFI" : "nativo"; }
+void* usb_bus() { return g_usb.n ? &g_usb : nullptr; }
 int usb_devices(UsbDevRecord* out, int cap) {
     int k = 0;
     for (int c = 0; c < g_usb.n; ++c) {
@@ -469,6 +475,7 @@ InputEvent poll_input() {
 }
 
 void reboot(const BootInfo& info) {
+    flightlog::notify_shutdown("hal::reboot");
     block::manager().flush_all();
     efi_rt::reset(info, EfiResetCold);
     if (g_fw_mode) return;
@@ -479,6 +486,7 @@ void reboot(const BootInfo& info) {
 }
 
 void shutdown(const BootInfo& info) {
+    flightlog::notify_shutdown("hal::shutdown");
     block::manager().flush_all();
     efi_rt::reset(info, EfiResetShutdown);
     if (g_fw_mode) return;

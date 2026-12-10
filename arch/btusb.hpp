@@ -1,8 +1,7 @@
 #pragma once
-// [§4 GiraOS v2.4 — CONGELADO] v2.5: o xHCI ja faz bulk (pendrives, arch/usb_msc.hpp), mas este
-// driver ainda nao esta ligado a ele (falta isocrono e a ligacao de endpoints de classe).
-// NAO anunciar Bluetooth/Wi-Fi como funcionais ate T-31 implementar xHCI bulk/isoc real.
-#define GIRAOS_FROZEN_MISSING_TRANSPORT 1
+// [GiraOS v4.7] Bulk + Interrupt IN/OUT de classe/fabricante ligados ao xHCI via
+// arch/xhci.hpp (control_transfer/config_endpoint/transfer_in/transfer_out) e
+// arch/xhci_ar3012.hpp (XhciBtUsbAdapter + Ar3012Bringup). Audio SCO isocrono segue pendente.
 // GiraOS Elite v2.2 — Transporte USB HCI real para Bluetooth (btusb).
 //
 // Fecha a lacuna que a v2.1 deixou aberta em `net/bt_hci_transport.hpp`

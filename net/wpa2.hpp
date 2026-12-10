@@ -12,6 +12,8 @@
 #include "../include/types.hpp"
 #include "../kernel/crypto/aes.hpp"
 #include "../kernel/crypto/sha2.hpp"
+#include "../kernel/crypto/cmac.hpp"
+#include "../kernel/crypto/prf_sha256.hpp"
 #include "../kernel/vfs.hpp"
 
 namespace wpa2 {
@@ -173,6 +175,26 @@ inline void derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t
     memcpy(out.tk,  raw + 32, 16);
     crypto::wipe(raw, sizeof(raw));
     crypto::wipe(msg, sizeof(msg));
+}
+
+// PTK do 4-way com AKM SAE (WPA3): KDF-SHA256 de 384 bits (KCK 16 | KEK 16 | TK 16).
+inline void derive_ptk_sha256(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
+                              const uint8_t anonce[32], const uint8_t snonce[32], Ptk& out) {
+    static const char label[] = "Pairwise key expansion";
+    uint8_t data[76];
+    bool aa_lt = memcmp(aa, spa, 6) < 0;
+    memcpy(data + 0,  aa_lt ? aa : spa, 6);
+    memcpy(data + 6,  aa_lt ? spa : aa, 6);
+    bool an_lt = memcmp(anonce, snonce, 32) < 0;
+    memcpy(data + 12, an_lt ? anonce : snonce, 32);
+    memcpy(data + 44, an_lt ? snonce : anonce, 32);
+    uint8_t raw[48];
+    crypto::sha256_prf(pmk, 32, label, sizeof(label) - 1, data, sizeof(data), raw, sizeof(raw));
+    memcpy(out.kck, raw + 0,  16);
+    memcpy(out.kek, raw + 16, 16);
+    memcpy(out.tk,  raw + 32, 16);
+    crypto::wipe(raw, sizeof(raw));
+    crypto::wipe(data, sizeof(data));
 }
 
 // ------------------------------------------------------------------ AES-128 Key Wrap / Unwrap (RFC 3394)
@@ -371,6 +393,7 @@ class FourWayHandshake {
 public:
     static constexpr size_t EAPOL_KEY_HDR = 99;
     static constexpr uint16_t KI_DESC_VER_HMAC_SHA1 = 2; // WPA2 AES/CCMP -> HMAC-SHA1-128 + AES Key Wrap
+    static constexpr uint16_t KI_DESC_VER_AES_CMAC  = 3; // WPA3-SAE (AKM 8) -> AES-128-CMAC + AES Key Wrap
     static constexpr uint16_t KI_PAIRWISE = 1u << 3;
     static constexpr uint16_t KI_INSTALL  = 1u << 6;
     static constexpr uint16_t KI_ACK      = 1u << 7;
@@ -378,7 +401,10 @@ public:
     static constexpr uint16_t KI_SECURE   = 1u << 9;
     static constexpr uint16_t KI_ENC_DATA = 1u << 12;
 
-    void init(const uint8_t pmk[32], const uint8_t sta_mac[6], const uint8_t ap_mac[6], const uint8_t snonce[32]) {
+    // sae = true: AKM SAE (WPA3). PTK por KDF-SHA256, MIC por AES-CMAC, descritor versao 3.
+    void init(const uint8_t pmk[32], const uint8_t sta_mac[6], const uint8_t ap_mac[6], const uint8_t snonce[32],
+              bool sae = false) {
+        sae_ = sae;
         memcpy(pmk_, pmk, 32);
         memcpy(spa_, sta_mac, 6);
         memcpy(aa_,  ap_mac, 6);
@@ -412,7 +438,8 @@ public:
 
         last_replay_ = rd64(m1 + 9);
         memcpy(anonce_, m1 + 17, 32);
-        derive_ptk(pmk_, aa_, spa_, anonce_, snonce_, ptk_);
+        if (sae_) derive_ptk_sha256(pmk_, aa_, spa_, anonce_, snonce_, ptk_);
+        else      derive_ptk(pmk_, aa_, spa_, anonce_, snonce_, ptk_);
 
         size_t total = EAPOL_KEY_HDR + rsn_len;
         if (total > m2_cap) return false;
@@ -421,7 +448,7 @@ public:
         m2_out[1] = 0x03;  // EAPOL-Key
         wr16(m2_out + 2, static_cast<uint16_t>(total - 4));
         m2_out[4] = 0x02;  // RSN Key Descriptor
-        wr16(m2_out + 5, static_cast<uint16_t>(KI_DESC_VER_HMAC_SHA1 | KI_PAIRWISE | KI_MIC));
+        wr16(m2_out + 5, static_cast<uint16_t>(kdesc_ver() | KI_PAIRWISE | KI_MIC));
         wr16(m2_out + 7, 16); // Key Length (AES-128)
         wr64(m2_out + 9, last_replay_);
         memcpy(m2_out + 17, snonce_, 32);
@@ -429,7 +456,7 @@ public:
         if (rsn_len > 0) memcpy(m2_out + 99, rsn_ie, rsn_len);
 
         uint8_t mic[20];
-        hmac_sha1(ptk_.kck, 16, m2_out, total, mic);
+        compute_mic(m2_out, total, mic);
         memcpy(m2_out + 81, mic, 16);
         crypto::wipe(mic, sizeof(mic));
         m2_len = total;
@@ -442,6 +469,9 @@ public:
         if (state_ != HandshakeState::WAIT_M3 || m3_len < EAPOL_KEY_HDR || m4_cap < EAPOL_KEY_HDR) return false;
         if (m3[1] != 0x03 || m3[4] != 0x02) return false;
         uint16_t ki = rd16(m3 + 5);
+        // SAE: so descritor 3 (AES-CMAC); evita rebaixar o algoritmo do MIC. WPA2 mantem o
+        // comportamento anterior (nao exige a versao; o MIC e sempre HMAC-SHA1).
+        if (sae_ && (ki & 0x7u) != KI_DESC_VER_AES_CMAC) return false;
         if (!(ki & KI_PAIRWISE) || !(ki & KI_ACK) || !(ki & KI_MIC) || !(ki & KI_INSTALL) || !(ki & KI_SECURE)) return false;
         uint64_t replay = rd64(m3 + 9);
         if (replay <= last_replay_) return false;
@@ -453,7 +483,7 @@ public:
         memcpy(copy, m3, m3_len);
         memset(copy + 81, 0, 16);
         uint8_t calc[20];
-        hmac_sha1(ptk_.kck, 16, copy, m3_len, calc);
+        compute_mic(copy, m3_len, calc);
         bool mic_ok = crypto::ct_equal(calc, m3 + 81, 16);
         crypto::wipe(calc, sizeof(calc));
         if (!mic_ok) { state_ = HandshakeState::FAILED; return false; }
@@ -495,10 +525,10 @@ public:
         m4_out[1] = 0x03;
         wr16(m4_out + 2, static_cast<uint16_t>(EAPOL_KEY_HDR - 4));
         m4_out[4] = 0x02;
-        wr16(m4_out + 5, static_cast<uint16_t>(KI_DESC_VER_HMAC_SHA1 | KI_PAIRWISE | KI_MIC | KI_SECURE));
+        wr16(m4_out + 5, static_cast<uint16_t>(kdesc_ver() | KI_PAIRWISE | KI_MIC | KI_SECURE));
         wr64(m4_out + 9, replay);
         uint8_t mic4[20];
-        hmac_sha1(ptk_.kck, 16, m4_out, EAPOL_KEY_HDR, mic4);
+        compute_mic(m4_out, EAPOL_KEY_HDR, mic4);
         memcpy(m4_out + 81, mic4, 16);
         crypto::wipe(mic4, sizeof(mic4));
         m4_len = EAPOL_KEY_HDR;
@@ -522,6 +552,14 @@ private:
     }
 
     uint8_t pmk_[32] = {}, spa_[6] = {}, aa_[6] = {}, snonce_[32] = {}, anonce_[32] = {};
+    bool sae_ = false;
+
+    uint16_t kdesc_ver() const { return sae_ ? KI_DESC_VER_AES_CMAC : KI_DESC_VER_HMAC_SHA1; }
+    // MIC do EAPOL-Key: 16 bytes em out[0..16). HMAC-SHA1 truncado (WPA2) ou AES-CMAC (SAE).
+    void compute_mic(const uint8_t* buf, size_t len, uint8_t out[20]) const {
+        if (sae_) crypto::aes_cmac128(ptk_.kck, buf, len, out);
+        else      hmac_sha1(ptk_.kck, 16, buf, len, out);
+    }
     Ptk ptk_{};
     uint8_t gtk_[16] = {};
     size_t gtk_len_ = 0;

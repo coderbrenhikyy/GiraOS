@@ -210,7 +210,7 @@ inline std::wstring bcd_guid(const std::wstring& out) {
 inline std::vector<std::wstring> bcd_find_giraos() { return bcd_firmware_giraos(); }
 
 inline std::string cfg_text(const Options& o, const std::wstring& data_guid, bool open_installer, bool live_usb = false) {
-    std::string s = "# GiraOS Elite v4.5.0-fase2 — criado pelo GiraOS Setup para Windows\n";
+    std::string s = "# GiraOS Elite v4.8.3 — criado pelo GiraOS Setup para Windows\n";
     if (live_usb) {
         s += "modo=live\ninstalado=0\ndualboot=0\n";
     } else {
@@ -303,13 +303,23 @@ inline std::vector<UsbDrive> list_removable_drives() {
     return out;
 }
 
-// Tarefa agendada que copia os relatorios do GiraOS para C:\GiraOS\Logs a cada logon.
+// Tarefa agendada que copia os relatorios do GiraOS para a Area de Trabalho (GiraOS-Logs) a cada logon.
 inline bool install_logs_task() {
     const std::wstring dir = program_dir();
     mkdirs(dir); mkdirs(dir + L"\\Logs");
     harden_program_dir(dir);
     const std::wstring dst = dir + L"\\GiraOS-Setup.exe";
-    if (!g_simulacao && _wcsicmp(exe_path().c_str(), dst.c_str()) != 0 && !CopyFileW(exe_path().c_str(), dst.c_str(), FALSE)) { log().warn(L"nao copiou o Setup para " + dst); return false; }
+    // A tarefa roda com privilegio maximo: so aponta para um exe DENTRO de Program Files (protegido). Nunca para o
+    // exe de Downloads/pendrive, que um usuario comum poderia trocar (elevacao de privilegio). Tres tentativas contra
+    // bloqueio transitorio; se nao der, a tarefa nao e criada e o erro do Windows fica no log.
+    if (!g_simulacao && _wcsicmp(exe_path().c_str(), dst.c_str()) != 0) {
+        bool ok = false;
+        for (int t = 0; t < 3 && !ok; ++t) {
+            ok = CopyFileW(exe_path().c_str(), dst.c_str(), FALSE) != 0;
+            if (!ok) { log().warn(L"copia do Setup para " + dst + L" falhou (erro " + std::to_wstring(GetLastError()) + L"), tentativa " + std::to_wstring(t + 1)); Sleep(700); }
+        }
+        if (!ok) return false;
+    }
     Run r = run(sys_exe(L"schtasks.exe") + L" /Create /F /TN \"GiraOS\\Copiar relatorios\" /SC ONLOGON /RL HIGHEST /TR \"\\\"" + dst + L"\\\" --copiar-logs\"", true, 30000);
     return r.code == 0;
 }
@@ -321,6 +331,7 @@ inline std::wstring setup_copy_path() { return program_dir() + L"\\GiraOS-Setup.
 inline bool copy_setup_to_program_dir() {
     mkdirs(program_dir()); mkdirs(program_dir() + L"\\Logs");
     if (g_simulacao) return true;
+    harden_program_dir(program_dir());   // antes da copia: a tarefa /RL HIGHEST aponta para este exe (evita LPE)
     if (_wcsicmp(exe_path().c_str(), setup_copy_path().c_str()) == 0) return true;
     return CopyFileW(exe_path().c_str(), setup_copy_path().c_str(), FALSE) != 0;
 }
@@ -349,7 +360,7 @@ inline bool pagefile_off_for_one_boot(std::wstring& err) {
     if (rr != ERROR_SUCCESS) { err = L"nao alterou PagingFiles"; return false; }
     if (!copy_setup_to_program_dir()) { err = L"nao copiou o Setup para " + setup_copy_path(); return false; }
     Run t = run(sys_exe(L"schtasks.exe") + L" /Create /F /TN \"GiraOS\\Retomar instalacao\" /SC ONLOGON /RL HIGHEST /TR \"\\\"" + setup_copy_path() + L"\\\" --retomar\"", true, 30000);
-    if (t.code != 0) log().warn(L"tarefa de retomada nao criada: abra C:\\GiraOS\\GiraOS-Setup.exe depois de reiniciar");
+    if (t.code != 0) log().warn(L"tarefa de retomada nao criada: abra C:\\Program Files\\GiraOS\\GiraOS-Setup.exe depois de reiniciar");
     log().ok(L"paginacao de C: desligada para o proximo boot (original guardado em HKLM\\SOFTWARE\\GiraOS\\Setup)");
     return true;
 }
@@ -374,6 +385,39 @@ inline bool pagefile_restore() {
 }
 
 struct FreeResult { bool ran = false, needs_reboot = false; std::wstring what, error; };
+// Windows nao registrou o evento 259: tenta as causas comuns uma a uma, consultando o limite depois de cada uma,
+// e para quando cabe o minimo do GiraOS. A paginacao (precisa reiniciar) fica por ultimo.
+inline bool g_sweep_allow_shadows = false;   // apagar pontos de restauracao: so com confirmacao propria (irreversivel)
+inline FreeResult sweep_unknown_blocker(Machine& m) {
+    FreeResult R;
+    const struct { const wchar_t* what; std::wstring cmd; DWORD ms; bool shadows; } steps[] = {
+        {L"hibernação desligada", sys_exe(L"powercfg.exe") + L" /h off", 60000, false},
+        {L"diário do NTFS recriado", sys_exe(L"fsutil.exe") + L" usn deletejournal /d /n C:", 600000, false},
+        {L"pontos de restauração de C: apagados", sys_exe(L"vssadmin.exe") + L" delete shadows /for=C: /all /quiet", 600000, true},
+    };
+    for (const auto& s : steps) {
+        if (s.shadows && !g_sweep_allow_shadows) { log().info(L"pontos de restauracao mantidos (usuario nao autorizou)"); continue; }
+        Run r = run(s.cmd, true, s.ms);
+        log().info(fmt(L"%s: código %lu (diferente de 0 costuma ser \"nada para apagar\")", s.what, (unsigned long)r.code));
+        if (r.code == 0) R.what += (R.what.empty() ? L"" : L"; ") + std::wstring(s.what);
+        if (g_simulacao) continue;
+        probe_shrink(m);
+        if (data_capacity_mb(m) >= MIN_DATA_MB) {
+            R.ran = true;
+            R.what += fmt(L" — agora o Windows permite reduzir C: em %s", mb(m.shrink_max).c_str());
+            return R;
+        }
+    }
+    std::wstring e;
+    if (pagefile_off_for_one_boot(e)) {
+        R.ran = R.needs_reboot = true;
+        R.what += (R.what.empty() ? L"" : L"; ") + std::wstring(L"paginação de C: desligada até a instalação terminar");
+        return R;
+    }
+    R.error = fmt(L"Nada foi suficiente: o Windows ainda limita C: em %s%s. Reduza C: com um particionador offline (ex.: GParted num pendrive), "
+                  L"deixando 1 GB ou mais não alocado; o Setup detecta esse espaço e o usa.", mb(m.shrink_max).c_str(), e.empty() ? L"" : (L" (" + e + L")").c_str());
+    return R;
+}
 // Executa a acao para o bloqueio atual e consulta o limite de novo.
 inline FreeResult free_space_for(Machine& m) {
     FreeResult R;
@@ -392,6 +436,7 @@ inline FreeResult free_space_for(Machine& m) {
         case BlockKind::USN: { Run r = run(sys_exe(L"fsutil.exe") + L" usn deletejournal /d /n C:", true, 600000); R.ran = r.code == 0; R.what = L"diário do NTFS recriado"; break; }
         case BlockKind::SHADOW: { Run r = run(sys_exe(L"vssadmin.exe") + L" delete shadows /for=C: /all /quiet", true, 600000); R.ran = r.code == 0; R.what = L"pontos de restauração de C: apagados"; break; }
         case BlockKind::PAGEFILE: { std::wstring e; R.ran = pagefile_off_for_one_boot(e); R.error = e; R.needs_reboot = R.ran; R.what = L"paginação de C: desligada até a instalação terminar"; break; }
+        case BlockKind::NONE: R = sweep_unknown_blocker(m); break;
         default: R.error = L"não há solução automática para este arquivo"; break;
     }
     if (!R.ran && R.error.empty()) R.error = L"o comando falhou (veja o log)";
@@ -413,6 +458,18 @@ inline Outcome install_dual(const Options& o, Machine& m, Progress& pg) {
     if (!efi_valid(efi)) return fail(L"BOOTX64.EFI invalido (nao e PE32+ x86-64 EFI).");
 
     { std::wstring ac_err; if (!require_ac_charger(m, ac_err)) return fail(ac_err); }
+    {
+        PreflightInput pf{};
+        pf.simulation = g_simulacao;
+        pf.require_gpt = true;
+        pf.disk_ok = m.disk.ok && m.c_disk >= 0;
+        pf.disk_gpt = m.disk.gpt;
+        pf.bl_known = m.bl_known; pf.bitlocker = m.bitlocker;
+        pf.sb_known = m.sb_known; pf.secure_boot = m.secure_boot;
+        pf.esp_inspected = m.esp_inspected; pf.esp_free = m.esp_free; pf.efi_bytes = efi.size();
+        std::wstring pf_err;
+        if (!check_install_preflight(pf, pf_err)) return fail(pf_err);
+    }
     if (o.disable_fast_startup && !disable_fast_startup(pg) && !g_simulacao)
         return fail(L"Nao foi possivel desativar a Inicializacao Rapida do Windows (HiberbootEnabled = 0). Instalacao abortada por seguranca.");
     pg.step(12, L"Fazendo backup automático do menu de boot do Windows (bcdedit /export)...");
@@ -420,53 +477,82 @@ inline Outcome install_dual(const Options& o, Machine& m, Progress& pg) {
         return fail(L"Falha ao criar backup do menu de boot (BCD). Instalacao abortada antes de alterar o disco.");
 
     if (!g_simulacao && (!m.disk.ok || m.c_disk < 0 || !m.disk.gpt)) return fail(L"Disco do Windows nao identificado como GPT: nada foi alterado no disco.");
-    // 1. espaco: usa nao alocado existente ou reduz C:
     uint64_t data_mb = o.data_mb;
-    if (data_mb < MIN_DATA_MB) data_mb = MIN_DATA_MB;
-    if (data_mb > 32000ull) data_mb = 32000ull; // teto FAT32 do diskpart tambem no ramo use_gap
-    bool use_gap = m.disk.largest_gap >= data_mb * 1048576ull + (1ull << 20);
-    if (!use_gap && !g_simulacao) {
-        // o limite muda com o uso do Windows: consulta de novo imediatamente antes de mexer
-        pg.step(14, L"Consultando de novo quanto o Windows deixa reduzir C:...");
-        probe_shrink(m);
-        const uint64_t cap = data_capacity_mb(m);
-        if (cap < MIN_DATA_MB) return fail(fmt(L"O Windows só deixa reduzir C: em %s agora (mínimo do GiraOS: %llu MB + %llu MB de folga). Bloqueio: %s. Nada foi alterado no disco.",
-                                              mb(m.shrink_max).c_str(), (unsigned long long)MIN_DATA_MB, (unsigned long long)SHRINK_MARGIN_MB, blocker_name(m.bkind)));
-        if (data_mb > cap) { log().warn(fmt(L"tamanho ajustado de %llu MB para %llu MB (novo limite do Windows)", (unsigned long long)data_mb, (unsigned long long)cap)); data_mb = cap; }
+    // Reinstalar: se ja existe uma particao GIRAOS_DATA com pastas do GiraOS, reaproveita. Antes cada reinstalacao
+    // criava outra particao e reduzia C: de novo (3 volumes GIRAOS_DATA no 4.8.1). So cria quando nao ha nenhuma.
+    wchar_t DL = 0;
+    if (!g_simulacao) {
+        std::vector<wchar_t> cands;
+        for (wchar_t L : find_labels(L"GIRAOS_DATA")) {
+            const std::wstring r = std::wstring(1, L) + L":\\";
+            if (GetDriveTypeW(r.c_str()) != DRIVE_FIXED || disk_of_letter(L) != m.c_disk) continue;   // pendrive/outro disco com o mesmo rotulo nao serve
+            if (GetFileAttributesW((r + L"giraos_disk").c_str()) != INVALID_FILE_ATTRIBUTES || GetFileAttributesW((r + L"GiraOS-Logs").c_str()) != INVALID_FILE_ATTRIBUTES)
+                cands.push_back(L);
+        }
+        if (!cands.empty()) {
+            DL = cands[0];
+            if (cands.size() > 1) {
+                std::wstring lst; for (wchar_t c : cands) { lst += c; lst += L": "; }
+                log().warn(L"ha mais de uma particao GIRAOS_DATA com dados do GiraOS (" + lst + L"); usando " + std::wstring(1, DL) + L":");
+            }
+        }
     }
-    const uint64_t need = data_mb * 1048576ull;
-    wchar_t DL = free_letter(L'G');
-    if (!DL) return fail(L"Nenhuma letra de unidade livre para a particao GIRAOS_DATA.");
-    std::string sc;
-    if (use_gap) {
-        pg.step(18, L"Usando espaço não alocado existente (C: intacto)...");
-        sc = "select disk " + std::to_string(m.c_disk) + "\n";
+    if (DL) {
+        data_mb = 0;
+        GUID pid{}; int dk = -1; uint64_t off = 0;
+        if (!part_of_letter(DL, dk, off, &pid)) return fail(L"Particao GIRAOS_DATA existente, mas o GUID nao pode ser lido: nada foi alterado no disco.");
+        R.data_letter = DL;
+        R.data_guid = guid_text(pid);
+        log().ok(L"reaproveitando a particao GIRAOS_DATA existente em " + std::wstring(1, DL) + L": (disco " + std::to_wstring(dk) + L", GUID " + R.data_guid + L"); nada foi reduzido nem criado");
     } else {
-        if (m.shrink_max && need > m.shrink_max) return fail(fmt(L"O Windows so permite reduzir C: em %s; escolha um tamanho menor.", mb(m.shrink_max).c_str()));
-        pg.step(18, fmt(L"Reduzindo C: em %llu MB (o NTFS move os dados com segurança)...", (unsigned long long)data_mb));
-        sc = "select volume C\nshrink desired=" + std::to_string(data_mb) + " minimum=" + std::to_string(data_mb) + "\n";
-        sc += "select disk " + std::to_string(m.c_disk) + "\n";
+        // 1. espaco: usa nao alocado existente ou reduz C:
+        data_mb = o.data_mb;
+        if (data_mb < MIN_DATA_MB) data_mb = MIN_DATA_MB;
+        if (data_mb > 32000ull) data_mb = 32000ull; // teto FAT32 do diskpart tambem no ramo use_gap
+        bool use_gap = m.disk.largest_gap >= data_mb * 1048576ull + (1ull << 20);
+        if (!use_gap && !g_simulacao) {
+            // o limite muda com o uso do Windows: consulta de novo imediatamente antes de mexer
+            pg.step(14, L"Consultando de novo quanto o Windows deixa reduzir C:...");
+            probe_shrink(m);
+            const uint64_t cap = data_capacity_mb(m);
+            if (cap < MIN_DATA_MB) return fail(fmt(L"O Windows só deixa reduzir C: em %s agora (mínimo do GiraOS: %llu MB + %llu MB de folga). Bloqueio: %s. Nada foi alterado no disco.",
+                                                  mb(m.shrink_max).c_str(), (unsigned long long)MIN_DATA_MB, (unsigned long long)SHRINK_MARGIN_MB, blocker_name(m.bkind)));
+            if (data_mb > cap) { log().warn(fmt(L"tamanho ajustado de %llu MB para %llu MB (novo limite do Windows)", (unsigned long long)data_mb, (unsigned long long)cap)); data_mb = cap; }
+        }
+        const uint64_t need = data_mb * 1048576ull;
+        DL = free_letter(L'G');
+        if (!DL) return fail(L"Nenhuma letra de unidade livre para a particao GIRAOS_DATA.");
+        std::string sc;
+        if (use_gap) {
+            pg.step(18, L"Usando espaço não alocado existente (C: intacto)...");
+            sc = "select disk " + std::to_string(m.c_disk) + "\n";
+        } else {
+            if (m.shrink_max && need > m.shrink_max) return fail(fmt(L"O Windows so permite reduzir C: em %s; escolha um tamanho menor.", mb(m.shrink_max).c_str()));
+            pg.step(18, fmt(L"Reduzindo C: em %llu MB (o NTFS move os dados com segurança)...", (unsigned long long)data_mb));
+            sc = "select volume C\nshrink desired=" + std::to_string(data_mb) + " minimum=" + std::to_string(data_mb) + "\n";
+            sc += "select disk " + std::to_string(m.c_disk) + "\n";
+        }
+        sc += "create partition primary size=" + std::to_string(data_mb) + "\n";
+        sc += "format quick fs=fat32 label=GIRAOS_DATA\n";
+        sc += std::string("assign letter=") + (char)DL + "\nexit\n";
+        pg.step(25, L"Criando a partição GiraOS Data (FAT32, visível no Windows)...");
+        Run dp;
+        if (!diskpart(sc, dp)) return fail(L"diskpart falhou ao criar a particao (veja a saida completa no log).");
+        R.data_letter = DL;
+        GUID pid{}; int dk = -1; uint64_t off = 0;
+        if (g_simulacao) { CoCreateGuid(&pid); }
+        else if (!part_of_letter(DL, dk, off, &pid)) return fail(L"particao criada mas o GUID nao pode ser lido");
+        R.data_guid = guid_text(pid);
+        if (g_simulacao) log().ok(fmt(L"particao GIRAOS_DATA em %c: (simulada), GUID de teste %s", DL, R.data_guid.c_str()));
+        else log().ok(fmt(L"particao GIRAOS_DATA em %c: (disco %d, inicio %llu), GUID %s", DL, dk, (unsigned long long)off, R.data_guid.c_str()));
     }
-    sc += "create partition primary size=" + std::to_string(data_mb) + "\n";
-    sc += "format quick fs=fat32 label=GIRAOS_DATA\n";
-    sc += std::string("assign letter=") + (char)DL + "\nexit\n";
-    pg.step(25, L"Criando a partição GiraOS Data (FAT32, visível no Windows)...");
-    Run dp;
-    if (!diskpart(sc, dp)) return fail(L"diskpart falhou ao criar a particao (veja a saida completa no log).");
-    R.data_letter = DL;
-    GUID pid{}; int dk = -1; uint64_t off = 0;
-    if (g_simulacao) { CoCreateGuid(&pid); }
-    else if (!part_of_letter(DL, dk, off, &pid)) return fail(L"particao criada mas o GUID nao pode ser lido");
-    R.data_guid = guid_text(pid);
-    if (g_simulacao) log().ok(fmt(L"particao GIRAOS_DATA em %c: (simulada), GUID de teste %s", DL, R.data_guid.c_str()));
-    else log().ok(fmt(L"particao GIRAOS_DATA em %c: (disco %d, inicio %llu), GUID %s", DL, dk, (unsigned long long)off, R.data_guid.c_str()));
     m.disk = read_disk(m.c_disk);
     log().block(L"Disco depois da particao", describe_disk(m.disk));
 
     if (o.restore_point) {
         // depois da reducao: a copia de sombra do ponto de restauracao e um arquivo imovel e diminuiria o limite
         pg.step(34, L"Criando ponto de restauração do Windows...");
-        Run r = run(sys_exe(L"WindowsPowerShell\\v1.0\\powershell.exe") + L" -NoProfile -ExecutionPolicy Bypass -Command \"Checkpoint-Computer -Description 'Antes do GiraOS' -RestorePointType MODIFY_SETTINGS\"", true, 300000);
+        Run r = run(sys_exe(L"WindowsPowerShell\\v1.0\\powershell.exe") + L" -NoProfile -ExecutionPolicy Bypass -Command \"Checkpoint-Computer -Description 'Antes do boot GiraOS' -RestorePointType MODIFY_SETTINGS\"", true, 300000);
         if (r.code != 0) log().warn(L"ponto de restauracao nao criado (Protecao do Sistema desligada ou limite de 24 h) — seguindo");
     }
     pg.step(40, L"Preparando /disco e GiraOS-Logs na partição de dados...");
@@ -487,13 +573,22 @@ inline Outcome install_dual(const Options& o, Machine& m, Progress& pg) {
     std::string cfg = cfg_text(o, R.data_guid, false);
     { std::string shown = cfg; size_t p = shown.find("senha="); if (p != std::string::npos) shown.replace(p + 6, shown.find('\n', p) - p - 6, "(registro PBKDF2 omitido)"); log().block(L"giraos.cfg gravado", wide(shown)); }
     w = write_file(esp + L"EFI\\GiraOS\\giraos.cfg", cfg.data(), cfg.size()) && w;
-    if (!w) { unmount_esp(E); return fail(L"Falha ao gravar na particao EFI."); }
+    auto abort_esp = [&](const std::wstring& msg) {
+        if (!g_simulacao) {
+            DeleteFileW((esp + L"EFI\\GiraOS\\BOOTX64.EFI").c_str());
+            DeleteFileW((esp + L"EFI\\GiraOS\\giraos.cfg").c_str());
+        }
+        unmount_esp(E);
+        pagefile_restore();
+        return fail(msg + L" Arquivos parciais na ESP removidos; use o modo Remover se desejar desfazer GIRAOS_DATA.");
+    };
+    if (!w) return abort_esp(L"Falha ao gravar na particao EFI.");
     pg.step(68, L"Verificando SHA-256 do carregador gravado...");
     if (!g_simulacao) {
         std::vector<uint8_t> back; uint8_t s2[32];
-        if (!read_all(esp + L"EFI\\GiraOS\\BOOTX64.EFI", back)) { unmount_esp(E); return fail(L"Releitura do carregador falhou."); }
+        if (!read_all(esp + L"EFI\\GiraOS\\BOOTX64.EFI", back)) return abort_esp(L"Releitura do carregador falhou.");
         Sha256::hash(back.data(), back.size(), s2);
-        if (memcmp(sha, s2, 32) != 0) { unmount_esp(E); return fail(L"SHA-256 do carregador gravado diverge."); }
+        if (memcmp(sha, s2, 32) != 0) return abort_esp(L"SHA-256 do carregador gravado diverge.");
     }
     log().ok(L"SHA-256 do carregador na ESP confere");
 
@@ -516,10 +611,10 @@ inline Outcome install_dual(const Options& o, Machine& m, Progress& pg) {
     unmount_esp(E);
 
     pagefile_restore();
-    if (o.logs_task) { pg.step(90, L"Agendando a cópia dos relatórios para C:\\GiraOS\\Logs..."); if (install_logs_task()) log().ok(L"tarefa \"GiraOS\\Copiar relatorios\" criada (a cada logon)"); }
+    if (o.logs_task) { pg.step(90, L"Agendando a cópia dos relatórios para a Área de Trabalho (GiraOS-Logs)..."); if (install_logs_task()) log().ok(L"tarefa \"GiraOS\\Copiar relatorios\" criada (a cada logon)"); }
     pg.step(100, L"Pronto.");
     R.ok = true;
-    R.summary = fmt(L"GiraOS Elite 4.5.0-fase2 instalado ao lado do Windows. Partição %c: (GIRAOS_DATA, %llu MB). Menu de boot por %d s. Se não aparecer no Dell: F2 → Boot Sequence → Add Boot Option (\\EFI\\GiraOS\\BOOTX64.EFI).",
+    R.summary = fmt(L"GiraOS Elite 4.8.3 instalado ao lado do Windows. Partição %c: (GIRAOS_DATA, %llu MB; 0 = reaproveitada). Menu de boot por %d s. Se não aparecer no Dell: F2 → Boot Sequence → Add Boot Option (\\EFI\\GiraOS\\BOOTX64.EFI).",
                     DL, (unsigned long long)data_mb, o.menu_seconds);
     return R;
 }
@@ -534,7 +629,18 @@ inline Outcome install_replace(const Options& o, Machine& m, Progress& pg) {
     std::vector<uint8_t> efi; std::wstring from;
     pg.step(5, L"Conferindo o carregador UEFI do GiraOS...");
     if (!load_efi(efi, from) || !efi_valid(efi)) return fail(L"Carregador BOOTX64.EFI ausente ou invalido.");
+    uint8_t sha[32]; Sha256::hash(efi.data(), efi.size(), sha);
     { std::wstring ac_err; if (!require_ac_charger(m, ac_err)) return fail(ac_err); }
+    {
+        PreflightInput pf{};
+        pf.simulation = g_simulacao;
+        pf.require_gpt = false;
+        pf.bl_known = m.bl_known; pf.bitlocker = m.bitlocker;
+        pf.sb_known = m.sb_known; pf.secure_boot = m.secure_boot;
+        pf.esp_inspected = m.esp_inspected; pf.esp_free = m.esp_free; pf.efi_bytes = efi.size();
+        std::wstring pf_err;
+        if (!check_install_preflight(pf, pf_err)) return fail(pf_err);
+    }
     if (!disable_fast_startup(pg) && !g_simulacao)
         return fail(L"Nao foi possivel desativar a Inicializacao Rapida do Windows (HiberbootEnabled = 0). Instalacao abortada por seguranca.");
     pg.step(18, L"Fazendo backup automático do menu de boot do Windows (bcdedit /export)...");
@@ -548,6 +654,12 @@ inline Outcome install_replace(const Options& o, Machine& m, Progress& pg) {
     std::string cfg = cfg_text(o, L"", true);
     bool w = write_file(esp + L"EFI\\GiraOS\\BOOTX64.EFI", efi.data(), efi.size()) && write_file(esp + L"EFI\\GiraOS\\giraos.cfg", cfg.data(), cfg.size());
     if (!w) { unmount_esp(E); return fail(L"Falha ao gravar na ESP."); }
+    if (!g_simulacao) {
+        std::vector<uint8_t> back; uint8_t s2[32];
+        if (!read_all(esp + L"EFI\\GiraOS\\BOOTX64.EFI", back)) { DeleteFileW((esp + L"EFI\\GiraOS\\BOOTX64.EFI").c_str()); unmount_esp(E); return fail(L"Releitura do carregador na ESP falhou."); }
+        Sha256::hash(back.data(), back.size(), s2);
+        if (memcmp(sha, s2, 32) != 0) { DeleteFileW((esp + L"EFI\\GiraOS\\BOOTX64.EFI").c_str()); unmount_esp(E); return fail(L"SHA-256 do carregador na ESP diverge."); }
+    }
     pg.step(70, L"Configurando o próximo boot para o Instalador do GiraOS...");
     for (auto& old : bcd_find_giraos()) run(sys_exe(L"bcdedit.exe") + L" /delete " + old, true, 30000);
     Run c = run(sys_exe(L"bcdedit.exe") + L" /copy {bootmgr} /d \"GiraOS Elite (Instalador)\"", true, 30000);
@@ -602,7 +714,7 @@ inline Outcome install_live_usb(const Options& o, Progress& pg) {
     std::string cfg = cfg_text(o, L"", false, true);
     bool w = write_file(root + L"EFI\\BOOT\\BOOTX64.EFI", efi.data(), efi.size());
     w = write_file(root + L"EFI\\BOOT\\giraos.cfg", cfg.data(), cfg.size()) && w;
-    const char* leia = "Pendrive Live USB do GiraOS Elite v4.5.0-fase2.\r\n\r\nReinicie o Dell Inspiron 15 5558, pressione F12 no logo da Dell e selecione este pendrive em UEFI Boot.\r\nO SSD interno e o Windows permanecem intactos.\r\n";
+    const char* leia = "Pendrive Live USB do GiraOS Elite v4.8.3.\r\n\r\nReinicie o Dell Inspiron 15 5558, pressione F12 no logo da Dell e selecione este pendrive em UEFI Boot.\r\nO SSD interno e o Windows permanecem intactos.\r\n";
     write_file(root + L"LEIA-ME.txt", leia, strlen(leia));
     if (!w) return fail(fmt(L"Falha ao gravar no pendrive %c:. Verifique se está formatado em FAT32 e sem proteção contra gravação.", U));
 
@@ -637,10 +749,10 @@ inline Outcome uninstall(const Machine& m, Progress& pg, bool extend_c) {
         std::vector<uint8_t> cfg_raw;
         if (read_all(fmt(L"%c:\\EFI\\GiraOS\\giraos.cfg", E), cfg_raw)) {
             std::string cfg_s(cfg_raw.begin(), cfg_raw.end());
-            size_t gp = cfg_s.find("particao_dados=");
+            size_t gp = cfg_s.find("dados=");
             if (gp != std::string::npos) {
                 size_t ge = cfg_s.find('\n', gp);
-                std::string gval = cfg_s.substr(gp + 15, ge == std::string::npos ? std::string::npos : ge - (gp + 15));
+                std::string gval = cfg_s.substr(gp + 6, ge == std::string::npos ? std::string::npos : ge - (gp + 6));
                 while (!gval.empty() && (gval.back() == '\r' || gval.back() == ' ')) gval.pop_back();
                 expected_guid = wide(gval);
             }
@@ -649,7 +761,12 @@ inline Outcome uninstall(const Machine& m, Progress& pg, bool extend_c) {
         unmount_esp(E);
     }
     pg.step(60, L"Removendo a partição GIRAOS_DATA...");
-    if (wchar_t D = find_label(L"GIRAOS_DATA")) {
+    // todas as particoes com o rotulo: so se remove a que passa nas verificacoes (GUID do giraos.cfg)
+    const std::vector<wchar_t> datas = find_labels(L"GIRAOS_DATA");
+    const bool ambiguo = datas.size() > 1 && expected_guid.empty();   // sem o GUID nao ha como escolher entre elas
+    if (datas.empty()) log().info(L"particao GIRAOS_DATA nao encontrada (ja removida?)");
+    if (ambiguo) log().warn(L"ha mais de uma particao GIRAOS_DATA e o GUID do giraos.cfg nao foi lido: nenhuma sera removida");
+    for (wchar_t D : datas) {
         const std::wstring droot = fmt(L"%c:\\", D);
         const UINT dtype = GetDriveTypeW(droot.c_str());
         const int dk = disk_of_letter(D);
@@ -657,7 +774,7 @@ inline Outcome uninstall(const Machine& m, Progress& pg, bool extend_c) {
         GUID pid{}; int pdk = -1; uint64_t poff = 0;
         const bool guid_ok = g_simulacao || expected_guid.empty() ||
             (part_of_letter(D, pdk, poff, &pid) && _wcsicmp(guid_text(pid).c_str(), expected_guid.c_str()) == 0);
-        if (D == L'C' || D == L'c' || dtype != DRIVE_FIXED || dk < 0 || c_dk < 0 || dk != c_dk || !guid_ok) {
+        if (ambiguo || D == L'C' || D == L'c' || dtype != DRIVE_FIXED || dk < 0 || c_dk < 0 || dk != c_dk || !guid_ok) {
             log().warn(fmt(L"volume %c: com rotulo GIRAOS_DATA ignorado por seguranca (tipo=%u, disco=%d, disco C:=%d, guid_ok=%d)", D, dtype, dk, c_dk, guid_ok ? 1 : 0));
         } else {
             std::string sc = std::string("select volume ") + (char)D + "\ndelete partition\n";
@@ -666,18 +783,22 @@ inline Outcome uninstall(const Machine& m, Progress& pg, bool extend_c) {
             Run r;
             if (!diskpart(sc, r))
                 return fail(fmt(L"Falha no diskpart ao remover a particao GIRAOS_DATA (%c:). Veja o log completo.", D));
+            break;   // so a verificada
         }
-    } else log().info(L"particao GIRAOS_DATA nao encontrada (ja removida?)");
+    }
     pg.step(85, L"Removendo a tarefa agendada...");
     run(sys_exe(L"schtasks.exe") + L" /Delete /F /TN \"GiraOS\\Copiar relatorios\"", true, 30000);
     pg.step(100, L"Pronto.");
     R.ok = true;
-    R.summary = L"GiraOS removido. O Windows inicia direto, como antes. Os relatórios em C:\\GiraOS\\Logs foram mantidos.";
+    R.summary = L"GiraOS removido. O Windows inicia direto, como antes. Os relatórios em C:\\Program Files\\GiraOS\\Logs foram mantidos.";
     return R;
 }
 
 // ---------------------------------------------------------------- copia de relatorios (--copiar-logs)
+// Destino que ja e junction/symlink: nao escreve nele (a tarefa de copia roda com privilegio alto).
+inline bool destino_reparse(const std::wstring& p) { const DWORD a = GetFileAttributesW(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT); }
 inline int copy_tree(const std::wstring& src, const std::wstring& dst) {
+    if (destino_reparse(dst)) return 0;
     int n = 0; mkdirs(dst);
     WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -691,12 +812,18 @@ inline int copy_tree(const std::wstring& src, const std::wstring& dst) {
     return n;
 }
 inline int copy_logs() {
-    const std::wstring dst = program_dir() + L"\\Logs";
+    // v4.8.2: Area de Trabalho do usuario que loga (GiraOS-Logs), como nas versoes anteriores
+    wchar_t up[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+    const std::wstring dst = std::wstring(up[0] ? up : L"C:\\Users\\Public") + L"\\Desktop\\GiraOS-Logs";
+    if (destino_reparse(dst)) return 0;   // Area de Trabalho com junction: nao escreve (a tarefa roda com privilegio alto)
     mkdirs(dst);
     int n = 0;
     std::wstring note;
-    if (wchar_t D = find_label(L"GIRAOS_DATA")) { int k = copy_tree(fmt(L"%c:\\GiraOS-Logs", D), dst + L"\\GiraOS-Data"); n += k; note += fmt(L"GIRAOS_DATA (%c:): %d arquivo(s)\r\n", D, k); }
-    else note += L"GIRAOS_DATA: nao encontrada\r\n";
+    // todas as particoes GIRAOS_DATA (antiga e atual podem coexistir); cada uma vai para a subpasta da sua letra
+    const std::vector<wchar_t> datas = find_labels(L"GIRAOS_DATA");
+    for (wchar_t D : datas) { int k = copy_tree(fmt(L"%c:\\GiraOS-Logs", D), dst + L"\\" + std::wstring(1, D)); n += k; note += fmt(L"GIRAOS_DATA (%c:): %d arquivo(s)\r\n", D, k); }
+    if (datas.empty()) note += L"GIRAOS_DATA: nao encontrada\r\n";
     if (wchar_t E = mount_esp()) { int k = copy_tree(fmt(L"%c:\\EFI\\GiraOS\\logs", E), dst + L"\\ESP"); n += k; note += fmt(L"ESP: %d arquivo(s)\r\n", k); unmount_esp(E); }
     SYSTEMTIME t; GetLocalTime(&t);
     std::wstring line = fmt(L"%04d-%02d-%02d %02d:%02d copia de relatorios: %d arquivo(s)\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, n) + note;

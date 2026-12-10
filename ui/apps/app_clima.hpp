@@ -56,8 +56,11 @@ public:
         int32_t pad = ui.px(14);
         Rect bar{b.x + pad, b.y + ui.px(10), b.w - 2 * pad, ui.px(32)};
         static constexpr const char* ABAS[3] = {"Agora", "7 dias", "Modelos e precisão"};
+        static constexpr const char* ABAS_CURTAS[3] = {"Agora", "7 dias", "Modelos"};
         Rect seg{bar.x, bar.y, kstd::min_i32(ui.px(360), bar.w / 2), bar.h};
-        ui.segmented(seg, ABAS, 3, tab_, Hit::APP, app_ctrl(WIN_CLIMA, C_TAB));
+        // v4.5 a11y: aba estreita usa o rotulo curto inteiro em vez de "Modelos e pre…"
+        const bool curto = g.text_width(ABAS[2], ui.font(Type::caption_med)) > seg.w / 3 - ui.px(8);
+        ui.segmented(seg, curto ? ABAS_CURTAS : ABAS, 3, tab_, Hit::APP, app_ctrl(WIN_CLIMA, C_TAB));
         Rect bt{bar.right() - ui.px(36), bar.y, ui.px(36), bar.h};
         ui.icon_button(bt, gfont::ICON_REFRESH, Hit::APP, app_ctrl(WIN_CLIMA, C_ATUALIZAR));
         Rect sf{seg.right() + ui.px(10), bar.y, bt.x - seg.right() - ui.px(20), bar.h};

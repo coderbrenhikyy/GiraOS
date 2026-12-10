@@ -19,6 +19,8 @@ qemu-xhci -device usb-tablet"), para reproduzir emuladores como o Zelicra ou o U
 
 O roteiro (--script) tem um comando por linha:
   wait <segundos>        aguarda
+  roda up|down [passos]  roda do mouse (QMP): rola a janela sob o ponteiro
+  hmp <linha>            comando do monitor do QEMU (hot-plug: netdev_add user,id=n1 / device_add usb-net,netdev=n1,id=hp1 / device_del hp1)
   key <tecla>            ex.: ret, f2, ctrl-w, a, shift-a, esc, spc
   type <texto>           digita ASCII (letras, numeros, espaco e . / - _)
   mouse <dx> <dy>        movimento relativo
@@ -41,7 +43,7 @@ def _gira_read(*a, **kw):
     with open(*a, **kw) as _rf:
         return _rf.read()
 
-import os, sys, socket, subprocess, time, shutil, argparse, tempfile
+import os, stat, sys, socket, subprocess, time, shutil, argparse, tempfile
 
 FW = {
     "x86_64": ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "BOOTX64.EFI"),
@@ -349,6 +351,10 @@ def main():
     cmd += ["-chardev", "file,id=ser0,path=%s,input-path=%s" % (serial, ser_fifo), "-serial", "chardev:ser0"]
     if a.net:
         cmd += ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
+        # N2: TLS exige entropia de hardware (politica). x86 "-cpu max" tem RDRAND;
+        # ARM64 cortex-a72 nao tem FEAT_RNG, entao a rede leva um virtio-rng.
+        if "virtio-rng" not in (a.extra or ""):
+            cmd += ["-device", "virtio-rng-pci"]
     else:
         cmd += ["-net", "none"]
     cmd += ["-no-reboot"]
@@ -362,7 +368,12 @@ def main():
         hmp = Hmp(mon)
         qmp = None
         t0 = time.time()
-        lines = _gira_read(a.script).splitlines() if a.script else ["wait 20", "shot final", "quit"]
+        # Modo ao vivo (tools/live/giralive.py): --script e um FIFO; os comandos chegam enquanto o QEMU roda.
+        # O_RDWR mantem o proprio processo como escritor, entao o FIFO nunca da EOF entre um comando e outro.
+        if a.script and stat.S_ISFIFO(os.stat(a.script).st_mode):
+            lines = os.fdopen(os.open(a.script, os.O_RDWR), "r")
+        else:
+            lines = _gira_read(a.script).splitlines() if a.script else ["wait 20", "shot final", "quit"]
         for ln in lines:
             ln = ln.strip()
             if not ln or ln.startswith("#"):
@@ -420,6 +431,18 @@ def main():
                 break
             if op == "wait":
                 time.sleep(float(arg))
+            elif op == "hmp":                       # linha crua do monitor, ex.: device_add usb-net,netdev=n1,id=hp1
+                hmp.cmd(arg)
+                time.sleep(0.3)
+            elif op == "roda":                      # roda do mouse: roda up|down [passos]
+                if qmp is None:
+                    qmp = Qmp(qmp_sock)
+                partes = arg.split()
+                bt = "wheel-up" if partes and partes[0] == "up" else "wheel-down"
+                for _ in range(int(partes[1]) if len(partes) > 1 else 1):
+                    qmp.cmd("input-send-event", {"events": [{"type": "btn", "data": {"down": True, "button": bt}}]})
+                    qmp.cmd("input-send-event", {"events": [{"type": "btn", "data": {"down": False, "button": bt}}]})
+                    time.sleep(0.08)
             elif op == "key":
                 hmp.cmd("sendkey " + arg)
                 time.sleep(0.12)

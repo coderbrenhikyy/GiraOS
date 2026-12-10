@@ -104,6 +104,7 @@ public:
         if (ev.key == Key::CHAR && (ev.cp | 0x20) == 'n') { input_focus_ = true; return true; }
         return false;
     }
+    void wheel(int32_t d) override { scroll_ = kstd::max_i32(0, scroll_ - d * 40); if (env_.desk) env_.desk->request_redraw(); }
     void click(int32_t ctrl, int32_t, int32_t) override {
         if (ctrl == 1000) { shift_month(-1); input_focus_ = false; }
         else if (ctrl == 1001) { shift_month(+1); input_focus_ = false; }
@@ -211,14 +212,19 @@ public:
         ui.button({inp.right() + ui.px(6), y, ui.px(28), ui.px(28)}, "+", Hit::APP, app_ctrl(WIN_CALENDAR, 1011), Ui::Btn::PRIMARY);
         y += ui.px(36);
         int shown = 0;
-        for (int i = 0; i < nevents_ && y + ui.px(28) < sd.bottom(); ++i) {
+        const int32_t list_top = y;
+        Rect saved_clip = g.clip();
+        g.set_clip(Rect{sd.x, list_top, sd.w, sd.bottom() - list_top}.intersect(saved_clip));   // a lista rola dentro da area
+        for (int i = 0; i < nevents_; ++i) {
             if (events_[i].y != year_ || events_[i].m != month_ || events_[i].d != d) continue;
-            Rect er = {sd.x + ui.px(16), y, sd.w - ui.px(32), ui.px(26)};
+            Rect er = {sd.x + ui.px(16), y - scroll_, sd.w - ui.px(32), ui.px(26)};
             g.fill_round(er, ui.px(6), t.card);
             g.text(er.x + ui.px(8), g.vcenter(er, ui.font(Type::caption)), events_[i].text, t.text, ui.font(Type::caption), er.w - ui.px(30));
             ui.icon_button({er.right() - ui.px(24), er.y + ui.px(2), ui.px(22), ui.px(22)}, gfont::ICON_CLOSE, Hit::APP, app_ctrl(WIN_CALENDAR, 1100 + i));
             y += ui.px(30); ++shown;
         }
+        g.set_clip(saved_clip);
+        scroll_ = kstd::clamp_i32(scroll_, 0, kstd::max_i32(0, (y - list_top) - (sd.bottom() - list_top)));
         if (!shown) g.text(sd.x + ui.px(16), y, "Sem lembretes para esta data.", t.text3, ui.font(Type::caption), sd.w - ui.px(32));
     }
 
@@ -288,6 +294,7 @@ private:
         out.release();
     }
     int32_t year_ = 0, month_ = 1, sel_ = 0;
+    int32_t scroll_ = 0;                                   // rolagem da lista de lembretes do dia
     Event   events_[MAX_EVENTS]{};
     int     nevents_ = 0;
     bool    ev_loaded_ = false, input_focus_ = false;

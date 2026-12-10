@@ -742,19 +742,22 @@ public:
     void render_welcome(Ui& ui, Rect m) {
         Compositor& g = *ui.g; const Theme& t = *ui.t;
         int32_t y = m.y;
+        // v4.5 a11y: janela baixa (ex.: 150% em 1920x1080) -> heroi compacto e sem textos de apoio,
+        // para o cartao do Gaspar nao invadir o rodape "Continuar" (auditoria de sobreposicao)
+        const bool tight = m.h < ui.px(366);
         // Heroi animado: tres aneis girando em torno do logotipo.
-        Rect hero{m.x, y, m.w, ui.px(118)};
+        Rect hero{m.x, y, m.w, ui.px(tight ? 64 : 118)};
         g.fill_round_vgradient(hero, ui.px(14), with_alpha(t.accent, 70), with_alpha(t.accent, 18));
         float ph = static_cast<float>(now_ms_ % 6000) / 6000.0f * 6.2831853f;
         float hx = static_cast<float>(hero.x + ui.px(64)), hy = static_cast<float>(hero.y + hero.h / 2);
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < (tight ? 0 : 3); ++k) {
             float a = ph * (k == 1 ? -1.3f : 1.0f) + static_cast<float>(k) * 2.1f;
             float rr = static_cast<float>(ui.px(30 + k * 6));
             g.fill_circle(hx + rr * static_cast<float>(kmath::cos(a)), hy + rr * static_cast<float>(kmath::sin(a)), static_cast<float>(ui.px(4 - k)), with_alpha(t.accent, 200 - k * 50));
         }
-        ui.logo(hero.x + ui.px(40), hero.y + hero.h / 2 - ui.px(24), ui.px(48));
-        g.text(hero.x + ui.px(120), hero.y + ui.px(24), "Bem-vindo ao GiraOS Elite", t.text, ui.font(Type::title_lg), hero.w - ui.px(130));
-        g.text_wrapped({hero.x + ui.px(120), hero.y + ui.px(62), hero.w - ui.px(136), ui.px(48)},
+        ui.logo(hero.x + ui.px(tight ? 16 : 40), hero.y + hero.h / 2 - ui.px(tight ? 20 : 24), ui.px(tight ? 40 : 48));
+        g.text(hero.x + ui.px(tight ? 72 : 120), hero.y + ui.px(tight ? 18 : 24), "Bem-vindo ao GiraOS Elite", t.text, ui.font(Type::title_lg), hero.w - ui.px(tight ? 82 : 130));
+        if (!tight) g.text_wrapped({hero.x + ui.px(120), hero.y + ui.px(62), hero.w - ui.px(136), ui.px(48)},
                        "Instale sozinho ou ao lado do Windows. Nada é gravado antes da revisão final, com cópia de segurança automática.",
                        t.text2, ui.font(Type::body));
         y = hero.bottom() + ui.px(20);
@@ -771,16 +774,16 @@ public:
         static constexpr const char* BM[3] = {"Automático", "Nativo", "Compatível (UEFI)"};
         ui.segmented({m.x, y, ui.px(420), ui.px(34)}, BM, 3, opt_.boot_mode, Hit::APP, app_ctrl(WIN_INSTALLER, C_MODE_AUTO));
         y += ui.px(40);
-        g.text(m.x, y, opt_.boot_mode == 0 ? "Usa drivers nativos quando o hardware é reconhecido; caso contrário, usa o modo compatível."
+        if (!tight) g.text(m.x, y, opt_.boot_mode == 0 ? "Usa drivers nativos quando o hardware é reconhecido; caso contrário, usa o modo compatível."
                      : opt_.boot_mode == 1 ? "Usa drivers próprios de disco e entrada para máximo desempenho."
                                             : "Usa teclado, vídeo e disco do firmware: opção mais compatível.",
                t.text3, ui.font(Type::caption), m.w);
-        y += ui.px(30);
+        if (!tight) y += ui.px(30);
         Rect gc{m.x, y, m.w, ui.px(62)};
         ui.card(gc);
         g.text(gc.x + ui.px(16), gc.y + ui.px(12), "Gaspar, o ganso travesso", t.text, ui.font(Type::body_bold), gc.w - ui.px(90));
         g.text(gc.x + ui.px(16), gc.y + ui.px(34), "Rouba botões, traz bilhetes e comenta sua senha. Dorme durante a gravação.", t.text2, ui.font(Type::caption), gc.w - ui.px(90));
-        ui.toggle({gc.right() - ui.px(62), gc.y + ui.px(19), ui.px(44), ui.px(24)}, goose_on_, Hit::APP, app_ctrl(WIN_INSTALLER, C_GOOSE_TOGGLE));
+        ui.toggle({gc.right() - ui.px(62), gc.y + ui.px(19), ui.px(44), ui.px(24)}, goose_on_, Hit::APP, app_ctrl(WIN_INSTALLER, C_GOOSE_TOGGLE), "Gaspar, o ganso travesso");
     }
 
     void render_region(Ui& ui, Rect m) {
@@ -1067,12 +1070,12 @@ public:
         y += ui.px(4);
         Rect r2{m.x, y, m.w, ui.px(28)};
         g.text(r2.x, r2.y + ui.px(5), "Verificar integridade dos arquivos após gravar", t.text, ui.font(Type::body), r2.w - ui.px(60));
-        ui.toggle({r2.right() - ui.px(48), r2.y + ui.px(2), ui.px(44), ui.px(24)}, opt_.verify_sha256, Hit::APP, app_ctrl(WIN_INSTALLER, C_VERIFY_SHA));
+        ui.toggle({r2.right() - ui.px(48), r2.y + ui.px(2), ui.px(44), ui.px(24)}, opt_.verify_sha256, Hit::APP, app_ctrl(WIN_INSTALLER, C_VERIFY_SHA), "Verificar integridade após gravar");
         y += ui.px(32);
         if (mode_ == Mode::ERASE) {
             Rect r1{m.x, y, m.w, ui.px(28)};
             g.text(r1.x, r1.y + ui.px(5), "Copiar arquivos iniciais para o novo sistema", t.text, ui.font(Type::body), r1.w - ui.px(60));
-            ui.toggle({r1.right() - ui.px(48), r1.y + ui.px(2), ui.px(44), ui.px(24)}, opt_.copy_user_files, Hit::APP, app_ctrl(WIN_INSTALLER, C_COPY_USER));
+            ui.toggle({r1.right() - ui.px(48), r1.y + ui.px(2), ui.px(44), ui.px(24)}, opt_.copy_user_files, Hit::APP, app_ctrl(WIN_INSTALLER, C_COPY_USER), "Copiar arquivos iniciais");
             y += ui.px(34);
             Rect cf{m.x, y, m.w, ui.px(36)};
             ui.hot(cf, Hit::APP, app_ctrl(WIN_INSTALLER, C_CONFIRM));
@@ -1267,9 +1270,14 @@ public:
             goose_.render(g, t, pct_, ui.font(Type::caption), ui.font(Type::body));
             if (!busy()) {
                 int32_t s = ui.px(30);
+                // v4.5 a11y: mascote flutuante por cima do layout (de proposito) — nomeado e fora da auditoria de sobreposicao
+                ui.next_label = "Gaspar, o ganso"; ui.next_state = HSTATE_FLOATING;
                 ui.hot({static_cast<int32_t>(goose_.x) - s, static_cast<int32_t>(goose_.y) - 2 * s, 2 * s, 2 * s}, Hit::APP, app_ctrl(WIN_INSTALLER, C_GOOSE));
                 for (int i = 0; i < Companion::MAX_NOTES; ++i)
-                    if (goose_.notes[i].on) ui.hot(goose_.note_close(i, pct_), Hit::APP, app_ctrl(WIN_INSTALLER, C_NOTE_CLOSE + i));
+                    if (goose_.notes[i].on) {
+                        ui.next_label = "Fechar bilhete do Gaspar"; ui.next_state = HSTATE_FLOATING;
+                        ui.hot(goose_.note_close(i, pct_), Hit::APP, app_ctrl(WIN_INSTALLER, C_NOTE_CLOSE + i));
+                    }
             }
             g.set_clip(saved);
         }

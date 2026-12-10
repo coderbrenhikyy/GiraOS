@@ -521,12 +521,9 @@ uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
 uint64_t on_el0_svc0(PerCpu& pc, Frame* f) {
     const uint32_t nr = (f->x[8] > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(f->x[8]);
     f->spsr = el0_arm64::sanitize_spsr_el0(f->spsr);
-    // [P0-2 seg] O ERET volta para o ELR — que aponta para o proprio
-    // `svc`. Avanca UMA instrucao AArch64 (4 bytes) ANTES de qualquer
-    // retorno/resched: sem isso o WRITE entra em loop infinito e o EXIT
-    // nunca e alcancado. So chega aqui EC 0x15 (on_sync filtra); faltas
-    // (Data Abort, BRK) passam por on_sync e NAO avancam.
-    f->elr += 4u;
+    // [N2-ELR] Sem avanco do ELR: no SVC64 o ELR_EL1 ja aponta para a
+    // instrucao seguinte ao `svc` (o antigo `f->elr += 4` pulava o
+    // `mov x8, #1` do payload e o EXIT nunca era alcancado no QEMU).
     // [P-RING3-1 Passo 3] Um so dispatcher: quando ha um processo de usuario
     // corrente (o primeiro processo do lancador), o SVC #0 de EL0 vai para a
     // ProcessTable — WRITE espelha via callback, EXIT termina de verdade e
@@ -543,6 +540,11 @@ uint64_t on_el0_svc0(PerCpu& pc, Frame* f) {
         const int64_t ret = ring3::dispatch_el0_svc(ring3::first_pid(), tf, &exited);
         f->x[0] = tf.x[0];
         if (exited) {
+            // [N2-DEPTH] gira_arm_dispatch fez ++pc.depth na entrada deste SVC e
+            // o restore e [[noreturn]] (pula o --pc.depth do epilogo). Sem isto
+            // a CPU ficava com depth=1 para sempre e a PROXIMA falha isolavel
+            // nela (ex.: `falha ud`) virava "excecao dentro do tratador" -> panico.
+            --pc.depth;
             ring3::gira_ring3_restore_launcher();
         }
         // YIELD via tabela nao reagenda sozinho: reproduz o comportamento
@@ -905,6 +907,19 @@ bool a64_geometry() {
     return true;
 }
 
+// [N2-RT-CODE] Paridade com o x86_64 [GIRA-31]: EfiRuntimeServicesCode (tipo 5)
+// fica RX em EL1 (AP somente leitura, sem PXN, UXN). Sem isto o W^X padrao
+// (PXN em toda a RAM) fazia o SetVariable/ResetSystem do firmware gerar
+// Prefetch Abort de permissao (ESR 0x8600000F) -> panico no comando `salvar`.
+bool a64_runtime_code_rx(const BootInfo& bi) {
+    for (uint32_t i = 0; i < bi.region_count; ++i) {
+        const MemoryRegion& r = bi.regions[i];
+        if (r.efi_type != 5 || r.pages == 0) continue;
+        if (!a64_set_range(r.base, r.base + r.pages * A64_PAGE, A64_AP_RO | A64_UXN, A64_PXN)) return false;
+    }
+    return true;
+}
+
 bool build_arm64_early(const BootInfo& bi) {
     g_a64_bi = &bi;
     if (bi.fb.base_addr && bi.fb.size_bytes) {
@@ -914,6 +929,17 @@ bool build_arm64_early(const BootInfo& bi) {
     }
     if (!a64_geometry()) return false;
     if (!a64_build_identity(g_a64_pool_early)) { kstd::strcpy_safe(g_a64_note, "pool de tabelas cedo esgotado", sizeof(g_a64_note)); return false; }
+    // [N2-ARM64] O mapa cedo poe PXN em toda a RAM (W^X padrao de a64_leaf_attrs),
+    // inclusive na propria imagem do kernel: ao ativar, a primeira busca de
+    // instrucao fora do TLB virava Prefetch Abort (ESR 0x8600000E) em laco no
+    // VBAR+0x200, sem nenhuma mensagem na serial. A imagem fica executavel ate
+    // build_arm64_page_tables aplicar o W^X fino por secao PE.
+    if (g_img_base && g_img_size >= A64_PAGE &&
+        !a64_set_range(g_img_base, g_img_base + g_img_size, 0, A64_PXN)) {
+        kstd::strcpy_safe(g_a64_note, "imagem do kernel fora do mapa cedo", sizeof(g_a64_note));
+        return false;
+    }
+    if (!a64_runtime_code_rx(bi)) { kstd::strcpy_safe(g_a64_note, "runtime UEFI fora do mapa cedo", sizeof(g_a64_note)); return false; }
     a64_activate();
     g_a64_early = true;
     return true;
@@ -954,6 +980,7 @@ bool build_arm64_page_tables(const BootInfo& bi) {
             }
         }
     }
+    if (!a64_runtime_code_rx(bi)) return false;                          // [N2-RT-CODE] SetVariable/ResetSystem
     if (!a64_set_range(0, A64_PAGE, 0, 0, true)) return false;            // pagina 0: ponteiro nulo = Data Abort
     for (int s = 0; s < NUM_SLOTS; ++s) {                                 // guardas na base de cada pilha
         uint64_t guard = reinterpret_cast<uint64_t>(g_slots) + static_cast<uint64_t>(s) * SLOT_BYTES;
@@ -1031,6 +1058,66 @@ void start_aps(const acpi::GicInfo& gi) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// [N2-EL0] Espelho das paginas do primeiro processo no TTBR0 DO KERNEL.
+// O kernel ARM64 roda em mapa identidade no TTBR0 (nao ha TTBR1). Entrar em
+// EL0 com o TTBR0 do VmmSpace do processo tirava o kernel do mapa: o
+// primeiro IRQ/SVC dava Prefetch Abort de traducao (ESR 0x86000006) em laco
+// no VBAR+0x200. Mesmo desenho B' do x86_64: raiz unica do kernel + paginas
+// do usuario espelhadas com AP[1]=1 (EL0), sempre PXN (EL1 nunca executa
+// pagina de usuario) e UXN quando a pagina nao e executavel.
+namespace {
+ring3_x86::Ring3MirrorSlots g_el0_mirror_slots{};
+constexpr uint64_t A64_AP_EL0 = (1ULL << 6);
+constexpr uint64_t A64_NG     = (1ULL << 11);
+
+uint64_t* a64_leaf_4k(uint64_t va) {
+    if (!g_a64_own_mmu || va >= g_a64_va_limit) return nullptr;
+    uint64_t* l3 = a64_split_to_l3(va);
+    if (!l3) return nullptr;
+    return &l3[(va >> 12) & 0x1FFu];
+}
+
+void a64_flush_va(uint64_t va) {
+    asm volatile("dsb ishst\n\ttlbi vaae1is, %0\n\tdsb ish\n\tisb" :: "r"(va >> 12) : "memory");
+}
+} // namespace
+
+extern "C" bool gira_ring3_kernel_root_ready() { return g_a64_own_mmu && g_a64_root != nullptr; }
+extern "C" uint64_t gira_ring3_kernel_cr3() { return reinterpret_cast<uint64_t>(g_a64_root); }
+
+extern "C" bool gira_ring3_mirror_page(uint64_t va, uint64_t paddr, uint32_t perms) {
+    if ((va & (A64_PAGE - 1)) != 0ULL || (paddr & (A64_PAGE - 1)) != 0ULL) return false;
+    if (g_img_base != 0ULL && va + A64_PAGE > g_img_base && va < g_img_base + g_img_size) return false;
+    if ((perms & vmm::PERM_WRITE) != 0u && (perms & vmm::PERM_EXEC) != 0u) return false;   // W^X
+    uint64_t* leaf = a64_leaf_4k(va);
+    if (leaf == nullptr) return false;
+    const uint64_t cur = *leaf;
+    if ((cur & 1u) != 0ULL && (cur & A64_ADDR_MASK) != va) return false;   // nao-identidade: nao tocar
+    if (!g_el0_mirror_slots.save(va, cur)) return false;
+    uint64_t e = (paddr & A64_ADDR_MASK) | g_attr_norm | A64_AP_EL0 | A64_PXN | A64_NG | A64_DESC_PAGE;
+    if ((perms & vmm::PERM_WRITE) == 0u) e |= A64_AP_RO;
+    if ((perms & vmm::PERM_EXEC) == 0u) e |= A64_UXN;
+    clean_to_poc(reinterpret_cast<void*>(paddr), A64_PAGE);
+    *leaf = e;
+    clean_to_poc(leaf, sizeof(*leaf));
+    a64_flush_va(va);
+    if ((perms & vmm::PERM_EXEC) != 0u) asm volatile("ic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+    return true;
+}
+
+extern "C" bool gira_ring3_unmirror_page(uint64_t va) {
+    if ((va & (A64_PAGE - 1)) != 0ULL) return false;
+    uint64_t* leaf = a64_leaf_4k(va);
+    if (leaf == nullptr) return false;
+    uint64_t saved = 0;
+    if (!g_el0_mirror_slots.restore(va, &saved)) return false;
+    *leaf = saved;
+    clean_to_poc(leaf, sizeof(*leaf));
+    a64_flush_va(va);
+    return true;
+}
 
 extern "C" uint64_t gira_arm_dispatch(Frame* f) {
     PerCpu& pc = this_pc();

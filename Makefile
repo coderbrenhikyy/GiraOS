@@ -277,7 +277,13 @@ $(BUILD)/fase2_dedup_test: tests/fase2_dedup_test.cpp arch/host/hal_host.cpp | $
 test-fase2-dedup: $(BUILD)/fase2_dedup_test
 	./$(BUILD)/fase2_dedup_test
 
-verify-fase2: test-fase2-abi test-fase2-arch01 test-fase2-arch02 test-fase2-p1a test-fase2-p1b test-fase2-dedup
+test-win-setup: $(BUILD)/windows_setup_host_test
+	./$(BUILD)/windows_setup_host_test
+
+$(BUILD)/windows_setup_host_test: tests/windows_setup_host_test.cpp tools/windows_setup/analise.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/windows_setup_host_test.cpp -o $@
+
+verify-fase2: test-fase2-abi test-fase2-arch01 test-fase2-arch02 test-fase2-p1a test-fase2-p1b test-fase2-dedup test-win-setup
 	@echo "=== GiraOS v4.5.0-fase2 VERIFY-FASE2 GATE PASSED (0 FAIL) ==="
 
 # === GiraLink L1: agente plug-and-play (passos 0-11 + A/B) ===
@@ -405,5 +411,84 @@ test-ring3-smoke: $(BUILD)/ring3_smoke_gate
 verify-ring3-smoke: test-ring3-smoke verify-fase2 test-fase1-ring3 test-fase1-process test-fase1-e2e
 	@echo "=== GiraOS v4.5.0-ring3 VERIFY-RING3-SMOKE GATE PASSED (0 FAIL) ==="
 
+# ---- Wi-Fi/Bluetooth (N3): WPA3-SAE (H2E, P-256), AES-CMAC e os suites de radio/BT/UI.
+# Vetores SAE gerados por tests/wpa3_sae_gen.py (Python independente do C++).
+$(BUILD)/wpa3_sae_test: tests/wpa3_sae_test.cpp tests/wpa3_sae_vectors.hpp net/wpa3_sae.hpp kernel/crypto/ecc.hpp kernel/crypto/cmac.hpp kernel/crypto/prf_sha256.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+$(BUILD)/wifi_bt_%_tests: tests/wifi_bt_%_tests.hpp tests/fake_ap.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. -x c++ $< -o $@
+
+.PHONY: test-wpa3 test-wifi-bt wpa3-vectors-check
+test-wpa3: $(BUILD)/wpa3_sae_test
+	./$(BUILD)/wpa3_sae_test
+
+# SAE do GiraOS contra o sae.c ORIGINAL do hostap (precisa de rede + libssl-dev; fora do gate padrao).
+.PHONY: test-sae-interop
+test-sae-interop:
+	bash tests/interop/run.sh
+
+# Regenera os vetores e confere que o arquivo versionado esta em dia.
+wpa3-vectors-check:
+	python3 -I tests/wpa3_sae_gen.py | cmp - tests/wpa3_sae_vectors.hpp && echo "vetores SAE: em dia"
+
+# Enrollee WPS (PIN e PBC): primitivas contra vetores Python e fluxos contra Registrar
+# simulado. Nao valida interoperabilidade com AP real (pendente de hardware).
+$(BUILD)/wps_test: tests/wps_test.cpp net/wps.hpp kernel/crypto/aes.hpp kernel/crypto/sha2.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ASAN) -I. $< -o $@
+
+test-wps: $(BUILD)/wps_test
+	./$(BUILD)/wps_test
+
+# Carregador de firmware do AR3012 (ath3k) contra aparelho simulado. Hardware real: pendente.
+$(BUILD)/ath3k_fw_test: tests/ath3k_fw_test.cpp net/ath3k_fw.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/ath3k_fw_test.cpp -o $@
+
+$(BUILD)/xhci_ar3012_test: tests/xhci_ar3012_test.cpp arch/xhci_ar3012.hpp arch/xhci.hpp arch/btusb.hpp net/ath3k_fw.hpp net/fw_verify.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/xhci_ar3012_test.cpp -o $@
+
+$(BUILD)/qca9565_radio_test: tests/qca9565_radio_test.cpp arch/qca9565/radio.hpp arch/qca9565/phy.hpp arch/qca9565/ini.hpp arch/qca9565/ar9565_initvals.hpp arch/qca9565/eeprom.hpp arch/qca9565/initvals.hpp arch/qca9565/regs.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/qca9565_radio_test.cpp -o $@
+
+# Tabelas reais do AR9565 (ath9k, ISC): o header versionado tem que bater com third_party/ath9k/.
+ar9565-initvals-check:
+	python3 -I tools/gen_ar9565_initvals.py 2>/dev/null | cmp - arch/qca9565/ar9565_initvals.hpp && echo "initvals AR9565: em dia"
+
+$(BUILD)/bt_native_test: tests/bt_native_test.cpp arch/bt_native.hpp arch/xhci_ar3012.hpp net/bt_ar3012_stack.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/bt_native_test.cpp -o $@
+
+# Cliente do Claude para o GiraOS (nucleo da API + laco do agente), com transporte e ferramentas falsos.
+$(BUILD)/claude_api_test: tests/claude_api_test.cpp net/claude_api.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/claude_api_test.cpp -o $@
+$(BUILD)/claude_agent_test: tests/claude_agent_test.cpp net/claude_agent.hpp net/claude_api.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/claude_agent_test.cpp -o $@
+$(BUILD)/claude_tools_test: tests/claude_tools_test.cpp ui/apps/claude_tools.hpp net/claude_agent.hpp | $(BUILD)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -MMD -MP -fsanitize=address,undefined -fno-sanitize-recover=undefined -I. tests/claude_tools_test.cpp -o $@
+.PHONY: test-claude
+test-claude: $(BUILD)/claude_api_test $(BUILD)/claude_agent_test $(BUILD)/claude_tools_test
+	./$(BUILD)/claude_tools_test
+	./$(BUILD)/claude_api_test
+	./$(BUILD)/claude_agent_test
+
+test-dell5558-hw-sim: ar9565-initvals-check $(BUILD)/bt_native_test $(BUILD)/ath3k_fw_test $(BUILD)/xhci_ar3012_test $(BUILD)/qca9565_radio_test
+	./$(BUILD)/ath3k_fw_test
+	./$(BUILD)/xhci_ar3012_test
+	./$(BUILD)/qca9565_radio_test
+	./$(BUILD)/bt_native_test
+
+# wifi_bt_dedicated_ui_tests: logica pura das telas dedicadas (ui/net_pages.hpp). Os fluxos de tela
+# rodam no simulador: giraos_sim a11y <dir> <w> <h> (secao 8 de tests/a11y_tests.hpp).
+test-wifi-bt: $(BUILD)/wifi_bt_radio_tests $(BUILD)/wifi_bt_bt_tests $(BUILD)/wifi_bt_saved_ui_tests $(BUILD)/wifi_bt_dedicated_ui_tests $(BUILD)/wps_test $(BUILD)/ath3k_fw_test
+	./$(BUILD)/wifi_bt_radio_tests
+	./$(BUILD)/wifi_bt_bt_tests
+	./$(BUILD)/wifi_bt_saved_ui_tests
+	./$(BUILD)/wifi_bt_dedicated_ui_tests
+	./$(BUILD)/wps_test
+	./$(BUILD)/ath3k_fw_test
+
 verify-fase1: verify-r3 verify-fase2 test-fase1-pmm-pf test-fase1-vmm test-fase1-process test-fase1-ring3 test-fase1-e2e
 	@echo "=== GiraOS v4.5.0-fase1 VERIFY-FASE1 GATE PASSED (0 FAIL) ==="
+
+# v4.7.1: Teste da Caixa-Preta / Flight Recorder automatico + persistencia Windows
+test-flight-log: tests/flight_log_test.cpp kernel/flight_log.hpp kernel/flight_persist.hpp kernel/diaglog.hpp ui/ui_trace.hpp
+	g++ -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fsanitize=address,undefined -I. tests/flight_log_test.cpp -o /tmp/flight_log_test && /tmp/flight_log_test
