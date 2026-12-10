@@ -11,9 +11,11 @@ class MensagensApp final : public App {
 public:
     enum Ctrl : int32_t { C_CONV = 100, C_NOVA = 1, C_PARA = 2, C_TEXTO = 3, C_ENVIAR = 4, C_APAGAR = 5 };
 
-    void abrir_com(const char* num) { char e[24]; if (!operadoras::normaliza_e164(num, telefonia::central().modem().ddd(), e, sizeof(e))) kstd::strcpy_safe(e, num, sizeof(e)); kstd::strcpy_safe(peer_, e, sizeof(peer_)); nova_ = false; texto_.focus = true; }
+    void abrir_com(const char* num) { char e[24]; if (!operadoras::normaliza_e164(num, telefonia::central().modem().ddd(), e, sizeof(e))) kstd::strcpy_safe(e, num, sizeof(e)); kstd::strcpy_safe(peer_, e, sizeof(peer_)); nova_ = false; thread_scroll_ = 0; texto_.focus = true; }
     bool animating() const override { return peer_[0] && telefonia::central().digitando_agora(peer_); }
     void tick(uint64_t now) override { now_ = now; if (peer_[0] && telefonia::central().nao_lidas(peer_)) { telefonia::central().marcar_lidas(peer_); redraw(); } }
+    // A roda move a lista e a conversa; a conversa e ancorada embaixo, por isso o sinal e invertido.
+    void wheel(int32_t d) override { list_scroll_ = kstd::max_i32(0, list_scroll_ - d * 40); thread_scroll_ = kstd::max_i32(0, thread_scroll_ + d * 40); redraw(); }
 
     bool key(const InputEvent& ev) override {
         if (nova_ && para_.focus) { int r = para_.key(ev); if (r == 2 && para_.len) { abrir_com(para_.buf); para_.clear(); } if (r) { redraw(); return true; } }
@@ -28,7 +30,7 @@ public:
     }
     void click(int32_t c, int32_t, int32_t) override {
         para_.focus = texto_.focus = false;
-        if (c >= C_CONV && c < C_CONV + 64 && c - C_CONV < nconv_) { kstd::strcpy_safe(peer_, telefonia::central().msgs()[static_cast<size_t>(conv_[c - C_CONV])].peer, sizeof(peer_)); nova_ = false; texto_.focus = true; }
+        if (c >= C_CONV && c < C_CONV + 64 && c - C_CONV < nconv_) { kstd::strcpy_safe(peer_, telefonia::central().msgs()[static_cast<size_t>(conv_[c - C_CONV])].peer, sizeof(peer_)); nova_ = false; thread_scroll_ = 0; texto_.focus = true; }
         else if (c == C_NOVA) { nova_ = true; peer_[0] = 0; para_.focus = true; }
         else if (c == C_PARA) para_.focus = true;
         else if (c == C_TEXTO) texto_.focus = true;
@@ -68,8 +70,12 @@ private:
         g.text(r.x + ui.px(16), r.y + ui.px(14), "Mensagens", t.text, ui.font(Type::title));
         ui.icon_button({r.right() - ui.px(44), r.y + ui.px(10), ui.px(32), ui.px(32)}, gfont::ICON_PLUS, Hit::APP, app_ctrl(WIN_MENSAGENS, C_NOVA));
         nconv_ = ce.conversas(conv_, 64);
-        int32_t y = r.y + ui.px(52);
-        for (int i = 0; i < nconv_ && y < r.bottom() - ui.px(60); ++i) {
+        // rolagem: clamp antes de desenhar; clip entre o titulo e o rodape
+        const int32_t ltop = r.y + ui.px(52), lbot = r.bottom() - ui.px(60), lpitch = ui.px(56) + ui.px(2);
+        list_scroll_ = kstd::clamp_i32(list_scroll_, 0, kstd::max_i32(0, nconv_ * lpitch - (lbot - ltop)));
+        g.set_clip({r.x, ltop, r.w, lbot - ltop});
+        int32_t y = ltop - list_scroll_;
+        for (int i = 0; i < nconv_ && y < lbot; ++i) {
             const telefonia::Msg& m = ce.msgs()[static_cast<size_t>(conv_[i])];
             Rect row{r.x + ui.px(6), y, r.w - ui.px(12), ui.px(56)};
             ui.row_bg(row, contatos::same_phone(m.peer, peer_), ui.hot(row, Hit::APP, app_ctrl(WIN_MENSAGENS, C_CONV + i)));
@@ -81,6 +87,7 @@ private:
             if (nl) g.fill_circle(static_cast<float>(row.right() - ui.px(16)), static_cast<float>(row.y + ui.px(36)), static_cast<float>(ui.px(5)), t.accent);
             y += row.h + ui.px(2);
         }
+        g.reset_clip();
         if (!nconv_) g.text_center({r.x, y + ui.px(20), r.w, ui.px(18)}, "Nenhuma conversa", t.text3, ui.font(Type::body));
         // pares GiraLink online
         const telefonia::Par* ps[8]; int np = ce.pares(ps, 8);
@@ -136,7 +143,9 @@ private:
         // baloes (de baixo para cima)
         Rect area{r.x, hd.bottom(), r.w, cp.y - hd.bottom() - ui.px(20)};
         g.set_clip(area);
-        int32_t y = area.bottom() - ui.px(6);
+        // rolagem: thread_scroll_ = px acima do ultimo balao; limite = altura medida no quadro anterior
+        thread_scroll_ = kstd::clamp_i32(thread_scroll_, 0, kstd::max_i32(0, thread_h_ - (area.h - ui.px(6))));
+        int32_t y = area.bottom() - ui.px(6) + thread_scroll_;
         if (ce.digitando_agora(peer_)) {
             Rect bb{area.x + ui.px(20), y - ui.px(30), ui.px(64), ui.px(30)};
             g.fill_round(bb, ui.px(15), t.card);
@@ -146,7 +155,8 @@ private:
         Font f = ui.font(Type::body);
         int32_t maxw = area.w * 68 / 100;
         const kvec<telefonia::Msg>& M = ce.msgs();
-        for (size_t i = M.size; i-- > 0 && y > area.y;) {
+        // shortcut: layout de toda a conversa a cada quadro (para medir a altura); upgrade: cachear a altura por balao se as conversas crescerem muito
+        for (size_t i = M.size; i-- > 0;) {
             const telefonia::Msg& m = M[i];
             if (!contatos::same_phone(m.peer, peer_)) continue;
             // quebra simples em linhas pela largura
@@ -184,6 +194,7 @@ private:
             g.text_right(bb.right() - ui.px(12), bb.bottom() - ui.px(18), st, m.saida ? rgba(255, 255, 255, 200) : t.text3, ui.font(Type::caption));
             y -= ui.px(8);
         }
+        thread_h_ = area.bottom() - ui.px(6) + thread_scroll_ - y - ui.px(8);   // altura da conversa, sem a rolagem
         g.reset_clip();
     }
 
@@ -193,4 +204,5 @@ private:
     LineEdit<480> texto_{};
     int conv_[64]{}; int nconv_ = 0;
     uint64_t now_ = 0;
+    int32_t list_scroll_ = 0, thread_scroll_ = 0, thread_h_ = 0;   // rolagem em px; thread_h_ = altura da conversa no ultimo quadro
 };

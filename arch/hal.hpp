@@ -76,6 +76,7 @@ const char* cpu_features();                      // extensoes detectadas (SSE4.2
 // v1.9: dispositivos USB enumerados pelo xHCI nativo (um registro por interface).
 // No modo firmware, o inventario vem do carregador (BootInfo::usb_fw).
 int         usb_devices(UsbDevRecord* out, int cap);
+void*       usb_bus();   // v4.7: xhci::Bus* do boot nativo (Bluetooth AR3012), ou nullptr sem xHCI
 } // namespace hal
 
 // v1.2: rede. A placa e descoberta no init da HAL (somente no modo nativo:

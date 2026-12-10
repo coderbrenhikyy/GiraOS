@@ -324,6 +324,11 @@ namespace {
 //   - Salva os registradores de usuario que a chamada C pode destruir e
 //     chama gira_syscall_dispatch(nr=rax, a0=rdi, a1=rsi, a2=rdx), que
 //     devolve {ret: rax, exited: rdx}.
+//   - [N2-ABI] O alvo UEFI e x86_64-unknown-windows (ABI Microsoft x64:
+//     args em rcx/rdx/r8/r9, struct de 16 B devolvida por ponteiro oculto).
+//     Este tratador fala SysV; por isso gira_syscall_dispatch e as duas
+//     funcoes [[noreturn]] abaixo sao declaradas GIRA_SYSV_ABI
+//     (__attribute__((sysv_abi))) em kernel/ring3_launch.hpp.
 //   - exited == 0: restaura tudo e SYSRET (ret em rax).
 //   - exited != 0: NAO retoma o processo; chama gira_ring3_restore_launcher
 //     ([[noreturn]], restaura o contexto da thread lancadora).
@@ -388,15 +393,18 @@ gira_syscall_entry:
     popq %r12
     popq %rbp
     popq %rbx
-    movq g_ring3_user_rsp(%rip), %rsp
-    swapgs
+    # [N2-ABI] Validacao de RCX/R11 AINDA na pilha de syscall do kernel e
+    # com o GS do kernel: se RCX for invalido, gira_ring3_kill_bad_sysret
+    # roda em Ring 0 sobre pilha confiavel (a versao anterior trocava para
+    # a pilha do usuario e fazia swapgs ANTES do teste, e o C de Ring 0
+    # rodava sobre RSP controlado pelo usuario com o GS do usuario).
     # RCX (RIP de retorno) tem que ser canonico de usuario (CVE-2012-0217).
     pushq %rax
     movq %rcx, %rax
     shrq $47, %rax
     testq %rax, %rax
-    jnz 2f
     popq %rax
+    jnz 2f
     # R11 (RFLAGS de retorno) sem TF/VM/AC/RF/NT/IOPL/reservados, com IF=1.
     # Mascara 0x208EFF = bits mantidos por sanitize_sysret_rflags()
     # (arch/x86_64/ring3_x86.hpp): condicao + DF + bit 21; o `orq` forca
@@ -405,6 +413,8 @@ gira_syscall_entry:
     andq $0x208EFF, %r11
     orq $0x202, %r11
     popq %rax
+    movq g_ring3_user_rsp(%rip), %rsp
+    swapgs
     sysretq
 2:
     call gira_ring3_kill_bad_sysret
@@ -412,6 +422,62 @@ gira_syscall_entry:
 1:
     call gira_ring3_restore_launcher
     ud2
+)");
+
+// [N2-CTX] save/restore do contexto da thread lancadora (setjmp/longjmp
+// minimo) como funcoes asm de verdade, na ABI SysV (ctx em rdi). A versao
+// anterior era asm inline dentro de uma funcao C++ sem declarar os
+// registradores que destruia (rax/r10/r11): o compilador podia escolher um
+// deles para o ponteiro do contexto e o restore lia lixo — no QEMU o
+// lancador voltava com RSP=0 (#PF em 0xFFFFFFFFFFFFFFF8 -> #DF). Agora:
+//   - gira_ring3_ctx_save e returns_twice (o chamador nao confia em
+//     registradores atravessando a chamada) e sysv_abi (o chamador, ABI
+//     Microsoft, preserva sozinho rdi/rsi/xmm6-15, que na SysV sao
+//     volateis);
+//   - offsets = LauncherContext (static_assert em kernel/ring3_launch.hpp).
+asm(R"(
+    .text
+    .balign 16
+    .globl gira_ring3_ctx_save
+gira_ring3_ctx_save:
+    endbr64
+    movq %rbx, 0(%rdi)
+    movq %rbp, 8(%rdi)
+    movq %r12, 16(%rdi)
+    movq %r13, 24(%rdi)
+    movq %r14, 32(%rdi)
+    movq %r15, 40(%rdi)
+    leaq 8(%rsp), %rax
+    movq %rax, 48(%rdi)
+    movq (%rsp), %rax
+    movq %rax, 56(%rdi)
+    movq %cr3, %rax
+    movq %rax, 64(%rdi)
+    pushfq
+    popq %rax
+    movq %rax, 72(%rdi)
+    xorl %eax, %eax
+    ret
+
+    .balign 16
+    .globl gira_ring3_ctx_restore
+gira_ring3_ctx_restore:
+    endbr64
+    cli
+    movq 64(%rdi), %rax
+    movq %rax, %cr3
+    movq 0(%rdi), %rbx
+    movq 8(%rdi), %rbp
+    movq 16(%rdi), %r12
+    movq 24(%rdi), %r13
+    movq 32(%rdi), %r14
+    movq 40(%rdi), %r15
+    movq 48(%rdi), %rsp
+    movq 56(%rdi), %r11
+    pushq 72(%rdi)
+    popfq
+    movl $1, %eax
+    jmp *%r11
 )");
 #endif // defined(GIRAOS_BARE_METAL)
 
@@ -839,6 +905,22 @@ inline void invlpg(uint64_t va) { asm volatile("invlpg (%0)" :: "r"(va) : "memor
 // uma estrutura do kernel fora da imagem (heap, arena do PMM) nao e
 // detectavel por estes guardas; as 6 VAs do processo minimo sao fixas e
 // baixas (0x400000/0x401000/0x7FFEC000+) e o CI/QEMU e a prova real.
+// Liga U/S (e desliga NX) nas entradas de tabela do caminho ate a folha
+// 4 KiB de `va` (leaf_4k ja quebrou as paginas grandes). Nao toca folhas.
+bool ring3_path_user(uint64_t va) {
+    uint64_t* pml4 = reinterpret_cast<uint64_t*>(g_pml4);
+    uint64_t& e4 = pml4[(va >> 39) & 511];
+    if (!(e4 & PT_P) || (e4 & PT_PS)) return false;
+    e4 = (e4 | PT_US) & ~PT_NX;
+    uint64_t& e3 = reinterpret_cast<uint64_t*>(e4 & ADDR_MASK)[(va >> 30) & 511];
+    if (!(e3 & PT_P) || (e3 & PT_PS)) return false;
+    e3 = (e3 | PT_US) & ~PT_NX;
+    uint64_t& e2 = reinterpret_cast<uint64_t*>(e3 & ADDR_MASK)[(va >> 21) & 511];
+    if (!(e2 & PT_P) || (e2 & PT_PS)) return false;
+    e2 = (e2 | PT_US) & ~PT_NX;
+    return true;
+}
+
 extern "C" bool gira_ring3_kernel_root_ready() { return g_pml4 != 0; }
 extern "C" uint64_t gira_ring3_kernel_cr3() { return g_pml4 ? g_pml4 : rd_cr3(); }
 
@@ -862,6 +944,13 @@ extern "C" bool gira_ring3_mirror_page(uint64_t va, uint64_t paddr, uint32_t per
     // folha 4 KiB identidade). Sem slot livre, falha fechada — o leaf
     // nao e tocado e o lancador falha visivelmente, boot segue.
     if (!g_ring3_mirror_slots.save(va, cur)) return false;
+    // [N2-US] A CPU so permite acesso de Ring 3 se U/S=1 em TODOS os niveis
+    // (PML4E, PDPTE, PDE e PTE) e so executa se nenhum nivel tiver NX. O
+    // espelho antigo ligava U/S so na folha: no QEMU o primeiro fetch em
+    // 0x400000 dava #PF erro 0x15 (P|U|I). Ligar U/S nas entradas de
+    // tabela e seguro: o acesso efetivo e o AND dos niveis, e todas as
+    // outras folhas do mapa identidade continuam com U/S=0.
+    if (!ring3_path_user(va)) { uint64_t dummy = 0; static_cast<void>(g_ring3_mirror_slots.restore(va, &dummy)); return false; }
     uint64_t e = (paddr & ADDR_MASK) | PT_P | PT_US;
     if ((perms & vmm::PERM_WRITE) != 0u) e |= PT_RW;
     if ((perms & vmm::PERM_EXEC) == 0u) e |= PT_NX;
@@ -1271,9 +1360,45 @@ void hex(char* out, size_t n, const char* label, uint64_t v) {
 // de #DF/#MC (ist[0]). Se rsp[0] == ist[0], uma interrupcao vinda de Ring 3
 // cai na pilha de #DF e uma #DF aninhada nao tem pilha limpa: falha tripla.
 // ist[0] nunca e tocado aqui.
+// [N2-RSP0] Pilha kernel dedicada as transicoes Ring 3 -> Ring 0 da thread
+// lancadora (IRQ/excecao enquanto o primeiro processo roda). Sem ela,
+// rsp[0] = stack_hi da propria lancadora: a primeira IRQ vinda de Ring 3
+// empilhava o quadro no TOPO da pilha da lancadora, por cima dos quadros
+// vivos de launcher_thread_entry/gira_thread_start, e o caminho de volta
+// (restore_launcher_context) retomava sobre memoria corrompida (visto no
+// QEMU: #PF em RSP=0 -> #DF). As 16 KiB abaixo sao exclusivas: so a
+// thread g_ring3_kstack_tid as usa, e so enquanto esta em Ring 3.
+#if defined(GIRAOS_BARE_METAL)
+extern "C" {
+alignas(16) uint8_t g_ring3_kstack[16384]{};
+}
+#endif
+constinit uint32_t g_ring3_kstack_tid = 0;   // 0 = nenhuma thread em Ring 3
+
 void set_kernel_stack(PerCpu& pc, const kt::Thread* t) {
+#if defined(GIRAOS_BARE_METAL)
+    if (t && g_ring3_kstack_tid != 0 && t->id == g_ring3_kstack_tid) {
+        pc.tss.rsp[0] = reinterpret_cast<uint64_t>(g_ring3_kstack + sizeof(g_ring3_kstack));
+        return;
+    }
+#endif
     if (t && t->stack_hi) pc.tss.rsp[0] = t->stack_hi;
 }
+
+#if defined(GIRAOS_BARE_METAL)
+// Chamado pela thread lancadora (kernel/ring3_launch.hpp) imediatamente
+// antes do iretq (on=true, IF ainda ligado mas o efeito e imediato no
+// nucleo atual) e no caminho de volta (on=false).
+extern "C" void gira_ring3_use_user_kstack(bool on) {
+    uint64_t fl = 0;
+    asm volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    PerCpu& pc = this_pc();
+    kt::Thread* cur = kt::sys().cpu[pc.index].cur;
+    g_ring3_kstack_tid = (on && cur) ? cur->id : 0;
+    set_kernel_stack(pc, cur);
+    if (fl & 0x200) asm volatile("sti" ::: "memory");
+}
+#endif
 
 uint64_t resched(PerCpu& pc, Frame* f, kt::Why why) {
     kt::Thread* prev = kt::sys().cpu[pc.index].cur;

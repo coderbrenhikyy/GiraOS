@@ -43,11 +43,22 @@ inline void serial_write(const char*) {}
 inline bool can_write_boot_volume() { return false; }
 inline bool write_boot_file(const char*, const void*, size_t) { return false; }
 inline int usb_devices(UsbDevRecord*, int) { return 0; }
+inline void* usb_bus() { return nullptr; }   // sem xHCI no teste (Bluetooth nativo fica NO_BUS)
 inline net::Nic* net_nic() { return nullptr; }
 inline audio::Sink* audio_sink() { return nullptr; }
 inline uint32_t thread_create(const char*, void (*)(void*), void*, bool) { return 0; }
 inline void thread_reap() {}
 inline nvme::Bus* nvme_bus() { return nullptr; }
+// v4.8: o Assistente roda linhas no GiraShell (DesktopEnvironment::run_shell), o que passa a linkar o Shell inteiro.
+inline const char* timer_source() { return "host-test"; }
+inline void set_keyboard_layout(KbLayout) {}
+inline KbLayout keyboard_layout() { return KbLayout{}; }
+inline uint32_t cpu_count() { return 1; }
+inline bool save_settings(const BootInfo&, const PersistedSettings&) { return false; }
+inline const char* net_status() { return ""; }
+inline const char* usb_status() { return ""; }
+inline const char* nvme_status() { return ""; }
+inline const char* kernel_status() { return ""; }
 } // namespace hal
 
 #include "../ui/desktop.hpp"

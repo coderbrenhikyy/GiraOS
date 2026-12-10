@@ -471,9 +471,20 @@ static void test_drivers_and_ui() {
     usb_tether::UsbTetheringDriver tether;
     const uint8_t tmac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     CHECK(tether.attach(0xE0u, 0x01u, 0x03u, tmac) && tether.protocol() == usb_tether::TetherProto::RNDIS,
-          "USB Tether: RNDIS conectado com DHCP/IPv4/IPv6");
-    CHECK(tether.ip().dhcp_bound && tether.ip().ipv6_ready, "USB Tether: IPv4 DHCP + IPv6 link-local prontos");
-    CHECK(tether.send_ethernet(pkt, sizeof(pkt)), "USB Tether: trafego Ethernet sobre RNDIS");
+          "USB Tether: RNDIS reconhecido");
+    CHECK(!tether.ip().dhcp_bound && tether.ip().ipv4 == 0 && tether.ip().ipv6_ready, "USB Tether: sem IPv4 inventado; IPv6 link-local derivado do MAC");
+    CHECK(!tether.link_up() && !tether.send_ethernet(pkt, sizeof(pkt)), "USB Tether: sem transporte pronto nao ha link nem envio");
+    {   // transporte falso: so conta como enviado se o transporte USB aceitou
+        static size_t sent_len = 0;
+        tether.bind_transport(nullptr, [](void*, const uint8_t*, size_t n) { sent_len = n; return true; });
+        tether.set_ready(true);
+        CHECK(tether.link_up() && tether.send_ethernet(pkt, sizeof(pkt)) && sent_len == sizeof(pkt) + 44u && tether.tx_packets() == 1u,
+              "USB Tether: quadro encapsulado em RNDIS (44 B) e entregue ao transporte");
+        tether.bind_transport(nullptr, [](void*, const uint8_t*, size_t) { return false; });
+        CHECK(!tether.send_ethernet(pkt, sizeof(pkt)) && tether.tx_packets() == 1u, "USB Tether: falha do transporte nao conta como enviado");
+    }
+    tether.detach();
+    CHECK(tether.attach(0x02u, 0x02u, 0xFFu, tmac) && tether.protocol() == usb_tether::TetherProto::RNDIS, "USB Tether: RNDIS no formato CDC (02/02/FF) reconhecido");
     tether.detach();
     CHECK(tether.attach(0x02u, 0x0Du, 0x00u, tmac) && tether.protocol() == usb_tether::TetherProto::CDC_NCM,
           "USB Tether: CDC-NCM conectado");

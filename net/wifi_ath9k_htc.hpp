@@ -240,6 +240,63 @@ inline size_t build_auth_frame(const uint8_t sta[6], const uint8_t bssid[6],
     return 30;
 }
 
+// Authentication com SAE (algoritmo 3). Commit: seq 1 (STA) e seq 2 (AP); confirm: seq 2.
+// `body` vem depois do status: grupo+scalar+elemento (commit) ou sc+confirm (confirm).
+inline size_t build_sae_auth_frame(const uint8_t sta[6], const uint8_t bssid[6], uint16_t seq,
+                                   const uint8_t* body, size_t body_len, uint8_t* out, size_t cap) {
+    if (!out || !sta || !bssid || (body_len && !body) || cap < 30 + body_len) return 0;
+    out[0] = 0xB0; out[1] = 0x00;
+    out[2] = 0x00; out[3] = 0x00;
+    memcpy(out + 4, bssid, 6);
+    memcpy(out + 10, sta, 6);
+    memcpy(out + 16, bssid, 6);
+    out[22] = 0x00; out[23] = 0x00;
+    out[24] = 0x03; out[25] = 0x00;                                // algoritmo SAE
+    out[26] = static_cast<uint8_t>(seq & 0xFFu); out[27] = static_cast<uint8_t>(seq >> 8);
+    out[28] = 0x00; out[29] = 0x00;                                // status 0
+    if (body_len) memcpy(out + 30, body, body_len);
+    return 30 + body_len;
+}
+
+// IE RSN (id 48, 22 bytes): grupo CCMP, pairwise CCMP e AKM PSK (2) ou SAE (8).
+// SAE exige PMF: MFPC|MFPR no campo de capacidades (0x00C0 em LE).
+inline size_t build_rsn_ie(bool sae, uint8_t* out, size_t cap) {
+    if (!out || cap < 22) return 0;
+    static const uint8_t kHead[19] = {0x30, 0x14,                    // id 48, tamanho 20
+                                      0x01, 0x00,                    // versao 1
+                                      0x00, 0x0F, 0xAC, 0x04,        // grupo: CCMP
+                                      0x01, 0x00,                    // 1 pairwise
+                                      0x00, 0x0F, 0xAC, 0x04,        // pairwise: CCMP
+                                      0x01, 0x00,                    // 1 AKM
+                                      0x00, 0x0F, 0xAC};             // prefixo do AKM
+    memcpy(out, kHead, sizeof(kHead));
+    out[19] = sae ? 0x08 : 0x02;
+    out[20] = sae ? 0xC0 : 0x00;
+    out[21] = 0x00;
+    return 22;
+}
+
+// Association Request com IE RSN opcional, depois de SSID e taxas.
+inline size_t build_assoc_req_frame_rsn(const uint8_t sta[6], const uint8_t bssid[6], const char* ssid,
+                                        const uint8_t* rsn, size_t rsn_len, uint8_t* out, size_t cap) {
+    size_t slen = ssid ? kstd::strlen(ssid) : 0;
+    if (slen > 32 || !out || (rsn_len && !rsn) || cap < 33 + slen + rsn_len) return 0;
+    out[0] = 0x00; out[1] = 0x00;
+    out[2] = 0x00; out[3] = 0x00;
+    memcpy(out + 4, bssid, 6);
+    memcpy(out + 10, sta, 6);
+    memcpy(out + 16, bssid, 6);
+    out[22] = 0x00; out[23] = 0x00;
+    out[24] = 0x01; out[25] = 0x00;                                // caps: ESS
+    out[26] = 0x0A; out[27] = 0x00;                                // listen interval 10
+    size_t o = 28;
+    out[o++] = 0x00; out[o++] = static_cast<uint8_t>(slen);        // SSID IE
+    if (slen) { memcpy(out + o, ssid, slen); o += slen; }
+    out[o++] = 0x01; out[o++] = 0x01; out[o++] = 0x82;             // taxas: 1 Mbps basica
+    if (rsn_len) { memcpy(out + o, rsn, rsn_len); o += rsn_len; }
+    return o;
+}
+
 // Association Request: 24 + 4 fixos + SSID IE + rates IE (1 Mbps).
 inline size_t build_assoc_req_frame(const uint8_t sta[6], const uint8_t bssid[6],
                                     const char* ssid, uint8_t* out, size_t cap) {

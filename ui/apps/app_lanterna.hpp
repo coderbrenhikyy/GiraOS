@@ -109,7 +109,15 @@ public:
         // modos
         static constexpr const char* M[4] = {"Contínua", "SOS", "Morse", "Estroboscópio"};
         Rect sg{b.cx() - kstd::min_i32(ui.px(220), b.w / 2 - ui.px(16)), bt.bottom() + ui.px(42), kstd::min_i32(ui.px(440), b.w - ui.px(32)), ui.px(30)};
-        ui.segmented(sg, M, 4, modo_, Hit::APP, app_ctrl(WIN_LANTERNA, C_MODO));
+        // v4.5 a11y: se algum modo nao cabe na sua guia (escala alta), as guias vao em 2 linhas de 2
+        bool fit4 = true;
+        for (int i = 0; i < 4; ++i) if (g.text_width(M[i], ui.font(Type::caption_med)) > sg.w / 4 - ui.px(8)) fit4 = false;
+        if (fit4) ui.segmented(sg, M, 4, modo_, Hit::APP, app_ctrl(WIN_LANTERNA, C_MODO));
+        else {
+            ui.segmented(sg, M, 2, modo_ < 2 ? modo_ : -1, Hit::APP, app_ctrl(WIN_LANTERNA, C_MODO));
+            sg.y += sg.h + ui.px(6);
+            ui.segmented(sg, M + 2, 2, modo_ >= 2 ? modo_ - 2 : -1, Hit::APP, app_ctrl(WIN_LANTERNA, C_MODO + 2));
+        }
         int32_t y = sg.bottom() + ui.px(20);
         y = slider(ui, b, y, 0, "Brilho", brilho_ * 100, "%", (brilho_ - 0.05f) / 0.95f, tx, tx2);
         y = slider(ui, b, y, 1, "Temperatura", kelvin_, " K", (kelvin_ - 2700) / 3800, tx, tx2);

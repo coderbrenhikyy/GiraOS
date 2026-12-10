@@ -196,7 +196,7 @@ inline void clamp_limits(Config& c, double tdp_w, uint32_t model = 0) {
     if (c.pl1_w < 0) c.pl1_w = 0;
     if (c.pl1_w > 0 && c.pl1_w < 3) c.pl1_w = 3;
     if (c.pl2_w > pl2_max) c.pl2_w = pl2_max;
-    if (c.pl2_w > 0 && c.pl1_w > 0 && c.pl2_w < c.pl1_w) c.pl2_w = c.pl1_w;
+    if (c.pl2_w > 0 && c.pl1_w > c.pl2_w) c.pl1_w = c.pl2_w;   // PL1 desce ao PL2; PL2 nunca sobe acima do teto do carregador
 }
 
 class Manager {
@@ -369,6 +369,7 @@ public:
             if (s.temp_c < 0) { copy(msg, "recusado: temperatura ilegivel (THERM_STATUS sem leitura valida); BD PROCHOT mantido", cap); return false; }
             if (s.temp_c >= tjmax_ - c.guard_margin_c) { copy(msg, "recusado pela guarda termica: temperatura proxima de TjMax", cap); return false; }
         }
+        const bool had_pl = cfg_.pl1_w > 0 || cfg_.pl2_w > 0;   // PL gravado pela configuracao anterior
         clamp_limits(c, s.rapl.tdp_w, cpu_.model);
         cfg_ = c;
         want_power_ctl_ = c.bd_prochot_off ? (fw_power_ctl_ & ~MSR_POWER_CTL_BD_PROCHOT) : fw_power_ctl_;
@@ -378,6 +379,9 @@ public:
         if ((c.pl1_w > 0 || c.pl2_w > 0) && s.rapl.ok) {
             if (s.rapl.locked) { copy(msg, "PL1/PL2 travados pelo BIOS (bit 63); mantidos. ", cap); }
             else want_pkg_limit_ = encode_limits(fw_pkg_limit_, s.rapl.power_unit_w, c.pl1_w, c.pl2_w);
+        } else if (had_pl && s.rapl.ok && !s.rapl.locked) {
+            // "0 = firmware": apply_local() so regrava MSR_PKG_LIMIT quando want != 0; restaura aqui
+            want_pkg_limit_ = fw_pkg_limit_ >> 63 ? 0 : fw_pkg_limit_;
         }
         active_ = true; guard_tripped_ = false;
         last_guard_us_ = ops_.now_us ? ops_.now_us() : 0;   // P1-5: o relogio da guarda comeca aqui
@@ -391,7 +395,7 @@ public:
         ok = ok && ops_.rd(MSR_CLOCK_MOD, v) && v == want_clock_mod_;
         ok = ok && ops_.rd(MSR_MISC_ENABLE, v) && v == want_misc_;
         if (want_pkg_limit_) ok = ok && ops_.rd(MSR_PKG_LIMIT, v) && v == want_pkg_limit_;
-        if (!ok) { active_ = false; }
+        if (!ok) { active_ = false; restore_firmware("configure: conferencia falhou; valores do firmware restaurados"); }
         if (msg && cap) {
             append(msg, ok ? "aplicado: " : "FALHOU a conferencia dos MSRs: ", cap);
             append(msg, c.bd_prochot_off ? "BD PROCHOT desligado" : "BD PROCHOT do firmware", cap);
@@ -492,9 +496,11 @@ public:
         last_guard_us_ = ops_.now_us ? ops_.now_us() : 0;
         Status s = read();
         const int t = s.pkg_temp_c >= 0 ? s.pkg_temp_c : s.temp_c;
-        if (t >= 0 && t >= tjmax_ - cfg_.guard_margin_c) {
+        // Temperatura ilegivel (t < 0) conta como insegura, como em configure() (fail-closed).
+        if (t < 0 || t >= tjmax_ - cfg_.guard_margin_c) {
             guard_tripped_ = true;
-            restore_firmware("guarda termica: temperatura no limite, valores do firmware restaurados");
+            restore_firmware(t < 0 ? "guarda termica: temperatura ilegivel, valores do firmware restaurados"
+                                   : "guarda termica: temperatura no limite, valores do firmware restaurados");
             return true;
         }
         return false;

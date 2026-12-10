@@ -1,6 +1,20 @@
-# GiraOS Elite v4.1
+# GiraOS Elite v4.8.3
 
-Sistema operacional proprio (C++20 freestanding) otimizado para hardware real (**Dell Inspiron 5558** — Intel Core i3-5005U Broadwell, Intel HD Graphics 5500, Qualcomm Atheros QCA9565 Wi-Fi + AR3012 Bluetooth, Realtek RTL810xE/RTL8168, SSD SATA/NVMe GPT) e plataformas x86_64/ARM64.
+## Status real da v4.8.3 (leia primeiro)
+- **Foco total em x86_64** para o Dell Inspiron 15 5558; o `giraos.yml` deixou de compilar ARM64, ARMv7 e RISC-V nesta branch.
+- **CI:** `.github/workflows/dell5558-x86.yml` (build x86_64, testes de host, instalador no Wine e teste de USB no QEMU).
+- **Implementado nesta versao:** xHCI (contagem de interfaces e memoria de slots); Ring 3 (libera frames e slot do primeiro processo ao sair); /usuarios em `giraos_disk/usuarios/` (caminhos fora de /disco e /usuarios sao recusados); instalador (reinstalar nao apaga `giraos_disk`; apagar tudo so com `erase_existing`); instalador Windows (desinstalacao pela chave `dados=`, logs em `Área de Trabalho\GiraOS-Logs`); log (UI_STALL virou aviso; persistencia a cada 5 s); energia do Inspiron 5558 (PL1 nao fica acima do PL2); `installer_audit` com codigo de erro.
+- **Nao funciona ou nao foi validado:** Wi-Fi QCA9565 nativo sem associacao; Bluetooth AR3012 sem firmware no repositorio e sem recepcao de ACL; audio sem inicializacao no boot; OOBE com botoes cortados em 640x480; telefone e SMS sem modem; /usuarios validado so no simulador de host.
+
+Nada disto foi testado no Dell 5558 nesta versão.
+
+Sistema operacional proprio (C++20 freestanding) otimizado para hardware real (**Dell Inspiron 5558** — Intel Core i3-5005U Broadwell, Intel HD Graphics 5500, Qualcomm Atheros QCA9565 Wi-Fi + AR3012 Bluetooth, Realtek RTL810xE/RTL8168, SSD SATA/NVMe GPT) nesta versao, apenas x86_64.
+
+## Novo na v4.8.2: Assistente de IA
+- **App Assistente** (`ui/apps/app_claude.hpp`): conversa com Claude ou com provedores de plano gratuito (Gemini, Groq, OpenRouter, Mistral, Cerebras), Ollama local ou outro endereco compativel. A aba Conectar tem o passo a passo de cada provedor; a chave fica so na memoria.
+- **Auditoria completa**: o botao Auditoria le o registro de voo e o estado do sistema, lista achados por gravidade, corrige configuracao e arquivos e salva correcoes de codigo como pacote `.md` em `/disco/assistente/atualizacoes/`, para aplicar no PC com `tools/giradev`.
+- **Piloto automatico**: so leitura e gravar em `/disco/assistente/` rodam sem perguntar; o resto pede autorizacao. Testes: `make test-claude`.
+- **Dev ao vivo**: `tools/live/giralive.py` (GiraOS no QEMU) e `tools/live/fake_ai_server.py` (IA falsa para testes). Detalhes em `tools/live/README.md` e no `CHANGELOG.md`.
 
 ## Destaques da v4.1
 - **GiraDev Autonomo (`tools/giradev/`):** auditoria estatica, execucao automatizada de gates ASan+UBSan e geracao de relatorio completo (`python3 -m tools.giradev audit`).

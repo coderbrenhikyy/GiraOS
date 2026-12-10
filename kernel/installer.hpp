@@ -54,6 +54,10 @@ struct InstallOptions {
     bool        allow_overwrite_windows = false; // v4.1: protege particoes Windows (ESP/MSR/NTFS) por padrao
     bool        dry_run = false;                 // [GIRA-35] valida disco/plano/EFI sem gravar nenhum setor
     int         boot_block_idx = -1;             // [GIRA-35] indice do disco de boot para impedir auto-sobrescrita
+    // [INST-P0-01/FS-01] Padrao (false): se o disco ja tem um GiraOS instalado (ESP com giraos.cfg),
+    // NAO reescreve a GPT nem formata nada; so atualiza carregador + giraos.cfg e mantem /disco.
+    // true = reinstalacao destrutiva (GPT nova + formata ESP e dados); quem chama deve exigir confirmacao.
+    bool        erase_existing = false;
 };
 
 struct InstallResult {
@@ -285,14 +289,38 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         return res;
     }
 
-    const bool want_data = plan.data_sectors >= 65536;
+    // [INST-P0-01/FS-01] GiraOS ja instalado (ESP GPT com giraos.cfg na raiz) e sem erase_existing:
+    // modo preservar. Usa as particoes existentes e pula GPT + format (CRC de GPT intacto, dados mantidos).
+    uint8_t data_guid[16]{};
+    bool keep = false, keep_data = false;
+    if (!opt.erase_existing) {
+        fat32::PartitionInfo parts[16]{};
+        int np = fat32::read_partitions(*dev, parts, 16);
+        for (int i = 0; i < np && !keep; ++i) {
+            fat32::Volume ev{};
+            if (parts[i].valid && parts[i].is_gpt && parts[i].is_esp && ev.open(dev, parts[i].start_lba) && ev.exists("giraos.cfg")) {
+                keep = true;
+                plan.esp_start_lba = parts[i].start_lba;
+                plan.esp_sectors = parts[i].sector_count;
+            }
+        }
+        for (int i = 0; keep && i < np; ++i) {
+            if (parts[i].valid && parts[i].is_gpt && !parts[i].is_esp && kstd::streq(parts[i].name, "GiraOS Data")) {
+                keep_data = true;
+                plan.data_start_lba = parts[i].start_lba;
+                plan.data_sectors = parts[i].sector_count;
+                memcpy(data_guid, parts[i].unique_guid, 16);
+            }
+        }
+    }
+    const bool want_data = keep ? keep_data : plan.data_sectors >= 65536;
+    if (!keep) {
     if (want_data && plan.data_sectors > 0xFFFFFFFFULL) {
         // Evita destruir a GPT de discos > 2 TiB antes de format_fat32() rejeitar o volume
         plan.data_sectors = 0xFFFFFFF0ULL & ~2047ULL;
         plan.data_mib = plan.data_sectors >> 11;
     }
     report(15, "Gravando Protective MBR e cabecalhos GPT (Primario + Backup)...");
-    uint8_t data_guid[16]{};
     if (!fat32::write_gpt_layout(*dev, plan.esp_start_lba, plan.esp_sectors,
                                  want_data ? plan.data_start_lba : 0, want_data ? plan.data_sectors : 0,
                                  nullptr, data_guid)) {
@@ -314,6 +342,9 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
             kstd::strcpy_safe(res.error, "Falha ao formatar a particao de dados em FAT32.", sizeof(res.error));
             return res;
         }
+    }
+    } else {
+        report(30, "GiraOS ja instalado: preservando GPT e dados (so carregador e giraos.cfg serao atualizados)...");
     }
 
     report(50, "Montando volume EFI recem-formatado...");
@@ -338,7 +369,9 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
         fat32::guid_to_text(data_guid, res.data_guid);
     }
     report(58, "Criando hierarquia UEFI (/EFI/BOOT) e /disco (giraos_disk)...");
-    if (!vol.mkdir("EFI") || !vol.mkdir("EFI/BOOT") || !disk_vol->mkdir("giraos_disk")) {
+    // mkdir so se ainda nao existe (em modo preservar os diretorios ja existem).
+    if ((!vol.exists("EFI") && !vol.mkdir("EFI")) || (!vol.exists("EFI/BOOT") && !vol.mkdir("EFI/BOOT")) ||
+        (!disk_vol->exists("giraos_disk") && !disk_vol->mkdir("giraos_disk"))) {
         kstd::strcpy_safe(res.error, "Falha ao criar diretorios /EFI/BOOT e /disco.", sizeof(res.error));
         return res;
     }
@@ -385,7 +418,7 @@ inline InstallResult install_to_disk(const InstallOptions& opt, const OmniFS* fs
     cfg.release();
 
     // Copia arquivos do usuario (/usuarios/admin) para /disco
-    if (opt.copy_user_files && fs) {
+    if (opt.copy_user_files && fs && !keep) {   // modo preservar: nao sobrescreve arquivos do usuario em /disco
         report(84, "Copiando arquivos iniciais para /disco...");
         int adm = fs->resolve("/usuarios/admin", OmniFS::ROOT);
         if (adm >= 0) {

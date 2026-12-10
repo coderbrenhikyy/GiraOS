@@ -27,6 +27,8 @@ public:
         return false;
     }
 
+    void wheel(int32_t d) override { scroll_ = kstd::max_i32(0, scroll_ - d * 40); if (env_.desk) env_.desk->request_redraw(); }
+
     void click(int32_t c, int32_t, int32_t) override {
         telefonia::Central& ce = telefonia::central();
         contatos::Book& bk = ce.agenda();
@@ -180,30 +182,42 @@ private:
         ui.text_field(sf, busca_.buf, "Buscar por nome ou número", busca_.focus, gfont::ICON_SEARCH);
         ui.hot(sf, Hit::APP, app_ctrl(WIN_CONTATOS, C_BUSCA));
         nids_ = bk.search(busca_.buf, ids_, 400);
-        int32_t y = sf.bottom() + ui.px(8);
-        Rect bar{r.x + pad, r.bottom() - ui.px(40), r.w - 2 * pad, ui.px(30)};
-        g.set_clip({r.x, y, r.w, bar.y - y - ui.px(4)});
+        const int32_t top = sf.bottom() + ui.px(8);
+        int32_t y = top - scroll_;   // roda do mouse: a lista sobe scroll_ px
+        // v4.5 a11y: lista estreita — os 4 botoes viram 2x2 em vez de cortar "Exportar"
+        const int32_t need_b = ui.g->text_width("Importar", ui.font(Type::caption_med)) + ui.px(12);
+        const bool two_rows = (r.w - 2 * pad - ui.px(12)) / 4 < need_b;
+        Rect bar{r.x + pad, r.bottom() - ui.px(two_rows ? 74 : 40), r.w - 2 * pad, ui.px(30)};
+        const int32_t fim = bar.y - ui.px(4);
+        g.set_clip({r.x, top, r.w, fim - top});
         char last = 0;
-        for (int i = 0; i < nids_ && y < bar.y; ++i) {
+        for (int i = 0; i < nids_; ++i) {
             const contatos::Contact* k = bk.by_id(ids_[i]); if (!k) continue;
             char L = k->fn[0] >= 'a' && k->fn[0] <= 'z' ? static_cast<char>(k->fn[0] - 32) : k->fn[0];
             if (!busca_.len && L != last) { last = L; char h[2] = {L, 0}; g.text(r.x + ui.px(16), y + ui.px(4), h, t.accent, ui.font(Type::body_bold)); y += ui.px(22); }
             Rect row{r.x + ui.px(6), y, r.w - ui.px(12), ui.px(40)};
-            ui.row_bg(row, static_cast<int32_t>(k->id) == sel_, ui.hot(row, Hit::APP, app_ctrl(WIN_CONTATOS, C_ITEM + i)));
-            avatar(ui, row.x + ui.px(8), row.y + ui.px(6), ui.px(28), k->fn);
-            g.text(row.x + ui.px(44), row.y + ui.px(4), k->fn[0] ? k->fn : "(sem nome)", t.text, ui.font(Type::body_med), row.w - ui.px(70));
-            char sub[48]; if (k->ntel) operadoras::formata_br(k->tel[0].num, sub, sizeof(sub)); else kstd::strcpy_safe(sub, k->org, sizeof(sub));
-            g.text(row.x + ui.px(44), row.y + ui.px(21), sub, t.text3, ui.font(Type::caption), row.w - ui.px(70));
-            if (k->fav) g.fill_circle(static_cast<float>(row.right() - ui.px(14)), static_cast<float>(row.cy()), static_cast<float>(ui.px(4)), t.yellow);
+            if (row.bottom() > top && row.y < fim) {   // so desenha as linhas visiveis (rolagem)
+                ui.row_bg(row, static_cast<int32_t>(k->id) == sel_, ui.hot(row, Hit::APP, app_ctrl(WIN_CONTATOS, C_ITEM + i)));
+                avatar(ui, row.x + ui.px(8), row.y + ui.px(6), ui.px(28), k->fn);
+                g.text(row.x + ui.px(44), row.y + ui.px(4), k->fn[0] ? k->fn : "(sem nome)", t.text, ui.font(Type::body_med), row.w - ui.px(70));
+                char sub[48]; if (k->ntel) operadoras::formata_br(k->tel[0].num, sub, sizeof(sub)); else kstd::strcpy_safe(sub, k->org, sizeof(sub));
+                g.text(row.x + ui.px(44), row.y + ui.px(21), sub, t.text3, ui.font(Type::caption), row.w - ui.px(70));
+                if (k->fav) g.fill_circle(static_cast<float>(row.right() - ui.px(14)), static_cast<float>(row.cy()), static_cast<float>(ui.px(4)), t.yellow);
+            }
             y += row.h + ui.px(2);
         }
-        if (!nids_) g.text_center({r.x, y + ui.px(20), r.w, ui.px(20)}, bk.size() ? "Nada encontrado." : "Agenda vazia — importe ou crie.", t.text3, ui.font(Type::body));
+        // y ja contem o offset de rolagem: altura do conteudo = y + scroll_ - top; prende scroll_ em [0, altura - visivel]
+        const int32_t content_h = y + scroll_ - top;
+        const int32_t limite = kstd::clamp_i32(scroll_, 0, kstd::max_i32(0, content_h - (fim - top)));
+        if (limite != scroll_) { scroll_ = limite; if (env_.desk) env_.desk->request_redraw(); }
+        if (!nids_) g.text_center({r.x, top + ui.px(20), r.w, ui.px(20)}, bk.size() ? "Nada encontrado." : "Agenda vazia — importe ou crie.", t.text3, ui.font(Type::body));
         g.reset_clip();
-        int32_t bw = (bar.w - ui.px(12)) / 4;
-        ui.button({bar.x, bar.y, bw, bar.h}, "Novo", Hit::APP, app_ctrl(WIN_CONTATOS, C_NOVO), Ui::Btn::PRIMARY);
-        ui.button({bar.x + bw + ui.px(4), bar.y, bw, bar.h}, "Importar", Hit::APP, app_ctrl(WIN_CONTATOS, C_IMPORTAR));
-        ui.button({bar.x + 2 * (bw + ui.px(4)), bar.y, bw, bar.h}, "Exportar", Hit::APP, app_ctrl(WIN_CONTATOS, C_EXPORTAR));
-        ui.button({bar.x + 3 * (bw + ui.px(4)), bar.y, bw, bar.h}, "Contas", Hit::APP, app_ctrl(WIN_CONTATOS, C_CONTAS));
+        const int per = two_rows ? 2 : 4;
+        int32_t bw = (bar.w - ui.px(4) * (per - 1)) / per;
+        static constexpr const char* BL[4] = {"Novo", "Importar", "Exportar", "Contas"};
+        static constexpr int32_t BC[4] = {C_NOVO, C_IMPORTAR, C_EXPORTAR, C_CONTAS};
+        for (int i = 0; i < 4; ++i)
+            ui.button({bar.x + (i % per) * (bw + ui.px(4)), bar.y + (i / per) * ui.px(34), bw, bar.h}, BL[i], Hit::APP, app_ctrl(WIN_CONTATOS, BC[i]), i == 0 ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
     }
     static void avatar(Ui& ui, int32_t x, int32_t y, int32_t s, const char* nome) {
         uint32_t h = 2166136261u; for (const char* p = nome; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
@@ -311,6 +325,7 @@ private:
     int foco_ = 0, prov_ = 0, nids_ = 0;
     uint32_t ids_[400]{};
     int32_t sel_ = -1;
+    int32_t scroll_ = 0;
     uint32_t editando_ = 0;
     Modo modo_ = Modo::LISTA;
     char aviso_[160]{};

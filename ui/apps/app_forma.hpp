@@ -1551,7 +1551,7 @@ inline void FormaApp::render_panel(Ui& ui, Rect r) {
     y += ui.px(32);
     Rect sm = {x, y, w, ui.px(24)};
     g.text(sm.x, g.vcenter(sm, ui.font(Type::body)), "Sombreamento suave", t.text, ui.font(Type::body));
-    ui.toggle({sm.right() - ui.px(44), sm.y, ui.px(44), sm.h}, o.smooth, Hit::APP, app_ctrl(WIN_FORMA, C_SMOOTH));
+    ui.toggle({sm.right() - ui.px(44), sm.y, ui.px(44), sm.h}, o.smooth, Hit::APP, app_ctrl(WIN_FORMA, C_SMOOTH), "Sombreamento suave");
     y += ui.px(30);
     if (y + ui.px(42) < r.bottom()) {
         g.text(x, y, "Textura procedural", t.text2, ui.font(Type::caption));

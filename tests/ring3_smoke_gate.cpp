@@ -25,7 +25,7 @@
 //  11. Espelho Ring 3 (P0-1 seg): mirror_process_pages espelha exatamente
 //      as paginas do processo (sem a guarda) num VmmSpace modelo da raiz
 //      do kernel, com permissoes de supervisor; o desespelho as remove.
-//  12. ELR do SVC (P0-2 seg): dispatch_el0_svc avanca tf.elr_el1 += 4.
+//  12. ELR do SVC ([N2-ELR]): dispatch_el0_svc NAO altera tf.elr_el1 (ja e a proxima instrucao).
 //  13. Caminho de volta por falta (P1-3 seg): note_first_process_fault
 //      marca KILLED e a linha "morto por falta" sai (sem "exit=").
 //  14. Watchdog (P1-1 hon.): 10 s sem EXIT -> KILLED (TIMEOUT) + linha.
@@ -936,9 +936,9 @@ int main() {
     }
 
     // ------------------------------------------------------------------
-    // Check 12 — ELR do SVC (P0-2 seg): dispatch_el0_svc avanca
-    // tf.elr_el1 += 4 (o eret volta para a proxima instrucao, nao para o
-    // proprio svc). Vale para WRITE, EXIT e YIELD.
+    // Check 12 — ELR do SVC ([N2-ELR]): dispatch_el0_svc NAO altera
+    // tf.elr_el1. No AArch64 o ELR de um SVC ja e a instrucao seguinte;
+    // o antigo += 4 pulava o `mov x8, #1` (EXIT) no QEMU real.
     // ------------------------------------------------------------------
     {
         uint32_t pid_elr = 0u;
@@ -957,22 +957,22 @@ int main() {
         tf.x[2] = 14ULL;
         bool exited = false;
         check(ring3::dispatch_el0_svc(pid_elr, tf, &exited) == 14 && tf.x[0] == 14ULL &&
-                  tf.elr_el1 == 0x400004ULL && !exited,
-              "check 12: SVC WRITE avanca ELR 0x400000 -> 0x400004 e retorna 14");
+                  tf.elr_el1 == 0x400000ULL && !exited,
+              "check 12: SVC WRITE mantem ELR 0x400000 (ja e a proxima) e retorna 14");
         el0_arm64::El0TrapFrame tf_y{};
         tf_y.elr_el1 = 0x400044ULL;
         tf_y.x[8] = GIRA_SYS_YIELD;
         bool exited_y = false;
         check(ring3::dispatch_el0_svc(pid_elr, tf_y, &exited_y) == GIRA_OK &&
-                  tf_y.elr_el1 == 0x400048ULL && !exited_y,
-              "check 12: SVC YIELD avanca ELR 0x400044 -> 0x400048 sem terminar");
+                  tf_y.elr_el1 == 0x400044ULL && !exited_y,
+              "check 12: SVC YIELD mantem ELR 0x400044 sem terminar");
         el0_arm64::El0TrapFrame tf_e{};
         tf_e.elr_el1 = 0x400024ULL;
         tf_e.x[8] = GIRA_SYS_EXIT;
         tf_e.x[0] = 0ULL;
         check(ring3::dispatch_el0_svc(pid_elr, tf_e, &exited) == GIRA_OK &&
-                  tf_e.elr_el1 == 0x400028ULL && exited,
-              "check 12: SVC EXIT avanca ELR 0x400024 -> 0x400028 e marca exited");
+                  tf_e.elr_el1 == 0x400024ULL && exited,
+              "check 12: SVC EXIT mantem ELR 0x400024 e marca exited");
     }
 
     // ------------------------------------------------------------------

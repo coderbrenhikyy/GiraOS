@@ -1,5 +1,6 @@
 // GiraOS Elite 1.0 — ponto de entrada do kernel e laco principal.
 #include "diaglog.hpp"
+#include "flight_persist.hpp"
 #include "kernel.hpp"
 #include "fat.hpp"
 #include "../net/net.hpp"
@@ -184,7 +185,17 @@ void giralink_init(const BootInfo* bi) {
         return;
     }
     if (!g_gl_agent.init()) {
-        hal::serial_write("[GiraOS Elite] GiraLink: falha ao iniciar identidade\n");
+        // [N2-RNG] Causa comum e esperada: sem fonte de entropia de hardware
+        // (RDSEED/RDRAND/RNDR/virtio-rng/EFI_RNG) a politica T-16 RECUSA gerar
+        // a chave X25519 de longa duracao. Fail-closed, mas com motivo visivel.
+        if (crypto::rng().strength() != crypto::Rng::Strength::HARDWARE)
+            hal::serial_write("[GiraOS Elite] GiraLink: identidade adiada (sem entropia de hardware; chave de longa duracao recusada por politica)\n");
+        else if (!fat32::native_disk_volume().is_mounted())
+            // [N2] Sem volume gravavel a chave nao tem onde morar: recusa em vez
+            // de manter uma identidade so na RAM (mudaria a cada boot).
+            hal::serial_write("[GiraOS Elite] GiraLink: identidade adiada (nenhum disco gravavel para guardar a chave)\n");
+        else
+            hal::serial_write("[GiraOS Elite] GiraLink: falha ao iniciar identidade (gravacao recusada pelo volume)\n");
         return;
     }
     if (!g_gl_agent.repo_configured())
@@ -192,6 +203,68 @@ void giralink_init(const BootInfo* bi) {
     g_gl_ready = true;
     hal::serial_write("[GiraOS Elite] GiraLink: agente iniciado\n");
 }
+
+namespace flightlog_prod {
+inline bool data_ready() noexcept {
+    fat32::Volume& v = fat32::native_data_volume();
+    return v.is_mounted() && v.device() && !v.device()->read_only;
+}
+inline bool boot_fat_ready() noexcept {
+    fat32::Volume& v = fat32::native_boot_volume();
+    return v.is_mounted() && v.device() && !v.device()->read_only;
+}
+inline bool mk_data(void*, const char* dir) {
+    if (!data_ready()) return false;
+    fat32::Volume& v = fat32::native_data_volume();
+    return v.exists(dir) ? true : v.mkdir(dir);
+}
+inline bool ex_data(void*, const char* path) {
+    return data_ready() && fat32::native_data_volume().exists(path);
+}
+inline bool rd_data(void*, const char* path, void* out, size_t cap, size_t& out_len) {
+    out_len = 0;
+    return data_ready() && fat32::native_data_volume().read_file(path, out, cap, out_len);
+}
+inline bool wr_data(void*, const char* path, const void* data, size_t len) {
+    return data_ready() && fat32::native_data_volume().write_file(path, data, len);
+}
+inline bool mk_boot(void*, const char* dir) {
+    if (!boot_fat_ready()) return false;
+    fat32::Volume& v = fat32::native_boot_volume();
+    return v.exists(dir) ? true : v.mkdir(dir);
+}
+inline bool wr_boot(void*, const char* path, const void* data, size_t len) {
+    if (boot_fat_ready()) {
+        fat32::Volume& bv = fat32::native_boot_volume();
+        if (&bv == &fat32::native_data_volume()) return true; // ja gravado em GiraOS Data
+        return bv.write_file(path, data, len);
+    }
+    if (hal::can_write_boot_volume()) return hal::write_boot_file(path, data, len);
+    return false;
+}
+inline bool is_esp(void* ctx) {
+    const BootInfo* bi = static_cast<const BootInfo*>(ctx);
+    if (bi && bi->cfg_dualboot) return true;
+    return boot_fat_ready() && fat32::native_boot_volume().exists("EFI/Microsoft/Boot/bootmgfw.efi");
+}
+inline void fl_blk(void*) { block::manager().flush_all(); }
+inline void on_shutdown(const char* reason) { (void)flightlog::flush_now(reason ? reason : "shutdown", false); }
+
+inline void register_backend(const BootInfo* bi) {
+    flightlog::PersistBackend pb{};
+    pb.ctx = const_cast<BootInfo*>(bi);
+    pb.mkdir_data = mk_data;
+    pb.exists_data = ex_data;
+    pb.read_data = rd_data;
+    pb.write_data = wr_data;
+    pb.mkdir_boot = mk_boot;
+    pb.write_boot = wr_boot;
+    pb.is_shared_esp = is_esp;
+    pb.flush_block = fl_blk;
+    flightlog::register_persist_backend(pb);
+    flightlog::set_shutdown_flush_cb(on_shutdown);
+}
+} // namespace flightlog_prod
 
 void serial_banner(const BootInfo& bi) {
     hal::serial_write("\n[" GIRAOS_NOME "] Arquitetura: ");
@@ -229,6 +302,29 @@ void kernel_init(BootInfo* bi) {
         const uint64_t d = t - t0;
         return (d / tps) * 1000 + (d % tps) * 1000 / tps;
     });
+    flightlog::set_clock_us([]() -> uint64_t {
+        static uint64_t t0 = 0;
+        const uint64_t tps = hal::ticks_per_second();
+        if (!tps) return 0;
+        const uint64_t t = hal::read_ticks();
+        if (!t0) t0 = t;
+        const uint64_t d = t - t0;
+        return (d / tps) * 1000000ULL + (d % tps) * 1000000ULL / tps;
+    });
+    {
+        char bn[192] = "";
+        kstd::strcpy_safe(bn, bi->smbios_maker[0] ? bi->smbios_maker : "PC", sizeof(bn));
+        kstd::strcat_safe(bn, " ", sizeof(bn));
+        kstd::strcat_safe(bn, bi->smbios_product[0] ? bi->smbios_product : "Generico", sizeof(bn));
+        kstd::strcat_safe(bn, " | ", sizeof(bn));
+        kstd::strcat_safe(bn, hal::arch_name(), sizeof(bn));
+        kstd::strcat_safe(bn, " | ", sizeof(bn));
+        kstd::strcat_safe(bn, hal::boot_mode_name(), sizeof(bn));
+        flightlog::set_machine_banner(bn);
+        flightlog::log_kv(flightlog::Level::INFO, flightlog::Cat::BOOT,
+                          "kernel_init iniciado — Caixa-Preta ativa desde o boot",
+                          "modo", hal::boot_mode_name(), "arch", hal::arch_name());
+    }
     serial_banner(*bi);
 
     if (bi->settings_loaded) g_settings.load(bi->saved_settings);
@@ -487,6 +583,15 @@ void kernel_init(BootInfo* bi) {
     // apos threads_start() e sem gate de desbloqueio da tela. Falha em
     // qualquer sub-passo -> linha na serial, boot segue (nunca panico).
     ring3::start_first_process(hal::thread_create);
+    // v4.7.1: conecta persistencia automatica da Caixa-Preta e grava o boot inteiro no disco
+    flightlog_prod::register_backend(bi);
+    {
+        auto pr = flightlog::persist_boot_ready();
+        flightlog::log_kv(pr.data_ok || pr.boot_ok ? flightlog::Level::INFO : flightlog::Level::WARN,
+                          flightlog::Cat::BOOT, "Persistencia inicial da Caixa-Preta",
+                          "giraos_data", pr.data_ok ? "ok" : "indisponivel",
+                          "boot_vol", pr.boot_ok ? "ok" : "indisponivel");
+    }
     g_loop.window_start = hal::read_ticks();
 }
 
@@ -517,6 +622,9 @@ void report_isolated_faults() {
         kstd::u64_to_hex(s.fault_err, h, 1); kstd::strcat_safe(m, ", codigo ", sizeof(m)); kstd::strcat_safe(m, h, sizeof(m));
         kstd::strcat_safe(m, ". O resto do sistema segue.\n", sizeof(m));
         hal::serial_write(m);
+        flightlog::log_fault(hal::arch_name(), s.fault_vec, kt::vector_name(s.fault_vec),
+                             s.fault_rip, s.fault_addr, s.fault_err,
+                             static_cast<uint32_t>(s.last_cpu < 0 ? 0 : s.last_cpu), s.name, false);
     }
 }
 } // namespace
@@ -526,6 +634,8 @@ void report_isolated_faults() {
 void kernel_panic_screen(const char* text) {
     static uint32_t once = 0;
     if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
+    flightlog::record_panic_text(text);
+    (void)flightlog::persist_emergency_panic();
     Compositor& g = g_gfx;
     if (!g.width() || !g.height()) return;
     g.reset_clip();
@@ -615,6 +725,10 @@ void kernel_step() {
             ++L.frames;
             ++g_stats.frames_total;
             worked = true;
+            const uint64_t r_ms = L.freq ? ((r1 - r0) * 1000ULL) / L.freq : 0ULL;
+            if (r_ms >= 80ULL) {
+                flightlog::log_frame_stall(r_ms, "compositor_frame", g_desktop.focused_window(), g_stats.fps);
+            }
         }
     }
 
@@ -662,6 +776,54 @@ void kernel_step() {
         g_sched.roll_window(elapsed);
         power::manager().tick(static_cast<int64_t>(now / (L.freq ? L.freq : 1)));   // v1.9: estimativa + alertas
         g_desktop.on_second();
+        // v4.8: resumo de desempenho no log de voo a cada 10 s (categoria PERF): quadro e CPU juntos, para ver no log do
+        // notebook se os poucos FPS vem do desenho ou da CPU presa por PROCHOT/limite de energia.
+        {
+            static uint32_t perf_sec = 0;
+            if (++perf_sec >= 10) {
+                perf_sec = 0;
+                char l[220]; l[0] = 0;
+                auto num = [&](const char* k, uint64_t v, const char* u = "") { kstd::strcat_safe(l, k, sizeof l); kstd::cat_u64(l, v, sizeof l); kstd::strcat_safe(l, u, sizeof l); };
+                num("fps=", g_stats.fps); num(" redesenhos/s=", g_stats.redraw_fps); num(" quadro_us=", g_stats.frame_us);
+                num(" linhas_vram=", g_stats.present_rows); num(" cpu=", g_stats.cpu_pct_x10 / 10, "%");
+                if (intelpm::manager().cpu().supported) {
+                    const intelpm::Status ps = intelpm::manager().read();
+                    if (ps.ok) {
+                        num(" cpu_mhz=", static_cast<uint64_t>(ps.freq_eff_mhz));
+                        if (ps.temp_c >= 0) num(" temp=", static_cast<uint64_t>(ps.temp_c), "C");
+                        kstd::strcat_safe(l, ps.prochot_now ? " PROCHOT=ATIVO" : " PROCHOT=nao", sizeof l);
+                        kstd::strcat_safe(l, ps.bd_prochot ? " bdprochot=obedece" : " bdprochot=ignora", sizeof l);
+                        kstd::strcat_safe(l, ps.turbo_disabled ? " turbo=off" : " turbo=on", sizeof l);
+                    }
+                }
+                flightlog::log(flightlog::Level::INFO, flightlog::Cat::PERF, l);
+            }
+        }
+        // v4.8: NIC USB (ancoragem do celular) entra depois do boot. A pilha so olhava a placa do boot: troca quando a
+        // atual nao tem link (o attach() reinicia o DHCP) e volta para ela se o celular sair.
+        {
+            usb_tether::UsbTetheringDriver& un = usb_tether::driver();
+            auto& st = net::stack();
+            if (un.link_up() && st.nic() != &un && (!st.nic() || !st.nic()->link_up())) {
+                st.attach(&un);
+                hal::serial_write("[GiraOS Elite] Rede: ancoragem USB ativa; pedindo DHCP ao celular\n");
+            } else if (!un.link_up() && st.nic() == &un) {
+                st.attach(hal::net_nic());
+                hal::serial_write("[GiraOS Elite] Rede: ancoragem USB removida; voltando para a placa do boot\n");
+            }
+        }
+        // v4.7.1: gravacao automatica periodica (5 s) ou urgente (1 s apos erro/anomalia).
+        // Aqui a chamada roda no maximo 1 vez a cada 5 s: cada gravacao e sincrona (~1,2 MB pela FAT
+        // + flush) e um quadro com render >= 250 ms ja gera ERROR, que forcaria uma gravacao por segundo.
+        // shortcut: urgente pode atrasar ate 5 s; upgrade = gravacao incremental em flight_persist.hpp.
+        {
+            static uint32_t persist_sec = 0;
+            if (++persist_sec >= 5) {
+                persist_sec = 0;
+                const uint64_t up_ms = L.freq ? ((now - L.start) * 1000ULL) / L.freq : 0ULL;
+                (void)flightlog::persist_tick(up_ms);
+            }
+        }
         L.window_start = now;
         L.busy = 0;
         L.frames = 0;

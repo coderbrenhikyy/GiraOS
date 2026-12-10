@@ -121,7 +121,7 @@ m = re.search(r"relatorios: teclado (\d+), ponteiro (\d+), outros \d+, ultima po
 check("tablet USB entrega a posicao (0,5; 0,25 -> 32767, 16384)",
       m is not None and abs(int(m.group(3)) - 32767) <= 2 and abs(int(m.group(4)) - 16384) <= 2,
       m.group(0) if m else "sem relatorio")
-check("cpus mostra a linha do nucleo inteira", re.search(r"^Nucleo\s+preemptiva.*guardas de pilha\)\s*$", log, re.M) is not None)
+check("cpus mostra a linha do nucleo inteira", re.search(r"^Nucleo\s+preemptiva.*guardas de pilha\)(?: \[MMIO em WB: \d+ range\(s\)\])?(?: \| slots=\d+/\d+ exh=\d+)?\s*$", log, re.M) is not None)
 check("QEMU chegou ao fim do roteiro (BAR alto)", r.returncode == 0)
 
 fails = results.count(False)

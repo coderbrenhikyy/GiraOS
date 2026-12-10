@@ -166,6 +166,11 @@ public:
     }
 
     // Executa linha com encadeamento (';' e '&&'), pipelines Unix ('|') e redirecionamento sem perdas ('>' / '>>').
+    // v4.8 (Assistente): o primeiro token e um apelido? O Piloto automatico so libera comandos pelo nome real.
+    bool is_alias(const char* name) const {
+        for (int i = 0; i < alias_count_; ++i) if (kstd::streq(aliases_[i].name, name)) return true;
+        return false;
+    }
     void execute(const char* line) {
         if (!line || !*line) return;
         char full[INPUT_MAX + 1];

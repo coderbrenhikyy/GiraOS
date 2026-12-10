@@ -1069,7 +1069,7 @@ void test_v19() {
         // v2.1 (integracao M2): WIN_COUNT era 23 na v1.9; cresceu para 25 com
         // os dois editores (WIN_VEDITOR = 23, WIN_PHOTO_EDITOR = 24).
         // v2.6: +6 apps (WIN_CLIMA = 25 ... WIN_ANCORAGEM = 30) -> WIN_COUNT = 31.
-        CHECK(WIN_CONNECT == 22 && WIN_COUNT == 31 && WIN_VEDITOR == 23 && WIN_PHOTO_EDITOR == 24, "v19 App: janela Conectividade registrada (WIN_CONNECT)");
+        CHECK(WIN_CONNECT == 22 && WIN_COUNT == 32 && WIN_VEDITOR == 23 && WIN_PHOTO_EDITOR == 24, "v19 App: janela Conectividade registrada (WIN_CONNECT)");
         CHECK(kstd::streq(app_info(WIN_VEDITOR).name, "Editor de Vídeo") && kstd::streq(app_info(WIN_PHOTO_EDITOR).name, "Editor de Foto"), "v19 App: editores de video/foto registrados no APPS");
     }
     CHECK(kheap().check(), "v19: heap integro ao final");

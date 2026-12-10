@@ -3,8 +3,8 @@
 1 RT_MANIFEST "setup.manifest"
 GIRAOS_EFI RCDATA "../../../build/x86_64/EFI/BOOT/BOOTX64.EFI"
 1 VERSIONINFO
-FILEVERSION 4,5,0,0
-PRODUCTVERSION 4,5,0,0
+FILEVERSION 4,8,2,0
+PRODUCTVERSION 4,8,2,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,12 +13,12 @@ BEGIN
     BLOCK "041604B0"
     BEGIN
       VALUE "CompanyName", "GiraOS"
-      VALUE "FileDescription", "GiraOS Elite 4.5.0-fase2 - Instalador para Windows"
-      VALUE "FileVersion", "4.5.0-fase2"
+      VALUE "FileDescription", "GiraOS Elite 4.8.3 - Instalador para Windows"
+      VALUE "FileVersion", "4.8.3"
       VALUE "InternalName", "GiraOS-Setup"
       VALUE "OriginalFilename", "GiraOS-Setup.exe"
       VALUE "ProductName", "GiraOS Elite"
-      VALUE "ProductVersion", "4.5.0-fase2"
+      VALUE "ProductVersion", "4.8.3"
     END
   END
   BLOCK "VarFileInfo"

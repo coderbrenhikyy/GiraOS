@@ -247,40 +247,30 @@ inline void setup_syscall_msrs(uint64_t lstar_handler) noexcept {
     // tem mais operandos de entrada, entao o GCC nao precisa de um
     // registrador livre para %[cr3] enquanto todos os GPRs sao clobbers
     // ("'asm' operand has impossible constraints" se houver input "r").
+    // [N2-IRET] UM unico bloco asm: a versao anterior empilhava o quadro
+    // num bloco e fazia o iretq em outro; entre os dois o compilador e
+    // livre para usar a pilha (ele nao sabe que RSP mudou), o que podia
+    // corromper o quadro. Aqui os 6 valores vao num vetor apontado por
+    // rdi, o bloco carrega o CR3, empilha o quadro, zera GPRs/XMM e faz o
+    // iretq sem devolver o controle ao compilador. Sem lista de clobbers:
+    // o bloco nunca retorna (iretq + __builtin_unreachable), entao nao ha
+    // estado do compilador a preservar depois dele.
+    const uint64_t v[6] = {cr3_phys, ss, rsp, rflags, cs, rip};
     asm volatile(
         "cli\n\t"
-        "movq %[cr3], %%rax\n\t"
+        "movq 0(%%rdi), %%rax\n\t"
         "testq %%rax, %%rax\n\t"
         "jz 1f\n\t"
         "movq %%rax, %%cr3\n\t"
         "1:\n\t"
-        "movq %[ss], %%rax\n\t"
+        "movq 8(%%rdi), %%rax\n\t"
         "movw %%ax, %%ds\n\t"
         "movw %%ax, %%es\n\t"
-        "pushq %[ss]\n\t"
-        "pushq %[rsp]\n\t"
-        "pushq %[rflags]\n\t"
-        "pushq %[cs]\n\t"
-        "pushq %[rip]\n\t"
-        :
-        : [cr3]    "r"(cr3_phys),
-          [ss]     "r"(ss),
-          [rsp]    "r"(rsp),
-          [rflags] "r"(rflags),
-          [cs]     "r"(cs),
-          [rip]    "r"(rip)
-        : "rax", "memory"
-    );
-    // Segundo bloco: zera os registradores e faz o iretq. Sem operandos
-    // de entrada (o CR3 ja foi carregado no primeiro bloco).
-    // [CORRECAO] "rbp" NAO esta na lista de clobbers: o GCC/Clang proibe
-    // declarar o frame pointer como clobber ("bp cannot be used in 'asm'")
-    // e a compilacao bare-metal real de kernel/main.cpp falhava por isso
-    // (o -fsyntax-only do lint NAO pega o erro; so o -c real pega). O
-    // `xorl %%ebp, %%ebp` no texto continua (como no Passo 5) e e seguro:
-    // o bloco nao retorna (iretq + __builtin_unreachable), entao nada
-    // apos ele observa o rbp.
-    asm volatile(
+        "pushq 8(%%rdi)\n\t"
+        "pushq 16(%%rdi)\n\t"
+        "pushq 24(%%rdi)\n\t"
+        "pushq 32(%%rdi)\n\t"
+        "pushq 40(%%rdi)\n\t"
         "xorl %%eax, %%eax\n\t"
         "xorl %%ebx, %%ebx\n\t"
         "xorl %%ecx, %%ecx\n\t"
@@ -315,12 +305,8 @@ inline void setup_syscall_msrs(uint64_t lstar_handler) noexcept {
         "swapgs\n\t"
         "iretq\n\t"
         :
-        :
-        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
-          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
-          "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
-          "memory"
+        : "D"(v)
+        : "memory"
     );
     __builtin_unreachable();
 }

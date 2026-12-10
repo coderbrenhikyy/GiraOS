@@ -7,7 +7,7 @@
 //
 // COMO INTEGRAR (coordenador v2.2 — este arquivo NAO se auto-instala):
 //   1. Em `build.sh`, no passo ARM64, acrescentar o define do boot:
-//        $CXX -target aarch64-unknown-windows -ffixed-x18 \
+//        $CXX -target aarch64-unknown-windows -ffixed-x18
 //            -DGIRAOS_CACHE_ARM64_EL1 $COMMON_FLAGS $LINK_FLAGS ...
 //      Sem o define, `cache::detect()` le SO CTR_EL0 (seguro em EL0)
 //      e a topologia sai incompleta — o relatorio registra isso como

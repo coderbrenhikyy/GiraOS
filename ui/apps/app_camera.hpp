@@ -422,7 +422,7 @@ inline void CameraApp::render(Ui& ui, Rect b, bool focused) {
     y += ui.px(20);
     auto toggle = [&](const char* label, bool on, int32_t ctrl, bool enabled) {
         g.text(x, y + ui.px(4), label, enabled ? t.text : t.text3, ui.font(Type::caption), w - ui.px(56));
-        if (enabled) ui.toggle({x + w - ui.px(44), y, ui.px(44), ui.px(22)}, on, Hit::APP, app_ctrl(WIN_CAMERA, ctrl));
+        if (enabled) ui.toggle({x + w - ui.px(44), y, ui.px(44), ui.px(22)}, on, Hit::APP, app_ctrl(WIN_CAMERA, ctrl), label);
         y += ui.px(28);
     };
     toggle("Câmera virtual (simulação)", virt_, C_VIRTUAL, true);
@@ -446,7 +446,7 @@ inline void CameraApp::render(Ui& ui, Rect b, bool focused) {
         g.text(x, y, label, enabled ? t.text : t.text3, ui.font(Type::caption), w - ui.px(70));
         g.text_right(x + w, y, val, enabled ? t.accent : t.text3, ui.font(Type::caption));
         Rect s = {x, y + ui.px(15), w, ui.px(18)};
-        if (enabled) { ui.slider(s, static_cast<int32_t>(camera::clampf(v01, 0, 1) * 1000), Hit::APP, app_ctrl(WIN_CAMERA, ctrl)); sl_[idx] = s; }
+        if (enabled) { ui.next_label = label; ui.slider(s, static_cast<int32_t>(camera::clampf(v01, 0, 1) * 1000), Hit::APP, app_ctrl(WIN_CAMERA, ctrl)); sl_[idx] = s; }
         else g.fill_round({s.x, s.y + s.h / 2 - 2, s.w, 4}, 2, t.card);
         y += ui.px(38);
     };

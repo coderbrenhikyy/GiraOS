@@ -23,7 +23,7 @@ class ConnectApp final : public App {
 public:
     enum Tab : uint8_t { T_BATTERY = 0, T_WIFI, T_BT, T_RADIO, T_TV, TABS };
     enum : int32_t {
-        C_TAB = 1, C_PROFILE = 10, C_PING = 20, C_RESCAN = 21,
+        C_TAB = 1, C_PROFILE = 10, C_PING = 20, C_RESCAN = 21, C_OPEN_WIFI = 22, C_OPEN_BT = 23,
         C_R_PLAY = 30, C_R_STOP, C_R_REC, C_R_VOL, C_R_DIR, C_R_URL, C_R_GO,
         C_T_PLAY = 50, C_T_STOP, C_T_VOL, C_T_DIR, C_T_URL, C_T_GO, C_T_SNAP, C_T_GROUP_ALL,
         C_T_GROUP = 100,       // +grupo (ate 32)
@@ -94,6 +94,7 @@ public:
         if (ctrl >= C_TAB && ctrl < C_TAB + static_cast<int32_t>(TABS)) set_tab(static_cast<Tab>(ctrl - C_TAB));
         else if (ctrl >= C_PROFILE && ctrl < C_PROFILE + 3) power::manager().set_profile(static_cast<power::Profile>(ctrl - C_PROFILE), env_.settings);
         else if (ctrl == C_PING) start_ping(s);
+        else if (ctrl == C_OPEN_WIFI || ctrl == C_OPEN_BT) { if (env_.desk) env_.desk->open_net_page(ctrl == C_OPEN_BT ? 1 : 0); }
         else if (ctrl == C_RESCAN && env_.info) hw::inventory().scan(*env_.info, env_.info->boot_mode == BootMode::FIRMWARE && env_.info->efi_system_table != 0);
         // radio
         else if (ctrl == C_R_STOP) h.radio().stop(s);
@@ -487,6 +488,9 @@ inline void ConnectApp::render_wifi(Ui& ui, Rect b) {
     const Theme& t = *ui.t;
     net::Stack& s = net::stack();
     int32_t y = b.y;
+    // atalho para a tela dedicada de Wi-Fi (tela cheia); mesmo alvo de Ajustes > Rede
+    ui.button({b.right() - ui.px(230), y, ui.px(230), ui.px(28)}, "Abrir Wi-Fi em tela cheia", Hit::APP, app_ctrl(WIN_CONNECT, C_OPEN_WIFI), Ui::Btn::SECONDARY, gfont::ICON_FULLSCREEN);
+    y += ui.px(36);
     // rede ativa
     Rect nc = {b.x, y, b.w, ui.px(150)};
     ui.card(nc, ui.px(10));
@@ -526,6 +530,8 @@ inline void ConnectApp::render_bt(Ui& ui, Rect b) {
     g.text(b.x, y, v, t.text2, ui.font(Type::caption), b.w - ui.px(140));
     ui.button({b.right() - ui.px(130), y - ui.px(6), ui.px(130), ui.px(28)}, "Redetectar", Hit::APP, app_ctrl(WIN_CONNECT, C_RESCAN), Ui::Btn::SECONDARY, gfont::ICON_REFRESH);
     y += ui.px(30);
+    ui.button({b.x, y, ui.px(230), ui.px(28)}, "Abrir Bluetooth em tela cheia", Hit::APP, app_ctrl(WIN_CONNECT, C_OPEN_BT), Ui::Btn::SECONDARY, gfont::ICON_FULLSCREEN);
+    y += ui.px(36);
     render_devices(ui, b.x, y, b.w, b.bottom() - ui.px(60), wdb::is_bt, "Nenhum adaptador Bluetooth encontrado. Adaptadores USB aparecem com a classe E0/01/01 (HCI).");
     if (hw::inventory().has_bt())
         g.text(b.x, y + ui.px(4), "Adaptador HCI identificado pela classe USB E0/01/01. O pareamento depende do patch de firmware do fabricante (Intel/Realtek/MediaTek).",

@@ -1,19 +1,18 @@
 #pragma once
-// v2.6 — Registro de diagnostico do kernel.
+// v2.6 / v4.7.1 — Registro de diagnostico do kernel + espelhamento na Caixa-Preta (flightlog).
 //
 // Tudo o que o kernel manda para a serial (hal::serial_write) tambem cai aqui, com o
 // instante (ms desde o boot) no inicio de cada linha — inclusive em maquinas SEM porta
-// serial (ex.: Dell Inspiron 5558), onde antes essas mensagens se perdiam. O relatorio
-// (ui/diag_report.hpp) grava este registro, o do carregador UEFI e o inventario do
-// hardware em GiraOS-Logs/diagnostico-*.md na particao "GiraOS Data" (FAT32, visivel
-// no Windows), na ESP e no pendrive.
+// serial (ex.: Dell Inspiron 5558), onde antes essas mensagens se perdiam. Desde a v4.7.1
+// cada linha concluida tambem e classificada e espelhada automaticamente no Flight Recorder
+// (kernel/flight_log.hpp), que persiste voo-atual.log e erros-anomalias.log direto para o Windows.
 //
 // Memoria fixa (sem heap: funciona antes do kernel iniciar o alocador). Quando enche,
 // as primeiras 32 KiB (boot) sao preservadas e o restante vira um anel com as mais recentes.
 // Trava giratoria com __atomic: pode ser chamado de qualquer nucleo.
-#include <stdint.h>
-#include <stddef.h>
+#include "../include/types.hpp"
 #include "spinlock.hpp"
+#include "flight_log.hpp"
 
 namespace diaglog {
 
@@ -38,7 +37,10 @@ struct State {
 
 inline State& st() { static State s; return s; }
 
-inline void set_clock(uint64_t (*fn)()) { st().clock_ms = fn; }
+inline void set_clock(uint64_t (*fn)()) {
+    st().clock_ms = fn;
+    flightlog::set_clock_ms(fn);
+}
 
 namespace detail {
 // [GIRA-30] Lock IRQ-safe delegando a gira::Spinlock / gira::IrqSpinGuard
@@ -71,7 +73,7 @@ inline int level(const char* line, size_t n) {
             if (k == wl) {
                 const bool plural = i + wl < n && (line[i + wl] | 0x20) == 's';   // erros, falhas, errors, fails
                 if (plural && i >= 2 && line[i - 1] == ' ' && line[i - 2] == '0' && (i < 3 || line[i - 3] < '0' || line[i - 3] > '9')) continue; // "0 erros"
-                if (plural && i >= 4 && (line[i - 4] | 0x20) == 's' && (line[i - 3] | 0x20) == 'e' && (line[i - 2] | 0x20) == 'm' && line[i - 1] == ' ') continue; // "sem erros" // "sem erros"
+                if (plural && i >= 4 && (line[i - 4] | 0x20) == 's' && (line[i - 3] | 0x20) == 'e' && (line[i - 2] | 0x20) == 'm' && line[i - 1] == ' ') continue; // "sem erros"
                 return true;
             }
         }
@@ -83,11 +85,21 @@ inline int level(const char* line, size_t n) {
 }
 
 inline volatile uint32_t& panic_flag() { static volatile uint32_t f = 0; return f; }
-inline void enter_panic() { __atomic_store_n(&panic_flag(), 1u, __ATOMIC_SEQ_CST); }
+inline void enter_panic() {
+    __atomic_store_n(&panic_flag(), 1u, __ATOMIC_SEQ_CST);
+    flightlog::enter_panic();
+}
 
 inline void capture(const char* s) {
     if (!s || !*s) return;
     if (__atomic_load_n(&panic_flag(), __ATOMIC_ACQUIRE) != 0u) return; // lock-free em panico (sem self-deadlock)
+
+    // Copia ate 8 linhas completadas para fora do lock antes de espelhar no flightlog
+    // (evita qualquer inversao de ordem de locks entre diaglog::lock e flightlog::lock).
+    struct Completed { char line[240]; size_t len; int lv; };
+    Completed done[8];
+    int done_n = 0;
+
     // [GIRA-30] Em contexto de ISR, nunca gira bloqueando (evita self-deadlock): usa try_lock()
     uint64_t irq_fl = gira::irq_save_safe();
     State& st_ = st();
@@ -120,10 +132,20 @@ inline void capture(const char* s) {
             ++st_.lines;
             int lv = level(st_.cur, st_.cur_len);
             if (lv == 2) ++st_.err; else if (lv == 1) ++st_.warn;
+            if (st_.cur_len > 0 && done_n < 8) {
+                Completed& d = done[done_n++];
+                d.len = st_.cur_len;
+                d.lv = lv;
+                for (size_t i = 0; i < d.len; ++i) d.line[i] = st_.cur[i];
+            }
         } else if (st_.cur_len < sizeof(st_.cur)) st_.cur[st_.cur_len++] = c;
     }
     st_.lock.unlock();
     gira::irq_restore_safe(irq_fl);
+
+    for (int i = 0; i < done_n; ++i) {
+        flightlog::ingest_serial_line(done[i].line, done[i].len, done[i].lv);
+    }
 }
 
 // Copia o registro em ordem cronologica (cabeca + anel desenrolado) para fn(ctx, dados, n).
@@ -141,6 +163,18 @@ inline void dump(Fn&& fn) {
     }
 }
 
-inline void reset_for_tests() { gira::IrqSpinGuard guard(st().lock); State& s = st(); s.len = 0; s.ring_pos = KEEP_HEAD; s.wrapped = false; s.at_line_start = true; s.dropped = 0; s.isr_dropped = 0; s.lines = 0; s.warn = s.err = 0; s.cur_len = 0; }
+inline void reset_for_tests() {
+    gira::IrqSpinGuard guard(st().lock);
+    State& s = st();
+    s.len = 0;
+    s.ring_pos = KEEP_HEAD;
+    s.wrapped = false;
+    s.at_line_start = true;
+    s.dropped = 0;
+    s.isr_dropped = 0;
+    s.lines = 0;
+    s.warn = s.err = 0;
+    s.cur_len = 0;
+}
 
 } // namespace diaglog

@@ -151,6 +151,62 @@ inline bool ecdsa_verify(const Curve& c, const uint8_t* pub, size_t plen, const 
     return bn_cmp(x, r, o.n) == 0;
 }
 
+// ---- Operacoes para SAE (WPA3): multiplicacao escalar, afim, negacao.
+// Escalares SAE sao segredos. ec_mul faz double-and-add-always: cada bit gera
+// um dbl e um add, e a escolha do resultado e mascarada (sem desvio por bit).
+// Limite honesto: ec_dbl/ec_add ainda tem ramos de caso especial (infinito,
+// P==Q); a garantia de tempo constante e parcial e fica para revisao de
+// side-channel.
+inline void jac_select(Jac& r, const Jac& a, const Jac& b, uint32_t mask) {  // mask = 0 -> b, ~0 -> a
+    for (int i = 0; i < EC_L; ++i) {
+        r.x[i] = (a.x[i] & mask) | (b.x[i] & ~mask);
+        r.y[i] = (a.y[i] & mask) | (b.y[i] & ~mask);
+        r.z[i] = (a.z[i] & mask) | (b.z[i] & ~mask);
+    }
+    const bool take_a = (mask & 1u) != 0;
+    r.inf = take_a ? a.inf : b.inf;
+}
+
+// r = k * p, k em limbos de 32 bits sem Montgomery; kbits = numero de bits do ramo (ex.: 256).
+inline void ec_mul(const Curve& c, Jac& r, const Jac& p, const uint32_t* k, int kbits) {
+    Jac acc;
+    acc.inf = true;
+    for (int i = kbits - 1; i >= 0; --i) {
+        Jac d, s, sel;
+        ec_dbl(c, d, acc);
+        ec_add(c, s, d, p);
+        uint32_t mask = 0u - ((k[i / 32] >> (i % 32)) & 1u);   // ~0 se o bit e 1
+        jac_select(sel, s, d, mask);
+        acc = sel;
+    }
+    r = acc;
+}
+
+// Coordenadas afins (x, y) em big-endian de `len` bytes. false se for o ponto no infinito.
+inline bool ec_to_affine(const Curve& c, const Jac& p, uint8_t* x_be, uint8_t* y_be, size_t len) {
+    if (p.inf) return false;
+    const Mont& f = c.fp;
+    uint32_t zi[EC_L], zi2[EC_L], zi3[EC_L], x[EC_L], y[EC_L];
+    f.inv(zi, p.z);
+    f.mul(zi2, zi, zi);
+    f.mul(zi3, zi2, zi);
+    f.mul(x, p.x, zi2);
+    f.mul(y, p.y, zi3);
+    f.from(x, x);
+    f.from(y, y);
+    bn_to_be(x_be, len, x, f.n);
+    bn_to_be(y_be, len, y, f.n);
+    return true;
+}
+
+// -P (y -> p - y) para um ponto de coordenadas jacobianas.
+inline Jac ec_neg(const Curve& c, const Jac& p) {
+    Jac r = p;
+    uint32_t zero[EC_L] = {};
+    c.fp.sub(r.y, zero, p.y);
+    return r;
+}
+
 // Le uma assinatura ECDSA em DER: SEQUENCE { INTEGER r, INTEGER s }.
 inline bool ecdsa_der(const uint8_t* d, size_t n, const uint8_t*& r, size_t& rl, const uint8_t*& s, size_t& sl) {
     if (n < 8 || d[0] != 0x30) return false;

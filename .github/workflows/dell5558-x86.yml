@@ -1,0 +1,111 @@
+name: 'Dell 5558 x86_64 — build, testes e instalador (Wine)'
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  efi-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm python3
+      - name: Compilar BOOTX64.EFI
+        run: |
+          bash build.sh x86_64
+          sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BOOTX64-x86_64
+          path: build/x86_64/EFI/BOOT/BOOTX64.EFI
+
+  host-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++ make python3
+      - name: Alvos do Makefile
+        run: make -j"$(nproc)" freestanding-lint test-v4 test-v42-audit test-claude test-dell5558-hw-sim test-wifi-bt test-wps test-wpa3 test-flight-log test-win-setup
+      - name: Teste de energia (power26, grupo energia do _telq)
+        run: |
+          mkdir -p build/host
+          g++ -std=c++20 -O1 -g -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            -fsanitize=address,undefined tests/_telq.cpp arch/host/hal_host.cpp -o build/host/telq
+          ./build/host/telq energia
+
+  installer-wine:
+    needs: efi-x86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: BOOTX64-x86_64
+          path: build/x86_64/EFI/BOOT
+      - name: Instalar mingw-w64 + Wine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+            wine wine64 xvfb
+          (wine --version || wine64 --version)
+      - name: Compilar GiraOS-Setup.exe
+        run: |
+          bash tools/windows_setup/build.sh
+          ls -lh build/windows/GiraOS-Setup.exe
+      - name: Rodar no Wine (--autoteste, --copiar-logs, --gerar-cfg)
+        run: |
+          export WINEARCH=win64
+          export WINEPREFIX="$HOME/.wine-giraos"
+          export WINEDEBUG=-all
+          mkdir -p "$WINEPREFIX"
+          W=$(command -v wine || command -v wine64)
+          timeout 300 xvfb-run -a "$W" build/windows/GiraOS-Setup.exe --autoteste
+          # sem particao GIRAOS_DATA deve sair com 0
+          timeout 300 xvfb-run -a "$W" build/windows/GiraOS-Setup.exe --copiar-logs
+          # O .exe grava teste-giraos.cfg no proprio diretorio (exe_dir); GUID = 36 chars.
+          timeout 300 xvfb-run -a "$W" build/windows/GiraOS-Setup.exe --gerar-cfg=00000000-0000-0000-0000-000000000000
+          grep -q '^modo=' build/windows/teste-giraos.cfg
+          grep -q '^dados=' build/windows/teste-giraos.cfg
+          cat build/windows/teste-giraos.cfg
+      - name: Checksums
+        run: (cd build/windows && sha256sum GiraOS-Setup.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GiraOS-Setup-exe
+          path: |
+            build/windows/GiraOS-Setup.exe
+            build/windows/SHA256SUMS.txt
+
+  usbnic-x86:
+    needs: efi-x86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: BOOTX64-x86_64
+          path: build/x86_64/EFI/BOOT
+      - name: Instalar QEMU + OVMF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools dosfstools python3
+      - name: Teste NIC USB (RNDIS)
+        run: bash tools/live/usbnic_test.sh

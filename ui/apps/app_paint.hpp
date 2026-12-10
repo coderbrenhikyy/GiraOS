@@ -96,13 +96,20 @@ public:
         ensure();
         g.fill_rect(b, t.window_alt);
         // barra de ferramentas
-        Rect tb = {b.x, b.y, b.w, ui.px(52)};
+        // v4.5 a11y: barra responsiva — se ferramentas + paleta + acoes nao cabem numa linha
+        // (janela estreita ou texto em 125-200%), a paleta e as acoes descem para uma 2a linha.
+        const int32_t bs = ui.px(34), sw = ui.px(18), row_h = ui.px(52);
+        const int32_t need_left = ui.px(10) + TOOLS * (bs + ui.px(2)) + ui.px(16) + 4 * (bs + ui.px(2)) + ui.px(16);
+        const int32_t need_pal = ui.px(34) + 8 * (sw + ui.px(4));
+        const int32_t need_right = ui.px(88) + ui.px(58) + 3 * (bs + ui.px(4)) + ui.px(10);
+        const bool two_rows = need_left + need_pal + need_right + ui.px(8) > b.w;
+        Rect tb = {b.x, b.y, b.w, two_rows ? 2 * row_h : row_h};
         g.hline(tb.x, tb.right(), tb.bottom() - 1, t.divider);
         static constexpr uint16_t TI[TOOLS] = {gfont::ICON_EDIT, gfont::ICON_TEXT, gfont::ICON_TRASH, gfont::ICON_MINIMIZE, gfont::ICON_MAXIMIZE, gfont::ICON_CLOCK, gfont::ICON_DOWNLOAD, gfont::ICON_SEARCH};
-        int32_t x = tb.x + ui.px(10), bs = ui.px(34), by = tb.y + (tb.h - bs) / 2;
+        int32_t x = tb.x + ui.px(10), by = tb.y + (row_h - bs) / 2;
         for (int i = 0; i < TOOLS; ++i) { ui.icon_button({x, by, bs, bs}, TI[i], Hit::APP, app_ctrl(WIN_PAINT, i), tool_ == i); x += bs + ui.px(2); }
         x += ui.px(8);
-        g.vline(x, tb.y + ui.px(10), tb.bottom() - ui.px(10), t.divider);
+        g.vline(x, tb.y + ui.px(10), tb.y + row_h - ui.px(10), t.divider);
         x += ui.px(8);
         for (int i = 0; i < 4; ++i) {
             Rect r = {x, by, bs, bs};
@@ -111,17 +118,20 @@ public:
             g.fill_circle(r.x + bs * 0.5f, r.y + bs * 0.5f, static_cast<float>(2 + i * 3) * ui.pct / 100.0f, t.text);
             x += bs + ui.px(2);
         }
-        x += ui.px(8);
-        g.vline(x, tb.y + ui.px(10), tb.bottom() - ui.px(10), t.divider);
-        x += ui.px(8);
+        int32_t row2 = tb.y;   // topo da linha da paleta/acoes
+        if (two_rows) { row2 = tb.y + row_h; x = tb.x + ui.px(10); by = row2 + (row_h - bs) / 2; }
+        else {
+            x += ui.px(8);
+            g.vline(x, tb.y + ui.px(10), tb.y + row_h - ui.px(10), t.divider);
+            x += ui.px(8);
+        }
         // amostra da cor atual (inclusive quando capturada com conta-gotas)
         Rect cur_sw = {x, by + ui.px(3), ui.px(28), ui.px(28)};
         g.fill_round(cur_sw, ui.px(6), Compositor::unpack(color_));
         g.stroke_round(cur_sw, ui.px(6), t.border_strong, 1.5f);
         x += ui.px(34);
-        int32_t sw = ui.px(18);
         for (int i = 0; i < 16; ++i) {
-            Rect r = {x + (i % 8) * (sw + ui.px(4)), tb.y + ui.px(6) + (i / 8) * (sw + ui.px(4)), sw, sw};
+            Rect r = {x + (i % 8) * (sw + ui.px(4)), row2 + ui.px(6) + (i / 8) * (sw + ui.px(4)), sw, sw};
             bool hv = ui.hot(r, Hit::APP, app_ctrl(WIN_PAINT, 20 + i));
             g.fill_round(r, ui.px(4), Compositor::unpack(PALETTE[i]));
             g.stroke_round(r, ui.px(4), t.border_strong);

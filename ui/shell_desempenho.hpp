@@ -176,10 +176,11 @@ inline int parse_int(const char* s, int def) {
 
 // Decisao pura do automatico (A1, testavel): o auto so dispara no Inspiron 5558, quando o
 // diagnostico diz que o EC esta limitando a CPU, e nunca quando o usuario inibiu (auto=0).
-inline bool auto_wanted(bool has_cfg, bool cfg_enabled, bool auto_boot, bool is_5558, bool suspected) {
+// Desde o boot no Inspiron 5558 (sem esperar o diagnostico do EC). Os inibidores continuam valendo.
+inline bool auto_wanted(bool has_cfg, bool cfg_enabled, bool auto_boot, bool is_5558) {
     if (has_cfg && cfg_enabled) return false;   // caminho do cfg salvo, nao do auto
     if (has_cfg && !auto_boot) return false;    // `desempenho boot off` inibe o automatico
-    return is_5558 && suspected;
+    return is_5558;
 }
 
 // P2-9: porta de identidade ancorada — fabricante Dell (SMBIOS tipo 1) + produto exato
@@ -210,16 +211,14 @@ inline bool apply_saved(OmniFS& fs, const LineSink& out, const BootInfo* info = 
         return ok;
     }
     const bool is_5558 = is_inspiron_5558(info);
-    const bool suspected = intelpm::manager().cpu().supported &&
-                           intelpm::manager().diagnose_bd_prochot().ec_throttle_suspected;
-    if (!auto_wanted(has_cfg, has_cfg && c.enabled, c.auto_boot, is_5558, suspected)) return false;
+    if (!auto_wanted(has_cfg, has_cfg && c.enabled, c.auto_boot, is_5558)) return false;
     intelpm::Config a{};
     a.enabled = true; a.bd_prochot_off = true; a.clock_mod_off = true; a.turbo_on = true;
     a.guard_margin_c = has_cfg ? c.guard_margin_c : 5;
     a.adapter_w = has_cfg ? c.adapter_w : 0;
     char msg[200] = "";
     const bool ok = intelpm::manager().configure(a, msg, sizeof msg);
-    char l[240]; kstd::strcpy_safe(l, "[desempenho] auto: EC limitando a CPU no ", sizeof l);
+    char l[240]; kstd::strcpy_safe(l, "[desempenho] auto: ", sizeof l);
     if (info) { kstd::strcat_safe(l, info->smbios_maker, sizeof l); kstd::strcat_safe(l, " ", sizeof l); kstd::strcat_safe(l, info->smbios_product, sizeof l); }
     kstd::strcat_safe(l, "; ", sizeof l);
     kstd::strcat_safe(l, msg, sizeof l);

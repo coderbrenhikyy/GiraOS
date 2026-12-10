@@ -23,7 +23,7 @@ def find_firmware():
     return None
 
 def main():
-    efi = sys.argv[1] if len(sys.argv) > 1 else "build/arm64/BOOTAA64.EFI"
+    efi = sys.argv[1] if len(sys.argv) > 1 else "build/arm64/EFI/BOOT/BOOTAA64.EFI"
     timeout_s = int(sys.argv[2]) if len(sys.argv) > 2 else 45
     if not os.path.isfile(efi):
         print(f"[ERRO] {efi} nao encontrado. Compile com 'bash build.sh' primeiro.")

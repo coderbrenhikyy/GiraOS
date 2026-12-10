@@ -248,12 +248,12 @@ void title(Graphics& g, const std::wstring& t, const std::wstring& sub) {
 }
 
 void page_welcome(Graphics& g) {
-    title(g, L"Instale o GiraOS Elite 4.5.0-fase2", L"Sistema operacional nativo otimizado para o Dell Inspiron 15 5558. Escolha como deseja continuar:");
+    title(g, L"Instale o GiraOS Elite 4.8.3", L"Sistema operacional nativo otimizado para o Dell Inspiron 15 5558. Escolha como deseja continuar:");
     struct C { const wchar_t* t; const wchar_t* d; const wchar_t* tag; };
     const C cs[4] = {
         {L"Instalar ao lado do Windows", L"Dual boot seguro com backup automático do BCD e Inicialização Rápida desativada. Nenhum arquivo do Windows é apagado.", L"RECOMENDADO"},
         {L"Substituir o Windows", L"Prepara o GiraOS na ESP e, no próximo boot, o Instalador apaga o disco inteiro somente após confirmação final.", L""},
-        {L"Criar Pendrive Live USB", L"Teste o GiraOS Elite 4.5.0-fase2 direto de um pendrive FAT32 sem instalar nem alterar o SSD ou o Windows.", L"SEM ALTERAR O SSD"},
+        {L"Criar Pendrive Live USB", L"Teste o GiraOS Elite 4.8.3 direto de um pendrive FAT32 sem instalar nem alterar o SSD ou o Windows.", L"SEM ALTERAR O SSD"},
         {L"Remover o GiraOS", L"Remove as entradas UEFI, \\EFI\\GiraOS e a partição GIRAOS_DATA, devolvendo o espaço ao Windows.", L""},
     };
     for (int i = 0; i < 4; ++i) {
@@ -284,7 +284,7 @@ void page_welcome(Graphics& g) {
 }
 
 void page_checks(Graphics& g) {
-    title(g, L"Verificando o computador", L"Tudo é lido sem alterar nada. Os detalhes completos ficam no relatório em C:\\GiraOS\\Logs.");
+    title(g, L"Verificando o computador", L"Tudo é lido sem alterar nada. Os detalhes completos ficam no relatório em C:\\Program Files\\GiraOS\\Logs.");
     EnterCriticalSection(&g_cs); auto cs = g_checks; LeaveCriticalSection(&g_cs);
     float y = TOP + 120;
     const float dw = CW() - 276;
@@ -355,17 +355,19 @@ void disk_reason_panel(Graphics& g, float y) {
         d = L"O diskpart não respondeu agora; o valor máximo é uma estimativa e será consultado de novo antes de mexer no disco.";
     } else {
         t = fmt(L"Por que só %.1f GB? O Windows limita em %s", cap / 1024.0, gs::mb(g_m.shrink_max).c_str());
-        if (g_m.blocker.ok)
+        if (g_freeing)   // a thread de liberacao reescreve g_m.blocker: nao ler a string enquanto ela roda
+            d = L"Liberando espaço e medindo o limite de novo…";
+        else if (g_m.blocker.ok)
             d = L"Trava no fim de C: " + g_m.blocker.file + L" — " + gs::blocker_name(g_m.bkind) + L". " +
                 (*gs::blocker_fix(g_m.bkind) ? L"Solução: " + std::wstring(gs::blocker_fix(g_m.bkind)) + L"." : L"Sem solução automática: desfragmente C: e tente de novo.");
         else
-            d = L"O Windows não registrou qual arquivo trava (evento 259). Causas comuns: paginação, hibernação ou pontos de restauração.";
+            d = L"O Windows não registrou qual arquivo trava (evento 259). \"Liberar espaço\" tenta as causas comuns, uma a uma: hibernação, pontos de restauração, diário do NTFS e, por último, a paginação (reinicia uma vez).";
         if (low) d += fmt(L" Recomendado: %.0f GB.", gs::REC_DATA_MB / 1024.0);
     }
     status_icon(g, r.X + 22, r.Y + 22, disk_too_small() ? 2 : 1);
     text(g, t, 14, TXT, RectF(r.X + 44, r.Y + 12, r.Width - 230, 22), FontStyleBold, StringAlignmentNear, StringAlignmentNear, true);
     text(g, g_free_msg.empty() ? d : g_free_msg, 12.5f, g_free_msg.empty() ? DIM : mix(OKC, TXT, .3f), RectF(r.X + 44, r.Y + 36, r.Width - 230, h - 42));
-    const bool can_fix = g_m.blocker.ok && *gs::blocker_fix(g_m.bkind) && !g_pending_reboot;
+    const bool can_fix = !g_freeing && ((g_m.blocker.ok && *gs::blocker_fix(g_m.bkind)) || gs::offers_sweep(g_m.blocker.ok, g_m.shrink_max != 0, cap, gs::REC_DATA_MB)) && !g_pending_reboot;
     if (g_freeing) { spinner(g, r.X + r.Width - 100, r.Y + h / 2, 10, ACC2); text(g, L"Liberando...", 13, DIM, RectF(r.X + r.Width - 180, r.Y + h / 2 + 14, 170, 20), FontStyleRegular, StringAlignmentCenter); }
     else if (g_pending_reboot) button(g, RectF(r.X + r.Width - 186, r.Y + (h - 40) / 2, 170, 40), L"Reiniciar agora", Z_REBOOT, true);
     else if (can_fix) button(g, RectF(r.X + r.Width - 186, r.Y + (h - 40) / 2, 170, 40), L"Liberar espaço", Z_FREE, false);
@@ -500,7 +502,7 @@ std::vector<std::wstring> planned() {
         v.push_back(g_m.disk.largest_gap >= need + (1ull << 20) ? fmt(L"Criar a partição GIRAOS_DATA (%.1f GB) no espaço não alocado", g_opt.data_mb / 1000.0)
                                                                  : fmt(L"Reduzir C: em %.1f GB e criar a partição GIRAOS_DATA (FAT32)", g_opt.data_mb / 1000.0));
         v.push_back(L"Gravar \\EFI\\GiraOS\\BOOTX64.EFI com verificação SHA-256 e registrar no menu UEFI (Windows intacto)");
-        if (g_opt.logs_task) v.push_back(L"Agendar cópia automática dos relatórios para C:\\GiraOS\\Logs a cada logon");
+        if (g_opt.logs_task) v.push_back(L"Copiar os relatórios do GiraOS para a Área de Trabalho (GiraOS-Logs) a cada logon");
     } else if (g_opt.mode == gs::Mode::REPLACE) {
         v.push_back(L"Verificar carregador AC, desativar Inicialização Rápida e exportar backup do BCD (bcdedit /export)");
         v.push_back(L"Gravar o GiraOS na partição EFI com o Instalador marcado para abrir no próximo boot");
@@ -512,7 +514,7 @@ std::vector<std::wstring> planned() {
     } else {
         v.push_back(L"Remover as entradas \"GiraOS\" do menu de boot do firmware");
         v.push_back(L"Apagar \\EFI\\GiraOS da partição EFI");
-        v.push_back(L"Apagar a partição GIRAOS_DATA (os relatórios em C:\\GiraOS\\Logs ficam)");
+        v.push_back(L"Apagar a partição GIRAOS_DATA (os relatórios em C:\\Program Files\\GiraOS\\Logs ficam)");
     }
     return v;
 }
@@ -534,7 +536,7 @@ void page_summary(Graphics& g) {
         checkbox(g, CX() + CW() / 2, y, L"Desligar a Inicialização Rápida", L"Evita disco travado entre os sistemas", g_opt.disable_fast_startup, Z_OPT1, CW() / 2);
         y += 54;
         checkbox(g, CX(), y, L"GiraOS como primeira opção de boot", L"O menu permite escolher o Windows", g_opt.reboot_firmware_first, Z_OPT2, CW() / 2);
-        checkbox(g, CX() + CW() / 2, y, L"Copiar relatórios a cada logon", L"Para C:\\GiraOS\\Logs (tarefa agendada)", g_opt.logs_task, Z_OPT3, CW() / 2);
+        checkbox(g, CX() + CW() / 2, y, L"Copiar relatórios a cada logon", L"Para a Área de Trabalho (tarefa agendada)", g_opt.logs_task, Z_OPT3, CW() / 2);
         y += 54;
     } else if (g_opt.mode == gs::Mode::REPLACE) {
         checkbox(g, CX(), y, L"Entendo que o disco inteiro será apagado quando eu confirmar no GiraOS", L"Faça backup antes. Até a confirmação final nada é apagado.", g_confirm, Z_CONFIRM, CW());
@@ -601,7 +603,7 @@ void page_done(Graphics& g) {
         g.DrawLine(&p, a, PointF(a.X + (b.X - a.X) * t1, a.Y + (b.Y - a.Y) * t1));
         if (t2 > 0) g.DrawLine(&p, b, PointF(b.X + (e.X - b.X) * t2, b.Y + (e.Y - b.Y) * t2));
     } else { g.DrawLine(&p, cx - 15, cy - 15, cx + 15, cy + 15); g.DrawLine(&p, cx + 15, cy - 15, cx - 15, cy + 15); }
-    text(g, ok ? (gs::g_simulacao ? L"Simulação concluída" : g_opt.mode == gs::Mode::REMOVE ? L"GiraOS removido" : g_opt.mode == gs::Mode::LIVE_USB ? L"Pendrive Live USB pronto" : L"GiraOS Elite 4.5.0-fase2 instalado") : L"A operação não foi concluída",
+    text(g, ok ? (gs::g_simulacao ? L"Simulação concluída" : g_opt.mode == gs::Mode::REMOVE ? L"GiraOS removido" : g_opt.mode == gs::Mode::LIVE_USB ? L"Pendrive Live USB pronto" : L"GiraOS Elite 4.8.3 instalado") : L"A operação não foi concluída",
          28, TXT, RectF(CX(), cy + rad + 26, CW(), 40), FontStyleBold, StringAlignmentCenter);
     text(g, ok ? (gs::g_simulacao ? L"Nada foi alterado. Numa instalação real: " + g_out.summary : g_out.summary) : g_out.error + L"\nNada mais foi alterado depois do erro. Envie o relatório para análise.", 14.5f, DIM, RectF(CX() + 30, cy + rad + 74, CW() - 60, 70),
          FontStyleRegular, StringAlignmentCenter);
@@ -628,7 +630,7 @@ void sidebar(Graphics& g) {
     }
     logo(g, 30, 34, 42);
     text(g, L"GiraOS", 24, TXT, RectF(84, 34, 180, 30), FontStyleBold);
-    text(g, L"Elite 4.5.0-fase2 · Setup", 13, DIM, RectF(85, 63, 180, 20));
+    text(g, L"Elite 4.8.3 · Setup", 13, DIM, RectF(85, 63, 180, 20));
     auto f = flow();
     float y = 140;
     int cur = 0; for (size_t i = 0; i < f.size(); ++i) if (f[i] == g_page) cur = (int)i;
@@ -643,7 +645,7 @@ void sidebar(Graphics& g) {
         y += 46;
     }
     if (gs::g_simulacao) { RectF s(22, H - 84, SIDE - 44, 30); fill_rr(g, s, 15, Color(255, 70, 52, 10)); text(g, L"MODO SIMULAÇÃO", 12, WARNC, s, FontStyleBold, StringAlignmentCenter, StringAlignmentCenter); }
-    text(g, L"Relatórios: C:\\GiraOS\\Logs", 11.5f, FAINT, RectF(24, H - 44, SIDE - 40, 20));
+    text(g, L"Relatórios: C:\\Program Files\\GiraOS\\Logs", 11.5f, FAINT, RectF(24, H - 44, SIDE - 40, 20));
 }
 
 void titlebar(Graphics& g) {
@@ -789,6 +791,14 @@ void click(int id, int mx) {
                 MessageBoxW(g_wnd, L"Apagar TODOS os pontos de restauração de C:?\n\nO instalador cria um novo ponto depois de reduzir C:.", L"GiraOS Setup", MB_YESNO | MB_ICONWARNING) != IDYES) break;
             if (g_m.bkind == gs::BlockKind::PAGEFILE && !g_test_machine &&
                 MessageBoxW(g_wnd, L"O Windows vai reiniciar uma vez sem arquivo de paginação em C:.\n\nO valor original fica guardado e é devolvido ao terminar a instalação (ou ao fechar o Setup). Continuar?", L"GiraOS Setup", MB_YESNO | MB_ICONQUESTION) != IDYES) break;
+            if (!g_m.blocker.ok && !g_test_machine &&
+                MessageBoxW(g_wnd, L"O Windows não disse o que trava a redução de C:. O Setup vai tentar, nesta ordem, parando assim que couber:\n\n"
+                                   L"1. desligar a hibernação (e com ela a Inicialização Rápida; religue depois com powercfg /h on);\n2. recriar o diário do NTFS;\n"
+                                   L"3. apagar os pontos de restauração de C: (só se você autorizar na próxima pergunta);\n"
+                                   L"4. desligar a paginação por um boot (o PC reinicia uma vez; o valor original volta ao terminar).\n\nContinuar?", L"GiraOS Setup", MB_YESNO | MB_ICONWARNING) != IDYES) break;
+            if (!g_m.blocker.ok && !g_test_machine)
+                gs::g_sweep_allow_shadows = MessageBoxW(g_wnd, L"Autoriza apagar TODOS os pontos de restauração de C:?\n\nIsso não tem volta. Responda Não para manter os pontos; o Setup tenta as outras causas.",
+                                                        L"GiraOS Setup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
             g_freeing = true; g_free_msg.clear();
             CloseHandle(CreateThread(nullptr, 0, free_thread, nullptr, 0, nullptr));
             break;
@@ -991,7 +1001,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gs::log().open(gs::program_dir() + L"\\Logs", L"instalador-windows");
     {
         SYSTEMTIME t; GetLocalTime(&t);
-        gs::log().raw(fmt(L"# GiraOS Setup para Windows — relatorio detalhado\n\n- Versao do Setup: 4.5.0-fase2\n- Inicio: %04d-%02d-%02d %02d:%02d:%02d\n- Executavel: %s\n- Argumentos: %s\n- Simulacao: %s\n- Windows: %s\n- Fonte da interface: %s\n\n## Linha do tempo\n\n",
+        gs::log().raw(fmt(L"# GiraOS Setup para Windows — relatorio detalhado\n\n- Versao do Setup: 4.8.3\n- Inicio: %04d-%02d-%02d %02d:%02d:%02d\n- Executavel: %s\n- Argumentos: %s\n- Simulacao: %s\n- Windows: %s\n- Fonte da interface: %s\n\n## Linha do tempo\n\n",
                           t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, gs::exe_path().c_str(), args.empty() ? L"(nenhum)" : args.c_str(),
                           g_test_machine ? L"sim (maquina de teste Inspiron 5558; nada e consultado nem alterado)" : gs::g_simulacao ? L"sim (linha de comando)" : L"nao na abertura (a caixa 'Modo simulacao' do Resumo vale para a instalacao; o resultado final informa o modo usado)",
                           gs::windows_version().c_str(), g_family.c_str()));

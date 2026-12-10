@@ -220,7 +220,13 @@ struct Analysis {
     uint64_t esp_start = 0, esp_sectors = 0, esp_free = 0;
     Gap      gap{};
     uint64_t min_sectors = MIN_DATA_SECTORS;
-    bool     enough_space() const { return gap.sectors >= min_sectors; }
+    // [INST-P0-02] Particao "GiraOS Data" (FAT32, com giraos_disk) ja existente: reaproveitada na reinstalacao.
+    bool     data_found = false;
+    int      data_index = -1;
+    uint64_t data_start = 0;
+    uint8_t  data_guid[16]{};
+    // Com particao de dados existente nao se exige novo espaco livre (nem a GUI nem possible()).
+    bool     enough_space() const { return data_found || gap.sectors >= min_sectors; }
     bool     possible() const { return gpt_ok && esp_mounts && esp_free >= MIN_ESP_FREE && enough_space(); }
     char     why[128] = "";
 };
@@ -254,6 +260,20 @@ inline Analysis analyze(int block_idx, uint64_t min_data = MIN_DATA_SECTORS) {
                 a.has_windows = v.exists("EFI/Microsoft/Boot/bootmgfw.efi");
                 a.already = v.exists("EFI/GiraOS");
             }
+        }
+    }
+    for (uint32_t i = 0; a.already && i < g.num; ++i) {   // so procura se ja ha \EFI\GiraOS (reinstalacao)
+        const uint8_t* e = g.ent + i * 128u;
+        if (entry_empty(e) || memcmp(e, fat32::GUID_BASIC_DATA, 16) != 0) continue;
+        static constexpr char NM[] = "GiraOS Data";
+        bool nm = true;
+        for (size_t c = 0; c <= sizeof(NM) - 1 && nm; ++c) nm = fat32::rd16(e + 56 + c * 2) == static_cast<uint16_t>(NM[c]);
+        const uint64_t ds = fat32::rd64(e + 32);
+        fat32::Volume dv{};
+        if (nm && ds >= g.first_usable && dv.open(dev, ds) && dv.exists("giraos_disk")) {
+            a.data_found = true; a.data_index = static_cast<int>(i); a.data_start = ds;
+            memcpy(a.data_guid, e + 16, 16);
+            break;
         }
     }
     g.release();
@@ -292,6 +312,12 @@ inline Result install_alongside(const installer::InstallOptions& opt, installer:
     Analysis an = analyze(opt.target_block_idx, min_data);
     if (!an.possible()) return fail(an.why);
 
+    if (an.data_found) {
+        // [INST-P0-02] Reinstalacao: reaproveita GIRAOS_DATA existente (sem nova entrada GPT, sem format).
+        report(30, "Reaproveitando particao GiraOS Data existente (dados preservados)...");
+        r.data_index = an.data_index;
+        fat32::guid_to_text(an.data_guid, r.data_guid);
+    } else {
     Gpt g{};
     if (!gpt_load(*dev, g)) return fail("GPT mudou durante a analise.");
     report(15, "Criando particao GiraOS Data no espaco nao alocado...");
@@ -308,6 +334,7 @@ inline Result install_alongside(const installer::InstallOptions& opt, installer:
     r.data_formatted = true;
     fat32::Volume dv{};
     if (!dv.open(dev, an.gap.start) || !dv.mkdir("giraos_disk")) return fail("Falha ao preparar /disco.");
+    }
 
     report(55, "Gravando carregador em \\EFI\\GiraOS (\\EFI\\Microsoft intocado)...");
     fat32::Volume ev{};

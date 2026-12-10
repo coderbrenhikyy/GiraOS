@@ -753,6 +753,7 @@ inline uint64_t& icache_sync_count() {
 inline void icache_sync(const void* p, size_t n) {
     ++icache_sync_count();
     if (!p || n == 0) return;
+#if defined(__x86_64__) || defined(__aarch64__)
     const size_t line = cache_line_size();
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(p) & ~(line - 1);
     const uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
@@ -760,10 +761,11 @@ inline void icache_sync(const void* p, size_t n) {
     for (uintptr_t a = a0; a < e; a += line)
         asm volatile("clflush (%0)" :: "r"(a) : "memory");
     asm volatile("mfence" ::: "memory");
-#elif defined(__aarch64__)
+#else
     for (uintptr_t a = a0; a < e; a += line)
         asm volatile("dc cvau, %0" :: "r"(a) : "memory");
     asm volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+#endif
 #else
     asm volatile("" ::: "memory");
 #endif

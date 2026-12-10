@@ -1984,6 +1984,7 @@ void test_profile_photo(Sim& s) {
 #include "v111_tests.hpp"
 #include "v112_tests.hpp"
 #include "v113_tests.hpp"
+#include "a11y_tests.hpp"   // v4.5: 100% teclado, arvore a11y, escala, preferencias, toast, Wi-Fi/BT
 #include "telephony_tests.hpp"
 #include "contacts_tests.hpp"
 #include "clima_tests.hpp"
@@ -3067,6 +3068,15 @@ int main(int argc, char** argv) {
         s.pitch = s.w; s.bgrx = true;
         printf("== Vitrine %ux%u ==\n", s.w, s.h);
         showcase(s);
+    } else if (argc >= 5 && kstd::streq(argv[1], "a11y")) {
+        if (argc >= 6) g_fixtures = argv[5];
+        Sim s;
+        s.out = argv[2];
+        int64_t v;
+        kstd::parse_i64(argv[3], v); s.w = static_cast<uint32_t>(v);
+        kstd::parse_i64(argv[4], v); s.h = static_cast<uint32_t>(v);
+        s.pitch = s.w; s.bgrx = true;
+        a11y_suite(s);
     } else {
         printf("uso: giraos_sim unit | scenario <dir> <w> <h> <pitch> <bgrx> | showcase <dir> <w> <h> [fixtures]\n");
         return 2;

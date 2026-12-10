@@ -400,7 +400,7 @@ public:
             prove_hits_ = 0;
             if (!no_current_since_ms_) no_current_since_ms_ = now_ms ? now_ms : 1;
             else if (now_ms - no_current_since_ms_ >= cfg_.prove_ms) {
-                emergency_cutoff("corrente de carga nunca apareceu: EC venceu, valores originais restaurados");
+                release_to_ec("corrente de carga nunca apareceu: EC venceu, valores originais restaurados");
                 return false;
             }
         }
@@ -603,7 +603,7 @@ private:
     // P2-2: restauracao com read-back de 0x14/0x12 (e 0x15 quando aplicavel), como a do EC
     // ja era pelo rmw_byte. Devolve false (e marca restore_partial_) se algum valor nao
     // voltou — uma escrita perdida na restauracao nao passa silenciosa.
-    bool restore_original() {
+    bool restore_ec_only() {
         bool ok = true;
         // Restaura SO os bits da lista de permissao (rmw), nunca o byte inteiro: o EC pode ter
         // mudado outros bits desde o backup.
@@ -615,6 +615,11 @@ private:
             ok &= acpiec::rmw_byte(ec_ports_, 0x3B, 0x01, static_cast<uint8_t>(orig_ec3b_ & 0x01u));
             has_ec3b_orig_ = false;
         }
+        return ok;
+    }
+
+    bool restore_original() {
+        bool ok = restore_ec_only();
         if (!saved_orig_ || !smbus_.ok) { restore_partial_ = !ok; return ok; }
         ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_CURRENT, orig_cur_);
         uint16_t rb = 0;
@@ -624,8 +629,8 @@ private:
             uint16_t rbv = 0;
             ok &= smbus_.read_word(CHARGER_ADDR, CHG_REG_VOLTAGE, rbv) && rbv == orig_vol_;
         }
-        ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_OPTION, orig_opt_);
-        if (chip_ != ChargerChip::ISL88731) {   // ISL88731 nao possui 0x12 (sem read-back possivel)
+        if (chip_ != ChargerChip::ISL88731) {   // [R3-B3] ISL88731 nao possui 0x12 (FN9258)
+            ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_OPTION, orig_opt_);
             uint16_t rbo = 0;
             ok &= smbus_.read_word(CHARGER_ADDR, CHG_REG_OPTION, rbo) && rbo == orig_opt_;
         }
@@ -684,12 +689,22 @@ private:
 
     void emergency_cutoff(const char* reason) {
         set_fault(reason);
-        // [GIRA-23] Sempre inibe carga e zera corrente ANTES de restaurar EC
+        // [GIRA-23 / GIRA-24 / GIRA-25 / R3-B3] Em falta real de seguranca (termica,
+        // sobretensao, alarme SBS, falha WDTMR/SMBus), mantem o carregador INIBIDO e
+        // corrente ZERADA — NUNCA sobrescreve com orig_cur_/orig_opt_ que religariam a carga.
         force_charger_inhibit();
-        // P1-9: depois do inhibit de seguranca, restaura os registradores originais do BQ
-        // e do EC. Sem isso, um start() posterior re-salvaria os valores ja inibidos como
-        // "originais" e o carregador ficaria inibido ate intervencao externa (EC no proximo
-        // plug). A ordem importa: primeiro para a carga, depois volta ao estado do firmware.
+        restore_ec_only();
+        restore_bd_prochot();
+        stage_ = ChargeStage::FAULT_CUTOFF;
+        last_tel_.stage = stage_;
+        active_ = false;
+    }
+
+    void release_to_ec(const char* reason) {
+        set_fault(reason);
+        // [P1-9 / P2-2] Quando nao ha falta de seguranca (prova de corrente expirou porque
+        // o EC venceu), para a carga e devolve os registradores originais ao firmware.
+        force_charger_inhibit();
         restore_original();
         restore_bd_prochot();
         stage_ = ChargeStage::FAULT_CUTOFF;

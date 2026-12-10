@@ -60,6 +60,8 @@ inline void test_intel_pm() {
     CHECK(p > 0.49 && p < 0.51, "desempenho: contador de energia de 32 bits com volta (0x2000 * 61 uJ = 0,5 W)");
     Config cl{}; cl.pl1_w = 80; cl.pl2_w = 90; cl.adapter_w = 45; clamp_limits(cl, 15);
     CHECK(cl.pl1_w == 22.5 && cl.pl2_w > 28.2 && cl.pl2_w < 28.3, "desempenho: PL1 <= 1,5xTDP e PL2 <= 45 W x 0,85 - 10 (carregador fraco protegido)");
+    Config cl9{}; cl9.pl1_w = 30; cl9.pl2_w = 20; clamp_limits(cl9, 15);
+    CHECK(cl9.pl1_w == 20 && cl9.pl2_w == 20, "desempenho: PL1 > PL2 desce ao PL2 (PL2 nao sobe acima do teto do carregador)");
     Config cl7{}; cl7.pl1_w = 80; cl7.pl2_w = 90; clamp_limits(cl7, 0, 0x3D);
     CHECK(cl7.pl1_w == 22.5 && cl7.pl2_w > 37.4 && cl7.pl2_w < 37.6, "desempenho P2-7: sem TDP, Broadwell-U usa 15 W (PL1<=22,5 W, PL2<=37,5 W)");
     Config cl8{}; cl8.pl1_w = 80; cl8.pl2_w = 90; clamp_limits(cl8, 0, 0);
@@ -235,11 +237,11 @@ inline void perf_cap_line(void*, const char* t, int) { for (const char* p = t; *
 inline void test_desempenho_auto() {
     using namespace intelpm;
     // Predicado puro do automatico (A1)
-    CHECK(perfui::auto_wanted(false, false, true, true, true), "desempenho auto: sem cfg + 5558 + EC limitando dispara");
-    CHECK(!perfui::auto_wanted(true, false, false, true, true), "desempenho auto: boot off (auto=0) inibe o automatico");
-    CHECK(!perfui::auto_wanted(true, false, true, false, true), "desempenho auto: fora do 5558 nao dispara");
-    CHECK(!perfui::auto_wanted(true, false, true, true, false), "desempenho auto: sem EC limitando nao dispara");
-    CHECK(!perfui::auto_wanted(true, true, true, true, true), "desempenho auto: cfg ativo usa o caminho do cfg, nao o auto");
+    CHECK(perfui::auto_wanted(false, false, true, true), "desempenho auto: sem cfg + 5558 dispara desde o boot");
+    CHECK(!perfui::auto_wanted(true, false, false, true), "desempenho auto: boot off (auto=0) inibe o automatico");
+    CHECK(!perfui::auto_wanted(true, false, true, false), "desempenho auto: fora do 5558 nao dispara");
+    CHECK(perfui::auto_wanted(true, false, true, true), "desempenho auto: cfg desligado + auto permitido + 5558 dispara");
+    CHECK(!perfui::auto_wanted(true, true, true, true), "desempenho auto: cfg ativo usa o caminho do cfg, nao o auto");
     // cfg "auto" ida e volta
     {
         Config c{}; c.enabled = false; c.auto_boot = false;
@@ -312,10 +314,10 @@ inline void test_desempenho_auto() {
         // (d2) P2-9: substring solta "5558" sem "Inspiron" nao ancora a porta
         BootInfo bi3{}; kstd::strcpy_safe(bi3.smbios_maker, "Dell Inc.", sizeof bi3.smbios_maker); kstd::strcpy_safe(bi3.smbios_product, "5558", sizeof bi3.smbios_product);
         CHECK(!perfui::apply_saved(fs, sink, &bi3) && !intelpm::manager().active(), "desempenho P2-9: produto so '5558' nao dispara o auto");
-        // (e) 5558 sem suspeita: nao dispara
+        // (e) 5558 sem suspeita: aplica desde o boot mesmo assim (regra nova: sem esperar o diagnostico do EC)
         reset_cpu(); set(MSR_THERM_STATUS, (1ull << 31) | (uint64_t(105 - 55) << 16)); // PROCHOT ausente
         CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho auto: re-probe 3");
-        CHECK(!perfui::apply_saved(fs, sink, &bi) && !intelpm::manager().active(), "desempenho auto: sem EC limitando nao dispara");
+        CHECK(perfui::apply_saved(fs, sink, &bi) && intelpm::manager().active(), "desempenho auto: 5558 aplica desde o boot, sem esperar o EC");
         // (e2) P2-10: reavaliacao — a suspeita aparece depois, o auto dispara sem reboot
         reset_cpu();   // PROCHOT ativo a 55 C de novo
         CHECK(intelpm::manager().probe(true, false, true, 6, 0x3D, 4), "desempenho P2-10: re-probe");

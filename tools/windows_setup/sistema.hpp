@@ -254,14 +254,16 @@ inline wchar_t free_letter(wchar_t from = L'S') {
     for (wchar_t L = L'G'; L < from; ++L) if (!(m & (1u << (L - L'A')))) return L;
     return 0;
 }
-inline wchar_t find_label(const wchar_t* label) {
+// Todas as letras (C..Z) cujo rotulo de volume e 'label', na ordem das letras.
+inline std::vector<wchar_t> find_labels(const wchar_t* label) {
+    std::vector<wchar_t> out;
     DWORD m = GetLogicalDrives();
     for (wchar_t L = L'C'; L <= L'Z'; ++L) {
         if (!(m & (1u << (L - L'A')))) continue;
         wchar_t root[4] = {L, L':', L'\\', 0}, name[64] = L"";
-        if (GetVolumeInformationW(root, name, 64, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(name, label) == 0) return L;
+        if (GetVolumeInformationW(root, name, 64, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(name, label) == 0) out.push_back(L);
     }
-    return 0;
+    return out;
 }
 
 // ---------------------------------------------------------------- verificacoes
@@ -324,12 +326,39 @@ inline std::wstring read_text(const std::wstring& path) {
 
 // ---------------------------------------------------------------- sondagens (so leitura)
 // Quanto o Windows deixa reduzir C: e, pelo evento 259, QUAL arquivo impede reduzir mais.
+inline Run run_pipe_stdin(const std::wstring& cmd_in, const std::string& stdin_data, DWORD timeout_ms = 180000) {
+    Run r;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in_rd = nullptr, in_wr = nullptr, out_rd = nullptr, out_wr = nullptr;
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) return r;
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) { CloseHandle(in_rd); CloseHandle(in_wr); return r; }
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = in_rd; si.hStdOutput = out_wr; si.hStdError = out_wr;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdbuf(cmd_in.begin(), cmd_in.end()); cmdbuf.push_back(0);
+    BOOL ok = CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(in_rd); CloseHandle(out_wr);
+    if (!ok) { CloseHandle(in_wr); CloseHandle(out_rd); return r; }
+    DWORD written = 0;
+    if (!stdin_data.empty()) WriteFile(in_wr, stdin_data.data(), static_cast<DWORD>(stdin_data.size()), &written, nullptr);
+    CloseHandle(in_wr);
+    std::string raw; char buf[1024]; DWORD got = 0;
+    while (ReadFile(out_rd, buf, sizeof(buf), &got, nullptr) && got > 0) raw.append(buf, got);
+    CloseHandle(out_rd);
+    WaitForSingleObject(pi.hProcess, timeout_ms);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    r.started = true; r.code = code; r.out = wide(raw);
+    return r;
+}
+
 inline void probe_shrink(Machine& m) {
-    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-    std::wstring scr = std::wstring(tmp) + L"giraos_q.txt";
-    if (FILE* f = _wfopen(scr.c_str(), L"wb")) { fputs("select volume C\nshrink querymax\nexit\n", f); fclose(f); }
-    Run q = run(sys_exe(L"diskpart.exe") + L" /s \"" + scr + L"\"", false, 180000);
-    DeleteFileW(scr.c_str());
+    // [P1-diskpart] Pipe anonimo stdin (sem arquivo temporario em %TEMP% — elimina TOCTOU).
+    Run q = run_pipe_stdin(sys_exe(L"diskpart.exe"), "select volume C\nshrink querymax\nexit\n", 180000);
     m.shrink_queried = q.started && q.code == 0;
     m.shrink_max = parse_querymax(q.out);
     Run ev = run(sys_exe(L"wevtutil.exe") + L" qe Application \"/q:*[System[Provider[@Name='Microsoft-Windows-Defrag'] and (EventID=259)]]\" /c:1 /rd:true /f:xml", false, 30000);

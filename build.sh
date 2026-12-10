@@ -2,6 +2,7 @@
 # GiraOS Elite — compilacao cruzada (-Werror) para x86_64 e ARM64 + simulador.
 #   ./build.sh          -> BOOTX64.EFI e BOOTAA64.EFI
 #   ./build.sh test     -> tambem compila e roda o simulador/testes no hospedeiro
+#   ./build.sh x86_64   -> SOMENTE BOOTX64.EFI (sem ARM64/ARMv7/RISC-V/QEMU/testes)
 #   ./build.sh qemu     -> boot real no QEMU (x86_64 e ARM64) com teste de rede de ponta a ponta
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -15,15 +16,21 @@ mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT build/armv7/EFI/BOOT build/r
 # (arch/x86_64/ring3_x86.hpp, arch/arm64/el0_arm64.hpp — P-RING3-1): sem
 # ele, enter_ring3_iretq/enter_el0_eret/setup_syscall_msrs sao codigo morto
 # em todos os builds. So afeta x86_64/ARM64 (os guardas checam a arch).
+REPRO_FLAGS="-ffile-prefix-map=$PWD=."
 COMMON_FLAGS="-std=c++20 -O2 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-  -DGIRAOS_BARE_METAL -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno -Wall -Wextra -Werror"
-LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main"
+  -DGIRAOS_BARE_METAL -fstack-protector-strong -mno-stack-arg-probe -fshort-wchar -fno-math-errno $REPRO_FLAGS -Wall -Wextra -Werror"
+LINK_FLAGS="-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main -Wl,/Brepro"
 SOURCES_COMMON="boot/uefi_boot.cpp kernel/runtime.cpp kernel/main.cpp"
 
 echo "=== [1/4] GiraOS Elite v$VER — x86_64 ==="
 $CXX -target x86_64-unknown-windows -mno-red-zone -fcf-protection=full $COMMON_FLAGS $LINK_FLAGS \
     $SOURCES_COMMON arch/x86_64/hal_x86.cpp arch/x86_64/audio_x86.cpp arch/x86_64/kernel_x86.cpp \
     -o build/x86_64/EFI/BOOT/BOOTX64.EFI
+if [[ "${1:-}" == "x86_64" ]]; then
+    ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI
+    echo "=== Compilacao x86_64 concluida sem avisos (-Werror) ==="
+    exit 0
+fi
 
 echo "=== [2/4] GiraOS Elite v$VER — ARM64 (AArch64) ==="
 $CXX -target aarch64-unknown-windows -ffixed-x18 -mbranch-protection=standard -DGIRAOS_CACHE_ARM64_EL1 $COMMON_FLAGS $LINK_FLAGS \
@@ -55,7 +62,7 @@ fi
 ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI build/armv7/EFI/BOOT/BOOTARM.EFI build/riscv64/hal_riscv64.o
 # v2.6: instalador para Windows (um .exe com o carregador x86-64 embutido)
 if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
-    ./tools/windows_setup/build.sh "$PWD/build/windows/GiraOS-Setup.exe"
+    bash ./tools/windows_setup/build.sh "$PWD/build/windows/GiraOS-Setup.exe"
 else
     echo "(mingw-w64 ausente: GiraOS-Setup.exe nao gerado)"
 fi
@@ -75,6 +82,8 @@ if [[ "${1:-}" == "qemu" ]]; then
     echo "=== QEMU x86_64 e ARM64: nucleo preemptivo (interrupcoes, threads, SMP, falhas isoladas, panico) ==="
     python3 tests/qemu_kernel_test.py
     # v1.3: USB nativo (xHCI): escolha automatica do modo, teclado/tablet/mouse USB, UHCI e hub ficam no firmware
+    echo "=== QEMU: acessibilidade (Narrador lendo da arvore a11y, so teclado) ==="
+    python3 tests/qemu_a11y_test.py
     echo "=== QEMU: USB nativo (xHCI) em x86_64 e ARM64 ==="
     python3 tests/qemu_usb_test.py
     echo "=== QEMU: NVMe nativo em x86_64 e ARM64 (leitura, FAT, escrita com restauracao) ==="
@@ -128,6 +137,11 @@ if [[ "${1:-}" == "test" ]]; then
     echo "=== Vitrine (todos os apps, inclusive Navegador com HTTPS, abas e favoritos) ==="
     mkdir -p build/vitrine
     ./build/host/giraos_sim showcase build/vitrine 1280 720 $FIX
+    echo "=== Acessibilidade v4.5: 100% teclado, arvore a11y + Narrador, escala, preferencias, toast, Wi-Fi/BT ==="
+    mkdir -p build/a11y
+    for res in "640 480" "1280 720" "1366 768" "1920 1080" "2560 1440"; do
+        ./build/host/giraos_sim a11y build/a11y $res $FIX
+    done
     echo "=== Arquivos exportados conferidos por decodificadores independentes (Pillow, wave, ffmpeg) ==="
     python3 tests/check_exports.py build/vitrine/lume_exportado.jpg build/vitrine/lume_exportado.png build/vitrine/estudio_exportado.wav \
         --revela build/vitrine/revela_exportado.mp4 build/vitrine/revela_exportado.yuv build/vitrine/revela_trilha.wav \

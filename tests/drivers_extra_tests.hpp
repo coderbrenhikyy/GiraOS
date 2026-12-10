@@ -348,8 +348,9 @@ void test_drivers_extra(fwverify::HashFn hash_fn) {
         m3[81] ^= 0xFF;
         for (size_t i = 0; i < sizeof(m3); ++i) fake.pending_m3[i] = m3[i];
         fake.pending_m3_len = sizeof(m3);
-        CHECK(!a.pump_handshake(), "assoc: Msg 3 com MIC invalida recusada");
-        CHECK(a.state() == wifiassoc::AssocState::FAILED, "assoc: estado FAILED apos MIC invalida");
+        const uint32_t junk_before = a.eapol_junk();
+        CHECK(a.pump_handshake() && !a.connected(), "assoc: Msg 3 com MIC invalida recusada sem conectar (anti-DoS)");
+        CHECK(a.state() == wifiassoc::AssocState::HANDSHAKE && a.eapol_junk() > junk_before, "assoc: recupera em HANDSHAKE e contabiliza quadro forjado");
         a.disconnect();
         CHECK(a.scan() && a.select("Casa-5G"), "assoc: rescan para o teste sem identidade");
         wifiassoc::Associator b{};

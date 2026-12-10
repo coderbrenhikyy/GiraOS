@@ -229,6 +229,13 @@ inline void build(Ctx& c, kbuf& md) {
     diaglog::dump([&](const char* s, size_t n) { log.append(s, n); });
     md.append("## Linhas com erro ou aviso\n\n");
     problem_lines(md, log);
+    md.append("## Caixa-Preta (Cliques, UI, Anomalias e Operacoes)\n\n");
+    {
+        kbuf fl_prob;
+        flightlog::dump_problems([&](const char* s, size_t n) { fl_prob.append(s, n); });
+        code_block(md, fl_prob.c_str(), fl_prob.size);
+        fl_prob.release();
+    }
     md.append("## Registro completo do kernel\n\n");
     md.append("Cada linha comeca com [segundos.milissegundos] desde o inicio do kernel.\n\n");
     code_block(md, log.c_str(), log.size);

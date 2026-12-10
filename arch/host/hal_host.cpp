@@ -95,6 +95,7 @@ const char* kernel_status() { return "simulador hospedeiro: multitarefa cooperat
 // Simulador: os testes injetam dispositivos USB (ex.: dongle Bluetooth, RTL2832U).
 UsbDevRecord g_host_usb[MAX_USB_RECORDS]{};
 int g_host_usb_n = 0;
+void* usb_bus() { return nullptr; }   // simulador: sem xHCI real
 int usb_devices(UsbDevRecord* out, int cap) {
     int k = 0;
     for (; k < g_host_usb_n && k < cap; ++k) out[k] = g_host_usb[k];

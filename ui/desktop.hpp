@@ -6,7 +6,9 @@
 #include "shell.hpp"
 #include "ide.hpp"
 #include "markdown.hpp"
+#include "net_pages.hpp"                 // v4.6: telas de Wi-Fi/Bluetooth em tela cheia
 #include "../arch/hal.hpp"
+#include "../arch/bt_native.hpp"   // v4.7: Bluetooth nativo do AR3012
 #include "../kernel/console.hpp"
 #include "../kernel/mm.hpp"
 #include "../kernel/sched.hpp"
@@ -37,6 +39,7 @@
 #include "apps/app_contatos.hpp"
 #include "apps/app_telefone.hpp"
 #include "apps/app_mensagens.hpp"
+#include "apps/app_claude.hpp"   // v4.8 Assistente (IA)
 #include "apps/app_lanterna.hpp"
 #include "apps/app_ancoragem.hpp"
 
@@ -62,6 +65,7 @@
 #include "../net/wifi_qca95xx_pcie.hpp"
 #include "../net/wifi_saved.hpp"  // cofre de redes salvas (membro wifi_vault_)
 #include "app_wifi.hpp"  // appwifi::signal_bars (limiares do icone = da lista)
+#include "a11y.hpp"     // v4.5: arvore de acessibilidade (Narrador)
 
 // [WIFI-BT 2026-12-08] Estado do icone de Wi-Fi da barra de menus,
 // calculado do estado REAL do driver QCA9565 (nunca inventado):
@@ -133,7 +137,8 @@ inline State compute_from_driver(const wifi_qca95xx::Qca95xxPcieDriver& d) {
 } // namespace wifi_menu_icon
 
 enum class SystemScreen : uint8_t { BOOT_SPLASH = 0, LOCK_SCREEN = 1, DESKTOP = 2 };
-enum class Overlay : uint8_t { NONE, HELP, STRESS, VIEWER, ARCHIVE };
+// v4.6: WIFI_PAGE / BT_PAGE = telas dedicadas em tela cheia (ui/net_pages.hpp)
+enum class Overlay : uint8_t { NONE, HELP, STRESS, VIEWER, ARCHIVE, WIFI_PAGE, BT_PAGE };
 enum class Popup : uint8_t { NONE, START, SPOTLIGHT, DOCK_SEARCH, CONTROL, CALENDAR, LOGO_MENU, APP_MENU, CONTEXT, POWER, SNAP, ALTTAB, TASKVIEW, CLIPBOARD, WIFI_FLYOUT, BT_FLYOUT };
 
 struct StressReport {
@@ -173,7 +178,7 @@ struct MenuItem { const char* label; uint16_t icon; int32_t action; const char* 
 // Ordem inicial de empilhamento das janelas: precisa conter cada janela uma vez.
 // Antes faltavam Forma 3D e Revela (sobravam dois zeros = Arquivos repetido), e
 // trazer uma delas para frente tirava outra janela da pilha (ela sumia da tela).
-inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_ANCORAGEM, WIN_LANTERNA, WIN_MENSAGENS, WIN_TELEFONE, WIN_CONTATOS, WIN_CLIMA, WIN_CONNECT, WIN_INSTALLER, WIN_USAGE, WIN_PLATFORM, WIN_STUDIO, WIN_CAMERA, WIN_LUME, WIN_PHOTO_EDITOR, WIN_VEDITOR, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
+inline constexpr uint8_t WIN_ORDER[WIN_COUNT] = {WIN_CLAUDE, WIN_ANCORAGEM, WIN_LANTERNA, WIN_MENSAGENS, WIN_TELEFONE, WIN_CONTATOS, WIN_CLIMA, WIN_CONNECT, WIN_INSTALLER, WIN_USAGE, WIN_PLATFORM, WIN_STUDIO, WIN_CAMERA, WIN_LUME, WIN_PHOTO_EDITOR, WIN_VEDITOR, WIN_REVELA, WIN_FORMA, WIN_ABOUT, WIN_GAME, WIN_BROWSER, WIN_IMAGES, WIN_PAINT, WIN_CALENDAR,
                                                  WIN_NOTES, WIN_CALC, WIN_SETTINGS, WIN_IDE, WIN_PLAYER, WIN_TASKS, WIN_TERMINAL, WIN_EXPLORER};
 constexpr bool win_order_ok() {
     for (int id = 0; id < WIN_COUNT; ++id) {
@@ -294,6 +299,11 @@ public:
     void request_redraw() override { scene_dirty_ = true; }
     int  screen_rotation() const override { return gfx_->rotation(); }
     bool rotate_screen(int q) override;
+    // v4.6: abre a tela dedicada de Wi-Fi (0) ou Bluetooth (1) em tela cheia
+    void open_net_page(int which) override;
+    void open_url(const char* url) override;                 // v4.8
+    bool run_shell(const char* line, kbuf& out) override;    // v4.8
+    bool shell_is_alias(const char* name) override { return shell_.is_alias(name); }
     devc::Kind device_kind() const;
     void apply_appearance() override;
 
@@ -330,22 +340,47 @@ public:
     bool narrator_on() const { return audio::narrator().enabled; }
     void toggle_narrator() { set_narrator(!audio::narrator().enabled); }
     void set_narrator(bool on);
-    void narrate(const char* text) { if (audio::narrator().enabled) audio::narrator().say(text); }
+    // v4.5 a11y: cada fala tambem sai na serial ("[narrador] ...") — prova o leitor de tela no QEMU
+    void narrate(const char* text) {
+        if (!audio::narrator().enabled || !text) return;
+        audio::narrator().say(text);
+        hal::serial_write("[narrador] "); hal::serial_write(text); hal::serial_write("\n");
+    }
     void describe_hot(const HotRect& h, char* out, size_t n) const;
     // ------------------------------------------------------------ v1.13: foco por teclado em todos os apps
+    // v4.5 a11y: escopo de foco = janela em foco, ou KF_POPUP quando o painel Wi-Fi/Bluetooth esta aberto
+    static constexpr int KF_POPUP = WIN_COUNT;
+    // v4.6: escopo de foco das telas de Wi-Fi/Bluetooth em tela cheia (uma por vez)
+    static constexpr int KF_PAGE = WIN_COUNT + 1;
+    int kf_scope() const;
+    bool kf_member(int scope, const HotRect& h) const;
     int kf_collect(int win, int32_t* idx, int max) const;
     bool kf_move(int dir);
     bool kf_activate();
     Rect kf_rect() const;
-    bool kf_active() const { return kf_on_ && kf_win_ == focused(); }
+    bool kf_active() const { return kf_on_ && kf_win_ == kf_scope(); }
     HitId kf_target() const { return kf_; }
     int kf_count() const { return kf_count_; }
+    int kf_target_win() const { return kf_win_; }
     int kf_index() const { return kf_index_; }
     int kf_activations() const { return kf_activations_; }
     const char* kf_description() const { return kf_desc_; }
     int32_t hot_used() const { return hot_count_; }
     static constexpr int32_t hot_capacity() { return MAX_HOT; }
     int focusable_count(int win) const { static int32_t idx[MAX_HOT]; return kf_collect(win, idx, MAX_HOT); }
+    const HotRect* hot_list() const { return hot_; }
+    // v4.5 a11y: arvore de acessibilidade (ui/a11y.hpp), refeita a partir do ultimo quadro
+    const a11y::Tree& a11y_tree() const;
+    int a11y_focus_node() const;          // no da arvore com o foco do teclado (-1 = nenhum)
+    const char* last_spoken() const { return audio::narrator().last; }
+    int32_t clipped_labels() const { return ui_.clipped_labels; }
+    const char* last_clipped_label() const { return ui_.last_clipped; }
+    int32_t ui_pct() const { return ui_.pct; }
+    // v4.5: layout medido do ultimo aviso (toast) desenhado: o texto inteiro cabe no retangulo?
+    struct ToastFit { bool valid = false; bool fits = false; Rect r{0, 0, 0, 0}; int32_t lines = 0, need_h = 0, title_w = 0, title_avail = 0; };
+    const ToastFit& toast_fit() const { return toast_fit_; }
+    // v4.5: movimento reduzido — progresso de animacao e 1 quando "Animacoes" esta desligado
+    float motion_t(uint64_t t0, uint32_t ms) const;
     void narrator_tick();
 
     // ------------------------------------------------------------ v1.12: gravacao de tela (GIF)
@@ -372,6 +407,7 @@ public:
 
     // Toast legado (mensagem curta).
     void toast(const char* msg, Tone tone = Tone::NORMAL) { push_note(nullptr, msg, tone, focused()); }
+    HitId hit_at(int32_t x, int32_t y) const { return hit_test(x, y); }   // v4.5 a11y: auditoria (testes)
 private:
     // ================================================================ metricas
     static constexpr uint64_t ANIM_MS = 160;
@@ -389,6 +425,9 @@ private:
     bool compact() const { return sw() * 100 / ui_pct_ < 900 || sh() * 100 / ui_pct_ < 600 || devc::force_compact(device_kind()); }
     int32_t S() const { return gfx_->scale(); }
     void update_scale();
+public:
+    int max_ui_scale() const override;   // v4.5 a11y
+private:
     Rect work_area() const;
 
     // ================================================================ hit test
@@ -529,10 +568,44 @@ private:
     void render_calendar_flyout(Compositor& g);
     void render_wifi_flyout(Compositor& g);
     void render_bt_flyout(Compositor& g);
+    // v4.6 telas em tela cheia: desenho, teclado (Tab/setas/Enter/Esc) e rolagem
+    void render_net_page(Compositor& g);
+    void page_key(const InputEvent& ev);
+    bool page_move(int dir);
+    void close_net_page();
+    void page_scroll_by(int32_t dy);
+    netpg::PageLayout net_layout_{};   // layout da ultima pintura (alvos de foco, area rolavel)
+    int32_t net_scroll_ = 0;           // rolagem da pagina atual
+    bool wifi_pass_auto_ = true;       // "Conectar automaticamente" do dialogo de senha
+    bool wifi_keep_auto_off_ = false;  // a conexao em curso foi pedida com auto-conectar desligado
     bool wifi_pass_open_ = false;
     char wifi_pass_ssid_[33]{};
     char wifi_pass_buf_[65]{};
     char wifi_flyout_msg_[80]{};
+    // v4.5 Wi-Fi como no Windows/macOS: conexao NAO bloqueante (connect_start + poll no tick),
+    // varredura periodica, reconexao automatica a redes conhecidas visiveis, "Desconectar"
+    // (que suspende a reconexao automatica daquela rede ate o usuario conectar de novo).
+    bool wifi_pending_ = false;            // conexao em andamento (iniciada pela UI ou automatica)
+    bool wifi_pending_auto_ = false;
+    bool wifi_pass_show_ = false;          // "mostrar senha" no dialogo
+    bool wifi_hidden_mode_ = false;        // dialogo "Outra rede (oculta)": wifi_pass_ssid_ e digitado pelo usuario
+    bool wifi_hidden_pass_focus_ = false;  // no modo oculto: false = digitando o nome, true = digitando a senha
+    char wifi_pending_ssid_[33]{};
+    bool wifi_pending_hidden_ = false;     // a conexao em andamento veio de "Outra rede (oculta)"
+    void wipe_wifi_pass() { volatile char* p = wifi_pass_buf_; for (size_t i = 0; i < sizeof(wifi_pass_buf_); ++i) p[i] = 0; wifi_hidden_mode_ = false; }
+    char wifi_user_disc_[33]{};            // rede que o usuario desconectou (nao reconectar sozinho)
+    uint64_t wifi_last_scan_ms_ = 0, wifi_last_auto_ms_ = 0;
+    void wifi_tick();
+    void wifi_begin_connect(const char* ssid, const char* pass, bool save, bool hidden);
+    // v4.5 Bluetooth: mensagem do painel (pareamento SSP, remocao)
+    char bt_flyout_msg_[80]{};
+public:
+    // estado para testes / Narrador
+    bool wifi_connecting() const { return wifi_pending_; }
+    const char* wifi_message() const { return wifi_flyout_msg_; }
+    const char* bt_message() const { return bt_flyout_msg_; }
+    const wifi_saved::WifiSavedStore& wifi_vault() const { return wifi_vault_; }
+private:
     bool v4_wireless_bootstrapped_ = false;
     // [WIFI-BT 2026-12-08] Cofre de redes salvas + app Wi-Fi (integracao):
     // o cofre e destravado no login com a senha da conta (try_password)
@@ -546,6 +619,7 @@ private:
     void refresh_wifi_scan();
     void refresh_bt_scan();
     void submit_wifi_pass();
+    void submit_wifi_wps(bool pbc, bool gen_pin = false);   // v4.6: WPS (botao, PIN do campo ou PIN gerado aqui) via connect_wps
     void render_snap_flyout(Compositor& g);
     void render_alttab(Compositor& g);
     void render_taskview(Compositor& g);
@@ -593,6 +667,7 @@ private:
     ContatosApp     contatos_app_{};
     TelefoneApp     telefone_app_{};
     MensagensApp    mensagens_app_{};
+    ClaudeApp       claude_app_{};
     LanternaApp     lanterna_app_{};
     AncoragemApp    ancoragem_app_{};
     bool            clima_ativo_ = false;
@@ -678,6 +753,8 @@ private:
     int kf_win_ = -1, kf_count_ = 0, kf_index_ = -1, kf_activations_ = 0;
     bool kf_on_ = false;
     char kf_desc_[96] = "";
+    mutable a11y::Tree a11y_{};
+    ToastFit toast_fit_{};
     int nar_win_ = -2, nar_alttab_ = -1, nar_cc_ = -1;
     Popup nar_popup_ = Popup::NONE;
     uint64_t rec_sec_ = 0, night_tick_s_ = 0;

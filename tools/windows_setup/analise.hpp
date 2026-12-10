@@ -147,6 +147,12 @@ inline const wchar_t* blocker_fix(BlockKind k) {
     }
 }
 
+// Sem o evento 259 nao ha como saber qual arquivo trava a reducao de C:. Se o limite do Windows ja foi lido
+// e esta abaixo do recomendado, o Setup oferece tentar as causas comuns uma a uma (acoes.hpp: sweep_unknown_blocker).
+inline bool offers_sweep(bool blocker_known, bool shrink_known, uint64_t cap_mb, uint64_t rec_mb) {
+    return !blocker_known && shrink_known && cap_mb < rec_mb;
+}
+
 // ---------------------------------------------------------------- relatorio de bateria (powercfg /batteryreport /xml)
 struct Battery { bool ok = false; uint64_t design = 0, full = 0; long cycles = -1; std::wstring maker, name, chem, serial; };
 inline std::wstring xml_tag(const std::wstring& x, const wchar_t* tag, size_t from = 0) {
@@ -169,6 +175,48 @@ inline Battery parse_battery_xml(const std::wstring& x) {
     if (!c.empty()) b.cycles = wcstol(c.c_str(), nullptr, 10);
     b.ok = b.design > 0;
     return b;
+}
+
+// ---------------------------------------------------------------- pre-verificacao de seguranca (P1-1..P1-4)
+// Politica pura (sem API Win32): validada no --autoteste e na suite de host ASan+UBSan.
+struct PreflightInput {
+    bool simulation     = false;
+    bool require_gpt    = true;
+    bool disk_ok        = true;
+    bool disk_gpt       = true;
+    bool bl_known       = false;
+    bool bitlocker      = false;
+    bool sb_known       = false;
+    bool secure_boot    = false;
+    bool esp_inspected  = false;
+    uint64_t esp_free   = 0;
+    uint64_t efi_bytes  = 0;
+    uint64_t esp_margin = 2ull * 1024ull * 1024ull; // 2 MiB de folga na ESP
+};
+
+inline bool check_install_preflight(const PreflightInput& in, std::wstring& err) {
+    err.clear();
+    if (in.simulation) return true;
+    if (in.require_gpt && (!in.disk_ok || !in.disk_gpt)) {
+        err = L"Disco do Windows nao identificado como GPT: operacao abortada antes de alterar o disco.";
+        return false;
+    }
+    if (in.bl_known && in.bitlocker) {
+        err = L"BitLocker ativo em C:: suspenda (manage-bde -protectors -disable C:) ou desligue antes de particionar/instalar.";
+        return false;
+    }
+    if (in.sb_known && in.secure_boot) {
+        err = L"Secure Boot ativado no firmware UEFI: entre na BIOS (Dell: F2 -> Secure Boot -> Disabled) antes de instalar o GiraOS.";
+        return false;
+    }
+    if (in.esp_inspected && in.efi_bytes > 0) {
+        const uint64_t needed = in.efi_bytes + in.esp_margin;
+        if (in.esp_free < needed) {
+            err = L"Espaco livre insuficiente na particao EFI (ESP) para gravar BOOTX64.EFI com folga de seguranca.";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace gs

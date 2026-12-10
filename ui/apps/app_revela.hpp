@@ -384,13 +384,14 @@ private:
     // ---------------------------------------------------------------- controles
     enum : int32_t {
         C_PLAY = 1, C_PREV, C_NEXT, C_START, C_END, C_COMPARE, C_RULER, C_PAGE = 10, C_SCOPE = 20,
-        C_WHEEL = 100, C_WHEEL_M = 110, C_WHEEL_R = 120, C_PARAM = 130, C_STOCK = 160, C_FPARAM = 170, C_PRINT = 190,
+        C_WHEEL = 100, C_WHEEL_M = 110, C_WHEEL_R = 120, C_PARAM = 130, C_STOCK = 160, C_FPARAM = 170, C_PRINT = 190, C_PANELSW = 195,
         C_EXP_LUT = 200, C_EXP_FRAME, C_EXPORT, C_RESET_ALL, C_COPY_GRADE, C_CANCEL, C_SAVE, C_UNDO, C_REDO,
         C_SPLIT = 220, C_DELETE, C_LEFT, C_RIGHT, C_ZIN, C_ZOUT, C_ZFIT, C_TO_V2, C_TO_V1, C_TO_A, C_DUP, C_MUTE, C_CORTES, C_ESTAB,
         C_TR = 240, C_FMT = 250, C_RES = 260, C_QUAL = 270, C_FPS = 280, C_TMUTE = 290, C_ISL = 300,
         C_TLBG = 400, C_CLIP = 1000, C_TRIM_L = 1100, C_TRIM_R = 1200, C_MEDIA = 1300
     };
     static constexpr int ISL = 9;           // sliders do inspetor
+    bool short_ = false, panel_mode_ = false;   // v4.5 a11y: tela baixa — visor e painel de ajustes alternam
     static constexpr int MEDIA_MAX = 48;
 
     // ---------------------------------------------------------------- biblioteca de midia
@@ -1760,6 +1761,7 @@ inline void RevelaApp::click(int32_t ctrl, int32_t mx, int32_t my) {
         case C_START: seek(0); return;
         case C_END: seek(total_frames() - 1); return;
         case C_COMPARE: set_compare(!compare_); return;
+        case C_PANELSW: panel_mode_ = !panel_mode_; return;
         case C_RULER: case C_TLBG:
             if (tl_r_.w > 0) seek(frame_at_x(mx));
             if (ctrl == C_TLBG && first) sel_ = -1;
@@ -1988,12 +1990,15 @@ inline void RevelaApp::render(Ui& ui, Rect body, bool focused) {
     if (!nclips() && env_.fs && !un_) default_project();
     g.fill_rect(body, rgba(22, 22, 26));
     Rect head = {body.x, body.y, body.w, ui.px(46)};
+    int32_t avail = body.bottom() - head.bottom();
+    // v4.5 a11y: altura curta (640x480): visor+linha do tempo OU ajustes+linha do tempo (botao no cabecalho)
+    short_ = avail < ui.px(140 + 150 + 170);
     render_header(ui, head);
     // divisao vertical: o visor fica com pelo menos ~42% da altura
-    int32_t avail = body.bottom() - head.bottom();
     int32_t tl_h = kstd::clamp_i32(avail * 27 / 100, ui.px(140), ui.px(214));
     int32_t bottom_h = kstd::clamp_i32(avail * 30 / 100, ui.px(150), ui.px(262));
-    if (avail - tl_h - bottom_h < avail * 42 / 100) {
+    if (short_) { tl_h = ui.px(140); bottom_h = panel_mode_ ? avail - tl_h : 0; }
+    else if (avail - tl_h - bottom_h < avail * 42 / 100) {
         int32_t over = avail * 42 / 100 - (avail - tl_h - bottom_h);
         int32_t cut_b = kstd::min_i32(over / 2 + over % 2, bottom_h - ui.px(150));
         bottom_h -= kstd::max_i32(0, cut_b);
@@ -2003,9 +2008,11 @@ inline void RevelaApp::render(Ui& ui, Rect body, bool focused) {
     Rect top = {body.x, head.bottom(), body.w, avail - tl_h - bottom_h};
     int32_t mw = body.w >= ui.px(1100) ? ui.px(210) : 0;
     int32_t scw = body.w >= ui.px(900) ? ui.px(280) : 0;
-    if (mw) render_media(ui, {top.x, top.y, mw, top.h});
-    render_viewer(ui, {top.x + mw, top.y, top.w - mw - scw, top.h});
-    if (scw) render_scopes(ui, {top.right() - scw, top.y, scw, top.h});
+    if (top.h > 0) {
+        if (mw) render_media(ui, {top.x, top.y, mw, top.h});
+        render_viewer(ui, {top.x + mw, top.y, top.w - mw - scw, top.h});
+        if (scw) render_scopes(ui, {top.right() - scw, top.y, scw, top.h});
+    }
     render_timeline(ui, {body.x, top.bottom(), body.w, tl_h});
     Rect bp = {body.x, top.bottom() + tl_h, body.w, bottom_h};
     g.fill_rect(bp, rgba(28, 28, 33));
@@ -2070,6 +2077,11 @@ inline void RevelaApp::render_header(Ui& ui, Rect head) {
     ui.icon_button(br, gfont::ICON_CHEV_RIGHT, Hit::APP, app_ctrl(WIN_REVELA, C_REDO), false, rn_ > 0 ? rgba(220, 220, 228) : rgba(110, 110, 118));
     Rect bu = {br.x - ui.px(38), bv.y, ui.px(34), bv.h};
     ui.icon_button(bu, gfont::ICON_CHEV_LEFT, Hit::APP, app_ctrl(WIN_REVELA, C_UNDO), false, un_ > 0 ? rgba(220, 220, 228) : rgba(110, 110, 118));
+    if (short_) {
+        Rect bp = {bu.x - ui.px(90), bv.y, ui.px(84), bv.h};
+        ui.button(bp, panel_mode_ ? "Visor" : "Ajustes", Hit::APP, app_ctrl(WIN_REVELA, C_PANELSW), panel_mode_ ? Ui::Btn::PRIMARY : Ui::Btn::SECONDARY);
+        bu = bp;
+    }
     g.text(ix, g.vcenter(head, ui.font(Type::caption)), info, rgba(150, 150, 160), ui.font(Type::caption), kstd::max_i32(ui.px(40), bu.x - ix - ui.px(10)));
 }
 
@@ -2332,9 +2344,16 @@ inline void RevelaApp::render_timeline(Ui& ui, Rect r) {
     revela::Clip* sc = sel_clip();
     const B tools[] = {{"Dividir", C_SPLIT, gfont::ICON_SPLIT}, {"Excluir", C_DELETE, gfont::ICON_TRASH}, {"Duplicar", C_DUP, gfont::ICON_COPY},
                        {"Cortes de cena", C_CORTES, gfont::ICON_FILM}, {sc && sc->estab ? "Estabilizado" : "Estabilizar", C_ESTAB, gfont::ICON_APERTURE}};
+    // v4.5 a11y: se ferramentas + setas + "Para V2" + zoom nao cabem, as ferramentas ficam so com icone
+    // (o nome continua na arvore de acessibilidade e no Narrador).
+    int32_t need = 0;
+    for (const B& b : tools) need += g.text_width(b.l, ui.font(Type::caption)) + ui.px(44);
+    need += 2 * bh + ui.px(10) + ui.px(100) + bh * 3 + ui.px(30);
+    const bool icons = need > r.w;
     for (const B& b : tools) {
-        int32_t w = g.text_width(b.l, ui.font(Type::caption)) + ui.px(40);
-        ui.button({bx, by, w, bh}, b.l, Hit::APP, app_ctrl(WIN_REVELA, b.c), Ui::Btn::SUBTLE, b.ic);
+        int32_t w = icons ? bh + ui.px(4) : g.text_width(b.l, ui.font(Type::caption)) + ui.px(40);
+        ui.next_label = b.l;
+        ui.button({bx, by, w, bh}, icons ? "" : b.l, Hit::APP, app_ctrl(WIN_REVELA, b.c), Ui::Btn::SUBTLE, b.ic);
         bx += w + ui.px(4);
     }
     ui.icon_button({bx, by, bh, bh}, gfont::ICON_CHEV_LEFT, Hit::APP, app_ctrl(WIN_REVELA, C_LEFT), false, rgba(210, 210, 218));
@@ -2397,7 +2416,8 @@ inline void RevelaApp::render_timeline(Ui& ui, Rect r) {
         // cabecalho da faixa
         Rect hd = {r.x + ui.px(8), lane.y, hw - ui.px(14), lane.h};
         g.text(hd.x + ui.px(2), g.vcenter(hd, ui.font(Type::body_bold)), revela::track_name(tr), track_mute_[tr] ? rgba(110, 110, 118) : rgba(200, 200, 210), ui.font(Type::body_bold));
-        Rect mb = {hd.right() - ui.px(22), hd.y + (hd.h - ui.px(20)) / 2, ui.px(20), ui.px(20)};
+        const int32_t mbs = kstd::max_i32(ui.px(12), kstd::min_i32(ui.px(20), hd.h - ui.px(2)));   // v4.5: cabe na faixa (sem sobrepor a vizinha)
+        Rect mb = {hd.right() - ui.px(2) - mbs, hd.y + (hd.h - mbs) / 2, mbs, mbs};
         ui.icon_button(mb, revela::is_video_track(tr) ? gfont::ICON_MONITOR : gfont::ICON_VOLUME, Hit::APP, app_ctrl(WIN_REVELA, C_TMUTE + tr), false, track_mute_[tr] ? rgba(240, 90, 90) : rgba(150, 150, 160));
         g.set_clip(lane.intersect(oc));
         for (int ci = 0; ci < MAXCLIPS; ++ci) {
@@ -2693,7 +2713,7 @@ inline void RevelaApp::render_film(Ui& ui, Rect r) {
     Rect pr = {r.x, r.bottom() - ui.px(28), lw, ui.px(26)};
     if (shortp && pr.y < cy + ui.px(18)) pr.y = r.bottom() + ui.px(400);   // sem espaco: fica so no modo alto
     g.text(pr.x, g.vcenter(pr, ui.font(Type::body)), "Cópia em positivo (desligado: varredura do negativo)", rgba(210, 210, 218), ui.font(Type::caption), lw - ui.px(60));
-    ui.toggle({pr.right() - ui.px(44), pr.y, ui.px(44), pr.h}, film_.print, Hit::APP, app_ctrl(WIN_REVELA, C_PRINT));
+    ui.toggle({pr.right() - ui.px(44), pr.y, ui.px(44), pr.h}, film_.print, Hit::APP, app_ctrl(WIN_REVELA, C_PRINT), "Cópia em positivo");
     Rect pa = {r.x + lw + ui.px(24), r.y, r.w - lw - ui.px(24), r.h};
     int32_t prow = kstd::clamp_i32((r.h + ui.px(4)) / ui.px(44), 1, 4), pcols = (8 + prow - 1) / prow;
     int32_t colw = (pa.w - (pcols - 1) * ui.px(16)) / pcols;

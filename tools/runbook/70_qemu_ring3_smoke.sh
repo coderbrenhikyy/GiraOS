@@ -113,12 +113,19 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
   echo "=== [1/2] Executando QEMU x86_64 (OVMF: $OVMF) ==="
   timeout 120 qemu-system-x86_64 -machine q35 -m 512M -no-reboot -nographic \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
+    -device virtio-rng-pci \
     -drive format=raw,file="$ESP_IMG_X86" \
     -serial "file:$SERIAL_X86" -monitor none || true
 
   echo "=== [2/2] Executando QEMU ARM64 (AAVMF: $QEMU_EFI) ==="
+  # [N2-ARM64] ramfb + virtio-keyboard/tablet: sem virtio-input o
+  # carregador escolhe o modo firmware (boot/uefi_boot.cpp:choose_mode,
+  # motivo 6) e nao ha nucleo preemptivo nem thread lancadora ("thread_create
+  # falhou"). Mesmos dispositivos de tools/qemu_run.py para ARM64.
   timeout 120 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -no-reboot -nographic \
     -bios "$QEMU_EFI" \
+    -device ramfb -device virtio-keyboard-pci -device virtio-tablet-pci \
+    -device virtio-rng-pci \
     -drive format=raw,file="$ESP_IMG_ARM64" \
     -serial "file:$SERIAL_ARM64" -monitor none || true
 
@@ -175,7 +182,9 @@ AAVMF_DEFAULT="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
     # [P2-7 seg] Regex ancorado na linha exata do lancador: o regex antigo
     # casava "exit=0x10" (o `x` satisfazia `([^0-9]|$)`) e "exit_code: 0".
     # So a linha "[GiraOS] primeiro processo saiu: exit=0" prova exit 0.
-    if grep -Eq '^\[GiraOS\] primeiro processo saiu: exit=0$' "$serial"; then
+    # [N2-CRLF] A serial do QEMU/UEFI termina as linhas em \r\n: sem tirar
+    # o \r o `exit=0$` nunca casava, mesmo com a linha certa no log.
+    if tr -d '\r' < "$serial" | grep -Eq '^\[GiraOS\] primeiro processo saiu: exit=0$'; then
       echo "[PASS] $arch EXIT_OK (primeiro processo retornou exit 0)"
     else
       echo "[FAIL] $arch EXIT_FALTA: codigo de saida 0 nao confirmado"
