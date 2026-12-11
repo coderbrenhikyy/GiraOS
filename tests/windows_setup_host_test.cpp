@@ -61,6 +61,18 @@ int main() {
     check(check_install_preflight(ok_in, err) && err.empty(),
           "win_setup P1: preflight limpo aprova");
 
+    PreflightInput missing_disk_in = ok_in; missing_disk_in.disk_ok = false;
+    check(!check_install_preflight(missing_disk_in, err) && has_ci(err, L"Disco"),
+          "win_setup P1: destino nao identificado bloqueia fail-closed");
+
+    PreflightInput unknown_bl_in = ok_in; unknown_bl_in.bl_known = false;
+    check(!check_install_preflight(unknown_bl_in, err) && has_ci(err, L"BitLocker"),
+          "win_setup P1: estado do BitLocker desconhecido bloqueia fail-closed");
+
+    PreflightInput unknown_sb_in = ok_in; unknown_sb_in.sb_known = false;
+    check(!check_install_preflight(unknown_sb_in, err) && has_ci(err, L"Secure Boot"),
+          "win_setup P1: estado do Secure Boot desconhecido bloqueia fail-closed");
+
     PreflightInput bl_in = ok_in; bl_in.bitlocker = true;
     check(!check_install_preflight(bl_in, err) && has_ci(err, L"BitLocker"),
           "win_setup P1: BitLocker ativo bloqueia instalacao fail-closed");
