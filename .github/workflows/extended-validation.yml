@@ -1,0 +1,163 @@
+name: GiraOS Extended Validation
+
+on:
+  push:
+    branches:
+      - "ai/**"
+      - "ccr-1980f371-zt7ee6"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: giraos-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-build-and-host-tests:
+    name: Cross-build + host tests (ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and fixture dependencies
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc g++ ffmpeg nodejs zip dosfstools \
+            xorriso mtools fdisk python3 python3-pil python3-numpy \
+            python3-cryptography
+
+      - name: Build EFI targets (-Werror)
+        run: ./build.sh
+
+      - name: Build and run the complete host simulator suite
+        run: ./build.sh test
+
+      - name: Run Windows installer policy suite (ASan + UBSan)
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
+            -fno-exceptions -fno-rtti \
+            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            tests/windows_setup_host_test.cpp -o build/windows_setup_host_test
+          ./build/windows_setup_host_test
+
+      - name: Upload EFI build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: giraos-efi-build
+          path: |
+            build/x86_64/EFI/BOOT/BOOTX64.EFI
+            build/arm64/EFI/BOOT/BOOTAA64.EFI
+          if-no-files-found: error
+          retention-days: 14
+
+  qemu-boot-and-device-tests:
+    name: QEMU boot, network, kernel, USB and NVMe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU and firmware
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc g++ ffmpeg nodejs zip dosfstools \
+            xorriso mtools fdisk python3 python3-pil python3-numpy \
+            python3-cryptography qemu-system-x86 qemu-system-arm \
+            ovmf qemu-efi-aarch64
+
+      - name: Build EFI targets and generate fixtures
+        run: |
+          ./build.sh
+          ./build.sh test
+
+      - name: Run QEMU x86_64 and ARM64 test matrix
+        run: ./build.sh qemu
+
+  windows-installer-policy-native:
+    name: Windows-native installer policy tests
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Compile native Windows test executable
+        shell: msys2 {0}
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -fno-exceptions -fno-rtti \
+            tests/windows_setup_host_test.cpp -o build-windows-setup-test.exe
+
+      - name: Run test executable on Windows
+        shell: pwsh
+        run: .\build-windows-setup-test.exe
+
+  windows-installer-policy-wine:
+    name: Windows ABI smoke test under Wine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW and Wine
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64 wine wine64
+
+      - name: Cross-compile policy tests as a Windows executable
+        run: |
+          x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -static -fno-exceptions -fno-rtti \
+            tests/windows_setup_host_test.cpp -o build-windows-setup-test.exe
+
+      - name: Execute Windows binary under Wine
+        env:
+          WINEDEBUG: "-all"
+        run: |
+          wineboot -u
+          wine ./build-windows-setup-test.exe
+
+  full-windows-installer-smoke:
+    name: Full GiraOS-Setup.exe smoke test (enabled when source is imported)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for complete Windows installer sources
+        run: |
+          if [ ! -f tools/windows_setup/setup.cpp ] || [ ! -f tools/windows_setup/build.sh ]; then
+            echo "::notice::Full GUI installer sources are not present on this repository branch; no Setup.exe test was claimed."
+            exit 0
+          fi
+
+      - name: Build EFI and Windows installer, then run its self-test
+        run: |
+          if [ ! -f tools/windows_setup/setup.cpp ] || [ ! -f tools/windows_setup/build.sh ]; then
+            echo "Skipped: installer source tree not imported."
+            exit 0
+          fi
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm \
+            g++-mingw-w64-x86-64 gcc-mingw-w64-x86-64 wine wine64
+          ./build.sh
+          (cd tools/windows_setup && ./build.sh)
+          WINEDEBUG=-all wine build/windows/GiraOS-Setup.exe --autoteste
