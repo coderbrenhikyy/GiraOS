@@ -25,6 +25,7 @@ jobs:
 
       - name: Install toolchain and fixture dependencies
         run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm gcc g++ ffmpeg nodejs zip dosfstools \
@@ -64,6 +65,7 @@ jobs:
 
       - name: Install QEMU and firmware
         run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm gcc g++ ffmpeg nodejs zip dosfstools \
@@ -114,6 +116,7 @@ jobs:
       - name: Install MinGW and Wine
         run: |
           sudo dpkg --add-architecture i386
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++-mingw-w64-x86-64 wine wine64
@@ -151,6 +154,7 @@ jobs:
             echo "Skipped: installer source tree not imported."
             exit 0
           fi
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -iname '*microsoft*' -delete
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm \
             g++-mingw-w64-x86-64 gcc-mingw-w64-x86-64 wine wine64
