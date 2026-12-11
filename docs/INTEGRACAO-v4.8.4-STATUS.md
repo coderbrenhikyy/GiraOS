@@ -57,3 +57,21 @@ seguintes itens: fixture TLS ausente; cobertura SBOM incompleta; falta de
 build EFI/boot QEMU; ausência da fonte completa do Setup; canal SECURITY.md
 com placeholder; ou pendências de validação em hardware que estejam sendo
 apresentadas como suporte confirmado.
+
+
+## Resultado da CI estendida — 2026-12-11
+
+Run do GitHub Actions: [48770318306](https://github.com/coderbrenhikyy/GiraOS/actions/runs/48770318306), commit `f8d8a071f5c914b26938d7843475bd6364572ee4`. Resultado geral: **success**, cinco jobs concluídos.
+
+- Build EFI x86_64 e ARM64 com `-Werror`: concluído sem avisos do compilador; artefatos `BOOTX64.EFI` e `BOOTAA64.EFI` publicados no artifact `giraos-efi-build` (retenção de 14 dias).
+- Suíte integrada de host com ASan/UBSan: concluída; saída final `Todos os testes aprovados`. Fuzzing integrado: 1.006 verificações aprovadas, 0 falhas. A suíte específica da política Windows: **32 PASS / 0 FAIL**.
+- Windows nativo (MSYS2/MinGW): compilação e execução do binário concluídas; **32 PASS / 0 FAIL**.
+- Wine: compilação cruzada e execução do binário Windows concluídas com sucesso.
+- QEMU x86_64/ARM64: boot, firmware, SMP/preempção, isolamento de falhas, USB/xHCI e NVMe concluídos; roteiros reportaram 0 falhas (incluindo 60 verificações do núcleo, 20 USB e 20 NVMe, além dos cenários de boot/firmware).
+- **O smoke test do aplicativo gráfico `GiraOS-Setup.exe` foi explicitamente ignorado**: o log confirma que `tools/windows_setup/setup.cpp` e `build.sh` não existem nesta branch. O job termina verde porque a condição de skip está implementada corretamente; isso não é evidência de build ou execução do instalador completo.
+
+Os testes de QEMU e host exercitam a árvore de kernel presente na branch, que ainda se identifica como GiraOS Elite v1.3 no log de build. Não promovem automaticamente o snapshot v4.8.x a release. O PR #5 permanece aberto, sem merge, contra a branch base `ccr-1980f371-zt7ee6`.
+
+## Snapshot de sincronização disponível
+
+Foi localizado no ambiente de trabalho o arquivo `GiraOS_Elite_v4.8.4_GITHUB_VALIDATION.zip` (1.087 entradas; aproximadamente 17,5 MB descompactados). Ele inclui fontes do instalador gráfico (`setup.cpp`, `acoes.hpp`, `sistema.hpp` e recursos), ausentes da branch testada. Contudo, o próprio snapshot contém referências divergentes: README/SECURITY v4.8.2, macro `include/versao.hpp` 4.8.3 e documentação de trabalho v4.8.4. O snapshot ainda não foi importado para o PR nem validado como uma árvore única; sua existência não altera o resultado de skip acima.
