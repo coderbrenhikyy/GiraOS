@@ -101,3 +101,21 @@ const bool guid_ok = g_simulacao || expected_guid.empty() ||
 Se `giraos.cfg` não existir, estiver ilegível ou não contiver `particao_dados=`, `expected_guid` fica vazio e a guarda passa. Se existir qualquer volume fixo chamado `GIRAOS_DATA` no mesmo disco de C:, a rotina pode executar `delete partition` com base apenas no rótulo, sem provar que o GUID corresponde à instalação que está sendo removida. O caso seguro é o inverso: GUID ausente/inválido deve bloquear a remoção da partição e exigir recuperação manual/inspeção, nunca liberar o delete. Também é necessário testar GUID divergente, arquivo de configuração truncado, partição homônima e simulação.
 
 Esse achado é independente do fail-open no PowerShell e é um bloqueador direto para o modo Remover. Não habilitar o smoke test do Setup como gate de release até corrigir e adicionar testes específicos para esse caminho.
+
+
+## Rodada de correção local — 2026-12-11 (não integrada à branch)
+
+Com base nas skills de análise de firmware e padrões de segurança de memória consultadas, foi preparado um patch para o snapshot local `GiraOS_Elite_v4.8.4_GITHUB_VALIDATION.zip`:
+
+- `tools/windows_setup/analise.hpp`: adiciona validação estrita de GUID GPT canônico e comparação case-insensitive.
+- `tests/windows_setup_host_test.cpp`: adiciona casos para GUID ausente, truncado, inválido, divergente e correspondente.
+- `tools/windows_setup/acoes.hpp`: no modo Remover, lê e valida o GUID e a identidade/disco da partição GIRAOS_DATA antes de alterar BCD ou ESP; exige GUID presente e válido quando o volume existe; repete a comparação antes de chamar DiskPart.
+- `tools/windows_setup/Instalar-GiraOS-Windows.ps1`: BitLocker, UEFI e Secure Boot passam a ser tri-state; falha de consulta/estado não reconhecido permanece desconhecida e bloqueia DualBoot. Qualquer volume ainda criptografado também bloqueia.
+
+Validação executada no ambiente local:
+- Suíte Windows Setup host com GCC + ASan/UBSan: **32 PASS / 0 FAIL**.
+- Build/teste integrado da árvore: **não executado**. `bash ./build.sh test` abortou no preflight de toolchain porque o ambiente tem Clang/LLD 17, enquanto o projeto exige major 18; `llvm-objcopy` também não teve versão reconhecida. MinGW e windres não estão instalados.
+- PowerShell não está disponível neste ambiente; a alteração do script ainda precisa de parser/teste em Windows PowerShell 5.1/PowerShell 7.
+- O patch foi empacotado localmente como `GiraOS_v4.8.4_security-fixes.patch` e o snapshot resultante como `GiraOS_Elite_v4.8.4_SECURITY_PATCHED.zip`. **Essas mudanças ainda não foram aplicadas à branch GitHub** e não devem ser tratadas como correção já publicada.
+
+A consulta ao catálogo NVIDIA não encontrou skill específica para kernel/instalador Windows deste projeto. As skills NVIDIA disponíveis mais próximas são direcionadas a NemoClaw, OpenShell, DOCA/DPU ou auditoria do monorepo NVIDIA Elements e não foram aplicadas fora do escopo. Não foi instalada nenhuma skill; a seleção OMG consultada foi usada como referência de revisão, não como ferramenta executável.
