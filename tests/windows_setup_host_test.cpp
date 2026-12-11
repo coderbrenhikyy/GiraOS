@@ -89,6 +89,10 @@ int main() {
     check(!check_install_preflight(esp_in, err) && has_ci(err, L"ESP"),
           "win_setup P1: ESP sem folga de 2 MiB bloqueia antes de reduzir C:");
 
+    PreflightInput unknown_esp_in = ok_in; unknown_esp_in.esp_inspected = false;
+    check(!check_install_preflight(unknown_esp_in, err) && has_ci(err, L"ESP"),
+          "win_setup P1: espaco livre ESP desconhecido bloqueia fail-closed");
+
     PreflightInput overflow_in = ok_in; overflow_in.efi_bytes = 4096; overflow_in.esp_margin = ~uint64_t{0};
     check(!check_install_preflight(overflow_in, err) && has_ci(err, L"Overflow"),
           "win_setup P1: overflow da margem da ESP bloqueia fail-closed");
