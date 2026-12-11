@@ -77,6 +77,10 @@ int main() {
     check(!check_install_preflight(esp_in, err) && has_ci(err, L"ESP"),
           "win_setup P1: ESP sem folga de 2 MiB bloqueia antes de reduzir C:");
 
+    PreflightInput overflow_in = ok_in; overflow_in.efi_bytes = 4096; overflow_in.esp_margin = ~uint64_t{0};
+    check(!check_install_preflight(overflow_in, err) && has_ci(err, L"Overflow"),
+          "win_setup P1: overflow da margem da ESP bloqueia fail-closed");
+
     PreflightInput sim_in = bl_in; sim_in.secure_boot = true; sim_in.simulation = true;
     check(check_install_preflight(sim_in, err),
           "win_setup P1: modo simulacao permite inspecao sem alterar o disco");
