@@ -87,3 +87,17 @@ A inspeção do ZIP local identificou código completo do Setup, mas também enc
 4. **Risco operacional documentado:** o README do Setup descreve ações potencialmente destrutivas para liberar espaço (hibernação, diário USN, pontos de restauração e paginação). Cada ação deve ter confirmação individual, verificação de retorno e rollback/recuperação testados; a própria documentação diz que a execução real desses comandos ainda não foi testada em Windows.
 
 A camada C++ principal de dual boot faz chamadas a `check_install_preflight` com disco/GPT, BitLocker, Secure Boot e ESP em modo fail-closed. Isso não corrige automaticamente o script PowerShell separado. Até resolver os itens acima e executar testes nativos controlados em VM/disco descartável, o instalador gráfico e o script não devem ser anunciados como prontos para uso.
+
+
+### Achado crítico adicional — remoção da partição de dados (P1)
+
+Na função `gs::uninstall()` do snapshot, a validação do GUID da partição é:
+
+```cpp
+const bool guid_ok = g_simulacao || expected_guid.empty() ||
+    (part_of_letter(...) && GUID == expected_guid);
+```
+
+Se `giraos.cfg` não existir, estiver ilegível ou não contiver `particao_dados=`, `expected_guid` fica vazio e a guarda passa. Se existir qualquer volume fixo chamado `GIRAOS_DATA` no mesmo disco de C:, a rotina pode executar `delete partition` com base apenas no rótulo, sem provar que o GUID corresponde à instalação que está sendo removida. O caso seguro é o inverso: GUID ausente/inválido deve bloquear a remoção da partição e exigir recuperação manual/inspeção, nunca liberar o delete. Também é necessário testar GUID divergente, arquivo de configuração truncado, partição homônima e simulação.
+
+Esse achado é independente do fail-open no PowerShell e é um bloqueador direto para o modo Remover. Não habilitar o smoke test do Setup como gate de release até corrigir e adicionar testes específicos para esse caminho.
