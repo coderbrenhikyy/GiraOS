@@ -212,6 +212,10 @@ inline bool check_install_preflight(const PreflightInput& in, std::wstring& err)
         err = L"Secure Boot ativado no firmware UEFI: entre na BIOS (Dell: F2 -> Secure Boot -> Disabled) antes de instalar o GiraOS.";
         return false;
     }
+    if (in.efi_bytes > 0 && !in.esp_inspected) {
+        err = L"Não foi possível inspecionar o espaço livre da partição EFI (ESP): operação abortada antes de gravar o carregador.";
+        return false;
+    }
     if (in.esp_inspected && in.efi_bytes > 0) {
         if (in.efi_bytes > (~uint64_t{0}) - in.esp_margin) {
             err = L"Overflow na soma do tamanho EFI e da margem de seguranca da ESP: operacao abortada.";
