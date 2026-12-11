@@ -201,6 +201,10 @@ inline bool check_install_preflight(const PreflightInput& in, std::wstring& err)
         return false;
     }
     if (in.esp_inspected && in.efi_bytes > 0) {
+        if (in.efi_bytes > (~uint64_t{0}) - in.esp_margin) {
+            err = L"Overflow na soma do tamanho EFI e da margem de seguranca da ESP: operacao abortada.";
+            return false;
+        }
         const uint64_t needed = in.efi_bytes + in.esp_margin;
         if (in.esp_free < needed) {
             err = L"Espaco livre insuficiente na particao EFI (ESP) para gravar BOOTX64.EFI com folga de seguranca.";
