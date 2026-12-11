@@ -188,15 +188,27 @@ struct PreflightInput {
 inline bool check_install_preflight(const PreflightInput& in, std::wstring& err) {
     err.clear();
     if (in.simulation) return true;
-    if (in.require_gpt && (!in.disk_ok || !in.disk_gpt)) {
+    if (!in.disk_ok) {
+        err = L"Disco de destino nao foi identificado com seguranca: operacao abortada antes de alterar o disco.";
+        return false;
+    }
+    if (in.require_gpt && !in.disk_gpt) {
         err = L"Disco do Windows nao identificado como GPT: operacao abortada antes de alterar o disco.";
         return false;
     }
-    if (in.bl_known && in.bitlocker) {
+    if (!in.bl_known) {
+        err = L"Estado do BitLocker desconhecido: impossivel confirmar que C: esta protegido de forma segura; operacao abortada.";
+        return false;
+    }
+    if (in.bitlocker) {
         err = L"BitLocker ativo em C:: suspenda (manage-bde -protectors -disable C:) ou desligue antes de particionar/instalar.";
         return false;
     }
-    if (in.sb_known && in.secure_boot) {
+    if (!in.sb_known) {
+        err = L"Estado do Secure Boot desconhecido: impossivel confirmar o estado UEFI; operacao abortada.";
+        return false;
+    }
+    if (in.secure_boot) {
         err = L"Secure Boot ativado no firmware UEFI: entre na BIOS (Dell: F2 -> Secure Boot -> Disabled) antes de instalar o GiraOS.";
         return false;
     }
