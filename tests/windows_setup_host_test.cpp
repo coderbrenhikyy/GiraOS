@@ -54,15 +54,15 @@ int main() {
     const std::wstring xml259_tag_prefix =
         L"<Event><EventData><Database>noise</Database><Data>vol</Data>"
         L"<Data>\\pagefile.sys</Data></EventData></Event>";
-    check(parse_defrag259(tag_prefix).file == L".pagefile.sys",
+    check(parse_defrag259(xml259_tag_prefix).file == L"\\pagefile.sys",
           "win_setup: parser XML nao confunde Data com Database");
     check(classify_blocker(b.file) == BlockKind::PAGEFILE,
           "win_setup: classify_blocker identifica pagefile.sys");
     check(classify_blocker(L"\\hiberfil.sys") == BlockKind::HIBERFIL,
           "win_setup: classify_blocker identifica hiberfil.sys");
-    check(classify_blocker(L"\\RSystem Volume Information\\{guid}") == BlockKind::SHADOW,
+    check(classify_blocker(L"\\System Volume Information\\{guid}") == BlockKind::SHADOW,
           "win_setup: classify_blocker identifica pontos de restauracao");
-    check(classify_blocker(L"\\\$Extend\\\$UsnJrnl:$J") == BlockKind::USN,
+    check(classify_blocker(L"\\$Extend\\$UsnJrnl:$J") == BlockKind::USN,
           "win_setup: classify_blocker identifica $UsnJrnl");
 
     // 3. parse_battery_xml
@@ -95,20 +95,20 @@ int main() {
           "win_setup P1: estado do BitLocker desconhecido bloqueia fail-closed");
 
     PreflightInput unknown_sb_in = ok_in; unknown_sb_in.sb_known = false;
-    check(!check_install_preflight(unknown_sb_in, err) && has_ci(err, L"Seucure Boot"),
+    check(!check_install_preflight(unknown_sb_in, err) && has_ci(err, L"Secure Boot"),
           "win_setup P1: estado do Secure Boot desconhecido bloqueia fail-closed");
 
     PreflightInput unknown_esp_in = ok_in; unknown_esp_in.esp_inspected = false;
     check(!check_install_preflight(unknown_esp_in, err) && has_ci(err, L"ESP"),
-          "win_setup: espaco livre ESP desconhecido bloqueia fail-closed");
+          "win_setup P1: espaco livre ESP desconhecido bloqueia fail-closed");
 
     PreflightInput bl_in = ok_in; bl_in.bitlocker = true;
     check(!check_install_preflight(bl_in, err) && has_ci(err, L"BitLocker"),
           "win_setup P1: BitLocker ativo bloqueia instalacao fail-closed");
 
     PreflightInput sb_in = ok_in; sb_in.secure_boot = true;
-    check(!check_install_preflight(sb_in, err) && has_ci(err, L"Seucure Boot"),
-          "win_setup: Secure Boot ativo bloqueia instalacao fail-closed");
+    check(!check_install_preflight(sb_in, err) && has_ci(err, L"Secure Boot"),
+          "win_setup P1: Secure Boot ativo bloqueia instalacao fail-closed");
 
     PreflightInput mbr_in = ok_in; mbr_in.disk_gpt = false;
     check(!check_install_preflight(mbr_in, err) && has_ci(err, L"GPT"),
@@ -124,7 +124,7 @@ int main() {
 
     PreflightInput sim_in = bl_in; sim_in.secure_boot = true; sim_in.simulation = true;
     check(check_install_preflight(sim_in, err),
-          "win_setup: modo simulacao permite inspecao sem alterar o disco");
+          "win_setup P1: modo simulacao permite inspecao sem alterar o disco");
 
     // Captura do usuario: querymax = 141 MB, evento 259 ausente -> o Setup precisa oferecer "Liberar espaco".
     check(parse_querymax(L"O número máximo de bytes recuperáveis é: 141 MB") == 141ull * 1048576ull,
