@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: giraos-validation
-  cancel-in-progress: false
+  group: giraos-validation-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   cross-build-and-host-tests:
