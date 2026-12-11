@@ -20,7 +20,7 @@ equivalentes e precisam ser reconciliadas antes de promover uma versão.
 - `tools/windows_setup/analise.hpp`: módulo puro de parsing, pré-verificação
   de segurança, detecção de bloqueadores NTFS e relatório de bateria.
 - `tests/windows_setup_host_test.cpp`: testes de regressão para esses
-  caminhos; resultado reproduzido no host Linux: 25 aprovados, 0 falhas (inclui fail-closed para disco, BitLocker, Secure Boot e espaço da ESP desconhecidos, além de overflow).
+  caminhos; resultado reproduzido no host Linux: 32 aprovados, 0 falhas (inclui overflow numérico/hexadecimal, XML malformado e fail-closed para disco, BitLocker, Secure Boot e ESP).
 - `.github/workflows/extended-validation.yml`: jobs de compilação/testes host,
   QEMU x86_64/ARM64, Windows nativo e teste de ABI via Wine.
 
