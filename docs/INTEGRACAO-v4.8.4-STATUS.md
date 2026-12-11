@@ -75,3 +75,15 @@ Os testes de QEMU e host exercitam a árvore de kernel presente na branch, que a
 ## Snapshot de sincronização disponível
 
 Foi localizado no ambiente de trabalho o arquivo `GiraOS_Elite_v4.8.4_GITHUB_VALIDATION.zip` (1.087 entradas; aproximadamente 17,5 MB descompactados). Ele inclui fontes do instalador gráfico (`setup.cpp`, `acoes.hpp`, `sistema.hpp` e recursos), ausentes da branch testada. Contudo, o próprio snapshot contém referências divergentes: README/SECURITY v4.8.2, macro `include/versao.hpp` 4.8.3 e documentação de trabalho v4.8.4. O snapshot ainda não foi importado para o PR nem validado como uma árvore única; sua existência não altera o resultado de skip acima.
+
+
+## Auditoria estática do snapshot do instalador — bloqueadores adicionais
+
+A inspeção do ZIP local identificou código completo do Setup, mas também encontrou problemas que impedem habilitar o job de build/teste sem uma rodada de correções:
+
+1. **PowerShell fail-open em estado de segurança desconhecido (P1):** `Get-PreflightStatus` inicializa `BitLocker=$false` e `SecureBoot=$null`; se `manage-bde` falhar ou `Confirm-SecureBootUEFI` não conseguir determinar o estado, o modo `DualBoot` só bloqueia BitLocker verdadeiro e Secure Boot verdadeiro. Portanto, estado desconhecido pode prosseguir. Corrigir para estados tri-state explícitos e bloquear quando qualquer consulta necessária for desconhecida; validar também UEFI/GPT e a partição ESP antes de escrever BCD/ESP.
+2. **Metadados de versão conflitantes:** `README.md` e `SECURITY.md` declaram v4.8.2; `include/versao.hpp` e README do Setup declaram v4.8.3; `CHANGELOG.md` e nome do snapshot declaram v4.8.4; `setup.rc` ainda carimba versão de arquivo/produto 4.8.1 e o manifesto declara 4.5.0. Isso precisa de uma fonte de verdade e geração dos metadados a partir dela.
+3. **Escopo de testes insuficiente para o instalador real:** `--autoteste` em `setup.cpp` cobre SHA-256/PBKDF2, formato de configuração, carregador embutido e parsers; não executa as operações reais de DiskPart/BCD/Registro nem simula falhas de API do Windows. O job verde anterior não cobriu este binário.
+4. **Risco operacional documentado:** o README do Setup descreve ações potencialmente destrutivas para liberar espaço (hibernação, diário USN, pontos de restauração e paginação). Cada ação deve ter confirmação individual, verificação de retorno e rollback/recuperação testados; a própria documentação diz que a execução real desses comandos ainda não foi testada em Windows.
+
+A camada C++ principal de dual boot faz chamadas a `check_install_preflight` com disco/GPT, BitLocker, Secure Boot e ESP em modo fail-closed. Isso não corrige automaticamente o script PowerShell separado. Até resolver os itens acima e executar testes nativos controlados em VM/disco descartável, o instalador gráfico e o script não devem ser anunciados como prontos para uso.
