@@ -78,6 +78,9 @@ int main() {
 
     // 4. check_install_preflight (P1 BitLocker, Secure Boot, GPT, ESP free space, simulacao)
     std::wstring err;
+    PreflightInput defaults_in{};
+    check(!check_install_preflight(defaults_in, err) && has_ci(err, L"Disco"),
+          "win_setup P1: disco nao identificado por padrao e recusado (fail-closed)");
     PreflightInput ok_in{};
     ok_in.disk_ok = true; ok_in.disk_gpt = true;
     ok_in.bl_known = true; ok_in.bitlocker = false;
