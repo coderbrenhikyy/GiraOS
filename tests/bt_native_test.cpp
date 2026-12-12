@@ -4,7 +4,7 @@
 #include <cstdio>
 #include "../arch/bt_native.hpp"
 // HAL de mentira: o teste nunca chega a esperar por hardware (sem barramento/aparelho).
-namespace hal { uint64_t ticks_per_second() { return 1000; } uint64_t read_ticks() { static uint64_t t; return t += 10; } void cpu_relax() {} }
+namespace hal { uint64_t ticks_per_second() { return 1000; } uint64_t read_ticks() { static uint64_t t; return t += 10; } void cpu_relax() {} void serial_write(const char*) {} }
 static int g_pass = 0, g_fail = 0;
 #define CHECK(c, m) do { if (c) ++g_pass; else { ++g_fail; std::printf("[FAIL] %s (linha %d)\n", m, __LINE__); } } while (0)
 int main() {
