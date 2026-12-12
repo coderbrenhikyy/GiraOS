@@ -238,8 +238,10 @@ inline Battery parse_battery_xml(const std::wstring& x) {
 struct PreflightInput {
     bool simulation     = false;
     bool require_gpt    = true;
-    bool disk_ok        = true;
-    bool disk_gpt       = true;
+    // Estado do disco e desconhecido ate o chamador validar o alvo real.
+    // Falhar fechado evita aprovar preflight com entrada parcialmente inicializada.
+    bool disk_ok        = false;
+    bool disk_gpt       = false;
     bool bl_known       = false;
     bool bitlocker      = false;
     bool sb_known       = false;
