@@ -127,6 +127,10 @@ inline constexpr void set_svc_return(El0TrapFrame& tf, int64_t ret) noexcept {
     const uint64_t sp_val    = frame.sp_el0;
     const uint64_t elr_val   = frame.elr_el1;
     asm volatile(
+        // Keep asynchronous exceptions out of the address-space/return-state
+        // transition. ERET restores the user DAIF policy from safe_spsr.
+        "msr daifset, #0xf\n\t"
+        "isb\n\t"
         "dsb ish\n\t"
         "msr ttbr0_el1, %0\n\t"
         "isb\n\t"
