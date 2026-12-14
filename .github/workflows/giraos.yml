@@ -478,8 +478,7 @@ jobs:
   # 4M, AAVMF): 10/10 [PASS], SMOKE_EXIT=0. A run do GitHub Actions e a
   # prova independente que falta.
   qemu-ring3-smoke:
-    name: QEMU Ring 3 / EL0 Smoke (desligado nesta branch - runbook 70 exige ARM64)
-    if: ${{ false }}
+    name: QEMU Ring 3 / EL0 Smoke (x86_64 + ARM64)
     needs: build-artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
