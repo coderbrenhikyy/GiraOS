@@ -43,8 +43,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm xorriso mtools dosfstools python3
 
-      - name: Cross-compile x86_64 only (-Werror)
-        run: bash build.sh x86_64
+      - name: Cross-compile supported EFI targets (-Werror)
+        run: bash build.sh
 
       - name: Build x86_64 ISO
         run: |
@@ -73,6 +73,7 @@ jobs:
           name: giraos-efi-build
           path: |
             build/x86_64/EFI/BOOT/BOOTX64.EFI
+            build/arm64/EFI/BOOT/BOOTAA64.EFI
           retention-days: 7
 
   simulator-asan-ubsan:
