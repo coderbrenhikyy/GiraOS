@@ -351,7 +351,20 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: giraos-efi-build
-          path: build/x86_64/EFI/BOOT/
+          path: efi-artifact/
+
+      - name: Place EFI binaries at the paths used by QEMU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          x86="$(find efi-artifact -type f -name BOOTX64.EFI -print -quit)"
+          arm64="$(find efi-artifact -type f -name BOOTAA64.EFI -print -quit)"
+          test -n "$x86" && test -s "$x86"
+          test -n "$arm64" && test -s "$arm64"
+          mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
+          install -m 0644 "$x86" build/x86_64/EFI/BOOT/BOOTX64.EFI
+          install -m 0644 "$arm64" build/arm64/EFI/BOOT/BOOTAA64.EFI
+          sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
 
       - name: Install QEMU & UEFI firmware (OVMF / AAVMF)
         run: |
@@ -450,7 +463,20 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: giraos-efi-build
-          path: build/x86_64/EFI/BOOT/
+          path: efi-artifact/
+
+      - name: Place EFI binaries at the paths used by QEMU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          x86="$(find efi-artifact -type f -name BOOTX64.EFI -print -quit)"
+          arm64="$(find efi-artifact -type f -name BOOTAA64.EFI -print -quit)"
+          test -n "$x86" && test -s "$x86"
+          test -n "$arm64" && test -s "$arm64"
+          mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
+          install -m 0644 "$x86" build/x86_64/EFI/BOOT/BOOTX64.EFI
+          install -m 0644 "$arm64" build/arm64/EFI/BOOT/BOOTAA64.EFI
+          sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
 
       - name: Install QEMU & UEFI firmware (OVMF / AAVMF)
         run: |
@@ -501,11 +527,17 @@ jobs:
             dosfstools mtools python3
 
       - name: Place EFI binaries where runbook 70 expects them
+        shell: bash
         run: |
+          set -euo pipefail
+          x86="$(find efi-artifact -type f -name BOOTX64.EFI -print -quit)"
+          arm64="$(find efi-artifact -type f -name BOOTAA64.EFI -print -quit)"
+          test -n "$x86" && test -s "$x86"
+          test -n "$arm64" && test -s "$arm64"
           mkdir -p build/x86_64/EFI/BOOT build/arm64/EFI/BOOT
-          cp "$(find efi-artifact -name BOOTX64.EFI | head -n 1)" build/x86_64/EFI/BOOT/BOOTX64.EFI
-          cp "$(find efi-artifact -name BOOTAA64.EFI | head -n 1)" build/arm64/EFI/BOOT/BOOTAA64.EFI
-          ls -l build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
+          install -m 0644 "$x86" build/x86_64/EFI/BOOT/BOOTX64.EFI
+          install -m 0644 "$arm64" build/arm64/EFI/BOOT/BOOTAA64.EFI
+          sha256sum build/x86_64/EFI/BOOT/BOOTX64.EFI build/arm64/EFI/BOOT/BOOTAA64.EFI
 
       - name: Run Ring 3 (x86_64) + EL0 (ARM64) smoke — requires serial markers + exit 0
         run: bash tools/runbook/70_qemu_ring3_smoke.sh
