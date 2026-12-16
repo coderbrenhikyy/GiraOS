@@ -234,15 +234,31 @@ inline void test_dualboot_install() {
           "dual: giraos.cfg com dualboot, dados=GUID, conta, fuso e senha PBKDF2");
     CHECK(!kstd::contains(cfg, "Senha-Forte"), "dual: senha em texto nunca vai para o disco");
     fat32::Volume dv{};
-    CHECK(dv.open(d, np.start_lba) && dv.exists("giraos_disk"), "dual: particao de dados FAT32 com giraos_disk/");
+    static const char retained_data[] = "user-data-survives-reinstall";
+    bool data_seeded = dv.open(d, np.start_lba) && dv.exists("giraos_disk") &&
+                       dv.write_file("giraos_disk/userdata.txt", retained_data, sizeof(retained_data));
+    CHECK(data_seeded, "dual: particao de dados FAT32 com giraos_disk/ e arquivo persistente de usuario");
     // Entrada de boot aponta para a ESP certa
     const uint8_t* hd = nv.opt + 6 + 7 * 2;
     CHECK(fat32::rd32(hd + 4) == 1 && fat32::rd64(hd + 8) == ESP_START && fat32::rd64(hd + 16) == ESP_SECTORS && memcmp(hd + 24, before[0].unique_guid, 16) == 0,
           "dual: Boot#### aponta HD(1) = ESP do Windows pelo GUID");
-    // Reinstalar no mesmo disco: sem espaco livre, recusa sem tocar em nada
-    uint32_t gpt_crc = region_crc(*d, 1, 33);
+    // Reinstalar no mesmo disco: reutiliza GiraOS Data, sem nova GPT nem formatacao.
+    const uint32_t gpt_primary_crc = region_crc(*d, 1, 33);
+    const uint32_t gpt_backup_crc = region_crc(*d, d->sector_count - 33, 33);
     dualboot::Result r2 = dualboot::install_alongside(opt, nullptr, nullptr, nullptr, nullptr, MIN);
-    CHECK(!r2.ok && kstd::contains(r2.error, "Sem espaco") && region_crc(*d, 1, 33) == gpt_crc, "dual: 2a instalacao sem espaco livre e recusada sem gravar");
+    CHECK(r2.ok && r2.verified && !r2.gpt_added && !r2.data_formatted &&
+          r2.data_index == r.data_index && kstd::streq(r2.data_guid, r.data_guid) &&
+          region_crc(*d, 1, 33) == gpt_primary_crc &&
+          region_crc(*d, d->sector_count - 33, 33) == gpt_backup_crc,
+          "dual: reinstalacao reutiliza a particao e preserva GPT primaria/backup");
+    char retained_buf[64]{};
+    size_t retained_n = 0;
+    fat32::Volume dv_after{};
+    bool data_preserved = dv_after.open(d, np.start_lba) &&
+                          dv_after.read_file("giraos_disk/userdata.txt", retained_buf, sizeof(retained_buf), retained_n) &&
+                          retained_n == sizeof(retained_data) &&
+                          memcmp(retained_buf, retained_data, sizeof(retained_data)) == 0;
+    CHECK(data_preserved, "dual: reinstalacao preserva arquivo de usuario na particao GiraOS Data");
     // Sobreposicao recusada
     dualboot::Gpt g{};
     CHECK(dualboot::gpt_load(*d, g) && dualboot::gpt_add(*d, g, WIN_START + 10, 4096, fat32::GUID_BASIC_DATA, "x", nullptr) < 0, "dual: entrada sobreposta e recusada");
