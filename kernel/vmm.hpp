@@ -373,6 +373,10 @@ public:
             *out_paddr = (*leaf_slot) & addr_mask();
         }
         *leaf_slot = 0ULL;
+        // Revoke stale translations before the backing frame can be recycled.
+        if (alloc_.invalidate_tlb != nullptr) {
+            alloc_.invalidate_tlb(alloc_.ctx, vaddr);
+        }
         if (mapped_pages_ > 0u) {
             --mapped_pages_;
         }
