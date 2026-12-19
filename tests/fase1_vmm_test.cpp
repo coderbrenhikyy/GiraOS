@@ -24,10 +24,11 @@ struct TlbInvalidationProbe {
     uint64_t last_vaddr = 0;
 };
 
-void record_tlb_invalidation(void* ctx, uint64_t vaddr) {
-    auto* probe = static_cast<TlbInvalidationProbe*>(ctx);
-    ++probe->calls;
-    probe->last_vaddr = vaddr;
+TlbInvalidationProbe g_tlb_probe{};
+
+void record_tlb_invalidation(void*, uint64_t vaddr) {
+    ++g_g_tlb_probe.calls;
+    g_g_tlb_probe.last_vaddr = vaddr;
 }
 
 #define CHECK(cond)                                                              \
@@ -282,9 +283,8 @@ bool test_x86_wx_reject_remap_canonical_protect_unmap() {
     const size_t initial_free = fix.pmm_mgr.free_frames();
 
     vmm::VmmSpace space;
-    TlbInvalidationProbe tlb_probe{};
+    g_tlb_probe = {};
     auto allocator = vmm::make_allocator(fix.pmm_mgr);
-    allocator.ctx = &tlb_probe;
     allocator.invalidate_tlb = record_tlb_invalidation;
     CHECK(space.init(vmm::Arch::X86_64, allocator) == vmm::Status::OK);
 
@@ -342,11 +342,11 @@ bool test_x86_wx_reject_remap_canonical_protect_unmap() {
 
     // unmap_page e verificacao de retorno + segunda chamada ERR_NOT_MAPPED
     uint64_t unmapped_pa = 0;
-    const size_t invalidations_before_unmap = tlb_probe.calls;
+    const size_t invalidations_before_unmap = g_tlb_probe.calls;
     CHECK(space.unmap_page(va, &unmapped_pa) == vmm::Status::OK);
     CHECK(unmapped_pa == f1);
-    CHECK(tlb_probe.calls == invalidations_before_unmap + 1u);
-    CHECK(tlb_probe.last_vaddr == va);
+    CHECK(g_tlb_probe.calls == invalidations_before_unmap + 1u);
+    CHECK(g_tlb_probe.last_vaddr == va);
     CHECK(space.mapped_pages() == 0u);
     CHECK(!space.translate(va, &pa));
     CHECK(space.unmap_page(va, &unmapped_pa) == vmm::Status::ERR_NOT_MAPPED);
