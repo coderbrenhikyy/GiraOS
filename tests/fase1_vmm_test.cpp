@@ -27,8 +27,8 @@ struct TlbInvalidationProbe {
 TlbInvalidationProbe g_tlb_probe{};
 
 void record_tlb_invalidation(void*, uint64_t vaddr) {
-    ++g_g_tlb_probe.calls;
-    g_g_tlb_probe.last_vaddr = vaddr;
+    ++g_tlb_probe.calls;
+    g_tlb_probe.last_vaddr = vaddr;
 }
 
 #define CHECK(cond)                                                              \
