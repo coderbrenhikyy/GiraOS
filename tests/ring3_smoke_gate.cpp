@@ -405,9 +405,10 @@ int main() {
         check(g_capture_len == 16u &&
                   std::memcmp(g_capture, "GiraOS Ring3 OK\n", 16u) == 0,
               "check 6: WRITE simulado espelha os 16 bytes na serial");
-        const ring3::SyscallDispatchResult res =
-            ring3::gira_syscall_dispatch(GIRA_SYS_EXIT, 0ULL, 0ULL, 0ULL);
-        check(res.ret == GIRA_OK && res.exited == 1,
+        int64_t exited_flag = 0;
+        const int64_t exit_ret =
+            ring3::gira_syscall_dispatch(GIRA_SYS_EXIT, 0ULL, 0ULL, 0ULL, &exited_flag);
+        check(exit_ret == GIRA_OK && exited_flag == 1,
               "check 6: gira_syscall_dispatch EXIT devolve ret=GIRA_OK e exited=1");
         check(env.table.get_snapshot(pid6, snap) && snap.state == proc::State::EXITED &&
                   snap.exit_code == 0,

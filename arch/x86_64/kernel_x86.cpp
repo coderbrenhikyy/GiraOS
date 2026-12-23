@@ -370,7 +370,9 @@ gira_syscall_entry:
     movq %rsi, %rdx
     movq %rdi, %rsi
     movq %rax, %rdi
+    leaq 8(%rsp), %r8          # quinto argumento: slot de exited no dummy superior
     call gira_syscall_dispatch
+    movq 8(%rsp), %rdx         # restaura exited em RDX para o teste abaixo
     testq %rdx, %rdx
     jnz 1f
     addq $16, %rsp

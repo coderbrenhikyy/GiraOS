@@ -322,24 +322,19 @@ inline int64_t dispatch_syscall(uint32_t pid, uint32_t nr, uint64_t a0, uint64_t
     return ret;
 }
 
-// Resultado do despacho para o tratador em assembly: ret em rax, exited
-// em rdx (SysV: struct de dois eightbytes -> RAX:RDX). O tratador LSTAR
-// testa rdx e desvia para o caminho de volta sem sysret.
-struct SyscallDispatchResult {
-    int64_t ret = GIRA_EINVAL;
-    int64_t exited = 0;
-};
-
-// Ponto de entrada C do tratador LSTAR (arch/x86_64/kernel_x86.cpp:
-// gira_syscall_entry). Recebe (nr, a0, a1, a2) = (rax, rdi, rsi, rdx) do
-// payload e despacha para o processo corrente (g_first_pid).
-extern "C" inline SyscallDispatchResult gira_syscall_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
-                                                              uint64_t a2) noexcept {
-    SyscallDispatchResult out{};
+// Ponto de entrada C do tratador LSTAR. Retorna apenas um escalar C-ABI
+// em RAX; o sinalizador de saida e escrito no quinto argumento (R8), evitando
+// retorno de tipo definido pelo usuario com linkage C, rejeitado por Clang
+// sob -Wreturn-type-c-linkage. O stub assembly carrega esse slot em RDX.
+extern "C" inline int64_t gira_syscall_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
+                                                uint64_t a2, int64_t* out_exited) noexcept {
     bool exited = false;
-    out.ret = dispatch_syscall(g_first_pid, static_cast<uint32_t>(nr), a0, a1, a2, &exited);
-    out.exited = exited ? 1 : 0;
-    return out;
+    const int64_t ret = dispatch_syscall(
+        g_first_pid, static_cast<uint32_t>(nr), a0, a1, a2, &exited);
+    if (out_exited != nullptr) {
+        *out_exited = exited ? 1 : 0;
+    }
+    return ret;
 }
 
 // Simulacao host do tratador LSTAR: recebe os registradores como o payload
