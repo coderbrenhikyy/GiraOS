@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install cross-compilation & image toolchain
         run: |
@@ -70,14 +70,14 @@ jobs:
           ls -lh dist/
 
       - name: Upload downloadable binaries & bootable images
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
           path: dist/
           retention-days: 90
 
       - name: Upload raw EFI build tree for QEMU verification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-efi-build
           path: |
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install simulator & fixture dependencies
         run: |
@@ -355,10 +355,10 @@ jobs:
     timeout-minutes: 90  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: build/
@@ -381,7 +381,7 @@ jobs:
 
       - name: Upload QEMU logs & screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-verification
           path: build/qemu/
@@ -393,7 +393,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install clang/lld + mingw-w64
         run: |
@@ -451,10 +451,10 @@ jobs:
     timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: build/
@@ -471,7 +471,7 @@ jobs:
 
       - name: Upload QEMU v2.2 logs, serial logs & screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-boot-v22
           path: build/qemu/v22/
@@ -491,10 +491,10 @@ jobs:
     timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: efi-artifact/
@@ -518,7 +518,7 @@ jobs:
 
       - name: Upload Ring 3 / EL0 smoke logs & serial output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-ring3-smoke
           path: logs/70_qemu_ring3*
@@ -529,7 +529,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install host toolchain
         run: |
@@ -575,7 +575,7 @@ jobs:
 
       - name: Upload perf v2.2 evidence (CSV + logs)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-perf-v22
           path: build/perf-v22/
@@ -585,7 +585,7 @@ jobs:
     name: Marcos 1-3 v2.3 (ASan + UBSan + Multi-No)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Compilar e executar suites Marcos 1, 2 e 3 sob ASan+UBSan
         run: |
           mkdir -p build/host
@@ -604,7 +604,7 @@ jobs:
     name: GiraOS v2.4 Host Tests (ASan+UBSan+TSan, 0 expected failures)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify C99 strict & C++20 ABI header (T-23)
         run: |
           echo '#include "include/giraos_abi_v1.h"' | gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -x c - -fsyntax-only
@@ -627,7 +627,7 @@ jobs:
     name: Anti-Regression Compile-Only (x86_64, ARM64, ARMv7, RV64 -Werror)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install clang & lld
         run: |
           sudo apt-get update -qq
@@ -662,7 +662,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install clang/lld + mingw-w64 + Wine
         run: |
@@ -744,7 +744,7 @@ jobs:
           cat build/windows/SHA256SUMS.txt
 
       - name: Upload GiraOS-Setup.exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-setup-exe-v${{ github.sha }}
           path: |
