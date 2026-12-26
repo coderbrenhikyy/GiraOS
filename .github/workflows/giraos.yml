@@ -671,9 +671,23 @@ jobs:
             clang lld llvm \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
             wine64 xvfb
-          # Wine e best-effort: se o pacote sumir do runner, o passo
-          # seguinte marca o teste como MANUAL em vez de quebrar o job.
-          wine64 --version || echo "WINE-MISSING"
+          # Ubuntu 24.04's wine64 package provides /usr/lib/wine/wine64;
+          # it does not guarantee a wine64 command in PATH.
+          if command -v wine >/dev/null 2>&1; then
+            WINE_BIN="$(command -v wine)"
+          elif command -v wine64 >/dev/null 2>&1; then
+            WINE_BIN="$(command -v wine64)"
+          elif [[ -x /usr/lib/wine/wine64 ]]; then
+            WINE_BIN=/usr/lib/wine/wine64
+          else
+            WINE_BIN=
+          fi
+          printf 'WINE_BIN=%s\n' "$WINE_BIN" >> "$GITHUB_ENV"
+          if [[ -n "$WINE_BIN" ]]; then
+            "$WINE_BIN" --version
+          else
+            echo "WINE-MISSING"
+          fi
 
       - name: Verify toolchain presence (fails loudly if any tool is missing)
         run: |
@@ -700,8 +714,9 @@ jobs:
       - name: Check Wine availability
         id: wine
         run: |
-          if wine64 --version >/dev/null 2>&1; then
+          if [[ -n "${WINE_BIN:-}" ]] && "$WINE_BIN" --version >/dev/null 2>&1; then
             echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "bin=$WINE_BIN" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "Wine indisponível neste runner — --autoteste será MANUAL."
@@ -713,12 +728,14 @@ jobs:
       # falhar se o autoteste falhar: é o gate do P0-1 (AUDITORIA.md).
       - name: Run GiraOS-Setup.exe --autoteste under Wine
         if: steps.wine.outputs.available == 'true'
+        env:
+          WINE_BIN: ${{ steps.wine.outputs.bin }}
         run: |
           export WINEARCH=win64
           export WINEPREFIX="$HOME/.wine-giraos"
           export WINEDEBUG=-all
           mkdir -p "$WINEPREFIX"
-          timeout 300 xvfb-run -a wine64 \
+          timeout 300 xvfb-run -a "$WINE_BIN" \
             build/windows/GiraOS-Setup.exe --autoteste
           echo "AUTOTESTE-WINE-OK"
           # O autoteste grava autoteste.txt no diretório do .exe (Wine C:).
@@ -729,8 +746,9 @@ jobs:
         run: |
           cat > MANUAL-WINE-TEST.md <<'EOF'
           # Teste manual pendente — GiraOS-Setup.exe --autoteste no Wine
-          O runner não tinha Wine. Rodar num Ubuntu com Wine:
-            WINEARCH=win64 wine64 build/windows/GiraOS-Setup.exe --autoteste
+          O runner não disponibilizou o loader Wine. Em Ubuntu 24.04,
+          verificar /usr/lib/wine/wine64 e executar:
+            WINEARCH=win64 /usr/lib/wine/wine64 build/windows/GiraOS-Setup.exe --autoteste
           Esperado: saída "TUDO OK (0 falha(s))" e exit code 0.
           Atenção: o P0-1 (expectativa do teste de senha) foi corrigido em
           setup.cpp:916 ($310000$, 118 bytes); se o autoteste falhar, não
