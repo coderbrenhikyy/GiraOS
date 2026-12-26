@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install cross-compilation & image toolchain
         run: |
@@ -70,14 +70,14 @@ jobs:
           ls -lh dist/
 
       - name: Upload downloadable binaries & bootable images
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-v${{ env.GIRAOS_VER }}-binaries-and-images
           path: dist/
           retention-days: 90
 
       - name: Upload raw EFI build tree for QEMU verification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-efi-build
           path: |
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install simulator & fixture dependencies
         run: |
@@ -355,10 +355,10 @@ jobs:
     timeout-minutes: 90  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: build/
@@ -381,7 +381,7 @@ jobs:
 
       - name: Upload QEMU logs & screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-verification
           path: build/qemu/
@@ -393,7 +393,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install clang/lld + mingw-w64
         run: |
@@ -451,10 +451,10 @@ jobs:
     timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: build/
@@ -471,7 +471,7 @@ jobs:
 
       - name: Upload QEMU v2.2 logs, serial logs & screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-boot-v22
           path: build/qemu/v22/
@@ -491,10 +491,10 @@ jobs:
     timeout-minutes: 60  # [P-RING3-1 Passo 5] sem timeout explicito, um hang do QEMU queimaria o default de 360 min
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download compiled EFI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: giraos-efi-build
           path: efi-artifact/
@@ -518,7 +518,7 @@ jobs:
 
       - name: Upload Ring 3 / EL0 smoke logs & serial output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-qemu-ring3-smoke
           path: logs/70_qemu_ring3*
@@ -529,7 +529,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install host toolchain
         run: |
@@ -575,7 +575,7 @@ jobs:
 
       - name: Upload perf v2.2 evidence (CSV + logs)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-perf-v22
           path: build/perf-v22/
@@ -585,7 +585,7 @@ jobs:
     name: Marcos 1-3 v2.3 (ASan + UBSan + Multi-No)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Compilar e executar suites Marcos 1, 2 e 3 sob ASan+UBSan
         run: |
           mkdir -p build/host
@@ -604,7 +604,7 @@ jobs:
     name: GiraOS v2.4 Host Tests (ASan+UBSan+TSan, 0 expected failures)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify C99 strict & C++20 ABI header (T-23)
         run: |
           echo '#include "include/giraos_abi_v1.h"' | gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -x c - -fsyntax-only
@@ -627,7 +627,7 @@ jobs:
     name: Anti-Regression Compile-Only (x86_64, ARM64, ARMv7, RV64 -Werror)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install clang & lld
         run: |
           sudo apt-get update -qq
@@ -662,7 +662,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install clang/lld + mingw-w64 + Wine
         run: |
@@ -671,9 +671,23 @@ jobs:
             clang lld llvm \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
             wine64 xvfb
-          # Wine e best-effort: se o pacote sumir do runner, o passo
-          # seguinte marca o teste como MANUAL em vez de quebrar o job.
-          wine64 --version || echo "WINE-MISSING"
+          # Ubuntu 24.04's wine64 package provides /usr/lib/wine/wine64;
+          # it does not guarantee a wine64 command in PATH.
+          if command -v wine >/dev/null 2>&1; then
+            WINE_BIN="$(command -v wine)"
+          elif command -v wine64 >/dev/null 2>&1; then
+            WINE_BIN="$(command -v wine64)"
+          elif [[ -x /usr/lib/wine/wine64 ]]; then
+            WINE_BIN=/usr/lib/wine/wine64
+          else
+            WINE_BIN=
+          fi
+          printf 'WINE_BIN=%s\n' "$WINE_BIN" >> "$GITHUB_ENV"
+          if [[ -n "$WINE_BIN" ]]; then
+            "$WINE_BIN" --version
+          else
+            echo "WINE-MISSING"
+          fi
 
       - name: Verify toolchain presence (fails loudly if any tool is missing)
         run: |
@@ -700,8 +714,9 @@ jobs:
       - name: Check Wine availability
         id: wine
         run: |
-          if wine64 --version >/dev/null 2>&1; then
+          if [[ -n "${WINE_BIN:-}" ]] && "$WINE_BIN" --version >/dev/null 2>&1; then
             echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "bin=$WINE_BIN" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "Wine indisponível neste runner — --autoteste será MANUAL."
@@ -713,12 +728,14 @@ jobs:
       # falhar se o autoteste falhar: é o gate do P0-1 (AUDITORIA.md).
       - name: Run GiraOS-Setup.exe --autoteste under Wine
         if: steps.wine.outputs.available == 'true'
+        env:
+          WINE_BIN: ${{ steps.wine.outputs.bin }}
         run: |
           export WINEARCH=win64
           export WINEPREFIX="$HOME/.wine-giraos"
           export WINEDEBUG=-all
           mkdir -p "$WINEPREFIX"
-          timeout 300 xvfb-run -a wine64 \
+          timeout 300 xvfb-run -a "$WINE_BIN" \
             build/windows/GiraOS-Setup.exe --autoteste
           echo "AUTOTESTE-WINE-OK"
           # O autoteste grava autoteste.txt no diretório do .exe (Wine C:).
@@ -729,8 +746,9 @@ jobs:
         run: |
           cat > MANUAL-WINE-TEST.md <<'EOF'
           # Teste manual pendente — GiraOS-Setup.exe --autoteste no Wine
-          O runner não tinha Wine. Rodar num Ubuntu com Wine:
-            WINEARCH=win64 wine64 build/windows/GiraOS-Setup.exe --autoteste
+          O runner não disponibilizou o loader Wine. Em Ubuntu 24.04,
+          verificar /usr/lib/wine/wine64 e executar:
+            WINEARCH=win64 /usr/lib/wine/wine64 build/windows/GiraOS-Setup.exe --autoteste
           Esperado: saída "TUDO OK (0 falha(s))" e exit code 0.
           Atenção: o P0-1 (expectativa do teste de senha) foi corrigido em
           setup.cpp:916 ($310000$, 118 bytes); se o autoteste falhar, não
@@ -744,7 +762,7 @@ jobs:
           cat build/windows/SHA256SUMS.txt
 
       - name: Upload GiraOS-Setup.exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: giraos-setup-exe-v${{ github.sha }}
           path: |
