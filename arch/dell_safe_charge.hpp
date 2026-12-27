@@ -600,13 +600,11 @@ private:
         return true;
     }
 
-    // P2-2: restauracao com read-back de 0x14/0x12 (e 0x15 quando aplicavel), como a do EC
-    // ja era pelo rmw_byte. Devolve false (e marca restore_partial_) se algum valor nao
-    // voltou — uma escrita perdida na restauracao nao passa silenciosa.
-    bool restore_original() {
+    // Restaura apenas os bits EC que este controlador alterou. Separado da
+    // restauracao do Charger IC para que emergency_cutoff() nunca desfaça
+    // CHG_OPT_INHIBIT nem restaure uma corrente de carga nao nula.
+    bool restore_ec_original() {
         bool ok = true;
-        // Restaura SO os bits da lista de permissao (rmw), nunca o byte inteiro: o EC pode ter
-        // mudado outros bits desde o backup.
         if (has_ec07_orig_ && ec_ports_.cmd && ec_ports_.data) {
             ok &= acpiec::rmw_byte(ec_ports_, 0x07, 0xE0, static_cast<uint8_t>(orig_ec07_ & 0xE0u));
             has_ec07_orig_ = false;
@@ -615,6 +613,13 @@ private:
             ok &= acpiec::rmw_byte(ec_ports_, 0x3B, 0x01, static_cast<uint8_t>(orig_ec3b_ & 0x01u));
             has_ec3b_orig_ = false;
         }
+        return ok;
+    }
+
+    // Restauracao normal (stop/full): recupera os registradores originais do carregador.
+    // Nao usar no caminho de falha, onde o estado seguro deve permanecer travado.
+    bool restore_original() {
+        bool ok = restore_ec_original();
         if (!saved_orig_ || !smbus_.ok) { restore_partial_ = !ok; return ok; }
         ok &= smbus_.write_word(CHARGER_ADDR, CHG_REG_CURRENT, orig_cur_);
         uint16_t rb = 0;
@@ -686,11 +691,10 @@ private:
         set_fault(reason);
         // [GIRA-23] Sempre inibe carga e zera corrente ANTES de restaurar EC
         force_charger_inhibit();
-        // P1-9: depois do inhibit de seguranca, restaura os registradores originais do BQ
-        // e do EC. Sem isso, um start() posterior re-salvaria os valores ja inibidos como
-        // "originais" e o carregador ficaria inibido ate intervencao externa (EC no proximo
-        // plug). A ordem importa: primeiro para a carga, depois volta ao estado do firmware.
-        restore_original();
+        // Em falha, NUNCA restaurar CHG_REG_CURRENT/CHG_REG_OPTION: isso poderia
+        // reabilitar a carga imediatamente apos o corte. Restauramos somente os bits
+        // auxiliares do EC; INHIBIT e corrente zero permanecem como estado fail-safe.
+        static_cast<void>(restore_ec_original());
         restore_bd_prochot();
         stage_ = ChargeStage::FAULT_CUTOFF;
         last_tel_.stage = stage_;
