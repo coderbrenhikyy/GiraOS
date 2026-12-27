@@ -694,7 +694,7 @@ private:
         // Em falha, NUNCA restaurar CHG_REG_CURRENT/CHG_REG_OPTION: isso poderia
         // reabilitar a carga imediatamente apos o corte. Restauramos somente os bits
         // auxiliares do EC; INHIBIT e corrente zero permanecem como estado fail-safe.
-        static_cast<void>(restore_ec_original());
+        restore_partial_ = !restore_ec_original();
         restore_bd_prochot();
         stage_ = ChargeStage::FAULT_CUTOFF;
         last_tel_.stage = stage_;
