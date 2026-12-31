@@ -44,7 +44,12 @@ namespace giralink {
 // Relogio: now_ms() = epoch em ms (para expiracao de sessao/codigo e para o
 // TLS, que exige now != 0). uptime_ms() = ms desde o boot (para ping/status).
 struct AgentClock {
-    virtual ~AgentClock() = default;
+protected:
+    // Borrowed interface: Agent never owns/deletes this backend. A protected
+    // non-virtual destructor prevents delete-through-base and avoids emitting
+    // a freestanding deleting-destructor dependency on global operator delete.
+    ~AgentClock() = default;
+public:
     virtual uint64_t now_ms() const = 0;
     virtual uint64_t uptime_ms() const = 0;
     // F7: refinamento do relogio a partir do Date: da ultima resposta TLS
@@ -56,7 +61,9 @@ struct AgentClock {
 
 // Rede vista pelo agente (em producao: net::Stack).
 struct AgentNet {
-    virtual ~AgentNet() = default;
+protected:
+    ~AgentNet() = default; // borrowed backend; ownership stays with the caller
+public:
     virtual bool link_up() const = 0;   // Ethernet ou ancoragem USB
     virtual bool has_ip() const = 0;    // DHCP ok
     virtual void ip_str(char* out, size_t cap) const = 0;
@@ -66,7 +73,9 @@ struct AgentNet {
 
 // Persistencia (em producao: FAT32, fora do slot de boot).
 struct AgentStore {
-    virtual ~AgentStore() = default;
+protected:
+    ~AgentStore() = default; // borrowed backend; ownership stays with the caller
+public:
     virtual bool read(const char* path, void* buf, size_t cap, size_t& len) = 0;
     virtual bool write(const char* path, const void* data, size_t len) = 0;
     virtual bool append(const char* path, const void* data, size_t len) = 0;
@@ -87,7 +96,9 @@ struct AgentStore {
 
 // Fonte de pixels (em producao: backbuffer do compositor / framebuffer GOP).
 struct AgentShot {
-    virtual ~AgentShot() = default;
+protected:
+    ~AgentShot() = default; // borrowed backend; ownership stays with the caller
+public:
     virtual bool pixels(const uint32_t*& px, int32_t& w, int32_t& h) = 0;
 };
 

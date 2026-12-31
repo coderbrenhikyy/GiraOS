@@ -33,7 +33,12 @@ inline constexpr size_t MAILBOX_RESP_MAX = 8192;  // teto de um job/pair (downlo
 
 // ---------------------------------------------------------------- transporte
 struct MailboxTransport {
-    virtual ~MailboxTransport() = default;
+protected:
+    // Borrowed interface: MailboxClient stores a non-owning pointer and never
+    // destroys the transport. Keep destruction on the concrete owner type;
+    // deleting through this base is intentionally unsupported.
+    ~MailboxTransport() = default;
+public:
     // Inicia GET de `path` (caminho no repo, ex.
     // "gira-link/devices/<id>/jobs"). `if_none_match` pode ser "". O corpo
     // da resposta chega no finish(). Retorna false se ocupado.

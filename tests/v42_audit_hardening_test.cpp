@@ -163,7 +163,7 @@ static void test_gira23_24_25_dell_safe_charge() {
     SafeChargeController c3;
     c3.set_backends(sm, ecp, msr, mock_dell::ac_fn, mock_dell::cpu_fn);
     check(c3.init(cfg), "GIRA-23/24/25: init ok");
-    check((mock_dell::msr_power_ctl & 1ULL) == 0ULL, "GIRA-25: BD PROCHOT desbloqueado no init");
+    check((mock_dell::msr_power_ctl & 1ULL) != 0ULL, "GIRA-25: BD PROCHOT permanece bloqueado no init sem intelpm::Manager");
     check(c3.start(100), "GIRA-24: start ok com WDTMR_ADJ=44s");
     check((mock_dell::bq[CHG_REG_OPTION] & CHG_OPT_WDTMR_MASK) == CHG_OPT_WDTMR_44S,
           "GIRA-24: WDTMR_ADJ == 01 (44 s) gravado no BQ24735/737");
