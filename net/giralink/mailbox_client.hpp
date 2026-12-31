@@ -38,7 +38,7 @@ protected:
     // destroys the transport. Keep destruction on the concrete owner type;
     // deleting through this base is intentionally unsupported.
     ~MailboxTransport() = default;
-public
+public:
     // Inicia GET de `path` (caminho no repo, ex.
     // "gira-link/devices/<id>/jobs"). `if_none_match` pode ser "". O corpo
     // da resposta chega no finish(). Retorna false se ocupado.
