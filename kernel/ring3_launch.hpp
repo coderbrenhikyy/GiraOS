@@ -983,13 +983,11 @@ inline void launcher_thread_entry(void* /*arg*/) noexcept {
 #endif
         return;
     }
+#if defined(__x86_64__) || defined(__aarch64__)
 #if defined(__x86_64__)
-    const vmm::Arch arch = vmm::Arch::X86_64;
-#elif defined(__aarch64__)
-    const vmm::Arch arch = vmm::Arch::ARM64;
+    constexpr vmm::Arch arch = vmm::Arch::X86_64;
 #else
-    report_launch_failure("arquitetura sem suporte");
-    return;
+    constexpr vmm::Arch arch = vmm::Arch::ARM64;
 #endif
     const LaunchHooks hooks = production_hooks();
     const LaunchOutcome out = launch_first_process(arch, hooks);
@@ -997,6 +995,9 @@ inline void launcher_thread_entry(void* /*arg*/) noexcept {
         report_first_process_exit();
     }
     // Se out.fail != NONE, o motivo ja foi para a serial e o boot segue.
+#else
+    report_launch_failure("arquitetura sem suporte");
+#endif
 }
 
 // Cria a thread lancadora apos threads_start() (kernel_init). Falha ao
